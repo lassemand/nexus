@@ -308,6 +308,19 @@ async fn handle_github(
                 );
                 return StatusCode::OK;
             }
+            if let Some(ready) = crate::github::pr_ready(&payload) {
+                metrics::counter!("conductor_webhooks_total", "source" => "github", "outcome" => "accepted").increment(1);
+                submit(
+                    &state.sink,
+                    InboundEvent::GithubPrReady {
+                        repo: ready.repo,
+                        pr_number: ready.pr_number,
+                        head_sha: ready.head_sha,
+                        delivery_id: delivery,
+                    },
+                );
+                return StatusCode::OK;
+            }
             let command = review_label(
                 &payload,
                 &state.watched_github_users,
@@ -333,6 +346,7 @@ async fn handle_github(
                     return StatusCode::BAD_REQUEST;
                 }
             };
+            let pr_numbers = crate::github::check_pull_requests(&payload);
             let done = checks_completed(&payload);
             metrics::counter!("conductor_webhooks_total", "source" => "github", "outcome" => outcome_label(done.is_some())).increment(1);
             if let Some((repo, head_sha)) = done {
@@ -341,6 +355,7 @@ async fn handle_github(
                     InboundEvent::GithubChecksCompleted {
                         repo,
                         head_sha,
+                        pr_numbers,
                         delivery_id: delivery,
                     },
                 );

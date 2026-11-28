@@ -1028,6 +1028,46 @@ data:
             }
           ],
           "description": "Days until the Claude credential in use expires. Orange under 7 days, red under 1. No data means the expiry is unknown (ConductorClaudeCredentialExpiryUnknown) or api_key mode."
+        },
+        {
+          "id": 25,
+          "type": "timeseries",
+          "title": "Pull request CI results (per hour)",
+          "gridPos": {
+            "x": 6,
+            "y": 65,
+            "w": 18,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (outcome) (increase(conductor_pr_checks_total{job=\"conductor\"}[1h]))",
+              "legendFormat": "{{ "{{" }}outcome{{ "}}" }}"
+            }
+          ],
+          "description": "What conductor did when every check on a pull request head finished: promoted = ready PR green, issue moved to In Review; woken_failed / woken_passed = the owning set was woken; not_promotable = green but sent back or green before the issue entered its state; the rest were ignored (see the conductor README, Pull request CI results)."
         }
       ]
     }

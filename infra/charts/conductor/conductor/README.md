@@ -312,8 +312,9 @@ ready starts no session (below). Metrics
 ### CI gate
 
 No automatic review starts for an issue whose pull request checks are not all
-green. The agent still owns the move to In Review; conductor enforces it and
-recovers when the agent moves too early. The check runs **inside**
+green. Conductor moves ready pull requests into review itself when their checks
+are green (next section); the gate still enforces green for every move into In
+Review, including one made by hand, and recovers when someone moves too early. The check runs **inside**
 `ReviewManager`'s trigger (`Reviews::trigger`, `conductor/src/review/ci_gate.rs`),
 before the `review_runs` row, the `review-<id>` set, the worktree or the prompt
 exist, and again right before the review is queued (the pull request heads are
@@ -360,6 +361,86 @@ read again, so a push in between means no review).
 - Metrics `conductor_ci_gate_total{outcome}` (`green`, `pending`, `failed`,
   `promoted`, `timeout`, `github_error`) and `conductor_ci_watch_issues`; row
   "CI gate" on the Conductor dashboard.
+
+### Pull request CI results (NEX-295)
+
+Agents cannot see CI finish, so conductor acts on it. The agent tells conductor
+that its work is finished through the pull request's **draft / ready for
+review** flag (GitHub MCP `create_pull_request` / `update_pull_request`, never
+`gh`). Code: `conductor/src/review/pr_checks.rs`.
+
+Who changes an issue's state:
+
+| Transition | Who | When |
+| -- | -- | -- |
+| Backlog -> Todo | Human | Dispatches the task to its set. |
+| Todo -> In Progress | **Agent** | When it starts a task, or a send-back. This is the agent's only state change. |
+| Todo / In Progress -> In Review | **Conductor** | The PR is ready for review and its head is green. |
+| In Review -> Todo | Conductor | A review send-back. |
+| In Review -> Todo / In Progress | Conductor | The CI gate bounces a move into In Review that a human made by hand on a red or pending PR. |
+| In Review -> Done | Merge (human) | Unchanged. |
+| Any -> Canceled, any move by hand | Human | A hand move into In Review still goes through the CI gate. |
+
+When every check run on the head of an open pull request is `completed`
+(`check_suite` / `check_run` `completed`, which name the pull requests; the
+poll below is the fallback), conductor finds the owning issue (`NEX-<n>` in the
+branch name, else the Linear link in the PR body, as reviews do) and the set
+that owns the branch (the `BranchResolver` lookup, never a review set or a
+`gh-<repo>-pr-<n>` set, so a CI result never creates a set). The head is green
+or red by the CI gate's own rule (`ci_gate::classify`, one function).
+
+- **Ready PR, green:** an issue in Todo or In Progress whose head is promotable
+  is moved to In Review. The move's webhook runs the gate and starts the
+  automatic review, and is subject to the send-back limit and `needs-human`
+  like any move. No set is woken.
+- **Draft PR, green:** the owning set is queued one `pr_checks_passed`; nothing
+  is moved.
+- **Red, ready or draft:** the owning set is queued one `pr_checks_failed`; the
+  state is left alone.
+- **Draft -> ready** (`pull_request` `ready_for_review`): a new chance to
+  promote that head. Green and promotable promotes at once; otherwise it
+  promotes when CI turns green. It never wakes a set a second time.
+- **Promotable** means both: no review sent that head back (the reviewed heads
+  are kept in `review_state.sent_back_heads`), and the head's latest check run
+  completed after the issue entered its current state. The entry time is
+  conductor's own record of the Linear state-change webhook
+  (`issue_state_entered`); for an issue it has not seen move (before this was
+  deployed) it is the issue's Linear `updatedAt`, which is never earlier than
+  the real entry. So a human who moves an issue back to Todo on a green PR keeps
+  control, and deploying promotes no old green PR.
+- **An issue in the gate's watch (`ci_watch`):** the gate's paths win; no
+  `pr_checks_*` event, no second move.
+- **Once per head:** table `pr_checks_actions` `(repo, pr_number, head_sha,
+  action, at)`. A wake-up is recorded in the same transaction that queues it, a
+  promotion before the Linear move (released if the move fails). A duplicate
+  webhook, the poll or a restart finds the row and does nothing. The one
+  exception is promotion: a non-draft head recorded `woken_passed` or
+  `woken_failed` (a draft made ready, or a red run re-run to green) may still
+  be promoted by `ready_for_review`, a check event or the poll. That is a move,
+  never a second wake-up. A head that is no longer the PR's head is ignored.
+- **Poll:** every `review.ci.pollInterval`, next to the watch poll, for the
+  open pull requests of `CONDUCTOR_REVIEW_REPO` that a live set owns and whose
+  head has no recorded action, or is not a draft and is recorded `woken_passed`
+  or `woken_failed`. Such a recorded head is re-read every interval until it is
+  promoted, retargeted `not_promotable` (sent back, or green before the issue
+  entered its state) or `ignored` (issue in In Review, Done or Canceled), or
+  replaced by a new head; a red one costs one check-runs read per interval and
+  no Linear read. Calls are bounded: one list call per hundred open pull
+  requests, one check-runs read per such pull request, and a Linear read only
+  after its checks have finished and could lead to a promotion. A webhook for a
+  head recorded `promoted`, `ignored` or `not_promotable` costs no GitHub call;
+  for one recorded `woken_*` it reads the pull request and its check runs.
+- **Events** queued for the set, in `<channel source="webhook" event="...">`:
+  `pr_checks_failed` and `pr_checks_passed`, with `repo`, `pr_number`,
+  `head_ref`, `head_sha` and `issue`; `pr_checks_failed` also carries
+  `failed_runs` (each `name` and `html_url`).
+- Needs reviews on (`CONDUCTOR_REVIEW_ENABLED`) and the GitHub App/webhook
+  subscribed to `check_suite`, `check_run` and `pull_request` (the
+  `ready_for_review` action is part of `pull_request`).
+- Metrics `conductor_pr_checks_total{outcome}` (`promoted`, `woken_failed`,
+  `woken_passed`, `not_promotable`, `gate_watching`, `duplicate`, `stale`,
+  `no_owner`, `github_error`, plus `ignored` and `linear_error`); panel "Pull
+  request CI results (per hour)" on the Conductor dashboard.
 
 ### The reviewer's GitHub identity (Annette)
 

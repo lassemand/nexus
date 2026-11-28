@@ -29,6 +29,8 @@ pub struct LinearData {
     pub description: Option<String>,
     pub state: Option<LinearState>,
     pub labels: Option<Vec<LinearLabel>>,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Workflow state of an issue.
@@ -102,6 +104,7 @@ pub fn dispatchable_issue(payload: LinearWebhook) -> Option<LinearIssue> {
         description,
         state,
         labels,
+        updated_at: _,
     } = data?;
 
     if state.and_then(|s| s.name).as_deref() != Some(DISPATCH_STATE) {
@@ -219,6 +222,10 @@ pub struct IssueStateChange {
     pub state_name: String,
     /// Workflow state type of the new state, e.g. `started`.
     pub state_type: String,
+    /// When Linear made the change (the payload's `data.updatedAt`); `None`
+    /// when the payload did not say.
+    #[serde(default)]
+    pub changed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Returns the transition if this webhook is an `update` that changed the
@@ -250,6 +257,7 @@ pub fn state_change(payload: &LinearWebhook) -> Option<IssueStateChange> {
         issue_id,
         state_name,
         state_type,
+        changed_at: data.updated_at,
     })
 }
 
@@ -481,5 +489,29 @@ mod tests {
     fn a_removed_issue_leaves_every_state() {
         let c = state_change(&transition("remove", "In Review", false)).expect("removal");
         assert_eq!(c.state_name, "");
+    }
+
+    #[test]
+    fn a_state_change_carries_the_payload_time() {
+        let mut v = json!({
+            "action": "update",
+            "type": "Issue",
+            "data": {
+                "id": "uuid-1",
+                "identifier": "NEX-1",
+                "state": { "name": "In Progress", "type": "started" },
+                "updatedAt": "2026-11-28T14:11:14.069Z"
+            },
+            "updatedFrom": { "stateId": "x" }
+        });
+        let w: LinearWebhook = serde_json::from_value(v.clone()).expect("valid payload");
+        let at = state_change(&w).expect("a state change").changed_at;
+        assert_eq!(
+            at.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2026-11-28T14:11:14.069+00:00")
+        );
+        v["data"].as_object_mut().unwrap().remove("updatedAt");
+        let w: LinearWebhook = serde_json::from_value(v).expect("valid payload");
+        assert_eq!(state_change(&w).expect("a state change").changed_at, None);
     }
 }

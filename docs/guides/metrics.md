@@ -243,6 +243,14 @@ dashboard and its "Quote stream" panels.
 
 Alerts `ConductorClaudeCredentialExpiring` (under 7 days, 1 h), `ConductorClaudeCredentialExpired` and `ConductorClaudeCredentialExpiryUnknown`; rotation steps in the conductor chart README. Dashboard "Conductor": stat "Claude credential: days left".
 
+## conductor pull request CI results
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `conductor_pr_checks_total` | `outcome` | What conductor did when every check run on the head of an open pull request had completed (NEX-295). `promoted`: a ready PR was green and its issue moved to In Review. `woken_failed` / `woken_passed`: the owning set was queued `pr_checks_failed` / `pr_checks_passed`. `not_promotable`: green, but the head was sent back by a review, or its checks completed before the issue entered its current state, or the issue is not in Todo / In Progress. `gate_watching`: the issue is in the CI gate's watch, the gate acts. `duplicate`: the head already has a recorded action. `stale`: the event's head is no longer the PR's head. `no_owner`: no set owns the branch, or no issue owns the PR. `github_error`: GitHub could not be read. `ignored`: closed or merged PR, a fork, another repository, or an issue in In Review, Done or Canceled. `linear_error`: Linear could not be read or written (the poll retries). Unfinished checks are not counted. |
+
+Dashboard "Conductor": panel "Pull request CI results (per hour)".
+
 ## Cluster pieces
 
 | Piece | Where |

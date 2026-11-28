@@ -632,11 +632,17 @@ impl Dispatcher {
                 | InboundEvent::ReviewCommand { .. }
                 | InboundEvent::GithubChecksCompleted { .. }
                 | InboundEvent::GithubPrPushed { .. }
+                | InboundEvent::GithubPrReady { .. }
+                | InboundEvent::PrChecksFailed { .. }
+                | InboundEvent::PrChecksPassed { .. }
                 | InboundEvent::ReviewRequested { .. }
         ) {
             match (&self.reviews, &event) {
                 (_, InboundEvent::ReviewRequested { .. }) => {
                     tracing::warn!("a review request arrived from outside; ignored")
+                }
+                (_, InboundEvent::PrChecksFailed { .. } | InboundEvent::PrChecksPassed { .. }) => {
+                    tracing::warn!("a checks result arrived from outside; ignored")
                 }
                 (Some(reviews), _) => {
                     tokio::spawn(Arc::clone(reviews).handle(event));
@@ -2077,6 +2083,9 @@ fn event_name(event: &InboundEvent) -> &'static str {
         InboundEvent::ReviewRequested { .. } => "review_requested",
         InboundEvent::GithubChecksCompleted { .. } => "checks_completed",
         InboundEvent::GithubPrPushed { .. } => "pr_pushed",
+        InboundEvent::GithubPrReady { .. } => "pr_ready",
+        InboundEvent::PrChecksFailed { .. } => "pr_checks_failed",
+        InboundEvent::PrChecksPassed { .. } => "pr_checks_passed",
     }
 }
 
@@ -2095,6 +2104,47 @@ fn prompt_for(event: &InboundEvent) -> String {
         InboundEvent::GithubChecksCompleted { repo, head_sha, .. } => {
             serde_json::to_string(&serde_json::json!({ "repo": repo, "head_sha": head_sha }))
         }
+        InboundEvent::GithubPrReady {
+            repo,
+            pr_number,
+            head_sha,
+            ..
+        } => serde_json::to_string(
+            &serde_json::json!({ "repo": repo, "pr_number": pr_number, "head_sha": head_sha }),
+        ),
+        InboundEvent::PrChecksFailed {
+            repo,
+            pr_number,
+            head_ref,
+            head_sha,
+            issue,
+            failed,
+        } => serde_json::to_string(&serde_json::json!({
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_ref": head_ref,
+            "head_sha": head_sha,
+            "issue": issue,
+            "failed_runs": failed
+                .iter()
+                .map(|f| serde_json::json!({ "name": f.name, "html_url": f.html_url }))
+                .collect::<Vec<_>>(),
+            "handle": "backend.md, section \"When CI fails\"",
+        })),
+        InboundEvent::PrChecksPassed {
+            repo,
+            pr_number,
+            head_ref,
+            head_sha,
+            issue,
+        } => serde_json::to_string(&serde_json::json!({
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_ref": head_ref,
+            "head_sha": head_sha,
+            "issue": issue,
+            "handle": "backend.md, section \"Draft or ready for review\"",
+        })),
         InboundEvent::GithubPrPushed {
             repo,
             pr_number,
@@ -2120,10 +2170,14 @@ fn issue_identifier(event: &InboundEvent) -> Option<String> {
         InboundEvent::LinearIssueClosed { issue, .. } => Some(issue.identifier.clone()),
         InboundEvent::LinearIssueStateChanged { change, .. } => Some(change.identifier.clone()),
         InboundEvent::ReviewRequested { request } => Some(request.identifier.clone()),
+        InboundEvent::PrChecksFailed { issue, .. } | InboundEvent::PrChecksPassed { issue, .. } => {
+            Some(issue.clone())
+        }
         InboundEvent::GithubPrComment { .. }
         | InboundEvent::ReviewCommand { .. }
         | InboundEvent::GithubChecksCompleted { .. }
-        | InboundEvent::GithubPrPushed { .. } => None,
+        | InboundEvent::GithubPrPushed { .. }
+        | InboundEvent::GithubPrReady { .. } => None,
     }
 }
 
@@ -2136,8 +2190,11 @@ fn delivery_id(event: &InboundEvent) -> Option<&str> {
         | InboundEvent::LinearIssueStateChanged { delivery_id, .. }
         | InboundEvent::ReviewCommand { delivery_id, .. }
         | InboundEvent::GithubChecksCompleted { delivery_id, .. }
-        | InboundEvent::GithubPrPushed { delivery_id, .. } => delivery_id.as_deref(),
-        InboundEvent::ReviewRequested { .. } => None,
+        | InboundEvent::GithubPrPushed { delivery_id, .. }
+        | InboundEvent::GithubPrReady { delivery_id, .. } => delivery_id.as_deref(),
+        InboundEvent::ReviewRequested { .. }
+        | InboundEvent::PrChecksFailed { .. }
+        | InboundEvent::PrChecksPassed { .. } => None,
     }
 }
 

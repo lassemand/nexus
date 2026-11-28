@@ -325,6 +325,27 @@ pub fn pr_push(payload: &PullRequestEventPayload) -> Option<PrPush> {
     })
 }
 
+/// A pull request that left draft: a `pull_request` `ready_for_review` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrReady {
+    pub repo: String,
+    pub pr_number: u64,
+    pub head_sha: String,
+}
+
+/// Reduces a `pull_request` event to a pull request that became ready for
+/// review, or `None` for any other action.
+pub fn pr_ready(payload: &PullRequestEventPayload) -> Option<PrReady> {
+    if payload.action.as_deref() != Some("ready_for_review") {
+        return None;
+    }
+    Some(PrReady {
+        repo: payload.repository.as_ref()?.full_name.clone(),
+        pr_number: payload.number?,
+        head_sha: payload.pull_request.as_ref()?.head.as_ref()?.sha.clone(),
+    })
+}
+
 /// Payload for `check_suite` and `check_run`; only the commit is needed.
 #[derive(Debug, Deserialize)]
 pub struct CheckEventPayload {
@@ -337,6 +358,24 @@ pub struct CheckEventPayload {
 #[derive(Debug, Deserialize)]
 pub struct CheckCommit {
     pub head_sha: String,
+    /// Pull requests GitHub names for the commit; empty for a fork's.
+    #[serde(default)]
+    pub pull_requests: Vec<CheckPullRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CheckPullRequest {
+    pub number: u64,
+}
+
+/// The pull request numbers a check payload names.
+pub fn check_pull_requests(payload: &CheckEventPayload) -> Vec<u64> {
+    payload
+        .check_suite
+        .as_ref()
+        .or(payload.check_run.as_ref())
+        .map(|c| c.pull_requests.iter().map(|p| p.number).collect())
+        .unwrap_or_default()
 }
 
 /// `(repo, head sha)` of a `check_suite` or `check_run` that completed, or
@@ -705,5 +744,47 @@ mod tests {
             })
         );
         assert_eq!(pr_push(&event("opened")), None);
+    }
+
+    fn pr_event(action: &str) -> PullRequestEventPayload {
+        serde_json::from_value(json!({
+            "action": action,
+            "number": 7,
+            "repository": { "full_name": "o/r" },
+            "pull_request": { "head": { "sha": "abc" } }
+        }))
+        .expect("valid payload")
+    }
+
+    #[test]
+    fn ready_for_review_is_a_pr_ready_and_nothing_else_is() {
+        assert_eq!(
+            pr_ready(&pr_event("ready_for_review")),
+            Some(PrReady {
+                repo: "o/r".into(),
+                pr_number: 7,
+                head_sha: "abc".into()
+            })
+        );
+        assert_eq!(pr_ready(&pr_event("synchronize")), None);
+        assert_eq!(pr_ready(&pr_event("converted_to_draft")), None);
+    }
+
+    #[test]
+    fn a_check_payload_names_its_pull_requests() {
+        let payload: CheckEventPayload = serde_json::from_value(json!({
+            "action": "completed",
+            "check_suite": { "head_sha": "abc", "pull_requests": [{ "number": 7 }, { "number": 9 }] },
+            "repository": { "full_name": "o/r" }
+        }))
+        .expect("valid payload");
+        assert_eq!(check_pull_requests(&payload), vec![7, 9]);
+        let bare: CheckEventPayload = serde_json::from_value(json!({
+            "action": "completed",
+            "check_run": { "head_sha": "abc" },
+            "repository": { "full_name": "o/r" }
+        }))
+        .expect("valid payload");
+        assert!(check_pull_requests(&bare).is_empty());
     }
 }

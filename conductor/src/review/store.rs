@@ -353,3 +353,159 @@ pub async fn delete_watch(pool: &PgPool, issue_id: &str) -> Result<bool, sqlx::E
         .rows_affected()
         > 0)
 }
+
+/// Records that conductor acted on this head of a pull request. Returns
+/// `false` when the head already has a record, which is what makes every
+/// action happen once per head. Takes a pool or a transaction's connection.
+pub async fn claim_head<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+    action: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO pr_checks_actions (repo, pr_number, head_sha, action, at) \
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING repo",
+    )
+    .bind(repo.to_ascii_lowercase())
+    .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+    .bind(head_sha.to_ascii_lowercase())
+    .bind(action)
+    .bind(now)
+    .fetch_optional(executor)
+    .await?
+    .is_some())
+}
+
+/// The action recorded for this head, if any.
+pub async fn head_action(
+    pool: &PgPool,
+    repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT action FROM pr_checks_actions WHERE repo = $1 AND pr_number = $2 AND head_sha = $3",
+    )
+    .bind(repo.to_ascii_lowercase())
+    .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+    .bind(head_sha.to_ascii_lowercase())
+    .fetch_optional(pool)
+    .await
+}
+
+/// Changes a head's recorded action to `to` unless it is already `to`.
+/// Returns whether a row changed.
+pub async fn retarget_head(
+    pool: &PgPool,
+    repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+    to: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE pr_checks_actions SET action = $4, at = $5 \
+         WHERE repo = $1 AND pr_number = $2 AND head_sha = $3 AND action <> $4",
+    )
+    .bind(repo.to_ascii_lowercase())
+    .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+    .bind(head_sha.to_ascii_lowercase())
+    .bind(to)
+    .bind(now)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Forgets a head's record, so the action can be tried again.
+pub async fn release_head(
+    pool: &PgPool,
+    repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM pr_checks_actions WHERE repo = $1 AND pr_number = $2 AND head_sha = $3",
+    )
+    .bind(repo.to_ascii_lowercase())
+    .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+    .bind(head_sha.to_ascii_lowercase())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Records that an issue entered `state_name` at `at`.
+pub async fn record_state_entered(
+    pool: &PgPool,
+    issue_id: &str,
+    state_name: &str,
+    at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO issue_state_entered (issue_id, state_name, entered_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (issue_id) DO UPDATE SET \
+           state_name = EXCLUDED.state_name, entered_at = EXCLUDED.entered_at",
+    )
+    .bind(issue_id)
+    .bind(state_name)
+    .bind(at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The state conductor last saw the issue enter, and when.
+pub async fn state_entered(
+    pool: &PgPool,
+    issue_id: &str,
+) -> Result<Option<(String, DateTime<Utc>)>, sqlx::Error> {
+    sqlx::query("SELECT state_name, entered_at FROM issue_state_entered WHERE issue_id = $1")
+        .bind(issue_id)
+        .fetch_optional(pool)
+        .await?
+        .map(|r| Ok((r.try_get("state_name")?, r.try_get("entered_at")?)))
+        .transpose()
+}
+
+/// Remembers the heads a review sent back.
+pub async fn add_sent_back_heads(
+    pool: &PgPool,
+    issue_id: &str,
+    identifier: &str,
+    heads: &[String],
+) -> Result<(), sqlx::Error> {
+    let heads: Vec<String> = heads.iter().map(|h| h.to_ascii_lowercase()).collect();
+    sqlx::query(
+        "INSERT INTO review_state (issue_id, identifier, sent_back_heads) VALUES ($1, $2, $3) \
+         ON CONFLICT (issue_id) DO UPDATE SET \
+           identifier = EXCLUDED.identifier, \
+           sent_back_heads = review_state.sent_back_heads || EXCLUDED.sent_back_heads",
+    )
+    .bind(issue_id)
+    .bind(identifier)
+    .bind(&heads)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Whether a review sent this head of the issue back.
+pub async fn head_sent_back(
+    pool: &PgPool,
+    issue_id: &str,
+    head_sha: &str,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT $2 = ANY(sent_back_heads) FROM review_state WHERE issue_id = $1",
+    )
+    .bind(issue_id)
+    .bind(head_sha.to_ascii_lowercase())
+    .fetch_optional(pool)
+    .await?
+    .unwrap_or(false))
+}

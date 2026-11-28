@@ -206,6 +206,22 @@ Keys: `username`, `password`.
 - Put the same label on tasks that build on the same code, and a different or no label on unrelated work.
 - Metrics (`conductor_*`, port 9464, own `PodMonitor`) and alerts are on the Grafana dashboard "Conductor" (folder Nexus).
 
+### Who changes an issue's state
+
+Agents keep exactly one state change: Todo -> In Progress when they start a task or a send-back. They tell conductor their work is finished through the pull request's draft / ready for review flag (GitHub MCP, never `gh`). Conductor does every later move.
+
+| Transition | Who | When |
+| -- | -- | -- |
+| Backlog -> Todo | Human | Dispatches the task to its set. |
+| Todo -> In Progress | **Agent** | When it starts a task, or a send-back. This is the agent's only state change. |
+| Todo / In Progress -> In Review | **Conductor** | The PR is ready for review and its head is green (NEX-295). |
+| In Review -> Todo | Conductor | A review send-back. |
+| In Review -> Todo / In Progress | Conductor | The CI gate bounces a move into In Review that a human made by hand on a red or pending PR. |
+| In Review -> Done | Merge (human) | Unchanged. |
+| Any -> Canceled, any move by hand | Human | A hand move into In Review still goes through the CI gate. |
+
+When every check run on the head of an open PR has completed (`conductor/src/review/pr_checks.rs`): a **ready** PR that is green moves its issue (Todo / In Progress) to In Review, once per head, only if the head was not sent back by a review and its checks completed after the issue entered its current state; a **draft** that is green wakes the owning set with `pr_checks_passed`; **red** on any PR wakes it with `pr_checks_failed`, leaving the state alone. `ready_for_review` is a new chance to promote the head. Issues in the CI gate's watch are left to the gate; PRs no set owns, review sets, closed PRs and issues in In Review, Done or Canceled are ignored. At most one action per `(repo, pr_number, head_sha)` (`pr_checks_actions`), metric `conductor_pr_checks_total{outcome}`; details in the conductor chart README, "Pull request CI results".
+
 ### Reviews
 
 - An issue moving **into** `In Review` (`CONDUCTOR_REVIEW_STATE`, a real transition) gets an automatic review: a fresh session, agent `reviewer`, model `CONDUCTOR_REVIEW_MODEL` (`opus`), in its own set `review-<identifier>` with a standalone clone detached at the PR head, reviews every open PR attached to the issue. Reviews have their own slots (`CONDUCTOR_MAX_REVIEW_SESSIONS`, 1), apart from `CONDUCTOR_MAX_SESSIONS`; a turn longer than `CONDUCTOR_REVIEW_TIMEOUT` (45m) fails.
@@ -257,6 +273,8 @@ When a comment arrives, apply this decision process:
 1. **Clear and actionable** — implement the fix on the PR branch, push it, reply on the comment describing what was changed and why, then resolve the thread using `pull_request_review_write` with `method: resolve_thread`.
 2. **Unclear or ambiguous** — reply asking a focused question about what specifically should change. Do not guess or make changes.
 3. **Does not make sense** — reply explaining why the current code is correct and the comment does not apply.
+
+Two more channel events are queued by conductor itself for the set that owns the PR branch (never for a `gh-<repo>-pr-<n>` set) when every check run on a head has finished: `pr_checks_failed` (any PR; fields `repo`, `pr_number`, `head_ref`, `head_sha`, `issue`, and `failed_runs`, each with `name` and `html_url`) and `pr_checks_passed` (draft PRs only; the same fields without `failed_runs`). At most one per head. The agent fixes and pushes on failure, and continues its work (or marks the PR ready) on a pass; neither changes the issue's state (`infra/agents/backend.md`).
 
 Comments are routed to the set whose worktree produced the PR branch. A PR that no set owns gets a `gh-<repo>-pr-<n>` set, which is closed manually (`scripts/conductor sessions close`).
 

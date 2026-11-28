@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use github::{GithubPrComment, PrCommentKind, ReviewCommand};
 use linear::{ClosedIssue, IssueStateChange, LinearIssue};
+use review::pr_checks::FailedRun;
 use review::ReviewRequest;
 
 /// A webhook that was accepted and parsed, ready to be acted on.
@@ -71,7 +72,37 @@ pub enum InboundEvent {
     GithubChecksCompleted {
         repo: String,
         head_sha: String,
+        /// Pull requests GitHub names for the commit; may be empty.
+        #[serde(default)]
+        pr_numbers: Vec<u64>,
         delivery_id: Option<String>,
+    },
+    /// A pull request left draft (`ready_for_review`): a new chance to promote
+    /// its head.
+    GithubPrReady {
+        repo: String,
+        pr_number: u64,
+        head_sha: String,
+        delivery_id: Option<String>,
+    },
+    /// Every check on a pull request's head finished and at least one failed.
+    /// Queued by conductor for the set that owns the branch.
+    PrChecksFailed {
+        repo: String,
+        pr_number: u64,
+        head_ref: String,
+        head_sha: String,
+        issue: String,
+        failed: Vec<FailedRun>,
+    },
+    /// Every check on a draft pull request's head passed. Queued by conductor
+    /// for the set that owns the branch.
+    PrChecksPassed {
+        repo: String,
+        pr_number: u64,
+        head_ref: String,
+        head_sha: String,
+        issue: String,
     },
     /// A push to a pull request (a new head). Resets a CI watch.
     GithubPrPushed {
@@ -163,8 +194,27 @@ impl EventSink for LogSink {
                 repo,
                 head_sha,
                 delivery_id,
+                ..
             } => {
                 tracing::info!(%repo, %head_sha, delivery_id = ?delivery_id, "github checks completed");
+            }
+            InboundEvent::GithubPrReady {
+                repo,
+                pr_number,
+                head_sha,
+                delivery_id,
+            } => {
+                tracing::info!(%repo, pr_number, %head_sha, delivery_id = ?delivery_id, "github pull request ready for review");
+            }
+            InboundEvent::PrChecksFailed {
+                repo, pr_number, ..
+            } => {
+                tracing::info!(%repo, pr_number, "pull request checks failed");
+            }
+            InboundEvent::PrChecksPassed {
+                repo, pr_number, ..
+            } => {
+                tracing::info!(%repo, pr_number, "pull request checks passed");
             }
             InboundEvent::GithubPrPushed {
                 repo,
