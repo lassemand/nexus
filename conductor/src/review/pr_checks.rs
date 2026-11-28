@@ -9,8 +9,11 @@
 //!
 //! At most one action is taken per `(repo, pr_number, head_sha)`: the action
 //! is recorded in `pr_checks_actions`, in the same transaction that queues a
-//! wake-up. A `ready_for_review` event is the one thing that may act on a head
-//! again, and only to promote it.
+//! wake-up. A head recorded `woken_passed` or `woken_failed` may still be
+//! promoted later, by `ready_for_review`, by a check event or by the poll when
+//! its pull request is ready and green (a move, never a second wake-up); the
+//! poll re-reads such a head every interval until it is promoted, retargeted
+//! `not_promotable` or `ignored`, or replaced by a new head.
 //!
 //! A head is promoted only when no review has sent it back and its checks
 //! completed after the issue entered its current state; see
@@ -152,10 +155,11 @@ impl Reviews {
     }
 
     /// Checks every open pull request of the reviewed repository that a live
-    /// set owns and whose head has no recorded action: the fallback for a lost
+    /// set owns and whose head has no recorded action, or is not a draft and
+    /// is recorded `woken_passed` or `woken_failed`: the fallback for a lost
     /// webhook. One list call per hundred open pull requests, then one check
-    /// run read per pull request with an owner and an open question, and a
-    /// Linear read only once its checks have finished.
+    /// run read per such pull request, and a Linear read only once its checks
+    /// have finished and could still lead to a promotion.
     pub(super) async fn poll_pr_checks(&self) {
         let Some(repo) = self.config.repo.clone() else {
             return;
@@ -245,6 +249,9 @@ impl Reviews {
         if checks == CommitChecks::Pending {
             return PrChecksOutcome::Idle;
         }
+        if prior.is_some() && matches!(checks, CommitChecks::Failed(_)) {
+            return PrChecksOutcome::Duplicate;
+        }
         let issue = match self.linear.issue(&key).await {
             Ok(Some(issue)) => issue,
             Ok(None) => return PrChecksOutcome::NoOwner,
@@ -254,8 +261,22 @@ impl Reviews {
             }
         };
         if closed_state(&issue.state_name) || self.in_review_state(&issue) {
-            if prior.is_none() {
-                self.record_head(pr, "ignored").await;
+            match prior.as_deref() {
+                None => {
+                    self.record_head(pr, "ignored").await;
+                }
+                Some("woken_passed" | "woken_failed") => {
+                    let _ = store::retarget_head(
+                        pool,
+                        &pr.repo,
+                        pr.number,
+                        &pr.head_sha,
+                        "ignored",
+                        Utc::now(),
+                    )
+                    .await;
+                }
+                Some(_) => {}
             }
             return PrChecksOutcome::Ignored;
         }

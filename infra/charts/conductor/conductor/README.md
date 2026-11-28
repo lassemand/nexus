@@ -413,15 +413,23 @@ or red by the CI gate's own rule (`ci_gate::classify`, one function).
 - **Once per head:** table `pr_checks_actions` `(repo, pr_number, head_sha,
   action, at)`. A wake-up is recorded in the same transaction that queues it, a
   promotion before the Linear move (released if the move fails). A duplicate
-  webhook, the poll or a restart finds the row and does nothing; only
-  `ready_for_review` may act on a head again, and only to promote it. A head
-  that is no longer the PR's head is ignored.
+  webhook, the poll or a restart finds the row and does nothing. The one
+  exception is promotion: a non-draft head recorded `woken_passed` or
+  `woken_failed` (a draft made ready, or a red run re-run to green) may still
+  be promoted by `ready_for_review`, a check event or the poll. That is a move,
+  never a second wake-up. A head that is no longer the PR's head is ignored.
 - **Poll:** every `review.ci.pollInterval`, next to the watch poll, for the
   open pull requests of `CONDUCTOR_REVIEW_REPO` that a live set owns and whose
-  head has no recorded action. Calls are bounded: one list call per hundred
-  open pull requests, one check-runs read per such pull request, and a Linear
-  read only after its checks have finished. Webhook events for a head that
-  already has a record cost no GitHub call.
+  head has no recorded action, or is not a draft and is recorded `woken_passed`
+  or `woken_failed`. Such a recorded head is re-read every interval until it is
+  promoted, retargeted `not_promotable` (sent back, or green before the issue
+  entered its state) or `ignored` (issue in In Review, Done or Canceled), or
+  replaced by a new head; a red one costs one check-runs read per interval and
+  no Linear read. Calls are bounded: one list call per hundred open pull
+  requests, one check-runs read per such pull request, and a Linear read only
+  after its checks have finished and could lead to a promotion. A webhook for a
+  head recorded `promoted`, `ignored` or `not_promotable` costs no GitHub call;
+  for one recorded `woken_*` it reads the pull request and its check runs.
 - **Events** queued for the set, in `<channel source="webhook" event="...">`:
   `pr_checks_failed` and `pr_checks_passed`, with `repo`, `pr_number`,
   `head_ref`, `head_sha` and `issue`; `pr_checks_failed` also carries

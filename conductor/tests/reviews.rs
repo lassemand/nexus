@@ -2329,3 +2329,31 @@ async fn a_woken_draft_made_ready_on_a_sent_back_head_stops_the_poll_rereading_i
     );
     assert!(moves(&s).is_empty());
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_woken_head_whose_issue_is_then_in_review_is_retargeted_to_ignored(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.repo = Some(REPO.into());
+    let s = setup(h);
+    own_branch(&s.h, &agent_set()).await;
+    set_draft(&s.github, true);
+    seed_state(&s, "In Progress").await;
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    assert!(wait_until(|| agent_prompts(&s.h, "pr_checks_passed").len() == 1).await);
+
+    set_draft(&s.github, false);
+    set_issue_state(&s.linear, "In Review");
+
+    let sha = s.sha.clone();
+    assert!(
+        wait_until_async(|| async {
+            store::head_action(&s.h.pool, REPO, 316, &sha)
+                .await
+                .unwrap()
+                .as_deref()
+                == Some("ignored")
+        })
+        .await
+    );
+    assert!(moves(&s).is_empty());
+}
