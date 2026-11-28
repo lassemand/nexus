@@ -825,6 +825,15 @@ fn summarise(queued: &QueuedEvent) -> String {
         InboundEvent::GithubChecksCompleted { repo, head_sha, .. } => {
             format!("{received}  github checks completed {repo}@{head_sha}")
         }
+        InboundEvent::GithubPrReady {
+            repo, pr_number, ..
+        } => format!("{received}  github ready for review {repo}#{pr_number}"),
+        InboundEvent::PrChecksFailed {
+            repo, pr_number, ..
+        } => format!("{received}  checks failed {repo}#{pr_number}"),
+        InboundEvent::PrChecksPassed {
+            repo, pr_number, ..
+        } => format!("{received}  checks passed {repo}#{pr_number}"),
         InboundEvent::GithubPrPushed {
             repo, pr_number, ..
         } => format!("{received}  github push {repo}#{pr_number}"),

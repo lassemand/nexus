@@ -31,6 +31,8 @@ pub struct CheckRun {
     pub conclusion: Option<String>,
     /// Link to the run's page and log.
     pub url: String,
+    /// When the run completed, as GitHub reports it.
+    pub completed_at: Option<chrono::DateTime<Utc>>,
 }
 
 /// A failed check, for the Linear comment.
@@ -127,7 +129,7 @@ pub fn timeout_comment(unfinished: &[(String, u64)], waited: std::time::Duration
     )
 }
 
-fn closed_state(name: &str) -> bool {
+pub(super) fn closed_state(name: &str) -> bool {
     ["done", "canceled", "cancelled", "duplicate"]
         .iter()
         .any(|s| name.eq_ignore_ascii_case(s))
@@ -353,11 +355,19 @@ impl Reviews {
         &self,
         repo: &str,
         head_sha: &str,
+        pr_numbers: &[u64],
         delivery_id: Option<String>,
     ) {
         if !self.first_delivery(delivery_id.as_deref()).await {
             return;
         }
+        self.reevaluate_watches(repo, head_sha).await;
+        for number in pr_numbers {
+            self.check_pr(repo, *number, Some(head_sha), false).await;
+        }
+    }
+
+    async fn reevaluate_watches(&self, repo: &str, head_sha: &str) {
         let watches = match store::watches(self.registry.pool()).await {
             Ok(w) => w,
             Err(e) => {
@@ -420,6 +430,7 @@ impl Reviews {
     pub async fn run_ci_poll(self: Arc<Self>) {
         loop {
             self.poll_watches().await;
+            self.poll_pr_checks().await;
             tokio::time::sleep(self.config.ci_poll_interval).await;
         }
     }
@@ -568,6 +579,7 @@ mod tests {
             status: status.into(),
             conclusion: conclusion.map(str::to_string),
             url: "https://github.com/o/r/runs/1".into(),
+            completed_at: None,
         }
     }
 

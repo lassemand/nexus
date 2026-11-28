@@ -51,7 +51,7 @@ const ISSUE_QUERY: &str =
 
 /// `id` accepts an identifier such as `NEX-1` as well as the UUID.
 const REVIEW_ISSUE_QUERY: &str = "query ReviewIssue($id: String!) { issue(id: $id) { \
-id identifier url state { name } team { id } attachments(first: 50) { nodes { url } } } }";
+id identifier url updatedAt state { name } team { id } attachments(first: 50) { nodes { url } } } }";
 
 const TODO_STATE_QUERY: &str = "query TodoState($team: ID!, $name: String!) { \
 workflowStates(filter: { team: { id: { eq: $team } }, name: { eqIgnoreCase: $name } }, first: 5) { \
@@ -334,6 +334,8 @@ struct ReviewIssueNode {
     id: String,
     identifier: String,
     url: Option<String>,
+    #[serde(rename = "updatedAt")]
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
     state: Option<NamedNode>,
     team: Option<IdNode>,
     attachments: Option<UrlConnection>,
@@ -391,6 +393,7 @@ impl LinearGraphql {
             url: node.url.unwrap_or_default(),
             state_name: node.state.and_then(|s| s.name).unwrap_or_default(),
             team_id: node.team.map(|t| t.id).unwrap_or_default(),
+            updated_at: node.updated_at,
             attachment_urls: node
                 .attachments
                 .map(|a| a.nodes.into_iter().filter_map(|n| n.url).collect())
@@ -1071,6 +1074,7 @@ mod tests {
             url: "u".into(),
             state_name: "In Review".into(),
             team_id: "team-1".into(),
+            updated_at: None,
             attachment_urls: vec![],
         }
     }

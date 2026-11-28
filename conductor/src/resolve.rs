@@ -85,6 +85,27 @@ pub fn fallback_key(repo: &str, pr_number: u64) -> GroupKey {
     GroupKey::Named(format!("{PREFIX}{slug}{suffix}"))
 }
 
+/// The set that produced `head_ref`, most recently active first, for a CI
+/// result: review sets and the per-pull-request fallback sets never count, so
+/// a result never creates or wakes a set that does not own the work.
+pub async fn owning_set(registry: &Registry, head_ref: &str) -> Option<GroupKey> {
+    let owners = match registry.groups_with_branch(head_ref).await {
+        Ok(o) => o,
+        Err(e) => {
+            tracing::error!(error = %e, branch = head_ref, "branch lookup failed");
+            return None;
+        }
+    };
+    owners
+        .into_iter()
+        .map(|(key, _)| key)
+        .find(|key| match key {
+            GroupKey::Named(name) => !is_pr_fallback_name(name),
+            GroupKey::Issue(_) => true,
+            GroupKey::Review(_) | GroupKey::Unresolved => false,
+        })
+}
+
 /// Resolves pull request comments to the group that produced the branch.
 pub struct BranchResolver {
     registry: Registry,
@@ -192,7 +213,10 @@ impl GroupResolver for BranchResolver {
             InboundEvent::LinearIssueStateChanged { .. }
             | InboundEvent::ReviewCommand { .. }
             | InboundEvent::GithubChecksCompleted { .. }
-            | InboundEvent::GithubPrPushed { .. } => return None,
+            | InboundEvent::GithubPrPushed { .. }
+            | InboundEvent::GithubPrReady { .. }
+            | InboundEvent::PrChecksFailed { .. }
+            | InboundEvent::PrChecksPassed { .. } => return None,
             InboundEvent::GithubPrComment { comment, .. } => comment,
         };
 

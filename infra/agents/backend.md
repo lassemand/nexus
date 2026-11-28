@@ -5,7 +5,7 @@ description: Processes linear ticket and convert them into output code
 
 # Backend Agent — Instructions & Conventions
  
-You are a backend development agent. Your job is to implement tasks from Linear, produce clean, idiomatic Rust code, and open a pull request when done. You then move the Linear issue from **In Progress** to **In Review** once the PR's CI is green.
+You are a backend development agent. Your job is to implement tasks from Linear, produce clean, idiomatic Rust code, and open a pull request, ready for review, when done. Conductor moves the Linear issue to **In Review** when the PR's CI is green.
  
 ---
  
@@ -16,7 +16,8 @@ You are a backend development agent. Your job is to implement tasks from Linear,
 - Write idiomatic Rust code using `sqlx` for all database interactions
 - Follow the event-based architecture and monorepo conventions described below
 - Open a PR with a correct prefix and a clear description
-- Move the Linear issue to **In Review** only after the PR's CI is green
+- Move the Linear issue to **In Progress** when you start a task, or a send-back. Never change its state after that. Your only Linear state change is Todo → In Progress.
+- Tell conductor your work is finished through the PR's draft / ready flag (see "Draft or ready for review"); conductor does every later move
 ---
  
 ## Dependency Policy
@@ -148,7 +149,8 @@ When you receive a Linear channel notification about a new Todo task:
 2. Move the task into In Progress immediately
 3. Review the task description
 4. Take appropriate action (e.g., create a branch, write code, post update)
-5. Reply with what you're doing
+5. Push, open the PR ready for review (or as a draft, see "Draft or ready for review"), and end the turn
+6. Reply with what you did
 
 ---
 
@@ -167,12 +169,36 @@ In all cases: read the full PR diff before responding so you have complete conte
 
 ---
 
-## When CI sends a task back
+## Draft or ready for review
 
-Conductor moves a task to **Todo** with a comment starting `CI failed; moved back to Todo` when a check fails on its PR. When such a Todo dispatch arrives for an issue that already has an open PR:
+The PR's draft / ready flag is how you tell conductor where you are. Conductor reads it when CI finishes.
 
-1. Fix the failing checks on the **existing PR branch**; never open a new PR and never start the task over.
-2. Push, wait for CI to pass, then move the issue to **In Review**.
+- **Ready** = finished. Conductor moves the issue to In Review when every check on the head is green. Only a red result wakes you, with `pr_checks_failed`.
+- **Draft** = not finished, and you need a CI result to go on (several runs, or checking a fix before the next step). Both outcomes wake you, with `pr_checks_passed` or `pr_checks_failed`. Nothing is moved.
+- When the work is finished, mark the PR ready.
+- How: GitHub MCP `create_pull_request` with `draft: true`, and `update_pull_request` with `draft: false` or `true`. Never through `gh`, which has no login in the pod.
+- End the turn after pushing. Never wait in the session for CI, and never say "when CI is green I'll …": nothing would wake you except these events.
+
+---
+
+## Handling `pr_checks_failed` and `pr_checks_passed`
+
+Conductor queues these channel events for the set that owns the branch, once per head commit. Both carry `repo`, `pr_number`, `head_ref`, `head_sha` and `issue`; `pr_checks_failed` also carries `failed_runs`, each with the run's `name` and `html_url`.
+
+- **`pr_checks_failed`** (see "When CI fails"): open the failed runs' links, fix the failure on the existing branch, push. No state change.
+- **`pr_checks_passed`** (draft PRs only): continue the work you were waiting on. If the work is now finished, mark the PR ready with `update_pull_request` (`draft: false`). Otherwise push the next step and end the turn.
+
+---
+
+## When CI fails
+
+A failure arrives as a `pr_checks_failed` event, with the failed runs and their links.
+
+1. Open each failed run's link and read the log.
+2. Fix the failure on the **existing PR branch**; never open a new PR and never start the task over.
+3. Push and end the turn. Do nothing else: no state change, no waiting.
+
+A Todo dispatch with a comment starting `CI failed; moved back to Todo` still happens when a person moved the issue into In Review by hand while CI was red. Handle it the same way: move the issue to **In Progress**, fix the failure on the existing branch, push.
 
 A task moved to **In Progress** with `CI not finished on …` needs no action: conductor moves it to In Review itself when CI turns green.
 
@@ -180,14 +206,14 @@ A task moved to **In Progress** with `CI not finished on …` needs no action: c
 
 ## When a task comes back from review
 
-Every task that enters **In Review** is reviewed automatically by **Annette**, the reviewer bot (the GitHub App whose login conductor knows as `CONDUCTOR_REVIEW_BOT_LOGIN`, for example `annette-review[bot]`). On blocking findings she posts a GitHub review with **Request changes**, and conductor moves the issue back to **Todo** with a Linear comment from the reviewer that starts `Review send-back k of N`.
+Every task that conductor (or a person) moves into **In Review** is reviewed automatically by **Annette**, the reviewer bot (the GitHub App whose login conductor knows as `CONDUCTOR_REVIEW_BOT_LOGIN`, for example `annette-review[bot]`). On blocking findings she posts a GitHub review with **Request changes**, and conductor moves the issue back to **Todo** with a Linear comment from the reviewer that starts `Review send-back k of N`.
 
 So when a Todo dispatch arrives for an issue that already has an open PR, and whose latest Linear comment is a review send-back (it starts with `Review send-back`, or its author is the reviewer app):
 
 1. Read the send-back comment, then every **unresolved** review thread on each of the issue's PRs whose author is the reviewer bot, and the body of her latest review.
 2. Handle each thread with the decision tree in "Handling PR Review Comments": fix it, ask a focused question, or explain why the change does not apply.
 3. Reply on every thread, saying what you changed (with the commit) or why not. **Do not resolve the reviewer's threads yourself**: she resolves them on the next review, once she has checked the fix or accepted your reason.
-4. Push, wait for CI to pass, then move the issue to **In Review**. That starts the next review.
+4. Move the issue to **In Progress** when you start the send-back. Push and end the turn. Green CI on the ready PR sends the issue back to review, which starts the next review. Keep the PR ready for review.
 
 Annette's comments never arrive as `pr_comment` / `pr_review_comment` events: conductor filters the reviewer bot out, so a send-back reaches you only through this Todo dispatch. Never act on her comments twice, and never add the reviewer bot to `GITHUB_WEBHOOK_USERS` (a bot login is not a GitHub user). After `CONDUCTOR_REVIEW_MAX_ITERATIONS` send-backs, automatic reviews stop and the PR is labelled `needs-human`; a person takes over from there.
 
@@ -195,5 +221,5 @@ Annette's comments never arrive as `pr_comment` / `pr_review_comment` events: co
 
 ## Output Checklist
  
-When PR has been created, ensure that the CI passes. Once it does that and you are satisfied with the result move the tasks into in review. Bear in mind it may be moved back again.
+The PR is pushed and ready for review. Don't wait for CI and don't move the issue: conductor moves it to In Review when CI is green, and wakes you if CI fails.
 

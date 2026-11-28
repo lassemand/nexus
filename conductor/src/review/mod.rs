@@ -23,6 +23,7 @@
 
 pub mod ci_gate;
 pub mod cli;
+pub mod pr_checks;
 pub mod store;
 
 use std::collections::HashSet;
@@ -338,6 +339,9 @@ pub struct ReviewIssue {
     pub team_id: String,
     /// URLs of every attachment; the GitHub pull requests are picked out.
     pub attachment_urls: Vec<String>,
+    /// When Linear last updated the issue; a lower bound of when it entered
+    /// its state for an issue conductor has not seen move.
+    pub updated_at: Option<chrono::DateTime<Utc>>,
 }
 
 /// A pull request as GitHub reports it now.
@@ -358,6 +362,8 @@ pub struct PullRequest {
     /// GitHub login of the pull request's author (`user.login`); empty when
     /// GitHub did not say, which no allow-list matches.
     pub author: String,
+    /// Whether the pull request is a draft.
+    pub draft: bool,
 }
 
 /// The Linear calls reviews make. Reads may use any identity; every write is
@@ -393,6 +399,11 @@ pub trait ReviewGithub: Send + Sync {
         -> Result<(), GithubApiError>;
     /// Comments on a pull request.
     async fn comment(&self, repo: &str, number: u64, body: &str) -> Result<(), GithubApiError>;
+    /// The repository's open pull requests, for the poll. A client that cannot
+    /// list them returns none, which leaves the poll with nothing to do.
+    async fn open_pull_requests(&self, _repo: &str) -> Result<Vec<PullRequest>, GithubApiError> {
+        Ok(Vec::new())
+    }
     /// Every check run reported for a commit.
     async fn check_runs(
         &self,
@@ -758,6 +769,9 @@ pub struct Reviews {
     watching: StdMutex<HashSet<String>>,
     /// Set while a pass runs, so passes never overlap.
     passing: AtomicBool,
+    /// Held while a pull request's checks are acted on, so an event and the
+    /// poll never both act on one head.
+    pr_checks_lock: tokio::sync::Mutex<()>,
 }
 
 impl Reviews {
@@ -783,6 +797,7 @@ impl Reviews {
             finishing: StdMutex::new(HashSet::new()),
             watching: StdMutex::new(HashSet::new()),
             passing: AtomicBool::new(false),
+            pr_checks_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -806,9 +821,19 @@ impl Reviews {
             InboundEvent::GithubChecksCompleted {
                 repo,
                 head_sha,
+                pr_numbers,
                 delivery_id,
             } => {
-                self.on_checks_completed(&repo, &head_sha, delivery_id)
+                self.on_checks_completed(&repo, &head_sha, &pr_numbers, delivery_id)
+                    .await
+            }
+            InboundEvent::GithubPrReady {
+                repo,
+                pr_number,
+                head_sha,
+                delivery_id,
+            } => {
+                self.on_pr_ready(&repo, pr_number, &head_sha, delivery_id)
                     .await
             }
             InboundEvent::GithubPrPushed {
@@ -845,6 +870,16 @@ impl Reviews {
     async fn on_state_change(&self, change: IssueStateChange, delivery_id: Option<String>) {
         if !self.first_delivery(delivery_id.as_deref()).await {
             return;
+        }
+        if let Err(e) = store::record_state_entered(
+            self.registry.pool(),
+            &change.issue_id,
+            &change.state_name,
+            Utc::now(),
+        )
+        .await
+        {
+            tracing::error!(issue = %change.identifier, error = %e, "cannot record the state change");
         }
         if matches!(change.state_type.as_str(), "completed" | "canceled") {
             self.drop_watch(&change.issue_id, "the issue was closed")
@@ -1576,6 +1611,17 @@ impl Reviews {
                     store::add_send_back(self.registry.pool(), &run.issue_id, &run.identifier).await
                 {
                     tracing::error!(error = %e, "cannot count the send-back");
+                }
+                let heads: Vec<String> = run.prs.iter().map(|p| p.head_sha.clone()).collect();
+                if let Err(e) = store::add_sent_back_heads(
+                    self.registry.pool(),
+                    &run.issue_id,
+                    &run.identifier,
+                    &heads,
+                )
+                .await
+                {
+                    tracing::error!(error = %e, "cannot record the sent-back heads");
                 }
                 let moved = self
                     .write_linear("move to Todo", || async {

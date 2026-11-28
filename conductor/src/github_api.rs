@@ -134,6 +134,8 @@ struct PrBody {
     head: PrHead,
     base: Option<PrBase>,
     user: Option<PrUser>,
+    #[serde(default)]
+    draft: bool,
 }
 
 #[derive(Deserialize)]
@@ -174,10 +176,14 @@ struct CheckRunBody {
     conclusion: Option<String>,
     html_url: Option<String>,
     details_url: Option<String>,
+    completed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Check runs asked for per page, GitHub's maximum.
 const CHECK_RUNS_PER_PAGE: usize = 100;
+
+/// Pages of open pull requests read per poll.
+const OPEN_PRS_MAX_PAGES: usize = 5;
 
 /// Pages read before the list is given up as malformed.
 const CHECK_RUNS_MAX_PAGES: usize = 30;
@@ -270,7 +276,44 @@ impl ReviewGithub for GithubRest {
             base_repo: pr.base.and_then(|b| b.repo).and_then(|r| r.full_name),
             body: pr.body.unwrap_or_default(),
             author: pr.user.map(|u| u.login).unwrap_or_default(),
+            draft: pr.draft,
         })
+    }
+
+    async fn open_pull_requests(&self, repo: &str) -> Result<Vec<PullRequest>, GithubApiError> {
+        let mut out = Vec::new();
+        for page in 1..=OPEN_PRS_MAX_PAGES {
+            let response = self
+                .send(
+                    reqwest::Method::GET,
+                    &format!("/repos/{repo}/pulls?state=open&per_page=100&page={page}"),
+                    None,
+                )
+                .await?;
+            Self::check(&response, &[])?;
+            let body: Vec<PrBody> = response
+                .json()
+                .await
+                .map_err(|e| GithubApiError::Malformed(e.without_url().to_string()))?;
+            let got = body.len();
+            out.extend(body.into_iter().map(|pr| PullRequest {
+                repo: repo.to_string(),
+                number: pr.number,
+                url: pr.html_url,
+                open: pr.state == "open" && !pr.merged,
+                head_sha: pr.head.sha,
+                head_ref: pr.head.ref_name,
+                head_repo: pr.head.repo.and_then(|r| r.full_name),
+                base_repo: pr.base.and_then(|b| b.repo).and_then(|r| r.full_name),
+                body: pr.body.unwrap_or_default(),
+                author: pr.user.map(|u| u.login).unwrap_or_default(),
+                draft: pr.draft,
+            }));
+            if got < 100 {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     async fn add_label(&self, repo: &str, number: u64, label: &str) -> Result<(), GithubApiError> {
@@ -350,6 +393,7 @@ impl ReviewGithub for GithubRest {
                 status: c.status,
                 conclusion: c.conclusion,
                 url: c.html_url.or(c.details_url).unwrap_or_default(),
+                completed_at: c.completed_at,
             }));
             if got < CHECK_RUNS_PER_PAGE || out.len() >= body.total_count {
                 return Ok(out);
