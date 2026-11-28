@@ -163,7 +163,7 @@ jobs:
           auto-install: true
 
       # One task at a time: parallel cargo processes oversubscribe the runner
-      # and break wall-clock tests (analyst's decision latency p99 < 10 ms);
+      # and break wall-clock tests (analyst's decision latency test, p50 < 10 ms and p99 < 100 ms under CI);
       # cargo parallelises each build itself.
       - name: moon ci
         env:
