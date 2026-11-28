@@ -23,6 +23,7 @@
 
 pub mod ci_gate;
 pub mod cli;
+mod feedback;
 pub mod pr_checks;
 pub mod store;
 
@@ -417,6 +418,20 @@ pub struct ReviewDeps {
     pub config: ReviewConfig,
     pub linear: Arc<dyn ReviewLinear>,
     pub github: Arc<dyn ReviewGithub>,
+    /// The client that changes the review flow's labels as the reviewer app;
+    /// `None` leaves every label call on `github`.
+    pub reviewer_labels: Option<ReviewerLabels>,
+}
+
+/// A GitHub client that authenticates as the reviewer app, for the labels
+/// that belong to the review flow, and the identity whose readiness gates it.
+#[derive(Clone)]
+pub struct ReviewerLabels {
+    /// The client; its token is the reviewer app's installation token.
+    pub github: Arc<dyn ReviewGithub>,
+    /// The reviewer identity; labels fall back to the author app while it is
+    /// not ready.
+    pub launch: crate::dispatcher::ReviewLaunch,
 }
 
 /// `owner/name` of a GitHub remote URL (`https://…`, with or without
@@ -720,6 +735,8 @@ enum Outcome {
     Discarded {
         reason: String,
         requeue: bool,
+        /// The verdict, when it was read before the review was discarded.
+        verdict: Option<Verdict>,
     },
 }
 
@@ -755,6 +772,7 @@ pub struct Reviews {
     config: ReviewConfig,
     linear: Arc<dyn ReviewLinear>,
     github: Arc<dyn ReviewGithub>,
+    reviewer_labels: Option<ReviewerLabels>,
     registry: Registry,
     runtime: Arc<dyn SessionRuntime>,
     repo_root: PathBuf,
@@ -788,6 +806,7 @@ impl Reviews {
             config: deps.config,
             linear: deps.linear,
             github: deps.github,
+            reviewer_labels: deps.reviewer_labels,
             registry,
             runtime,
             repo_root,
@@ -917,8 +936,7 @@ impl Reviews {
         self.run_command(&command).await;
         if let Some(label) = command.label.as_deref() {
             if let Err(e) = self
-                .github
-                .remove_label(&command.repo, command.pr_number, label)
+                .label_remove(&command.repo, command.pr_number, label)
                 .await
             {
                 tracing::warn!(repo = %command.repo, pr = command.pr_number, %label, error = %e, "cannot remove the review label");
@@ -1291,11 +1309,7 @@ impl Reviews {
         match self.open_prs(issue, None).await {
             Ok((prs, _)) => {
                 for pr in prs {
-                    if let Err(e) = self
-                        .github
-                        .add_label(&pr.repo, pr.number, NEEDS_HUMAN_LABEL)
-                        .await
-                    {
+                    if let Err(e) = self.label_add(&pr.repo, pr.number, NEEDS_HUMAN_LABEL).await {
                         tracing::error!(repo = %pr.repo, pr = pr.number, error = %e, "cannot label the pull request");
                     }
                 }
@@ -1321,6 +1335,39 @@ impl Reviews {
                 tracing::error!(error = %e, "cannot record the limit notice");
             }
         }
+    }
+
+    /// The client for a review-flow label call: the reviewer app's while its
+    /// identity is ready, else the author app's, with a warning and a count,
+    /// because a label is not security-sensitive and a missing removal would
+    /// leave the `review` label stuck.
+    fn label_client(&self) -> &dyn ReviewGithub {
+        match &self.reviewer_labels {
+            Some(labels) => match labels.launch.readiness() {
+                Ok(()) => return labels.github.as_ref(),
+                Err(reason) => {
+                    tracing::warn!(%reason, "the reviewer identity is not ready; changing the label as the author app")
+                }
+            },
+            None => {
+                tracing::warn!("no reviewer GitHub client; changing the label as the author app")
+            }
+        }
+        metrics::counter!("conductor_review_label_identity_fallback_total").increment(1);
+        self.github.as_ref()
+    }
+
+    async fn label_add(&self, repo: &str, number: u64, label: &str) -> Result<(), GithubApiError> {
+        self.label_client().add_label(repo, number, label).await
+    }
+
+    async fn label_remove(
+        &self,
+        repo: &str,
+        number: u64,
+        label: &str,
+    ) -> Result<(), GithubApiError> {
+        self.label_client().remove_label(repo, number, label).await
     }
 
     /// Retries a Linear write with backoff until it succeeds or the write
@@ -1424,10 +1471,12 @@ impl Reviews {
             (_, Some(_)) => Outcome::Discarded {
                 reason: "the issue left review".into(),
                 requeue: false,
+                verdict: None,
             },
             (None, None) => Outcome::Discarded {
                 reason: "the review set was closed by hand".into(),
                 requeue: false,
+                verdict: None,
             },
             (Some(group), None) => self.guard_state(&run, self.judge(&run, group).await).await,
         };
@@ -1439,13 +1488,19 @@ impl Reviews {
         };
         tracing::info!(issue = %run.identifier, outcome = verdict_label, "review finished");
 
-        if let Outcome::Discarded { .. } = &outcome {
+        let mut outcome = outcome;
+        if let Outcome::Discarded { verdict, .. } = &mut outcome {
             if group
                 .as_ref()
                 .is_some_and(|g| matches!(g.state, GroupState::Busy { .. }))
             {
                 if let Err(e) = self.runtime.interrupt(&key.slug()).await {
                     tracing::warn!(group = %key.slug(), error = %e, "cannot interrupt the review");
+                }
+            }
+            if verdict.is_none() {
+                if let Some(group) = &group {
+                    *verdict = read_verdict(&self.verdict_path(&run, group), &run.prs).ok();
                 }
             }
         }
@@ -1458,8 +1513,13 @@ impl Reviews {
                     .await;
                 "failed"
             }
-            Outcome::Discarded { reason, .. } => {
+            Outcome::Discarded {
+                reason, verdict, ..
+            } => {
                 tracing::info!(issue = %run.identifier, %reason, "review discarded");
+                if let Some(verdict) = verdict {
+                    self.send_feedback(&run, verdict, Some(reason)).await;
+                }
                 "discarded"
             }
         };
@@ -1504,18 +1564,24 @@ impl Reviews {
     /// in the review state: an issue moved on to Done or back to In Progress
     /// while the review ran must not be moved again.
     async fn guard_state(&self, run: &ReviewRun, outcome: Outcome) -> Outcome {
-        if run.trigger != Trigger::Automatic || !matches!(outcome, Outcome::Verdict(_)) {
+        let Outcome::Verdict(verdict) = &outcome else {
+            return outcome;
+        };
+        if run.trigger != Trigger::Automatic {
             return outcome;
         }
+        let verdict = Some(verdict.clone());
         match self.linear.issue(&run.issue_id).await {
             Ok(Some(issue)) if self.in_review_state(&issue) => outcome,
             Ok(Some(issue)) => Outcome::Discarded {
                 reason: format!("the issue is now {}", issue.state_name),
                 requeue: false,
+                verdict,
             },
             Ok(None) => Outcome::Discarded {
                 reason: "the issue no longer exists".into(),
                 requeue: false,
+                verdict,
             },
             Err(e) => Outcome::Failed(format!("the issue's state could not be read ({e})")),
         }
@@ -1542,22 +1608,26 @@ impl Reviews {
                     return Outcome::Discarded {
                         reason: format!("PR #{} has a new head", pr.number),
                         requeue: true,
+                        verdict: None,
                     }
                 }
                 Ok(_) => {}
                 Err(reason) => return Outcome::Failed(reason),
             }
         }
-        let path = if group.worktree.as_os_str().is_empty() {
+        match read_verdict(&self.verdict_path(run, group), &run.prs) {
+            Ok(v) => Outcome::Verdict(v),
+            Err(reason) => Outcome::Failed(reason),
+        }
+    }
+
+    fn verdict_path(&self, run: &ReviewRun, group: &Group) -> PathBuf {
+        if group.worktree.as_os_str().is_empty() {
             self.worktree_root.join(&run.group_slug)
         } else {
             group.worktree.clone()
         }
-        .join(VERDICT_FILE);
-        match read_verdict(&path, &run.prs) {
-            Ok(v) => Outcome::Verdict(v),
-            Err(reason) => Outcome::Failed(reason),
-        }
+        .join(VERDICT_FILE)
     }
 
     async fn current_head(&self, pr: &PrUnderReview) -> Result<String, String> {
@@ -1650,6 +1720,7 @@ impl Reviews {
                 }
             }
             VerdictKind::Approve => {
+                self.send_feedback(run, verdict, None).await;
                 let body = approval_comment(verdict, &run.prs);
                 if self
                     .write_linear("approval comment", || {
@@ -1662,8 +1733,7 @@ impl Reviews {
                 }
                 for pr in &run.prs {
                     if let Err(e) = self
-                        .github
-                        .remove_label(&pr.repo, pr.number, NEEDS_HUMAN_LABEL)
+                        .label_remove(&pr.repo, pr.number, NEEDS_HUMAN_LABEL)
                         .await
                     {
                         tracing::warn!(repo = %pr.repo, pr = pr.number, error = %e, "cannot remove the needs-human label");

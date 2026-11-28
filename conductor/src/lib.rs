@@ -104,6 +104,22 @@ pub enum InboundEvent {
         head_sha: String,
         issue: String,
     },
+    /// Annette posted a review the author has not answered: an approval with
+    /// non-blocking findings, or a discarded verdict. Queued by conductor for
+    /// the set that owns the branch; changes no state.
+    ReviewFeedback {
+        repo: String,
+        pr_number: u64,
+        head_sha: String,
+        review_id: u64,
+        review_url: String,
+        blocking: u32,
+        non_blocking: u32,
+        verdict: String,
+        issue: String,
+        /// Why the verdict was discarded; `None` for a live approval.
+        discarded: Option<String>,
+    },
     /// A push to a pull request (a new head). Resets a CI watch.
     GithubPrPushed {
         repo: String,
@@ -215,6 +231,14 @@ impl EventSink for LogSink {
                 repo, pr_number, ..
             } => {
                 tracing::info!(%repo, pr_number, "pull request checks passed");
+            }
+            InboundEvent::ReviewFeedback {
+                repo,
+                pr_number,
+                review_id,
+                ..
+            } => {
+                tracing::info!(%repo, pr_number, review_id, "review feedback");
             }
             InboundEvent::GithubPrPushed {
                 repo,

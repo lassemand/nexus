@@ -219,6 +219,20 @@ Annette's comments never arrive as `pr_comment` / `pr_review_comment` events: co
 
 ---
 
+## When Annette approves with comments
+
+Conductor queues a `review_feedback` channel event for your set when Annette posted a review that does not send the issue back: an approval with non-blocking findings (`non_blocking > 0`), or a review whose verdict was discarded (for example the issue left In Review while she reviewed). It carries `repo`, `pr_number`, `head_sha`, `review_id`, `review_url`, `blocking`, `non_blocking`, `verdict`, `issue`, `discarded` and `discarded_reason`. The limit only stops new automatic reviews; every posted review is answered.
+
+1. Read her review (`review_url`) and every unresolved thread of hers on the PR.
+2. **Reply on every thread**, with the decision tree in "Handling PR Review Comments": fix it, ask a focused question, or explain why the change does not apply.
+3. Fix a non-blocking point only if the fix is small and safe. Push it and name the commit in the reply.
+4. Do not change the issue's state. An approved issue stays in In Review; a person decides about the merge and can ask for another review with the `review` label.
+5. Do not resolve her threads.
+
+For a **discarded** review (`discarded: true`) the same steps apply. The issue is not in review, so fix blocking findings as in a send-back, but without a state change.
+
+---
+
 ## Output Checklist
  
 The PR is pushed and ready for review. Don't wait for CI and don't move the issue: conductor moves it to In Review when CI is green, and wakes you if CI fails.

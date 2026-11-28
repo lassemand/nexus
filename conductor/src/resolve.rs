@@ -216,7 +216,8 @@ impl GroupResolver for BranchResolver {
             | InboundEvent::GithubPrPushed { .. }
             | InboundEvent::GithubPrReady { .. }
             | InboundEvent::PrChecksFailed { .. }
-            | InboundEvent::PrChecksPassed { .. } => return None,
+            | InboundEvent::PrChecksPassed { .. }
+            | InboundEvent::ReviewFeedback { .. } => return None,
             InboundEvent::GithubPrComment { comment, .. } => comment,
         };
 

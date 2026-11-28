@@ -635,6 +635,7 @@ impl Dispatcher {
                 | InboundEvent::GithubPrReady { .. }
                 | InboundEvent::PrChecksFailed { .. }
                 | InboundEvent::PrChecksPassed { .. }
+                | InboundEvent::ReviewFeedback { .. }
                 | InboundEvent::ReviewRequested { .. }
         ) {
             match (&self.reviews, &event) {
@@ -643,6 +644,9 @@ impl Dispatcher {
                 }
                 (_, InboundEvent::PrChecksFailed { .. } | InboundEvent::PrChecksPassed { .. }) => {
                     tracing::warn!("a checks result arrived from outside; ignored")
+                }
+                (_, InboundEvent::ReviewFeedback { .. }) => {
+                    tracing::warn!("review feedback arrived from outside; ignored")
                 }
                 (Some(reviews), _) => {
                     tokio::spawn(Arc::clone(reviews).handle(event));
@@ -2086,6 +2090,7 @@ fn event_name(event: &InboundEvent) -> &'static str {
         InboundEvent::GithubPrReady { .. } => "pr_ready",
         InboundEvent::PrChecksFailed { .. } => "pr_checks_failed",
         InboundEvent::PrChecksPassed { .. } => "pr_checks_passed",
+        InboundEvent::ReviewFeedback { .. } => "review_feedback",
     }
 }
 
@@ -2145,6 +2150,31 @@ fn prompt_for(event: &InboundEvent) -> String {
             "issue": issue,
             "handle": "backend.md, section \"Draft or ready for review\"",
         })),
+        InboundEvent::ReviewFeedback {
+            repo,
+            pr_number,
+            head_sha,
+            review_id,
+            review_url,
+            blocking,
+            non_blocking,
+            verdict,
+            issue,
+            discarded,
+        } => serde_json::to_string(&serde_json::json!({
+            "repo": repo,
+            "pr_number": pr_number,
+            "head_sha": head_sha,
+            "review_id": review_id,
+            "review_url": review_url,
+            "blocking": blocking,
+            "non_blocking": non_blocking,
+            "verdict": verdict,
+            "issue": issue,
+            "discarded": discarded.is_some(),
+            "discarded_reason": discarded,
+            "handle": "backend.md, section \"When Annette approves with comments\"",
+        })),
         InboundEvent::GithubPrPushed {
             repo,
             pr_number,
@@ -2170,9 +2200,9 @@ fn issue_identifier(event: &InboundEvent) -> Option<String> {
         InboundEvent::LinearIssueClosed { issue, .. } => Some(issue.identifier.clone()),
         InboundEvent::LinearIssueStateChanged { change, .. } => Some(change.identifier.clone()),
         InboundEvent::ReviewRequested { request } => Some(request.identifier.clone()),
-        InboundEvent::PrChecksFailed { issue, .. } | InboundEvent::PrChecksPassed { issue, .. } => {
-            Some(issue.clone())
-        }
+        InboundEvent::PrChecksFailed { issue, .. }
+        | InboundEvent::PrChecksPassed { issue, .. }
+        | InboundEvent::ReviewFeedback { issue, .. } => Some(issue.clone()),
         InboundEvent::GithubPrComment { .. }
         | InboundEvent::ReviewCommand { .. }
         | InboundEvent::GithubChecksCompleted { .. }
@@ -2194,7 +2224,8 @@ fn delivery_id(event: &InboundEvent) -> Option<&str> {
         | InboundEvent::GithubPrReady { delivery_id, .. } => delivery_id.as_deref(),
         InboundEvent::ReviewRequested { .. }
         | InboundEvent::PrChecksFailed { .. }
-        | InboundEvent::PrChecksPassed { .. } => None,
+        | InboundEvent::PrChecksPassed { .. }
+        | InboundEvent::ReviewFeedback { .. } => None,
     }
 }
 

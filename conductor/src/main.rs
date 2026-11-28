@@ -16,6 +16,7 @@ use conductor::{
     resolve::BranchResolver,
     review::{
         cli::ReviewsCommand, github_repo_from_remote, ReviewConfig, ReviewDeps, ReviewGithub,
+        ReviewerLabels,
     },
     sessions::{self, SessionsArgs},
     tmux::{SessionRuntime, TmuxRuntime},
@@ -205,7 +206,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             tracing::info!(allowed_authors = ?config.review.allowed_authors, "pull requests by these authors are reviewed");
-            let reviews = review_deps(&config.review, github.clone())?;
+            let reviewer_labels = reviewer_labels(&github_api_url, config.review_launch.as_ref());
+            let reviews = review_deps(&config.review, github.clone(), reviewer_labels)?;
             match &config.model {
                 Some(model) => tracing::info!("claude model: {model}"),
                 None => {
@@ -290,6 +292,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn review_deps(
     config: &ReviewConfig,
     github: Option<Arc<GithubRest>>,
+    reviewer_labels: Option<ReviewerLabels>,
 ) -> Result<Option<ReviewDeps>, Box<dyn std::error::Error>> {
     if !config.enabled {
         tracing::info!("CONDUCTOR_REVIEW_ENABLED is false; automatic and manual reviews are off");
@@ -330,7 +333,33 @@ fn review_deps(
         config: config.clone(),
         linear: Arc::new(linear),
         github,
+        reviewer_labels,
     }))
+}
+
+/// The client that labels as the reviewer app, from the identity the
+/// entrypoint prepared; `None` when there is none, which leaves labels on the
+/// author app.
+fn reviewer_labels(
+    api_url: &str,
+    launch: Option<&conductor::dispatcher::ReviewLaunch>,
+) -> Option<ReviewerLabels> {
+    let launch = launch?;
+    let helper = std::env::var("GITHUB_APP_CREDENTIAL_HELPER")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "/usr/local/bin/github-app-credential-helper".into());
+    let token = GithubToken::for_identity(&launch.identity_dir, std::path::PathBuf::from(helper))?;
+    match GithubRest::new(api_url, token) {
+        Ok(client) => Some(ReviewerLabels {
+            github: Arc::new(client),
+            launch: launch.clone(),
+        }),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot build the reviewer's GitHub client; labels use the author app");
+            None
+        }
+    }
 }
 
 /// `owner/name` of the repository's `origin` remote, if it is on GitHub.

@@ -41,6 +41,9 @@ pub enum GithubToken {
     /// The GitHub App credential helper (`get` on stdin, `password=` on stdout).
     AppHelper {
         helper: PathBuf,
+        /// Variables set for the helper on top of conductor's own, which is
+        /// how it mints for another app than the author's.
+        env: Vec<(String, String)>,
         cached: Mutex<Option<(String, Instant)>>,
     },
 }
@@ -69,21 +72,55 @@ impl GithubToken {
             .filter(|h| !h.is_empty())
             .map(|helper| GithubToken::AppHelper {
                 helper: PathBuf::from(helper),
+                env: Vec::new(),
                 cached: Mutex::new(None),
             })
+    }
+
+    /// A token for the reviewer app, minted by `helper` from what the
+    /// entrypoint prepared in `identity_dir` (`app.env` and `private-key.pem`);
+    /// `None` when that is missing or unreadable. The author's own app
+    /// variables are overridden, never used.
+    pub fn for_identity(identity_dir: &std::path::Path, helper: PathBuf) -> Option<Self> {
+        let text = std::fs::read_to_string(identity_dir.join("app.env")).ok()?;
+        let value = |key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let app_id = value("REVIEW_APP_ID")?;
+        let installation_id = value("REVIEW_INSTALLATION_ID")?;
+        let key = identity_dir.join("private-key.pem");
+        Some(GithubToken::AppHelper {
+            helper,
+            env: vec![
+                ("GITHUB_APP_ID".into(), app_id),
+                ("GITHUB_APP_INSTALLATION_ID".into(), installation_id),
+                (
+                    "GITHUB_APP_PRIVATE_KEY_PATH".into(),
+                    key.to_string_lossy().into_owned(),
+                ),
+            ],
+            cached: Mutex::new(None),
+        })
     }
 
     async fn get(&self) -> Result<String, GithubApiError> {
         match self {
             GithubToken::Static(token) => Ok(token.clone()),
-            GithubToken::AppHelper { helper, cached } => {
+            GithubToken::AppHelper {
+                helper,
+                env,
+                cached,
+            } => {
                 let mut cached = cached.lock().await;
                 if let Some((token, at)) = cached.as_ref() {
                     if at.elapsed() < APP_TOKEN_TTL {
                         return Ok(token.clone());
                     }
                 }
-                let token = mint(helper).await?;
+                let token = mint(helper, env).await?;
                 *cached = Some((token.clone(), Instant::now()));
                 Ok(token)
             }
@@ -92,10 +129,11 @@ impl GithubToken {
 }
 
 /// Runs the credential helper and reads the token from its `password=` line.
-async fn mint(helper: &PathBuf) -> Result<String, GithubApiError> {
+async fn mint(helper: &PathBuf, env: &[(String, String)]) -> Result<String, GithubApiError> {
     use tokio::io::AsyncWriteExt;
     let mut child = tokio::process::Command::new(helper)
         .arg("get")
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -542,8 +580,47 @@ mod tests {
         assert!(status.success());
         let token = GithubToken::AppHelper {
             helper,
+            env: Vec::new(),
             cached: Mutex::new(None),
         };
         assert_eq!(token.get().await.unwrap(), "minted");
+    }
+
+    #[tokio::test]
+    async fn the_reviewer_identity_mints_with_its_own_app_and_signs_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper");
+        std::fs::write(
+            &helper,
+            "#!/bin/sh\ncat >/dev/null\necho password=tok-$GITHUB_APP_ID-$GITHUB_APP_INSTALLATION_ID\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let identity = dir.path().join("identity");
+        std::fs::create_dir(&identity).unwrap();
+        std::fs::write(
+            identity.join("app.env"),
+            "REVIEW_APP_ID=11\nREVIEW_INSTALLATION_ID=22\n",
+        )
+        .unwrap();
+        let token = GithubToken::for_identity(&identity, helper).unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/repos/o/r/issues/7/labels/review"))
+            .and(header("Authorization", "Bearer tok-11-22"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = GithubRest::new(&server.uri(), token).unwrap();
+        c.remove_label("o/r", 7, "review").await.unwrap();
+    }
+
+    #[test]
+    fn an_identity_without_app_env_has_no_token() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(GithubToken::for_identity(dir.path(), PathBuf::from("/bin/true")).is_none());
     }
 }

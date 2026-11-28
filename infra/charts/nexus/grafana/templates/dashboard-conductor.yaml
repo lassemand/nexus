@@ -1068,6 +1068,86 @@ data:
             }
           ],
           "description": "What conductor did when every check on a pull request head finished: promoted = ready PR green, issue moved to In Review; woken_failed / woken_passed = the owning set was woken; not_promotable = green but sent back or green before the issue entered its state; the rest were ignored (see the conductor README, Pull request CI results)."
+        },
+        {
+          "id": 26,
+          "type": "timeseries",
+          "title": "Review feedback to the author (per hour)",
+          "gridPos": {
+            "x": 0,
+            "y": 72,
+            "w": 12,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (reason) (increase(conductor_review_feedback_total{job=\"conductor\"}[1h]))",
+              "legendFormat": "{{ "{{" }}reason{{ "}}" }}"
+            }
+          ],
+          "description": "A posted review queued for the owning set as review_feedback: approved_with_comments, discarded. Not sent: no_owner (no set owns the branch), closed (PR closed or merged), duplicate (already sent for that review)."
+        },
+        {
+          "id": 27,
+          "type": "timeseries",
+          "title": "Review label calls on the author app (per hour)",
+          "gridPos": {
+            "x": 12,
+            "y": 72,
+            "w": 12,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "increase(conductor_review_label_identity_fallback_total{job=\"conductor\"}[1h])",
+              "legendFormat": "fallback"
+            }
+          ],
+          "description": "Label calls (review removal, needs-human add and remove) made as the author app because the reviewer identity was not ready. Should stay at zero."
         }
       ]
     }

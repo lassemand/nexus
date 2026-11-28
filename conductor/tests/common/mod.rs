@@ -764,6 +764,17 @@ impl Harness {
         linear: Arc<dyn conductor::review::ReviewLinear>,
         github: Arc<dyn conductor::review::ReviewGithub>,
     ) -> (Arc<Dispatcher>, DispatchSink) {
+        self.start_with_reviewer_labels(linear, github, None)
+    }
+
+    /// Like [`Harness::start_with_reviews`], with the review flow's labels
+    /// changed through `reviewer_labels`.
+    pub fn start_with_reviewer_labels(
+        &self,
+        linear: Arc<dyn conductor::review::ReviewLinear>,
+        github: Arc<dyn conductor::review::ReviewGithub>,
+        reviewer_labels: Option<conductor::review::ReviewerLabels>,
+    ) -> (Arc<Dispatcher>, DispatchSink) {
         let (dispatcher, sink, rx) = Dispatcher::new_with_reviews(
             self.registry.clone(),
             self.config.clone(),
@@ -775,6 +786,7 @@ impl Harness {
                 config: self.config.review.clone(),
                 linear,
                 github,
+                reviewer_labels,
             }),
         );
         self.fake.attach_hooks(dispatcher.hook_state());
