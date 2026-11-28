@@ -626,16 +626,18 @@ pub fn printed_forms(value: &str) -> Vec<String> {
     forms
 }
 
-/// The line with every thousands separator a Nordic or English release uses
-/// removed, in both readings: `.` as the thousands separator (Danish), and `,`
-/// as the thousands separator (English). Spaces are always removed. Each figure
-/// of [`printed_forms`] should be in one of them.
-pub fn normalised_lines(line: &str) -> [String; 2] {
-    let chars: Vec<char> = line
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '\u{a0}' | '\u{202f}' | '\u{2009}' | '\''))
-        .collect();
+const SPACES: [char; 5] = [' ', '\u{a0}', '\u{202f}', '\u{2009}', '\''];
+
+/// The readings of `line` a figure is searched in: the line as printed, and
+/// the line with its thousands separators removed, once with `.` as the
+/// thousands separator (Danish) and once with `,` (English); a space, a
+/// non-breaking or thin space or `'` counts as one in both. A separator is
+/// removed only between a digit and a group of exactly three digits, so
+/// `Q3 2026` stays as printed.
+pub fn normalised_lines(line: &str) -> [String; 3] {
+    let chars: Vec<char> = line.chars().collect();
     [
+        line.to_owned(),
         without_thousands(&chars, '.'),
         without_thousands(&chars, ','),
     ]
@@ -647,7 +649,7 @@ fn without_thousands(chars: &[char], separator: char) -> String {
         .iter()
         .enumerate()
         .filter(|&(i, &c)| {
-            let thousands = c == separator
+            let thousands = (c == separator || SPACES.contains(&c))
                 && i > 0
                 && digit(i - 1)
                 && digit(i + 1)
@@ -660,13 +662,59 @@ fn without_thousands(chars: &[char], separator: char) -> String {
         .collect()
 }
 
-/// Whether the figure `value` is printed in `line`, in any of the forms a
-/// release uses.
+fn is_decimal_point(c: char) -> bool {
+    c == '.' || c == ','
+}
+
+/// Whether `form` occurs in `text` as a whole figure: not preceded by a digit
+/// or by a decimal point after a digit, and not followed by a digit or by a
+/// decimal point before a digit. Zeros after a form with a decimal point are
+/// part of it (`12.3` is printed as `12.30`).
+fn contains_figure(text: &str, form: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let wanted: Vec<char> = form.chars().collect();
+    if wanted.is_empty() || wanted.len() > chars.len() {
+        return false;
+    }
+    let digit = |i: Option<usize>| {
+        i.and_then(|i| chars.get(i))
+            .is_some_and(char::is_ascii_digit)
+    };
+    let has_point = wanted.iter().any(|&c| is_decimal_point(c));
+    (0..=chars.len() - wanted.len()).any(|start| {
+        if chars[start..start + wanted.len()] != wanted[..] {
+            return false;
+        }
+        let before = start.checked_sub(1);
+        if digit(before) {
+            return false;
+        }
+        if before.is_some_and(|b| is_decimal_point(chars[b]))
+            && digit(before.and_then(|b| b.checked_sub(1)))
+        {
+            return false;
+        }
+        let mut after = start + wanted.len();
+        if has_point {
+            while chars.get(after) == Some(&'0') {
+                after += 1;
+            }
+        }
+        if digit(Some(after)) {
+            return false;
+        }
+        !(chars.get(after).is_some_and(|&c| is_decimal_point(c)) && digit(Some(after + 1)))
+    })
+}
+
+/// Whether the figure `value` is printed in `line` as a whole figure, in any of
+/// the forms a release uses: `23` is not shown by `23.6`, nor `1` by `11`.
 pub fn line_shows(line: &str, value: &str) -> bool {
-    let lines = normalised_lines(line);
-    let spaceless: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    let readings = normalised_lines(line);
     printed_forms(value).iter().any(|form| {
-        lines.iter().any(|line| line.contains(form.as_str())) || spaceless.contains(form.as_str())
+        readings
+            .iter()
+            .any(|reading| contains_figure(reading, form))
     })
 }
 
@@ -966,5 +1014,19 @@ mod tests {
         assert!(line_shows("CET1 18.4 per cent", "18.4"));
         assert!(!line_shows("Net sales SEK 1,234.5 million", "1243.5"));
         assert!(!line_shows("Net sales SEK 12.0 billion", "13"));
+        assert!(!line_shows(
+            "Net interest income │23.0 │23.9 │-4 │23.6 │",
+            "23"
+        ));
+        assert!(line_shows(
+            "Net interest income │23.0 │23.9 │-4 │23.6 │",
+            "23.6"
+        ));
+        assert!(!line_shows("Organic growth │-7%      │11%", "1"));
+        assert!(line_shows("Organic growth │-7%      │11%", "-7"));
+        assert!(!line_shows("EPS 0.116 (0.173)", "0.11"));
+        assert!(!line_shows("Revenue 3.219 mio.", "219"));
+        assert!(line_shows("Q3 2026 revenue 966 (936)", "966"));
+        assert!(line_shows("Justeret frit cash  │205    │- 40", "-40"));
     }
 }

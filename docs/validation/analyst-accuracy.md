@@ -117,6 +117,7 @@ database, Kafka or a quote, so a dry run can never create a decision or a trade.
 3. Take the WASM out of each upload body and score:
 
    ```bash
+   mkdir -p /tmp/accuracy/kernels
    for f in /tmp/accuracy/out/*.json; do
      jq -r .wasm "$f" | base64 -d > /tmp/accuracy/kernels/"$(basename "$f" .json)".wasm
    done
