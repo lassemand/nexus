@@ -154,7 +154,7 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: v1-moon-cold-3
+          prefix-key: v1-moon
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install moon
@@ -168,7 +168,6 @@ jobs:
       - name: moon ci
         env:
           MOON_CONCURRENCY: '1'
-          RUST_TEST_NOCAPTURE: '1'
         run: scripts/ci/moon-ci.sh
 
       - name: Summary
