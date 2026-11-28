@@ -875,7 +875,9 @@ impl Reviews {
             self.registry.pool(),
             &change.issue_id,
             &change.state_name,
-            Utc::now(),
+            change
+                .changed_at
+                .map_or_else(Utc::now, |at| at.min(Utc::now())),
         )
         .await
         {

@@ -93,6 +93,10 @@ fn count(outcome: PrChecksOutcome) -> PrChecksOutcome {
     outcome
 }
 
+fn may_promote(action: &str) -> bool {
+    matches!(action, "woken_passed" | "woken_failed" | "not_promotable")
+}
+
 impl Reviews {
     /// A pull request left draft: a new chance to promote its head.
     pub(super) async fn on_pr_ready(
@@ -132,7 +136,7 @@ impl Reviews {
         if let (Some(head), false) = (head_hint, ready_event) {
             if matches!(
                 store::head_action(self.registry.pool(), repo, number, head).await,
-                Ok(Some(_))
+                Ok(Some(a)) if !may_promote(&a)
             ) {
                 return count(PrChecksOutcome::Duplicate);
             }
@@ -165,17 +169,27 @@ impl Reviews {
             }
         };
         for pr in prs {
-            if matches!(
-                store::head_action(self.registry.pool(), &pr.repo, pr.number, &pr.head_sha).await,
-                Ok(Some(_)) | Err(_)
-            ) {
-                continue;
+            match store::head_action(self.registry.pool(), &pr.repo, pr.number, &pr.head_sha).await
+            {
+                Ok(None) => {}
+                Ok(Some(a))
+                    if !pr.draft && matches!(a.as_str(), "woken_passed" | "woken_failed") => {}
+                Ok(Some(_)) | Err(_) => continue,
             }
             if owning_set(&self.registry, &pr.head_ref).await.is_none() {
                 continue;
             }
             let _guard = self.pr_checks_lock.lock().await;
-            let outcome = count(self.check_loaded_pr(&pr, None, false).await);
+            let outcome = self.check_loaded_pr(&pr, None, false).await;
+            if matches!(
+                outcome,
+                PrChecksOutcome::Promoted
+                    | PrChecksOutcome::WokenFailed
+                    | PrChecksOutcome::WokenPassed
+                    | PrChecksOutcome::NotPromotable
+            ) {
+                count(outcome);
+            }
             if outcome != PrChecksOutcome::Idle {
                 tracing::info!(repo = %pr.repo, pr = pr.number, ?outcome, "pull request checks handled by the poll");
             }
@@ -210,10 +224,10 @@ impl Reviews {
                 return PrChecksOutcome::Idle;
             }
         };
-        let may_promote_again = ready_event
-            && prior
-                .as_deref()
-                .is_some_and(|a| matches!(a, "woken_passed" | "woken_failed" | "not_promotable"));
+        let may_promote_again = prior.as_deref().is_some_and(|a| {
+            may_promote(a)
+                && (ready_event || (!pr.draft && matches!(a, "woken_passed" | "woken_failed")))
+        });
         if prior.is_some() && !may_promote_again {
             return PrChecksOutcome::Duplicate;
         }
@@ -374,8 +388,22 @@ impl Reviews {
     ) -> PrChecksOutcome {
         let pool = self.registry.pool();
         if !self.promotable(issue, &pr.head_sha, runs).await {
-            if prior.is_none() {
-                self.record_head(pr, "not_promotable").await;
+            match prior.as_deref() {
+                None => {
+                    self.record_head(pr, "not_promotable").await;
+                }
+                Some("woken_passed" | "woken_failed") => {
+                    let _ = store::retarget_head(
+                        pool,
+                        &pr.repo,
+                        pr.number,
+                        &pr.head_sha,
+                        "not_promotable",
+                        Utc::now(),
+                    )
+                    .await;
+                }
+                Some(_) => {}
             }
             tracing::info!(issue = %issue.identifier, repo = %pr.repo, pr = pr.number, "green head is not promotable; left alone");
             return PrChecksOutcome::NotPromotable;

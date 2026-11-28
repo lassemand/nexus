@@ -264,6 +264,7 @@ fn entered(state: &str, delivery: &str) -> InboundEvent {
             identifier: "NEX-1".into(),
             state_name: state.into(),
             state_type: "started".into(),
+            changed_at: None,
         },
         delivery_id: Some(delivery.into()),
     }
@@ -959,6 +960,7 @@ async fn a_review_waiting_for_a_slot_is_not_failed_as_stuck(pool: PgPool) {
             identifier: "NEX-2".into(),
             state_name: "In Review".into(),
             state_type: "started".into(),
+            changed_at: None,
         },
         delivery_id: Some("d2".into()),
     });
@@ -1340,6 +1342,7 @@ async fn a_watched_issue_that_is_done_drops_the_watch_and_moves_nothing(pool: Pg
             identifier: "NEX-1".into(),
             state_name: "Done".into(),
             state_type: "completed".into(),
+            changed_at: None,
         },
         delivery_id: Some("d2".into()),
     });
@@ -2257,4 +2260,72 @@ async fn the_poll_wakes_the_set_once_for_a_draft_with_red_checks(pool: PgPool) {
     assert!(wait_until(|| agent_prompts(&s.h, "pr_checks_failed").len() == 1).await);
     settle().await;
     assert_eq!(agent_prompts(&s.h, "pr_checks_failed").len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_poll_promotes_a_woken_draft_that_became_ready_without_an_event(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.repo = Some(REPO.into());
+    let s = setup(h);
+    own_branch(&s.h, &agent_set()).await;
+    set_draft(&s.github, true);
+    seed_state(&s, "In Progress").await;
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    assert!(wait_until(|| agent_prompts(&s.h, "pr_checks_passed").len() == 1).await);
+    assert!(moves(&s).is_empty());
+
+    set_draft(&s.github, false);
+
+    assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
+    settle().await;
+    assert_eq!(moves(&s), vec!["In Review"]);
+    assert_eq!(agent_prompts(&s.h, "pr_checks_passed").len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_poll_promotes_a_ready_head_whose_red_run_was_rerun_to_green(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.repo = Some(REPO.into());
+    let s = setup(h);
+    own_branch(&s.h, &agent_set()).await;
+    s.github.set_ci(Ci::Failed);
+    seed_state(&s, "In Progress").await;
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    assert!(wait_until(|| agent_prompts(&s.h, "pr_checks_failed").len() == 1).await);
+
+    s.github.set_ci(Ci::Green);
+    *s.github.completed_at.lock().unwrap() = Some(chrono::Utc::now());
+
+    assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
+    assert_eq!(agent_prompts(&s.h, "pr_checks_failed").len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_woken_draft_made_ready_on_a_sent_back_head_stops_the_poll_rereading_it(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.repo = Some(REPO.into());
+    let s = setup(h);
+    own_branch(&s.h, &agent_set()).await;
+    set_draft(&s.github, true);
+    seed_state(&s, "In Progress").await;
+    store::add_sent_back_heads(&s.h.pool, ISSUE_ID, "NEX-1", std::slice::from_ref(&s.sha))
+        .await
+        .unwrap();
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    assert!(wait_until(|| agent_prompts(&s.h, "pr_checks_passed").len() == 1).await);
+
+    set_draft(&s.github, false);
+
+    let sha = s.sha.clone();
+    assert!(
+        wait_until_async(|| async {
+            store::head_action(&s.h.pool, REPO, 316, &sha)
+                .await
+                .unwrap()
+                .as_deref()
+                == Some("not_promotable")
+        })
+        .await
+    );
+    assert!(moves(&s).is_empty());
 }
