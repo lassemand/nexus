@@ -15,6 +15,7 @@
 [":regulatory", "sub:ci", "sub:ci:insider"] | kind=None period=None correction=false calendar=false | "Demant A/S: Ledende medarbejderes og disses nærtståendes transaktioner med Demant-aktier"
 [":regulatory", "sub:ci", "sub:ci:insider"] | kind=None period=None correction=false calendar=false | "Novo Nordisk A/S: Trading in Novo Nordisk shares by board members, executives and associated persons"
 [":regulatory"] | kind=None period=None correction=false calendar=false | "Transactions in connection with share buy-back programme 12-18 November 2026"
+[":regulatory"] | kind=None period=None correction=false calendar=false | "Torm PLC: Report of transactions in TORM plc securities by directors and executive officers and their closely associated persons"
 # fixtures/mfn/e2e/firstfarms.json
 [":regulatory", "sub:report", "sub:report:interim"] | kind=Some(Interim) period=Some("2026-Q2") correction=false calendar=false | "Delårsrapport 1. januar – 30. juni 2026 for FirstFarms A/S"
 [":regulatory", "sub:report", "sub:report:interim"] | kind=Some(Interim) period=Some("2026-Q2") correction=false calendar=false | "FirstFarms A/S’ interim financial report 1 January – 30 June 2026"

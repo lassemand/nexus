@@ -1,12 +1,13 @@
 //! Danish managers' transactions (NEX-282): ESMA-template releases on MFN
 //! parsed into `DK_MAR` insider messages, by the poll and by nordic-live.
 //!
-//! `fixtures/mfn/danish/managers_transactions.json` holds 16 real MFN items
+//! `fixtures/mfn/danish/managers_transactions.json` holds 17 real MFN items
 //! (Novo Nordisk, Demant, Rockwool, GN Store Nord, Royal Unibrew, Torm, Vestas):
 //! English and Danish forms, language twins, several persons and transaction
-//! blocks in one release, an amendment, wrapped table cells, a plain layout, a
-//! PDF-only release, an old short form, and a buyback and a major-shareholder
-//! notice that must not be selected.
+//! blocks in one release, an amendment, wrapped table cells, a plain layout,
+//! one date per labelled price/volume row, a PDF-only release, an old short
+//! form, and a buyback and a major-shareholder notice that must not be
+//! selected.
 
 use async_trait::async_trait;
 use backon::ExponentialBuilder;
@@ -49,6 +50,7 @@ const VESTAS_PDF: &str = "d1c589a2";
 const VESTAS_BUYBACK: &str = "2baf40c9";
 const VESTAS_MAJOR: &str = "1d9a6bf7";
 const TORM_SHORT_FORM: &str = "5d861fe0";
+const TORM_LABELLED_DATES: &str = "628d90b0";
 
 fn raw_items() -> Vec<serde_json::Value> {
     serde_json::from_str(FIXTURE).unwrap()
@@ -218,6 +220,51 @@ fn several_transaction_blocks_and_pairs_in_one_release() {
         ts.iter().map(|t| t.index).collect::<Vec<_>>(),
         (0..8).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn each_labelled_row_takes_the_date_with_its_label() {
+    let ts = parse(TORM_LABELLED_DATES).unwrap();
+    let rows: Vec<_> = ts
+        .iter()
+        .map(|t| {
+            (
+                t.transaction_date.to_string(),
+                t.unit_price,
+                t.volume,
+                t.transaction_type,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "2025-12-17".to_string(),
+                Some(dec("127.94")),
+                dec("83000"),
+                UnifiedTransactionType::Sell
+            ),
+            (
+                "2025-12-18".to_string(),
+                Some(dec("126.57")),
+                dec("49000"),
+                UnifiedTransactionType::Sell
+            ),
+            (
+                "2025-12-19".to_string(),
+                Some(dec("126.00")),
+                dec("103"),
+                UnifiedTransactionType::Sell
+            ),
+        ]
+    );
+    assert!(ts
+        .iter()
+        .all(|t| t.person_name == "Jacob Balslev Meldgaard"));
+    let release = parse_release(&company("TRMD-A", "torm"), &news(TORM_LABELLED_DATES));
+    assert_eq!(release.outcome(), "published");
+    assert_eq!(release.messages.len(), 3);
 }
 
 #[test]
