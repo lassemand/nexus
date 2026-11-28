@@ -83,7 +83,7 @@ pub struct ReviewArgs {
     pub review_state: String,
 
     /// Most send-backs per issue before automatic reviews stop; 0 means manual only.
-    #[arg(long, env = "CONDUCTOR_REVIEW_MAX_ITERATIONS", default_value_t = 2)]
+    #[arg(long, env = "CONDUCTOR_REVIEW_MAX_ITERATIONS", default_value_t = 3)]
     pub review_max_iterations: u32,
 
     /// Concurrent review sessions, counted apart from `CONDUCTOR_MAX_SESSIONS`.

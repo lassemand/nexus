@@ -85,7 +85,7 @@ review:
   state: "In Review"
   # Send-backs per issue before automatic reviews stop (then `needs-human` and
   # `/review` only). 0 means manual reviews only.
-  maxIterations: 2
+  maxIterations: 3
   # Model of review sessions; same rules as claude.model.
   model: "opus"
   # Concurrent review sessions, counted apart from maxSessions so a review

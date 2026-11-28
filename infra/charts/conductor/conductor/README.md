@@ -221,7 +221,7 @@ off every trading path.
     discarded and one new review is queued;
   - the issue leaving review mid-review (Done, Todo, Canceled): the session is
     interrupted and the verdict discarded.
-- **The limit.** After `review.maxIterations` send-backs (default 2, so at
+- **The limit.** After `review.maxIterations` send-backs (default 3, so at
   most 3 automatic reviews; 0 means manual only), entering review starts no
   review. The pull requests get the label `needs-human`, and the issue gets
   one comment saying the limit is reached, once per send-back count (a
