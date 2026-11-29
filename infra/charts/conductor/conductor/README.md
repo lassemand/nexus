@@ -210,7 +210,8 @@ off every trading path.
   exists on that pull request, its author is Annette's bot login, and its
   `commit_id` is the entry's `head_sha`. A verdict that fails any check is a
   failed review (Linear comment `the verdict was rejected: <why>`), counted in
-  `conductor_review_verdicts_rejected_total{check}`. Conductor, not the
+  `conductor_review_verdicts_rejected_total{check}` (`file`, `github`, or
+  `github_error` when GitHub itself kept failing after 3 attempts). Conductor, not the
   agent, does the side effects:
   - `changes_requested`: a Linear comment starting `Review send-back k of N`
     with the summary and review links, then the issue moves to **Todo**, which
@@ -582,9 +583,15 @@ reclaims it).
   --detach`, verified against the commit asked for) into
   `/data/review/checkouts/<set>`, and creates `.review/`. Directory and files
   belong to 1001 with umask 022: only 1001 can write them, the author uid can
-  read them (it needs only `.review/verdict.json`), and no directory in the
-  path is world-writable except the sticky `/data` and `/data/review` (sticky
-  so 1001 can create `checkouts` there and cannot touch the author's entries).
+  read them (it needs only `.review/verdict.json`), and the only world-writable
+  directory in the path is the sticky `/data` that the chart already needs.
+  `/data/review` is the author's (0755) and `/data/review/checkouts` is 1001's
+  (0755); the root `data-sticky-bit` init container creates both (the author uid
+  cannot make a directory 1001 owns), and the entrypoint keeps the identity not
+  ready while `checkouts` is not owned by 1001. A clone is killed after 5
+  minutes (a removal after 1) and runs outside the dispatcher's repository lock;
+  git also aborts a transfer slower than 1 kB/s for 60 s. `--remove` needs no
+  identity, so a set can be closed while the identity is not ready.
   Conductor never runs git inside the checkout, removes it with `--remove`
   (the author uid cannot), still removes a checkout from before the move under
   `/data/worktrees/review-*`, and refuses a checkout or `checkouts` directory the

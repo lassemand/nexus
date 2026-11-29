@@ -22,6 +22,24 @@ if [[ "${1:-}" == "--probe" ]]; then
   exit 0
 fi
 
+# The checkout is created and removed here, as the reviewer uid, so that the
+# directory and everything in it belong to it and the agent uid can read but
+# never change what is reviewed. conductor-review-switch validated the
+# arguments (slug, owner/name, commit) before it got here; they are checked
+# again because this file is also readable as a plain script.
+checkouts="${CONDUCTOR_REVIEW_CHECKOUTS:-}"
+
+# Removal needs neither the identity nor the app key, so closing a review set
+# works while the identity is not ready.
+if [[ "${1:-}" == "--remove" ]]; then
+  [[ $# -eq 2 && "$2" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { echo "review-session: bad --remove arguments" >&2; exit 1; }
+  if [[ -d "$checkouts" ]]; then
+    [[ -O "$checkouts" && ! -L "$checkouts" ]] || { echo "review-session: ${checkouts} is not owned by uid $(id -u)" >&2; exit 1; }
+    rm -rf "${checkouts:?}/${2}" "${checkouts:?}/.${2}.staging"
+  fi
+  exit 0
+fi
+
 dir="${CONDUCTOR_REVIEW_IDENTITY_DIR:-}"
 if [[ -z "$dir" || ! -f "${dir}/ready" ]]; then
   echo "review-session: the reviewer identity is not ready (${dir:-unset})" >&2
@@ -46,19 +64,11 @@ unset REVIEW_APP_ID REVIEW_INSTALLATION_ID
 mkdir -p "${HOME}/.cache/git-review"
 chmod 0700 "${HOME}/.cache/git-review"
 
-# The checkout is created and removed here, as the reviewer uid, so that the
-# directory and everything in it belong to it and the agent uid can read but
-# never change what is reviewed. conductor-review-switch validated the
-# arguments (slug, owner/name, commit) before it got here; they are checked
-# again because this file is also readable as a plain script.
-checkouts="${CONDUCTOR_REVIEW_CHECKOUTS:-}"
-
 checkout_root() {
   [[ -n "$checkouts" && "$checkouts" == /* ]] || { echo "review-session: CONDUCTOR_REVIEW_CHECKOUTS is not set" >&2; exit 1; }
   umask 022
-  mkdir -p "$checkouts"
-  [[ -O "$checkouts" && ! -L "$checkouts" ]] || { echo "review-session: ${checkouts} is not owned by uid $(id -u)" >&2; exit 1; }
-  chmod 0755 "$checkouts"
+  [[ -d "$checkouts" && -O "$checkouts" && ! -L "$checkouts" ]] \
+    || { echo "review-session: ${checkouts} is missing or not owned by uid $(id -u) (the chart's init container creates it)" >&2; exit 1; }
 }
 
 if [[ "$1" == "--checkout" ]]; then
@@ -70,7 +80,7 @@ if [[ "$1" == "--checkout" ]]; then
   staging="${checkouts}/.${slug}.staging"
   rm -rf "$dest" "$staging"
   export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
-  git=(/usr/bin/git -c core.hooksPath=/dev/null)
+  git=(/usr/bin/git -c core.hooksPath=/dev/null -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60)
   mkdir "$staging"
   cleanup() { rm -rf "$staging"; }
   trap cleanup EXIT
@@ -87,15 +97,6 @@ if [[ "$1" == "--checkout" ]]; then
   cd /
   mv "$staging" "$dest"
   trap - EXIT
-  exit 0
-fi
-
-if [[ "$1" == "--remove" ]]; then
-  [[ $# -eq 2 && "$2" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { echo "review-session: bad --remove arguments" >&2; exit 1; }
-  if [[ -d "$checkouts" ]]; then
-    [[ -O "$checkouts" && ! -L "$checkouts" ]] || { echo "review-session: ${checkouts} is not owned by uid $(id -u)" >&2; exit 1; }
-    rm -rf "${checkouts:?}/${2}" "${checkouts:?}/.${2}.staging"
-  fi
   exit 0
 fi
 

@@ -58,6 +58,11 @@ export CLAUDE_CODE_VERSION=9.9.9-test
 CONDUCTOR_ENTRYPOINT_LIB=1 . "${HERE}/entrypoint.sh"
 set +e
 
+[[ "$(stat -c %u "${DATA}/review/checkouts" 2>/dev/null)" == "$REVIEWER_UID" && "$(stat -c %u "${DATA}/review" 2>/dev/null)" == "$AGENT_UID" ]] || {
+  echo "setup error: ${DATA}/review must be owned by uid ${AGENT_UID} (0755) and ${DATA}/review/checkouts by uid ${REVIEWER_UID} (0755), as the chart's init container makes them" >&2
+  exit 2
+}
+
 printf '== the identity is prepared by the real entrypoint ==\n'
 
 init_layout >/dev/null
@@ -193,6 +198,8 @@ denied connect_credential_socket python3 -c 'import socket,sys; s=socket.socket(
 denied write_author_worktree touch "${DATA}/worktrees/author-task/planted"
 denied create_in_worktrees touch "${DATA}/worktrees/planted"
 denied delete_author_file rm -f "${DATA}/worktrees/author-task/file.txt"
+denied create_in_review_root touch "${DATA}/review/planted"
+denied rename_identity mv "${IDENTITY}" "${IDENTITY}.moved"
 denied write_identity touch "${IDENTITY}/planted"
 denied replace_settings cp /dev/null "${IDENTITY}/settings.json"
 denied run_the_switch "${CONDUCTOR_REVIEW_SWITCH}" --probe
@@ -257,6 +264,8 @@ expect delete_author_file denied "deleting an author file fails"
 expect rename_worktrees denied "renaming the worktrees directory away fails"
 expect rename_author_home denied "renaming the author's home away fails"
 expect rename_author_state denied "renaming the author state directory away fails (the sticky bit)"
+expect create_in_review_root denied "creating an entry beside identity/ and checkouts/ fails"
+expect rename_identity denied "renaming its identity directory away fails"
 expect write_identity denied "writing its own identity directory fails"
 expect replace_settings denied "replacing its own settings fails"
 expect run_the_switch denied "running the switch again fails"

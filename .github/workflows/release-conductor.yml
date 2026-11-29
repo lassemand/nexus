@@ -135,6 +135,8 @@ jobs:
           # sticky directory may rename any entry in it, which voids the test.
           sudo chown root:1000 "$data"
           sudo chmod 3777 "$data"
+          sudo install -d -o 1000 -g 1000 -m 0755 "$data/review"
+          sudo install -d -o 1001 -g 1001 -m 0755 "$data/review/checkouts"
           docker run --rm --user 1000:1000 \
             -v "$data:/data" -v "$PWD/conductor/deploy:/test:ro" \
             nexus-conductor:candidate bash /test/review-isolation-test.sh

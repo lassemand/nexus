@@ -1752,7 +1752,18 @@ pub async fn launch_session(
         .worktree_ref(key)
         .await
         .map_err(|e| e.to_string())?;
-    let worktree = {
+    let worktree = if key.is_review() {
+        let commit = base_ref
+            .as_deref()
+            .ok_or_else(|| "review set has no commit to check out".to_string())?;
+        let launch = spec
+            .review_launch
+            .as_ref()
+            .ok_or_else(|| "no reviewer identity to check out as".to_string())?;
+        ensure_review_checkout(&spec.repo_root, launch, &spec.worktree_root, &slug, commit)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
         // Repository setup only; never held while waiting on Claude. Serialised
         // in-process by the dispatcher's lock; the CLI has no equivalent and
         // relies on git's own locking.
@@ -1760,27 +1771,14 @@ pub async fn launch_session(
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
-        if key.is_review() {
-            let commit = base_ref
-                .as_deref()
-                .ok_or_else(|| "review set has no commit to check out".to_string())?;
-            let launch = spec
-                .review_launch
-                .as_ref()
-                .ok_or_else(|| "no reviewer identity to check out as".to_string())?;
-            ensure_review_checkout(&spec.repo_root, launch, &spec.worktree_root, &slug, commit)
-                .await
-                .map_err(|e| e.to_string())?
-        } else {
-            ensure_worktree(
-                &spec.repo_root,
-                &spec.worktree_root,
-                &slug,
-                base_ref.as_deref(),
-            )
-            .await
-            .map_err(|e| e.to_string())?
-        }
+        ensure_worktree(
+            &spec.repo_root,
+            &spec.worktree_root,
+            &slug,
+            base_ref.as_deref(),
+        )
+        .await
+        .map_err(|e| e.to_string())?
     };
 
     let (session_id, resume) = {
@@ -2027,17 +2025,35 @@ fn check_review_ownership(
     Ok(())
 }
 
+/// Longest a review checkout (a clone from GitHub) may take.
+const SWITCH_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Longest a review checkout removal may take.
+const SWITCH_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Runs the uid-switch helper with a fixed mode and returns when it is done.
 async fn run_switch(
     launch: &ReviewLaunch,
     args: &[&str],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let out = Command::new(&launch.switch)
+    let limit = if args.first() == Some(&"--checkout") {
+        SWITCH_CHECKOUT_TIMEOUT
+    } else {
+        SWITCH_REMOVE_TIMEOUT
+    };
+    let child = Command::new(&launch.switch)
         .args(args)
         .env("CONDUCTOR_REVIEW_IDENTITY_DIR", &launch.identity_dir)
         .stdin(std::process::Stdio::null())
-        .output()
-        .await?;
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(limit, child).await.map_err(|_| {
+        format!(
+            "{} {} took longer than {}s and was killed",
+            launch.switch.display(),
+            args.first().copied().unwrap_or(""),
+            limit.as_secs()
+        )
+    })??;
     if !out.status.success() {
         return Err(format!(
             "{} {} failed: {}",

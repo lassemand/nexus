@@ -563,9 +563,10 @@ configure_mcp() {
 # prepares everything conductor-review-launch and conductor-review-session
 # need under ${DATA_DIR}/review:
 #
-#   checkouts/ the review checkouts, created and owned by the reviewer uid
-#              (made through conductor-review-switch, never by this uid); this
-#              directory is sticky (1777) only so the reviewer can create it
+#   checkouts/ the review checkouts, owned by the reviewer uid and created by
+#              the chart's root init container (this uid cannot make a
+#              directory the reviewer owns); each checkout in it is made by
+#              conductor-review-switch --checkout
 #   identity/  read-only for the reviewer: app.env, private-key.pem, gitconfig,
 #              mcp.json, settings.json, bot-login, ready (or not-ready)
 #   home/      the reviewer's HOME, writable by it
@@ -608,8 +609,7 @@ configure_review_identity() {
   local agent_src="${CONDUCTOR_AGENT_DIR:-/etc/conductor/agents}/reviewer.md"
 
   mkdir -p "$root" "$dir" "$rhome" "${root}/cargo" "${root}/target"
-  chmod 0755 "$dir"
-  chmod 1777 "$root"
+  chmod 0755 "$root" "$dir"
   chmod 0777 "$rhome" "${root}/cargo" "${root}/target"
   rm -f "${dir}/ready" "${dir}/bot-login" "${dir}/not-ready"
 
@@ -622,6 +622,15 @@ configure_review_identity() {
     probed="$("$switch" --probe 2>&1)" || probed="failed: ${probed}"
     if [[ "$probed" != "$REVIEW_UID" ]]; then
       review_not_ready "${switch} cannot switch to uid ${REVIEW_UID}: ${probed//$'\n'/ } (it needs file capabilities cap_setuid,cap_setgid and a pod that allows privilege escalation)"
+      return 0
+    fi
+  fi
+
+  if [[ "${CONDUCTOR_REVIEW_SKIP_SWITCH_CHECK:-0}" != "1" ]]; then
+    local checkouts_owner
+    checkouts_owner="$(stat -c %u "${root}/checkouts" 2>/dev/null || true)"
+    if [[ "$checkouts_owner" != "$REVIEW_UID" ]]; then
+      review_not_ready "${root}/checkouts is missing or not owned by uid ${REVIEW_UID} (the chart's data-sticky-bit init container creates it)"
       return 0
     fi
   fi

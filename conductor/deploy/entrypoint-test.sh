@@ -829,9 +829,12 @@ not_ready_case() {
   export CONDUCTOR_REVIEW_SWITCH="${SANDBOX}/switch"
   printf '#!/bin/sh\necho 1000\n' > "${SANDBOX}/switch"; chmod 0755 "${SANDBOX}/switch"
   not_ready_case "a switch that does not switch" "cannot switch to uid 1001"
-  printf '#!/bin/sh\necho 1001\n' > "${SANDBOX}/switch"
+  REVIEW_UID="$(id -u)"
+  printf '#!/bin/sh\necho %s\n' "$REVIEW_UID" > "${SANDBOX}/switch"
+  not_ready_case "a missing checkouts directory" "checkouts is missing or not owned"
+  mkdir -p "${SANDBOX}/review/checkouts"
   configure_review_identity >/dev/null 2>&1
-  [[ -f "${REVIEW_DIR}/ready" ]] && ok "a switch that reaches uid 1001 is accepted" || bad "a switch that reaches uid 1001 is accepted"
+  [[ -f "${REVIEW_DIR}/ready" ]] && ok "a switch that reaches the reviewer uid is accepted" || bad "a switch that reaches the reviewer uid is accepted"
   rm -rf "$SANDBOX"
 )
 
@@ -843,7 +846,7 @@ not_ready_case() {
   [[ ! -e "${dir}/not-ready" ]] && ok "and has no not-ready reason" || bad "and has no not-ready reason"
   check "the bot login is read from the app" "$(cat "${dir}/bot-login" 2>/dev/null)" "annette-review[bot]"
   check "the identity directory is read-only for the reviewer" "$(stat -c %a "$dir")" "755"
-  check "the review root is sticky, so the reviewer can create its checkouts there and nothing else moves" "$(stat -c %a "${SANDBOX}/review")" "1777"
+  check "the review root is not writable by others" "$(stat -c %a "${SANDBOX}/review")" "755"
   check "the gitconfig does not widen safe.directory" "$(git config --file "${dir}/gitconfig" --get-all safe.directory | wc -l | tr -d ' ')" "0"
   check "the reviewer's home is writable by it" "$(stat -c %a "${SANDBOX}/review/home")" "777"
   check "the agent's home is private" "$(stat -c %a "$HOME")" "700"

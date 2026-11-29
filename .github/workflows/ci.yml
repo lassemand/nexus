@@ -205,6 +205,8 @@ jobs:
           data=/tmp/rdata
           mkdir -p "$data"
           chmod 1777 "$data"
+          install -d -m 0755 "$data/review"
+          sudo install -d -o "$reviewer_uid" -g "$reviewer_uid" -m 0755 "$data/review/checkouts"
           sudo install -d -m 0755 /usr/local/libexec
           sudo gcc -O2 -Wall -Wextra -Werror \
             -DAGENT_UID="$(id -u)" -DREVIEWER_UID="$reviewer_uid" \

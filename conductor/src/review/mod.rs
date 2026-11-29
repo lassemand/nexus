@@ -1683,9 +1683,9 @@ impl Reviews {
                 return Outcome::Failed(reason);
             }
         };
-        if let Err(reason) = self.verify_reviews(&verdict, &run.prs).await {
-            tracing::warn!(issue = %run.identifier, %reason, "verdict rejected");
-            metrics::counter!("conductor_review_verdicts_rejected_total", "check" => "github")
+        if let Err((check, reason)) = self.verify_reviews(&verdict, &run.prs).await {
+            tracing::warn!(issue = %run.identifier, %reason, check, "verdict not accepted");
+            metrics::counter!("conductor_review_verdicts_rejected_total", "check" => check)
                 .increment(1);
             return Outcome::Failed(format!("the verdict was rejected: {reason}"));
         }
@@ -1718,55 +1718,103 @@ impl Reviews {
     /// Checks every review a verdict names against GitHub: it exists on that
     /// pull request, the reviewer app posted it, and it is on the head the
     /// verdict names. Every pull request under review must name one.
-    async fn verify_reviews(&self, verdict: &Verdict, prs: &[PrUnderReview]) -> Result<(), String> {
+    async fn verify_reviews(
+        &self,
+        verdict: &Verdict,
+        prs: &[PrUnderReview],
+    ) -> Result<(), (&'static str, String)> {
         let bot = self
             .config
             .bot_login
             .clone()
             .or_else(|| self.config.launch.as_ref().and_then(|l| l.bot_login()))
             .ok_or_else(|| {
-                "the reviewer's GitHub login is unknown, so its reviews cannot be checked"
-                    .to_string()
+                (
+                    "github",
+                    "the reviewer's GitHub login is unknown, so its reviews cannot be checked"
+                        .to_string(),
+                )
             })?;
         for pr in prs {
             let entry = verdict
                 .prs
                 .iter()
                 .find(|v| v.number == pr.number)
-                .ok_or_else(|| format!("the verdict does not cover PR #{}", pr.number))?;
-            let id = entry
-                .review_id
-                .ok_or_else(|| format!("the verdict names no review for PR #{}", pr.number))?;
-            let posted = match self
-                .github
-                .pull_request_review(&pr.repo, pr.number, id)
-                .await
-            {
-                Ok(p) => p,
-                Err(GithubApiError::Status(404)) => {
-                    return Err(format!("review {id} does not exist on PR #{}", pr.number))
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "review {id} on PR #{} could not be read from GitHub ({e})",
-                        pr.number
-                    ))
-                }
-            };
+                .ok_or_else(|| {
+                    (
+                        "github",
+                        format!("the verdict does not cover PR #{}", pr.number),
+                    )
+                })?;
+            let id = entry.review_id.ok_or_else(|| {
+                (
+                    "github",
+                    format!("the verdict names no review for PR #{}", pr.number),
+                )
+            })?;
+            let posted = self.read_posted_review(pr, id).await?;
             if !posted.author.eq_ignore_ascii_case(&bot) {
-                return Err(format!(
-                    "review {id} on PR #{} was posted by {}, not by {bot}",
-                    pr.number, posted.author
+                return Err((
+                    "github",
+                    format!(
+                        "review {id} on PR #{} was posted by {}, not by {bot}",
+                        pr.number, posted.author
+                    ),
                 ));
             }
             if posted.commit_id != entry.head_sha {
-                return Err(format!(
-                    "review {id} on PR #{} is on commit {}, not on the verdict's head {}",
-                    pr.number, posted.commit_id, entry.head_sha
+                return Err((
+                    "github",
+                    format!(
+                        "review {id} on PR #{} is on commit {}, not on the verdict's head {}",
+                        pr.number, posted.commit_id, entry.head_sha
+                    ),
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Reads a posted review, retrying errors other than "not found" with the
+    /// backoff of [`Self::current_head`]. A review that does not exist is a
+    /// rejection (`github`); GitHub failing is not (`github_error`).
+    async fn read_posted_review(
+        &self,
+        pr: &PrUnderReview,
+        id: u64,
+    ) -> Result<PostedReview, (&'static str, String)> {
+        let mut delay = Duration::from_secs(2);
+        let mut attempt = 1;
+        loop {
+            match self
+                .github
+                .pull_request_review(&pr.repo, pr.number, id)
+                .await
+            {
+                Ok(p) => return Ok(p),
+                Err(GithubApiError::Status(404)) => {
+                    return Err((
+                        "github",
+                        format!("review {id} does not exist on PR #{}", pr.number),
+                    ))
+                }
+                Err(e) if attempt >= HEAD_LOOKUP_ATTEMPTS => {
+                    return Err((
+                        "github_error",
+                        format!(
+                            "review {id} on PR #{} could not be read from GitHub ({e})",
+                            pr.number
+                        ),
+                    ))
+                }
+                Err(e) => {
+                    tracing::warn!(pr = pr.number, error = %e, "cannot read the posted review; retrying");
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                    attempt += 1;
+                }
+            }
+        }
     }
 
     async fn current_head(&self, pr: &PrUnderReview) -> Result<String, String> {
