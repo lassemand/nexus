@@ -1261,6 +1261,13 @@ impl BlockDates {
         if before.iter().any(|w| !w.is_empty()) {
             return Err(MarParseError::InvalidDate(raw));
         }
+        let repeated = parts
+            .iter()
+            .enumerate()
+            .any(|(i, (l, _))| parts[..i].iter().any(|(k, _)| k == l));
+        if repeated {
+            return Err(MarParseError::InvalidDate(raw));
+        }
         parts
             .into_iter()
             .map(|(l, words)| parse_date(&words.join(" "), langs).map(|d| (l, d)))
@@ -1623,6 +1630,14 @@ mod tests {
     fn text_before_the_first_label_is_refused() {
         assert!(matches!(
             BlockDates::parse("around (a) 17 December 2025 (b) 18 December 2025", LANGS),
+            Err(MarParseError::InvalidDate(_))
+        ));
+    }
+
+    #[test]
+    fn a_repeated_label_is_refused() {
+        assert!(matches!(
+            BlockDates::parse("(a) 17 December 2025 (a) 18 December 2025", LANGS),
             Err(MarParseError::InvalidDate(_))
         ));
     }
