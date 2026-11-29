@@ -563,6 +563,10 @@ configure_mcp() {
 # prepares everything conductor-review-launch and conductor-review-session
 # need under ${DATA_DIR}/review:
 #
+#   checkouts/ the review checkouts, owned by the reviewer uid and created by
+#              the chart's root init container (this uid cannot make a
+#              directory the reviewer owns); each checkout in it is made by
+#              conductor-review-switch --checkout
 #   identity/  read-only for the reviewer: app.env, private-key.pem, gitconfig,
 #              mcp.json, settings.json, bot-login, ready (or not-ready)
 #   home/      the reviewer's HOME, writable by it
@@ -622,6 +626,15 @@ configure_review_identity() {
     fi
   fi
 
+  if [[ "${CONDUCTOR_REVIEW_SKIP_SWITCH_CHECK:-0}" != "1" ]]; then
+    local checkouts_owner
+    checkouts_owner="$(stat -c %u "${root}/checkouts" 2>/dev/null || true)"
+    if [[ "$checkouts_owner" != "$REVIEW_UID" ]]; then
+      review_not_ready "${root}/checkouts is missing or not owned by uid ${REVIEW_UID} (the chart's data-sticky-bit init container creates it)"
+      return 0
+    fi
+  fi
+
   if [[ -z "${REVIEW_GITHUB_APP_ID:-}" || -z "${REVIEW_GITHUB_APP_INSTALLATION_ID:-}" \
         || -z "${REVIEW_GITHUB_APP_PRIVATE_KEY:-}" ]]; then
     review_not_ready "REVIEW_GITHUB_APP_ID, REVIEW_GITHUB_APP_INSTALLATION_ID and REVIEW_GITHUB_APP_PRIVATE_KEY are not all set"
@@ -671,7 +684,8 @@ configure_review_identity() {
   rm -f "${dir}/gitconfig"
   git config --file "${dir}/gitconfig" user.name "Annette (automated reviewer)"
   git config --file "${dir}/gitconfig" user.email "annette-review@nexus.local"
-  git config --file "${dir}/gitconfig" safe.directory "*"
+  git config --file "${dir}/gitconfig" protocol.allow never
+  git config --file "${dir}/gitconfig" protocol.https.allow always
   git config --file "${dir}/gitconfig" \
     "credential.https://github.com.helper" \
     "cache --timeout=${CONDUCTOR_GIT_CREDENTIAL_TTL:-3300} --socket ${cache_dir}/credential-socket"

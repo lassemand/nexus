@@ -66,7 +66,7 @@ impl Sandbox {
             .current_dir(self.worktree())
             .env("MARKER", self.marker())
             .env("CONDUCTOR_REVIEW_IDENTITY_DIR", self.identity())
-            .env("CONDUCTOR_REVIEW_WORKTREE_ROOT", self.worktree_root())
+            .env("CONDUCTOR_REVIEW_CHECKOUTS", self.worktree_root())
             .env("CONDUCTOR_REVIEW_REAL_GIT", &fake)
             .env("CONDUCTOR_REVIEW_REAL_CARGO", &fake)
             .env("CONDUCTOR_REVIEW_REAL_GH", &fake)
@@ -270,7 +270,7 @@ fn cargo_refuses_to_run_outside_a_review_worktree() {
     assert_rejected_with(
         "conductor-review-cargo",
         &["test"],
-        &[("CONDUCTOR_REVIEW_WORKTREE_ROOT", "/nonexistent")],
+        &[("CONDUCTOR_REVIEW_CHECKOUTS", "/nonexistent")],
     );
 }
 

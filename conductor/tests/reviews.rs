@@ -10,14 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{git, linear_event, Harness};
-use conductor::dispatcher::ensure_detached_worktree;
+use conductor::dispatcher::{ensure_review_checkout, remove_review_checkout};
 use conductor::github::ReviewCommand;
 use conductor::github_api::GithubApiError;
 use conductor::linear::IssueStateChange;
 use conductor::linear_api::LinearApiError;
 use conductor::registry::{GroupKey, GroupState};
 use conductor::review::ci_gate::CheckRun;
-use conductor::review::{store, PullRequest, ReviewGithub, ReviewIssue, ReviewLinear, Trigger};
+use conductor::review::{
+    store, PostedReview, PullRequest, ReviewGithub, ReviewIssue, ReviewLinear, Trigger,
+};
 use conductor::sessions::SessionsCommand;
 use conductor::{EventSink, InboundEvent};
 use sqlx::PgPool;
@@ -113,6 +115,7 @@ struct FakeGithub {
     check_calls: std::sync::atomic::AtomicUsize,
     push_after_first_check: Mutex<Option<(u64, String)>>,
     completed_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    review_author: Mutex<Option<String>>,
 }
 
 impl FakeGithub {
@@ -175,6 +178,32 @@ impl ReviewGithub for FakeGithub {
     async fn comment(&self, _repo: &str, number: u64, body: &str) -> Result<(), GithubApiError> {
         self.comments.lock().unwrap().push((number, body.into()));
         Ok(())
+    }
+    async fn pull_request_review(
+        &self,
+        _repo: &str,
+        number: u64,
+        review_id: u64,
+    ) -> Result<PostedReview, GithubApiError> {
+        if review_id != 77 {
+            return Err(GithubApiError::Status(404));
+        }
+        let author = self
+            .review_author
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "annette-review[bot]".into());
+        let commit_id = self
+            .prs
+            .lock()
+            .unwrap()
+            .get(&number)
+            .map(|p| p.head_sha.clone());
+        Ok(PostedReview {
+            author,
+            commit_id: commit_id.ok_or(GithubApiError::Status(404))?,
+        })
     }
     async fn check_runs(&self, _repo: &str, _sha: &str) -> Result<Vec<CheckRun>, GithubApiError> {
         self.check_calls.fetch_add(1, Ordering::SeqCst);
@@ -394,7 +423,7 @@ async fn changes_requested_sends_the_issue_back_to_todo(pool: PgPool) {
             .expect("the review ran in its own worktree");
     assert!(start.argv.contains(&"--agent=reviewer".to_string()));
     assert_eq!(start.model(), Some("opus"));
-    let head = std::fs::read_to_string(s.h.worktrees.join("review-head.txt")).unwrap();
+    let head = std::fs::read_to_string(s.h.checkouts.join("review-head.txt")).unwrap();
     assert_eq!(head.trim(), s.sha, "worktree at the PR head");
 }
 
@@ -915,10 +944,11 @@ async fn a_verdict_for_an_issue_that_left_review_unseen_moves_nothing(pool: PgPo
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn a_reused_review_worktree_is_moved_to_the_commit_under_review(pool: PgPool) {
+async fn a_reused_review_checkout_is_moved_to_the_commit_under_review(pool: PgPool) {
     let h = Harness::new(pool);
+    let launch = h.config.review_launch.clone().unwrap();
     let first = git(&h.repo, &["rev-parse", "HEAD"]).trim().to_string();
-    let path = ensure_detached_worktree(&h.repo, &h.worktrees, "review-nex-9", &first)
+    let path = ensure_review_checkout(&h.repo, &launch, &h.worktrees, "review-nex-9", &first)
         .await
         .unwrap();
     std::fs::write(h.repo.join("NEXT.md"), "next\n").unwrap();
@@ -929,7 +959,7 @@ async fn a_reused_review_worktree_is_moved_to_the_commit_under_review(pool: PgPo
     assert_ne!(first, second);
     assert_eq!(git(&path, &["rev-parse", "HEAD"]).trim(), first);
 
-    let again = ensure_detached_worktree(&h.repo, &h.worktrees, "review-nex-9", &second)
+    let again = ensure_review_checkout(&h.repo, &launch, &h.worktrees, "review-nex-9", &second)
         .await
         .unwrap();
 
@@ -1632,10 +1662,8 @@ async fn an_identity_that_is_not_ready_starts_no_session_and_says_why(pool: PgPo
     let dir = h.state.join("unready-identity");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("not-ready"), "the reviewer key is not usable\n").unwrap();
-    let launch = conductor::dispatcher::ReviewLaunch {
-        launcher: "conductor-review-session".into(),
-        identity_dir: dir,
-    };
+    let mut launch = h.config.review_launch.clone().unwrap();
+    launch.identity_dir = dir;
     h.config.review_launch = Some(launch.clone());
     h.config.review.launch = Some(launch);
     let s = setup(h);
@@ -1674,44 +1702,56 @@ async fn no_review_identity_directory_at_all_also_starts_no_session(pool: PgPool
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn a_review_checkout_is_a_standalone_clone_the_reviewer_uid_can_write(pool: PgPool) {
-    use std::os::unix::fs::PermissionsExt;
-
+async fn a_review_checkout_is_made_through_the_switch_in_a_standalone_clone(pool: PgPool) {
     let h = Harness::new(pool);
+    let launch = h.config.review_launch.clone().unwrap();
     let sha = git(&h.repo, &["rev-parse", "HEAD"]).trim().to_string();
-    let path = ensure_detached_worktree(&h.repo, &h.worktrees, "review-nex-9", &sha)
+    let path = ensure_review_checkout(&h.repo, &launch, &h.worktrees, "review-nex-9", &sha)
         .await
         .unwrap();
 
+    assert_eq!(path, h.checkouts.join("review-nex-9"));
     assert!(
         path.join(".git").is_dir(),
         ".git is a directory, not a link back to the author's repository"
     );
     assert!(!path.join(".git/commondir").exists());
-    assert!(!path.join(".git/objects/info/alternates").exists());
     let repo_git = std::fs::canonicalize(h.repo.join(".git")).unwrap();
     let clone_git = std::fs::canonicalize(path.join(".git")).unwrap();
     assert_ne!(repo_git, clone_git);
-    assert_eq!(
-        git(&path, &["remote", "get-url", "origin"]).trim(),
-        h.origin.to_str().unwrap(),
-        "origin is the real remote, so the reviewer fetches from GitHub"
-    );
-    for inside in [".", ".git", ".git/objects", "README.md"] {
-        let mode = std::fs::metadata(path.join(inside))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(
-            mode & 0o006,
-            0o006,
-            "{inside} is readable and writable by other users: {mode:o}"
-        );
-    }
     assert!(
         !h.repo.join(".git/worktrees").exists(),
         "no worktree is registered in the author's repository"
     );
+    assert!(
+        !h.worktrees.join("review-nex-9").exists(),
+        "the checkout is not in the author's worktrees"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn removal_goes_through_the_switch_and_still_handles_old_worktrees(pool: PgPool) {
+    let h = Harness::new(pool);
+    let launch = h.config.review_launch.clone().unwrap();
+    let sha = git(&h.repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let path = ensure_review_checkout(&h.repo, &launch, &h.worktrees, "review-nex-9", &sha)
+        .await
+        .unwrap();
+    remove_review_checkout(&h.repo, Some(&launch), &path)
+        .await
+        .unwrap();
+    assert!(!path.exists());
+
+    std::fs::create_dir_all(&h.worktrees).unwrap();
+    let old = h.worktrees.join("review-nex-8");
+    git(
+        &h.repo,
+        &["worktree", "add", "--detach", old.to_str().unwrap(), &sha],
+    );
+    remove_review_checkout(&h.repo, Some(&launch), &old)
+        .await
+        .unwrap();
+    assert!(!old.exists());
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1721,7 +1761,35 @@ async fn closing_a_review_removes_its_checkout_without_running_git_in_it(pool: P
     let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
     sink.submit(entered("In Review", "d1"));
     assert!(wait_for_closed(&s.h).await);
-    assert!(!s.h.worktrees.join("review-nex-1").exists());
+    assert!(!s.h.checkouts.join("review-nex-1").exists());
+}
+
+async fn forged_verdict_fails_without_a_send_back(pool: PgPool, tamper: impl FnOnce(&Setup)) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    tamper(&s);
+    s.h.fake.set_turn(50, Some(&verdict_cmd("approve", &s.sha)));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(entered("In Review", "d1"));
+    assert!(wait_for_closed(&s.h).await);
+    let comments = s.linear.comments();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert!(
+        comments[0].starts_with("Automatic review failed: the verdict was rejected:"),
+        "{comments:?}"
+    );
+    assert!(s.linear.moved.lock().unwrap().is_empty());
+    assert!(s.linear.moves.lock().unwrap().is_empty());
+    assert_eq!(send_backs(&s.h).await, 0);
+    let state = store::state(&s.h.pool, ISSUE_ID).await.unwrap().unwrap();
+    assert_eq!(state.last_verdict.as_deref(), Some("failed"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_verdict_naming_a_review_someone_else_posted_is_rejected(pool: PgPool) {
+    forged_verdict_fails_without_a_send_back(pool, |s| {
+        *s.github.review_author.lock().unwrap() = Some("nexus-mcp[bot]".into());
+    })
+    .await;
 }
 
 #[test]
@@ -1735,17 +1803,17 @@ fn a_verdict_that_is_a_link_or_too_large_is_never_read() {
     .unwrap();
     let link = dir.path().join("verdict.json");
     std::os::unix::fs::symlink(&secret, &link).unwrap();
-    let err = conductor::review::read_verdict(&link, &[]).unwrap_err();
+    let err = conductor::review::read_verdict(&link, &[], None).unwrap_err();
     assert!(err.contains("could not be read"), "{err}");
 
     let big = dir.path().join("big.json");
     std::fs::write(&big, vec![b' '; 300 * 1024]).unwrap();
-    let err = conductor::review::read_verdict(&big, &[]).unwrap_err();
+    let err = conductor::review::read_verdict(&big, &[], None).unwrap_err();
     assert!(err.contains("could not be read"), "{err}");
 
     let ok = dir.path().join("ok.json");
     std::fs::write(&ok, r#"{"verdict":"approve","prs":[],"summary":"fine"}"#).unwrap();
-    assert!(conductor::review::read_verdict(&ok, &[]).is_ok());
+    assert!(conductor::review::read_verdict(&ok, &[], None).is_ok());
 }
 
 const AGENT_SET: &str = "agent-set";
@@ -2616,6 +2684,9 @@ fn reviewer_labels(
         launch: conductor::dispatcher::ReviewLaunch {
             launcher: "unused".into(),
             identity_dir: dir.path().to_path_buf(),
+            switch: "unused".into(),
+            checkout_root: dir.path().join("checkouts"),
+            reviewer_uid: 1001,
         },
     };
     (labels, github, dir)

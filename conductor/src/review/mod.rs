@@ -411,6 +411,22 @@ pub trait ReviewGithub: Send + Sync {
         repo: &str,
         sha: &str,
     ) -> Result<Vec<ci_gate::CheckRun>, GithubApiError>;
+    /// A review of a pull request: who posted it and on which commit.
+    async fn pull_request_review(
+        &self,
+        repo: &str,
+        number: u64,
+        review_id: u64,
+    ) -> Result<PostedReview, GithubApiError>;
+}
+
+/// A review as GitHub has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostedReview {
+    /// Login of the review's author.
+    pub author: String,
+    /// The commit the review was posted on.
+    pub commit_id: String,
 }
 
 /// The external clients a [`Reviews`] needs.
@@ -563,7 +579,7 @@ const MAX_VERDICT_BYTES: u64 = 256 * 1024;
 /// that directory, so a symlink to one of the agent's files, a device or a
 /// huge file must not be followed: only a regular file of a bounded size is
 /// read, and it must be the file that was checked.
-fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
+fn read_regular_file(path: &Path, limit: u64, owner: Option<u32>) -> std::io::Result<String> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
 
@@ -579,6 +595,19 @@ fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
     if opened.len() > limit {
         return Err(std::io::Error::other("the file is too large"));
     }
+    if let Some(uid) = owner {
+        if opened.uid() != uid {
+            return Err(std::io::Error::other(format!(
+                "the file belongs to uid {}, not the reviewer's uid {uid}",
+                opened.uid()
+            )));
+        }
+        if opened.mode() & 0o022 != 0 {
+            return Err(std::io::Error::other(
+                "the file's mode lets others write it",
+            ));
+        }
+    }
     let mut text = String::new();
     file.take(limit).read_to_string(&mut text)?;
     Ok(text)
@@ -586,8 +615,15 @@ fn read_regular_file(path: &Path, limit: u64) -> std::io::Result<String> {
 
 /// Reads and validates the verdict against the pull requests the prompt named.
 /// The `Err` is the reason the review failed, phrased for a Linear comment.
-pub fn read_verdict(path: &Path, prs: &[PrUnderReview]) -> Result<Verdict, String> {
-    let text = match read_regular_file(path, MAX_VERDICT_BYTES) {
+///
+/// With `owner` the file must belong to that uid and not be writable by
+/// others: the reviewer's uid, so a file the author side wrote is rejected.
+pub fn read_verdict(
+    path: &Path,
+    prs: &[PrUnderReview],
+    owner: Option<u32>,
+) -> Result<Verdict, String> {
+    let text = match read_regular_file(path, MAX_VERDICT_BYTES, owner) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err("the reviewer wrote no verdict file".into())
@@ -1134,8 +1170,7 @@ impl Reviews {
             prs
         };
 
-        let verdict_path = self.worktree_root.join(&slug).join(VERDICT_FILE);
-        let _ = std::fs::remove_file(&verdict_path);
+        let verdict_path = self.checkout_dir(&slug).join(VERDICT_FILE);
         let request = ReviewRequest {
             identifier: issue.identifier.clone(),
             issue_url: issue.url.clone(),
@@ -1514,7 +1549,12 @@ impl Reviews {
             }
             if verdict.is_none() {
                 if let Some(group) = &group {
-                    *verdict = read_verdict(&self.verdict_path(&run, group), &run.prs).ok();
+                    *verdict = read_verdict(
+                        &self.verdict_path(&run, group),
+                        &run.prs,
+                        self.verdict_owner(),
+                    )
+                    .ok();
                 }
             }
         }
@@ -1629,19 +1669,152 @@ impl Reviews {
                 Err(reason) => return Outcome::Failed(reason),
             }
         }
-        match read_verdict(&self.verdict_path(run, group), &run.prs) {
-            Ok(v) => Outcome::Verdict(v),
-            Err(reason) => Outcome::Failed(reason),
+        let verdict = match read_verdict(
+            &self.verdict_path(run, group),
+            &run.prs,
+            self.verdict_owner(),
+        ) {
+            Ok(v) => v,
+            Err(reason) => {
+                if !reason.starts_with("the reviewer wrote no verdict") {
+                    metrics::counter!("conductor_review_verdicts_rejected_total", "check" => "file")
+                        .increment(1);
+                }
+                return Outcome::Failed(reason);
+            }
+        };
+        if let Err((check, reason)) = self.verify_reviews(&verdict, &run.prs).await {
+            tracing::warn!(issue = %run.identifier, %reason, check, "verdict not accepted");
+            metrics::counter!("conductor_review_verdicts_rejected_total", "check" => check)
+                .increment(1);
+            return Outcome::Failed(format!("the verdict was rejected: {reason}"));
         }
+        Outcome::Verdict(verdict)
     }
 
     fn verdict_path(&self, run: &ReviewRun, group: &Group) -> PathBuf {
         if group.worktree.as_os_str().is_empty() {
-            self.worktree_root.join(&run.group_slug)
+            self.checkout_dir(&run.group_slug)
         } else {
             group.worktree.clone()
         }
         .join(VERDICT_FILE)
+    }
+
+    /// Where a review set's checkout is: under the reviewer's checkout root,
+    /// or, with no reviewer identity configured, beside the worktrees.
+    fn checkout_dir(&self, slug: &str) -> PathBuf {
+        match &self.config.launch {
+            Some(launch) => launch.checkout_path(slug),
+            None => self.worktree_root.join(slug),
+        }
+    }
+
+    /// The uid the verdict file must belong to; `None` without a reviewer identity.
+    fn verdict_owner(&self) -> Option<u32> {
+        self.config.launch.as_ref().map(|l| l.reviewer_uid)
+    }
+
+    /// Checks every review a verdict names against GitHub: it exists on that
+    /// pull request, the reviewer app posted it, and it is on the head the
+    /// verdict names. Every pull request under review must name one.
+    async fn verify_reviews(
+        &self,
+        verdict: &Verdict,
+        prs: &[PrUnderReview],
+    ) -> Result<(), (&'static str, String)> {
+        let bot = self
+            .config
+            .bot_login
+            .clone()
+            .or_else(|| self.config.launch.as_ref().and_then(|l| l.bot_login()))
+            .ok_or_else(|| {
+                (
+                    "github",
+                    "the reviewer's GitHub login is unknown, so its reviews cannot be checked"
+                        .to_string(),
+                )
+            })?;
+        for pr in prs {
+            let entry = verdict
+                .prs
+                .iter()
+                .find(|v| v.number == pr.number)
+                .ok_or_else(|| {
+                    (
+                        "github",
+                        format!("the verdict does not cover PR #{}", pr.number),
+                    )
+                })?;
+            let id = entry.review_id.ok_or_else(|| {
+                (
+                    "github",
+                    format!("the verdict names no review for PR #{}", pr.number),
+                )
+            })?;
+            let posted = self.read_posted_review(pr, id).await?;
+            if !posted.author.eq_ignore_ascii_case(&bot) {
+                return Err((
+                    "github",
+                    format!(
+                        "review {id} on PR #{} was posted by {}, not by {bot}",
+                        pr.number, posted.author
+                    ),
+                ));
+            }
+            if posted.commit_id != entry.head_sha {
+                return Err((
+                    "github",
+                    format!(
+                        "review {id} on PR #{} is on commit {}, not on the verdict's head {}",
+                        pr.number, posted.commit_id, entry.head_sha
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a posted review, retrying errors other than "not found" with the
+    /// backoff of [`Self::current_head`]. A review that does not exist is a
+    /// rejection (`github`); GitHub failing is not (`github_error`).
+    async fn read_posted_review(
+        &self,
+        pr: &PrUnderReview,
+        id: u64,
+    ) -> Result<PostedReview, (&'static str, String)> {
+        let mut delay = Duration::from_secs(2);
+        let mut attempt = 1;
+        loop {
+            match self
+                .github
+                .pull_request_review(&pr.repo, pr.number, id)
+                .await
+            {
+                Ok(p) => return Ok(p),
+                Err(GithubApiError::Status(404)) => {
+                    return Err((
+                        "github",
+                        format!("review {id} does not exist on PR #{}", pr.number),
+                    ))
+                }
+                Err(e) if attempt >= HEAD_LOOKUP_ATTEMPTS => {
+                    return Err((
+                        "github_error",
+                        format!(
+                            "review {id} on PR #{} could not be read from GitHub ({e})",
+                            pr.number
+                        ),
+                    ))
+                }
+                Err(e) => {
+                    tracing::warn!(pr = pr.number, error = %e, "cannot read the posted review; retrying");
+                    tokio::time::sleep(delay).await;
+                    delay *= 2;
+                    attempt += 1;
+                }
+            }
+        }
     }
 
     async fn current_head(&self, pr: &PrUnderReview) -> Result<String, String> {
@@ -1768,6 +1941,7 @@ impl Reviews {
                 key,
                 CloseMode::Review,
                 Some(self.runtime.as_ref()),
+                self.config.launch.as_ref(),
             )
             .await
             {
@@ -1874,6 +2048,14 @@ mod tests {
         ) -> Result<Vec<ci_gate::CheckRun>, GithubApiError> {
             Ok(Vec::new())
         }
+        async fn pull_request_review(
+            &self,
+            _: &str,
+            _: u64,
+            _: u64,
+        ) -> Result<PostedReview, GithubApiError> {
+            Err(GithubApiError::Status(404))
+        }
     }
 
     #[test]
@@ -1884,6 +2066,9 @@ mod tests {
             launch: crate::dispatcher::ReviewLaunch {
                 launcher: "unused".into(),
                 identity_dir: dir.path().to_path_buf(),
+                switch: "unused".into(),
+                checkout_root: dir.path().join("checkouts"),
+                reviewer_uid: 1001,
             },
         };
         assert!(label_fallback_reason(None).is_some());
@@ -2016,30 +2201,32 @@ mod tests {
     fn verdicts_are_validated_against_the_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let prs = [pr(316, "abc")];
-        assert!(read_verdict(&dir.path().join("missing.json"), &prs)
+        assert!(read_verdict(&dir.path().join("missing.json"), &prs, None)
             .unwrap_err()
             .contains("no verdict file"));
         let bad = write(dir.path(), "{not json");
-        assert!(read_verdict(&bad, &prs).unwrap_err().contains("not valid"));
+        assert!(read_verdict(&bad, &prs, None)
+            .unwrap_err()
+            .contains("not valid"));
         let other_sha = write(
             dir.path(),
             r#"{"verdict":"approve","prs":[{"number":316,"head_sha":"zzz"}],"summary":"s"}"#,
         );
-        assert!(read_verdict(&other_sha, &prs)
+        assert!(read_verdict(&other_sha, &prs, None)
             .unwrap_err()
             .contains("does not match"));
         let missing_pr = write(
             dir.path(),
             r#"{"verdict":"approve","prs":[],"summary":"s"}"#,
         );
-        assert!(read_verdict(&missing_pr, &prs)
+        assert!(read_verdict(&missing_pr, &prs, None)
             .unwrap_err()
             .contains("does not cover PR #316"));
         let good = write(
             dir.path(),
             r#"{"verdict":"changes_requested","prs":[{"number":316,"head_sha":"abc","review_id":123,"blocking":2,"non_blocking":3}],"summary":"Two bugs."}"#,
         );
-        let v = read_verdict(&good, &prs).unwrap();
+        let v = read_verdict(&good, &prs, None).unwrap();
         assert_eq!(v.verdict, VerdictKind::ChangesRequested);
         let comment = send_back_comment(1, 2, &v, &prs);
         assert!(comment.starts_with("Review send-back 1 of 2\n"));
@@ -2047,6 +2234,29 @@ mod tests {
         assert!(comment.contains(
             "https://github.com/lassemand/nexus/pull/316#pullrequestreview-123 (2 blocking, 3 non-blocking)"
         ));
+    }
+
+    #[test]
+    fn a_verdict_the_reviewer_did_not_write_is_rejected() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let prs = [pr(316, "abc")];
+        let path = write(
+            dir.path(),
+            r#"{"verdict":"approve","prs":[{"number":316,"head_sha":"abc","review_id":1}],"summary":"s"}"#,
+        );
+        let me = std::fs::metadata(&path).unwrap().uid();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_verdict(&path, &prs, Some(me)).is_ok());
+        assert!(read_verdict(&path, &prs, Some(me + 1))
+            .unwrap_err()
+            .contains("belongs to uid"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(read_verdict(&path, &prs, Some(me))
+            .unwrap_err()
+            .contains("lets others write"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o646)).unwrap();
+        assert!(read_verdict(&path, &prs, Some(me)).is_err());
     }
 
     #[test]

@@ -57,16 +57,19 @@ spec:
       # Review sessions run as uid 1001 (NEX-285). /data is created world-writable
       # by the volume provisioner and without the sticky bit, so that user could
       # rename the agents' directories under it away and put its own in their
-      # place. This sets the sticky bit and nothing else: it runs as root only
-      # because /data is owned by root, drops every capability but FOWNER, has a
+      # place. It sets the sticky bit and creates /data/review (the agent's, 0755)
+      # and /data/review/checkouts (the reviewer's, 0755): the agent uid cannot
+      # make a directory the reviewer owns, and the reviewer must not need a
+      # world-writable parent to do it. It runs as root only because /data is
+      # owned by root, drops every capability but FOWNER and CHOWN, has a
       # read-only root filesystem and exits before any agent or review runs. The
       # entrypoint refuses to declare the reviewer ready while /data is
-      # world-writable without the bit.
+      # world-writable without the bit or checkouts is not the reviewer's.
       initContainers:
         - name: data-sticky-bit
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: IfNotPresent
-          command: ["/bin/chmod", "1777", "/data"]
+          command: ["/bin/sh", "/usr/local/bin/conductor-data-init"]
           securityContext:
             runAsUser: 0
             runAsGroup: 0
@@ -75,7 +78,7 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-              add: ["FOWNER"]
+              add: ["FOWNER", "CHOWN"]
           volumeMounts:
             - name: data
               mountPath: /data

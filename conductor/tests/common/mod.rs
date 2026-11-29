@@ -563,6 +563,8 @@ pub struct Harness {
     pub repo: PathBuf,
     pub origin: PathBuf,
     pub worktrees: PathBuf,
+    /// Where review checkouts are made, like the reviewer's `checkouts` directory.
+    pub checkouts: PathBuf,
     pub state: PathBuf,
     pub log: PathBuf,
     pub config: DispatchConfig,
@@ -606,6 +608,56 @@ impl Harness {
             &["remote", "add", "origin", origin.to_str().expect("utf8")],
         );
         git(&repo, &["push", "-u", "origin", "main"]);
+        git(
+            &repo,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", origin.to_str().expect("utf8")),
+                "https://github.com/test/repo.git",
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/test/repo.git",
+            ],
+        );
+
+        let checkouts = root.join("checkouts");
+        let switch = root.join("fake-review-switch.sh");
+        std::fs::write(
+            &switch,
+            format!(
+                r#"#!/usr/bin/env bash
+set -euo pipefail
+checkouts='{checkouts}'
+case "$1" in
+  --checkout)
+    mkdir -p "$checkouts"
+    rm -rf "$checkouts/$2"
+    git clone --quiet '{origin}' "$checkouts/$2"
+    git -C "$checkouts/$2" checkout --quiet --detach "$4"
+    mkdir -p "$checkouts/$2/.review" ;;
+  --remove) rm -rf "$checkouts/$2" ;;
+  *) exit 2 ;;
+esac
+"#,
+                checkouts = checkouts.display(),
+                origin = origin.display()
+            ),
+        )
+        .expect("fake switch");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&switch, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod switch");
+        }
+        let reviewer_uid = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&state).expect("state metadata").uid()
+        };
 
         let identity = root.join("review-identity");
         std::fs::create_dir_all(&identity).expect("identity dir");
@@ -613,6 +665,9 @@ impl Harness {
         let launch = conductor::dispatcher::ReviewLaunch {
             launcher: "conductor-review-session".into(),
             identity_dir: identity,
+            switch,
+            checkout_root: checkouts.clone(),
+            reviewer_uid,
         };
         let log = state.join("fake-claude.jsonl");
         let state_log = log.clone();
@@ -641,6 +696,7 @@ impl Harness {
                 launch: Some(launch),
                 allowed_authors: vec!["lassemand".into(), "nexus-mcp[bot]".into()],
                 author_bot_login: Some("nexus-mcp[bot]".into()),
+                bot_login: Some("annette-review[bot]".into()),
                 linear_write_budget: Duration::from_millis(500),
                 linear_retry: Duration::from_millis(20),
                 ci_poll_interval: Duration::from_millis(100),
@@ -653,6 +709,7 @@ impl Harness {
             repo,
             origin,
             worktrees,
+            checkouts,
             state,
             log,
             registry: Registry::new(pool.clone(), Arc::new(SystemClock), 7),
