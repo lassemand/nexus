@@ -19,6 +19,9 @@
 //! A release may hold several forms (one per person) and a form several
 //! transaction blocks. Numbers are read with the decimal separator of the
 //! form's language (the language whose labels matched), never through `f64`.
+//! When the date field gives one date per row label (`(a) 17 December 2025
+//! (b) 18 December 2025`, the rows marked `(a)`, `(b)`), each pair takes the
+//! date of its label; a pair whose label has no date is refused.
 //! Each block's price/volume pairs must add up to its stated aggregated volume,
 //! else the release is refused: a misread separator must not become a trade.
 //!
@@ -1061,6 +1064,9 @@ struct Pair {
     price: Decimal,
     currency: String,
     volume: Decimal,
+    /// The row's label (`(a)`), which picks its date when the date field holds
+    /// one date per label.
+    label: Option<char>,
 }
 
 /// Joins a cell that is only a currency code with the cell below it in the same
@@ -1135,6 +1141,15 @@ fn currency_in(lines: &[Vec<String>]) -> Option<String> {
         })
 }
 
+/// The label of a row or of a date (`(a)`), if the text holds one.
+fn row_label(word: &str) -> Option<char> {
+    let mut chars = word.trim_end_matches([',', ';', ':']).chars();
+    match (chars.next(), chars.next(), chars.next(), chars.next()) {
+        (Some('('), Some(c), Some(')'), None) if c.is_ascii_lowercase() => Some(c),
+        _ => None,
+    }
+}
+
 /// The price/volume pairs of a block. A price without a currency next to it
 /// takes the currency named elsewhere in the field, else the one of the
 /// block's aggregated information (`fallback_currency`).
@@ -1148,10 +1163,18 @@ fn pairs(
     let mut out = Vec::new();
     let mut price: Option<(Decimal, String)> = None;
     let mut volume: Option<Decimal> = None;
+    let mut label: Option<char> = None;
     for line in lines {
         let lower = collapse(&line.join(" ").to_lowercase());
         if lower.ends_with(':') || vocab.price_summary.iter().any(|w| lower.contains(w)) {
             continue;
+        }
+        if let Some(l) = line
+            .iter()
+            .flat_map(|c| c.split(is_space))
+            .find_map(row_label)
+        {
+            label = Some(l);
         }
         let in_line: Vec<Amount> = line.iter().flat_map(|c| amounts(c)).collect();
         let no_currency = in_line.iter().all(|a| a.currency.is_none());
@@ -1182,10 +1205,12 @@ fn pairs(
                         price: p,
                         currency: c,
                         volume: v,
+                        label,
                     });
                 }
                 price = None;
                 volume = None;
+                label = None;
             }
         }
     }
@@ -1208,6 +1233,58 @@ fn aggregated_volume(lines: &[Vec<String>], vocab: &Vocabulary) -> Vec<Decimal> 
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The date field of a block: one date for every pair, or one date per row
+/// label (`(a) 17 December 2025 (b) 18 December 2025`).
+#[derive(Debug, PartialEq)]
+enum BlockDates {
+    One(NaiveDate),
+    Labelled(Vec<(char, NaiveDate)>),
+}
+
+impl BlockDates {
+    fn parse(raw: &str, langs: &[Lang]) -> Result<Self, MarParseError> {
+        let raw = collapse(raw);
+        let mut parts: Vec<(char, Vec<&str>)> = Vec::new();
+        let mut before = Vec::new();
+        for word in raw.split(' ') {
+            match (row_label(word), parts.last_mut()) {
+                (Some(l), _) => parts.push((l, Vec::new())),
+                (None, Some((_, words))) => words.push(word),
+                (None, None) => before.push(word),
+            }
+        }
+        if parts.len() < 2 {
+            return parse_date(&raw, langs).map(BlockDates::One);
+        }
+        if before.iter().any(|w| !w.is_empty()) {
+            return Err(MarParseError::InvalidDate(raw));
+        }
+        let repeated = parts
+            .iter()
+            .enumerate()
+            .any(|(i, (l, _))| parts[..i].iter().any(|(k, _)| k == l));
+        if repeated {
+            return Err(MarParseError::InvalidDate(raw));
+        }
+        parts
+            .into_iter()
+            .map(|(l, words)| parse_date(&words.join(" "), langs).map(|d| (l, d)))
+            .collect::<Result<_, _>>()
+            .map(BlockDates::Labelled)
+    }
+
+    /// The date of a pair with this row label.
+    fn of(&self, label: Option<char>, raw: &str) -> Result<NaiveDate, MarParseError> {
+        match self {
+            BlockDates::One(d) => Ok(*d),
+            BlockDates::Labelled(dates) => label
+                .and_then(|l| dates.iter().find(|(k, _)| *k == l))
+                .map(|(_, d)| *d)
+                .ok_or_else(|| MarParseError::InvalidDate(collapse(raw))),
+        }
+    }
 }
 
 fn parse_date(raw: &str, langs: &[Lang]) -> Result<NaiveDate, MarParseError> {
@@ -1367,7 +1444,7 @@ pub fn parse(text: &str, langs: &[Lang]) -> Result<Vec<ParsedMarTransaction>, Ma
                 .filter(|n| !n.is_empty())
                 .ok_or(MarParseError::MissingNature)?;
             let date_raw = block.date.ok_or(MarParseError::MissingTransactionDate)?;
-            let transaction_date = parse_date(&date_raw, langs)?;
+            let dates = BlockDates::parse(&date_raw, langs)?;
             let transaction_type = classify(&nature, vocab);
             let found = pairs(&block.prices, vocab, currency_in(&block.aggregated))?;
             if found.is_empty() {
@@ -1398,6 +1475,7 @@ pub fn parse(text: &str, langs: &[Lang]) -> Result<Vec<ParsedMarTransaction>, Ma
             }
             for pair in found {
                 let index = out.len();
+                let transaction_date = dates.of(pair.label, &date_raw)?;
                 if pair.currency.is_empty() {
                     return Err(MarParseError::InvalidCurrency(pair.price.to_string()));
                 }
@@ -1495,4 +1573,81 @@ fn strip_isin(instrument: &str, isin: &str) -> String {
     }
     let s = s.replace("ISIN:", "").replace("ISIN", "").replace("()", "");
     collapse(s.trim_matches(|c: char| c == '(' || c == ')' || c == ',' || c.is_whitespace()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LANGS: &[Lang] = &[Lang::Da, Lang::En];
+
+    fn date(s: &str) -> NaiveDate {
+        NaiveDate::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn labelled_dates_are_read_per_label() {
+        let dates = BlockDates::parse(
+            "(a) 17 December 2025\n(b) 18 December 2025 (c) 19 December 2025",
+            LANGS,
+        )
+        .unwrap();
+        assert_eq!(
+            dates,
+            BlockDates::Labelled(vec![
+                ('a', date("2025-12-17")),
+                ('b', date("2025-12-18")),
+                ('c', date("2025-12-19")),
+            ])
+        );
+        assert_eq!(dates.of(Some('b'), "").unwrap(), date("2025-12-18"));
+    }
+
+    #[test]
+    fn a_pair_without_a_dated_label_is_refused() {
+        let dates = BlockDates::parse("(a) 17 December 2025 (b) 18 December 2025", LANGS).unwrap();
+        assert!(matches!(
+            dates.of(Some('c'), "x"),
+            Err(MarParseError::InvalidDate(_))
+        ));
+        assert!(matches!(
+            dates.of(None, "x"),
+            Err(MarParseError::InvalidDate(_))
+        ));
+    }
+
+    #[test]
+    fn one_date_applies_to_every_pair_with_or_without_a_label() {
+        for raw in ["18 December 2025", "(a) 18 December 2025", "2025-12-18"] {
+            let dates = BlockDates::parse(raw, LANGS).unwrap();
+            assert_eq!(dates, BlockDates::One(date("2025-12-18")), "{raw}");
+            assert_eq!(dates.of(Some('b'), raw).unwrap(), date("2025-12-18"));
+            assert_eq!(dates.of(None, raw).unwrap(), date("2025-12-18"));
+        }
+    }
+
+    #[test]
+    fn text_before_the_first_label_is_refused() {
+        assert!(matches!(
+            BlockDates::parse("around (a) 17 December 2025 (b) 18 December 2025", LANGS),
+            Err(MarParseError::InvalidDate(_))
+        ));
+    }
+
+    #[test]
+    fn a_repeated_label_is_refused() {
+        assert!(matches!(
+            BlockDates::parse("(a) 17 December 2025 (a) 18 December 2025", LANGS),
+            Err(MarParseError::InvalidDate(_))
+        ));
+    }
+
+    #[test]
+    fn row_labels() {
+        assert_eq!(row_label("(a)"), Some('a'));
+        assert_eq!(row_label("(c),"), Some('c'));
+        assert_eq!(row_label("a)"), None);
+        assert_eq!(row_label("(ab)"), None);
+        assert_eq!(row_label("(A)"), None);
+    }
 }
