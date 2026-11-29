@@ -300,7 +300,7 @@ off every trading path.
   It is queued in the step that applies the verdict, seconds after the review
   session ends. Once per `review_id`: the claim in `review_feedback_sent` and
   the queued event are one transaction. No event for a closed or merged PR or
-  a branch no set owns (logged, `conductor_review_feedback_total{reason}`).
+  a branch no set owns (logged, `conductor_review_feedback_total{reason}`). A failed GitHub read or transaction is not retried; it is counted as `reason="error"`.
 - **Labels as Annette.** Removing the `review` label and adding and removing
   `needs-human` are made with the reviewer app's installation token (minted by
   the credential helper from the identity directory's `app.env` and key, never

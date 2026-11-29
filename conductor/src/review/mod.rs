@@ -423,6 +423,19 @@ pub struct ReviewDeps {
     pub reviewer_labels: Option<ReviewerLabels>,
 }
 
+/// Why a review-flow label call must use the author app: `None` when the
+/// reviewer app's client is configured and its identity is ready.
+pub fn label_fallback_reason(labels: Option<&ReviewerLabels>) -> Option<String> {
+    match labels {
+        Some(labels) => labels
+            .launch
+            .readiness()
+            .err()
+            .map(|r| format!("the reviewer identity is not ready ({r})")),
+        None => Some("no reviewer GitHub client".to_string()),
+    }
+}
+
 /// A GitHub client that authenticates as the reviewer app, for the labels
 /// that belong to the review flow, and the identity whose readiness gates it.
 #[derive(Clone)]
@@ -1342,19 +1355,20 @@ impl Reviews {
     /// because a label is not security-sensitive and a missing removal would
     /// leave the `review` label stuck.
     fn label_client(&self) -> &dyn ReviewGithub {
-        match &self.reviewer_labels {
-            Some(labels) => match labels.launch.readiness() {
-                Ok(()) => return labels.github.as_ref(),
-                Err(reason) => {
-                    tracing::warn!(%reason, "the reviewer identity is not ready; changing the label as the author app")
-                }
-            },
-            None => {
-                tracing::warn!("no reviewer GitHub client; changing the label as the author app")
+        match (
+            label_fallback_reason(self.reviewer_labels.as_ref()),
+            &self.reviewer_labels,
+        ) {
+            (None, Some(labels)) => labels.github.as_ref(),
+            (reason, _) => {
+                tracing::warn!(
+                    reason = reason.as_deref().unwrap_or(""),
+                    "changing the label as the author app"
+                );
+                metrics::counter!("conductor_review_label_identity_fallback_total").increment(1);
+                self.github.as_ref()
             }
         }
-        metrics::counter!("conductor_review_label_identity_fallback_total").increment(1);
-        self.github.as_ref()
     }
 
     async fn label_add(&self, repo: &str, number: u64, label: &str) -> Result<(), GithubApiError> {
@@ -1833,6 +1847,50 @@ fn record_metric(trigger: Trigger, verdict: &'static str) {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    struct NoGithub;
+
+    #[async_trait::async_trait]
+    impl ReviewGithub for NoGithub {
+        async fn pull_request(&self, _: &str, _: u64) -> Result<PullRequest, GithubApiError> {
+            Err(GithubApiError::Status(404))
+        }
+        async fn add_label(&self, _: &str, _: u64, _: &str) -> Result<(), GithubApiError> {
+            Ok(())
+        }
+        async fn remove_label(&self, _: &str, _: u64, _: &str) -> Result<(), GithubApiError> {
+            Ok(())
+        }
+        async fn react(&self, _: &str, _: u64, _: &str) -> Result<(), GithubApiError> {
+            Ok(())
+        }
+        async fn comment(&self, _: &str, _: u64, _: &str) -> Result<(), GithubApiError> {
+            Ok(())
+        }
+        async fn check_runs(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<ci_gate::CheckRun>, GithubApiError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn labels_fall_back_exactly_when_the_identity_is_missing_or_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let labels = ReviewerLabels {
+            github: Arc::new(NoGithub),
+            launch: crate::dispatcher::ReviewLaunch {
+                launcher: "unused".into(),
+                identity_dir: dir.path().to_path_buf(),
+            },
+        };
+        assert!(label_fallback_reason(None).is_some());
+        assert!(label_fallback_reason(Some(&labels)).is_some());
+        std::fs::write(dir.path().join("ready"), "").unwrap();
+        assert!(label_fallback_reason(Some(&labels)).is_none());
+    }
 
     #[derive(Parser)]
     struct Probe {

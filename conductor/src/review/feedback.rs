@@ -52,6 +52,7 @@ impl Reviews {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::error!(repo = %pr.repo, pr = pr.number, error = %e, "cannot read the pull request for review feedback");
+                    count("error");
                     continue;
                 }
             };
@@ -107,7 +108,8 @@ impl Reviews {
                 }
                 Ok(false) => count("duplicate"),
                 Err(e) => {
-                    tracing::error!(error = %e, "cannot queue the review feedback")
+                    tracing::error!(error = %e, "cannot queue the review feedback");
+                    count("error");
                 }
             }
         }

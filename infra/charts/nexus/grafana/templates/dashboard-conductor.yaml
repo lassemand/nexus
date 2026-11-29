@@ -1107,7 +1107,7 @@ data:
               "legendFormat": "{{ "{{" }}reason{{ "}}" }}"
             }
           ],
-          "description": "A posted review queued for the owning set as review_feedback: approved_with_comments, discarded. Not sent: no_owner (no set owns the branch), closed (PR closed or merged), duplicate (already sent for that review)."
+          "description": "A posted review queued for the owning set as review_feedback: approved_with_comments, discarded. Not sent: no_owner (no set owns the branch), closed (PR closed or merged), duplicate (already sent for that review), error (GitHub or the database failed; the review is unanswered)."
         },
         {
           "id": 27,
