@@ -147,13 +147,42 @@ infra/
 
 ### Images and new crates
 
-`infra/Dockerfile` (nexus) and `infra/Dockerfile.conductor` build with cargo-chef (`ARG CARGO_CHEF_VERSION`, pinned): `cargo chef prepare` reads the real workspace and `cargo chef cook` caches the dependency layer. A new workspace crate or `[[bin]]` needs **no** Dockerfile change; only a binary the nexus runtime stage should ship needs a `COPY --from=builder` line.
+`infra/Dockerfile` (nexus) and `infra/Dockerfile.conductor` build with cargo-chef (`ARG CARGO_CHEF_VERSION`, pinned): `cargo chef prepare` reads the real workspace and `cargo chef cook` caches the dependency layer. A new workspace crate or `[[bin]]` needs **no** Dockerfile change; only a binary the nexus runtime stage should ship needs a `COPY --from=builder` line. If that binary is in a crate the image did not ship before, add the crate to `dependsOn` of `infra/release/nexus/moon.yml`, or merges to it will not release the image (`scripts/ci/check-release-projects.py` fails until you do).
 
 ### Adding a new infrastructure component
 
 Drop a Helm chart directory under `infra/charts/<namespace>/<chart>/` containing at minimum `Chart.yaml` and `values.yaml`. The ApplicationSet picks it up automatically on the next ArgoCD sync — no Application CR required. The namespace is derived from the directory path (`infra/charts/<namespace>/`).
 
 Node metrics (`node_*` from node-exporter) describe the OrbStack Linux VM that hosts the cluster, not the Mac mini's macOS.
+
+### Releases
+
+Images are released automatically, never by a hand-pushed tag in the normal
+flow (`docs/guides/releases.md`). When `CI` passes on a push to `main`,
+`.github/workflows/release-auto.yml` releases **each image whose contents
+changed since its last successful release** (the newest tag of the image
+whose image is on Docker Hub): `nexus` (`release.yml`, tag `v*`),
+`nexus-conductor` (`release-conductor.yml`, `conductor-v*`) and
+`nexus-analyst-prep` (`release-analyst-prep.yml`, `analyst-prep-v*`). A red
+run releases nothing; the next green one catches up. moon decides what is
+affected: one project per image, `infra/release/<image>/moon.yml` (task
+`image`, never run in CI), depends on the crates whose binaries the image
+holds, and through each crate's `code` task (`src/**`, `Cargo.toml`,
+`build.rs`, `migrations/**`, `proto/**`; never tests or docs) on everything
+below them; its other inputs are the Dockerfile, `Cargo.lock`,
+`rust-toolchain.toml`, `conductor/deploy/**` or `verdict/template`,
+`verdict/prep` and `infra/agents/analyst.md`. Charts, docs, `.github/**` and
+`.moon/**` never release. The bump comes from the titles of the pull requests
+that touched the image (`feature` minor; `bug`/`fix`/`chore`/`migration`/
+`test`/`perf`/`refactor`/`docs` patch; `!` or a `## Breaking changes` section
+minor below 1.0, major from 1.0; 1.0.0 only by hand). Each image has its own
+concurrency group; the image is built through the workflow's `workflow_call`,
+then the commit is tagged and a GitHub Release created. A failure opens the
+issue `Release failed: <image> <version>`, closed by the next success. Hand
+releases: push a tag, or Actions → Release → Run workflow (bump, force,
+`dry_run`); locally `scripts/release/release.py plan` prints the plan. The
+`production` environment must admit branch `main` (and tag
+`analyst-prep-v*`).
 
 ### Key addresses
 

@@ -12,27 +12,55 @@ on:
     tags:
       - 'analyst-prep-v*'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Version to build, x.y.z'
+        required: true
+        type: string
+      sha:
+        description: 'Commit to build'
+        required: true
+        type: string
 
 jobs:
   docker:
     name: Build and push analyst-prep image
     runs-on: ubuntu-24.04-arm
     environment: production
+    permissions:
+      contents: read
     timeout-minutes: 90
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha || github.sha }}
 
+      # The version comes from the call, else from the tag; never `latest`.
       - name: Derive version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          # analyst-prep-v1.2.3 -> 1.2.3 (a manual run builds 0.0.0-dispatch)
-          if [[ "$GITHUB_REF_NAME" == analyst-prep-v* ]]; then
-            echo "version=${GITHUB_REF_NAME#analyst-prep-v}" >> "$GITHUB_OUTPUT"
-          else
+          if [[ -n "$INPUT_VERSION" ]]; then
+            version="$INPUT_VERSION"
+          elif [[ "$GITHUB_REF" == refs/tags/analyst-prep-v* ]]; then
+            version="${GITHUB_REF_NAME#analyst-prep-v}"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # A manual run of this workflow builds 0.0.0-dispatch.
             echo "version=0.0.0-dispatch" >> "$GITHUB_OUTPUT"
+            exit 0
+          else
+            echo "::error::no version: neither a call with a version nor a tag analyst-prep-v*"
+            exit 1
           fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version '$version' is not x.y.z"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Read pinned Claude Code version
         id: claude
@@ -58,9 +86,20 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # A tag pushed for an image that exists (the automatic release tags
+      # after building) builds nothing. A call never overwrites an image.
+      - name: Skip an existing image
+        id: exists
+        if: github.event_name == 'push' || inputs.version != ''
+        env:
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/nexus-analyst-prep:${{ steps.version.outputs.version }}
+          CALLED: ${{ inputs.version != '' }}
+        run: bash scripts/release/image-exists.sh "$IMAGE" "$CALLED"
+
       # Built and loaded locally first, so the smoke checks below decide
       # whether it is fit to publish.
       - name: Build image
+        if: steps.exists.outputs.exists != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -82,6 +121,7 @@ jobs:
       # analyst guide reaches the model as the system prompt of `--agent
       # analyst` (verified with a dummy API key, so nothing is spent).
       - name: Smoke-check the image
+        if: steps.exists.outputs.exists != 'true'
         env:
           EXPECTED_CLAUDE: ${{ steps.claude.outputs.version }}
         run: |
@@ -93,6 +133,7 @@ jobs:
             nexus-analyst-prep:candidate
 
       - name: Push image
+        if: steps.exists.outputs.exists != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -107,3 +148,20 @@ jobs:
             ${{ secrets.DOCKERHUB_USERNAME }}/nexus-analyst-prep:latest
           cache-from: type=gha,scope=analyst-prep
           cache-to: type=gha,mode=max,scope=analyst-prep
+
+  # A hand release is a successful release too: it closes the failure issue.
+  # (A call leaves that to release-image.yml, after tagging.)
+  close-failure-issue:
+    name: Close a release failure issue
+    needs: docker
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Close
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/failure-issue.sh close analyst-prep "${GITHUB_REF_NAME#analyst-prep-v}" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

@@ -1,0 +1,191 @@
+# Releases
+
+Every merge to `main` that changes what an image contains releases **that
+image, and only that image**, as soon as CI passes on the merge commit. No one
+pushes a tag. argocd-image-updater then commits the chart bump and ArgoCD
+deploys it.
+
+| Image | Release workflow | Git tag | Contents |
+|---|---|---|---|
+| `lmapwns/nexus` | `release.yml` | `v<x.y.z>` | `infra/Dockerfile`: every service binary (chronicle, market, earnings, filings, pdmr, nordic-reports, nordic-calendar, nordic-live, saxo_stream, signal, insight, analyst), sqlx-cli, chronicle's migrations |
+| `lmapwns/nexus-conductor` | `release-conductor.yml` | `conductor-v<x.y.z>` | `infra/Dockerfile.conductor`: conductor plus the scripts and files from `conductor/deploy/` |
+| `lmapwns/nexus-analyst-prep` | `release-analyst-prep.yml` | `analyst-prep-v<x.y.z>` | `infra/Dockerfile.analyst-prep`: `verdict/sdk`, `verdict/template`, `verdict/prep`, `infra/agents/analyst.md` |
+
+## When
+
+`.github/workflows/release-auto.yml` ("Release") starts when the `CI` workflow
+**completes successfully on a push to `main`** (`workflow_run`), for that exact
+commit. A red CI run releases nothing; the next green one catches up, because
+each image is compared with its last successful release, not with the previous
+commit. Pull requests never release, and neither does a manual CI run.
+
+Latency from merge to running pod: CI on `main` (about 5 minutes, it runs
+every task), the image build (a few minutes; conductor's and analyst-prep's
+include smoke checks), argocd-image-updater's poll (about 2 minutes) and the
+ArgoCD sync. The target is under 20 minutes, with no human step. Releases go
+out at once, also during market hours, and every service in the `nexus` image
+restarts on each nexus release.
+
+## What: only affected images
+
+Each image has a moon project, `infra/release/<image>/moon.yml` (ids
+`release/nexus`, `release/conductor`, `release/analyst-prep`), with one task,
+`image`, which runs nothing and never runs in CI (`runInCI: false`). It exists
+so that moon can answer "does this change affect the image?" with the same
+project graph CI uses (`docs/guides/ci.md`):
+
+- The project **depends on the crates whose binaries the image contains**, and
+  `image` depends on `^:code`. Every Cargo package has a `code` task
+  (`.moon/tasks/rust.yml`) whose inputs are its `code` file group and which
+  depends on the `code` of every crate it depends on, so moon's crate graph
+  (from `Cargo.toml`) adds every transitive dependency.
+- **Only code counts.** The `code` file group of a crate is `src/**`,
+  `Cargo.toml`, `build.rs`, `migrations/**` and `proto/**`. Its tests, README
+  and docs never release anything.
+- The task's own inputs are the other files the image is built from:
+
+| Image | Crates (plus everything below them) | Other inputs |
+|---|---|---|
+| nexus | `chronicle`, `signal`, `insight`, `analyst` (so also `model`, `alpha`, `telemetry`, `verdict-sdk`: `analyst` depends on it) | `infra/Dockerfile`, `.dockerignore`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**` |
+| conductor | `conductor` (so also `telemetry`) | `infra/Dockerfile.conductor`, `.dockerignore`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `conductor/deploy/**` except its tests, READMEs and `moon.yml` |
+| analyst-prep | `verdict/sdk` | `infra/Dockerfile.analyst-prep`, `.dockerignore`, `rust-toolchain.toml`, `infra/agents/analyst.md`, `verdict/template/**` (all of it: the agent edits its tests and `kernel.json` too, and its `Cargo.lock` decides the vendored crates), `verdict/prep/**` except `README.md`, `test_entrypoint.sh` and `moon.yml` |
+
+So:
+
+- `Cargo.lock`, the root `Cargo.toml` or `.cargo/**` changed: nexus and
+  conductor (moon cannot narrow a lock file change per crate). Not
+  analyst-prep: it builds nothing from the root workspace.
+- `rust-toolchain.toml` changed: all three.
+- `verdict/sdk/src` changed: analyst-prep **and nexus** (the analyst binary
+  links `verdict-sdk`).
+- `infra/charts/**`, `docs/**`, READMEs, crate tests, `infra/agents/backend.md`
+  (it reaches conductor through a ConfigMap), `cli`, the bench and the sample
+  kernel: nothing.
+- `.github/**` and `.moon/**` never release anything: moon adds the CI
+  workflow and its own configuration to the inputs of every task, so the
+  planner drops those paths before asking moon.
+
+The base is **per image: the commit of its last successful release**. That is
+the newest git tag of the image whose image exists on Docker Hub (a hand tag
+whose build failed, like `conductor-v0.1.16`, is skipped). Everything since,
+including anything that failed or was skipped, is in the next release. The
+new version is above every tag and every image of that stream, so it never
+collides with a failed one. An image with tags but no image at all yet (the
+first `analyst-prep-v0.1.0` never built) gets its first release on the next
+run. A stream needs at least one tag, pushed by hand.
+
+If anything cannot be determined (moon fails, a ref or tag cannot be read,
+GitHub or Docker Hub fails), the run fails and opens an issue: never a guess.
+
+The selection is proven by `scripts/ci/test-affected.sh` (cases
+`release, ...`: fixed touched-file lists, the same function the planner uses),
+and `scripts/ci/check-release-projects.py` fails when a Dockerfile copies a
+binary or a file its release project does not cover. Both run in CI's
+`moon config checks` job. Add a crate whose binary goes into an image to the
+project's `dependsOn`; the check tells you.
+
+## Version
+
+The bump comes from the titles of the pull requests merged between the
+image's base and the released commit, **counting only those whose changes
+touch the image**: each first-parent commit of `main` in that range is asked
+alone, and its pull request is `GET /repos/{repo}/commits/{sha}/pulls`. Titles
+follow `infra/agents/backend.md`: `<prefix>(<scope>): <description>`.
+
+| Pull request | Bump |
+|---|---|
+| `feature` | minor |
+| `bug`, `fix`, `chore`, `migration`, `test`, `perf`, `refactor` | patch |
+| `docs` | patch (it is only counted when it touched the image's code, for example doc comments in `src/`) |
+| breaking: `!` before the colon (`feature(x)!:`), or a non-empty `## Breaking changes` section in the body (`None`, `N/A` or only a comment count as empty) | below 1.0 **minor**, called out in the release notes; from 1.0 **major** |
+| a commit without a pull request, or an unknown prefix | patch, with a warning in the release notes |
+
+The highest bump wins. **1.0.0 is never reached automatically**: below 1.0 the
+highest bump is a minor one, and a `major` override below 1.0 is refused. 1.0.0
+only comes from a tag pushed by hand. All three images are below 1.0.
+
+## How a release runs
+
+`release-auto.yml` calls `release-image.yml` once per image, each in its own
+concurrency group (`release-image-<image>`, `cancel-in-progress: false`):
+
+1. **plan**: `scripts/release/release.py plan` with the image and the commit,
+   recomputing the base when the job starts. The step summary shows the plan.
+2. **build**: the image's own release workflow, through its `workflow_call`
+   entry (inputs `version` and `sha`). The automatic path never relies on a
+   tag push: a tag pushed with `GITHUB_TOKEN` starts no workflow.
+3. **tag and GitHub Release**, only after the image is pushed: the annotated
+   tag `v<x.y.z>` / `conductor-v<x.y.z>` / `analyst-prep-v<x.y.z>` on the
+   commit, then a GitHub Release with the version, the bump and the pull
+   request that decided it, and every counted pull request. The tag is what
+   makes this release the base of the next one.
+
+Two merges in quick succession: the second image run waits for the first, then
+computes its base from the tag the first created, so the versions are ordered
+with no gap or duplicate. A third run replaces a waiting second one (GitHub
+keeps one pending run per group), and its release contains both. When the
+second merge's CI finishes first, its release contains both merges and the
+first merge's run then finds its commit already released and does nothing.
+
+The build workflows never overwrite an image: called with a version whose
+image exists, they fail; started by a tag whose image exists (the automatic
+release's own tag, if it ever started one), they build nothing.
+
+## Hand releases and dry runs
+
+- **Push a tag** (`v0.15.0`, `conductor-v0.2.0`, `analyst-prep-v0.2.0`) on the
+  commit to release: the image's workflow builds it as before, and the tag
+  becomes the next base. It also closes an open failure issue of the image.
+- **Actions → Release → Run workflow** (`workflow_dispatch`, on `main`):
+  `image` (one or all), `bump` (`auto`, or force `patch`/`minor`/`major`),
+  `force` (release even if unaffected, as a patch unless a bump is chosen) and
+  `dry_run` (only print the plan; any branch; never cancels a waiting
+  release).
+- **Locally**, nothing is built or tagged:
+
+  ```bash
+  scripts/release/release.py plan                                # every image, HEAD against its last release
+  scripts/release/release.py plan --image conductor --head origin/main
+  scripts/release/release.py plan --base v0.14.0 --head origin/main --json plan.json
+  ```
+
+  It prints each image: released or not and why, the base, the pull requests,
+  the bump and the next version. It needs moon (the version in `.prototools`),
+  the tags (`git fetch --tags`), and reads Docker Hub and GitHub's API
+  (anonymously, rate limited, unless `GITHUB_TOKEN`/`GH_TOKEN` is set).
+
+## When a release fails
+
+The run fails and opens the issue **`Release failed: <image> <version>`** (or
+comments the run on it, when it is open already). Nothing was tagged, so the
+next green CI run on `main` retries with every change since the last
+successful release; the next successful release of that image (automatic or
+by hand) closes the issue.
+
+1. Open the run linked in the issue and read the failed job.
+2. A broken build or smoke check: fix it in a pull request; its merge releases
+   everything that was waiting.
+3. A flaky failure: Actions → Release → Run workflow with that image.
+4. "already exists; a release never overwrites an image": an image was pushed
+   but its tag was not (the tag push failed). The next run picks the next
+   version above it and includes the same changes; nothing to do unless you
+   want the tag, which you can push by hand on the commit of that build.
+5. The plan failed (moon, a tag, Docker Hub or GitHub): the job log says what
+   could not be read. Re-run once it is fixed.
+
+## Setup
+
+- The build jobs use the GitHub environment `production`, whose deployment
+  policy must admit the automatic path: the **branch `main`** (calls from
+  `release-auto.yml` run on `main`), and the tags `v*.*.*`, `conductor-v*`
+  and **`analyst-prep-v*`** for hand releases. Without `main` every automatic
+  build is rejected before it starts; without `analyst-prep-v*` a hand prep
+  release is (that is why `analyst-prep-v0.1.0` never built).
+- Secrets: the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. The tag,
+  the GitHub Release and the issues use `GITHUB_TOKEN` (`contents: write`,
+  `issues: write`).
+- Deployment: argocd-image-updater (`infra/charts/argocd/argocd-image-updater`)
+  tracks `lmapwns/nexus` (semver) for signal, chronicle, market and insight,
+  and `lmapwns/nexus-conductor` for conductor, so their releases deploy with no
+  chart change. The `analyst` chart (`lmapwns/nexus` and its pinned
+  `analyst.prepImage`) is not tracked: its tag is still bumped by hand.

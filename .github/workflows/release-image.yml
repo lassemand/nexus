@@ -1,0 +1,213 @@
+name: Release one image
+
+# One image's automatic release (docs/guides/releases.md), called by
+# release-auto.yml under that image's concurrency group, so its releases never
+# overlap: plan (scripts/release/release.py: base = the last successful
+# release, recomputed here; moon decides whether the image is affected; the
+# PR titles decide the bump), build and push with the image's own release
+# workflow, then tag the commit and create the GitHub Release. A failure opens
+# (or updates) the issue `Release failed: <image> <version>`; the next success
+# closes it.
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: 'nexus, conductor or analyst-prep'
+        required: true
+        type: string
+      sha:
+        description: 'Commit to release'
+        required: true
+        type: string
+      bump:
+        description: 'auto, patch, minor or major'
+        required: false
+        type: string
+        default: 'auto'
+      force:
+        description: 'Release even if unaffected'
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Plan only: print what would be released'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      notes: ${{ steps.plan.outputs.notes }}
+    steps:
+      - name: Only main releases
+        if: ${{ !inputs.dry_run && github.ref != 'refs/heads/main' }}
+        run: |
+          echo "::error::a release runs from main only (this run is on $GITHUB_REF); use dry_run elsewhere"
+          exit 1
+
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install moon
+        uses: moonrepo/setup-toolchain@261c62cb5b0f580c7be7c8cd0f023a2e96756095 # v0.6.4
+        with:
+          auto-install: true
+
+      - name: Plan
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IMAGE: ${{ inputs.image }}
+          SHA: ${{ inputs.sha }}
+          BUMP: ${{ inputs.bump }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          args=(--image "$IMAGE" --head "$SHA" --bump "$BUMP" --json plan.json --markdown summary.md)
+          if [[ "$FORCE" == "true" ]]; then args+=(--force); fi
+          python3 scripts/release/release.py plan "${args[@]}"
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          p = json.load(open("plan.json"))[0]
+          print(f"release={'true' if p['release'] else 'false'}")
+          print(f"version={p['version'] or ''}")
+          print(f"tag={p['tag'] or ''}")
+          print("notes<<RELEASE_NOTES_EOF")
+          print(p["notes"].rstrip("\n"))
+          print("RELEASE_NOTES_EOF")
+          PY
+
+      - name: Dry run
+        if: inputs.dry_run
+        env:
+          IMAGE: ${{ inputs.image }}
+          RELEASE: ${{ steps.plan.outputs.release }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: echo "::notice::dry run of $IMAGE, release=$RELEASE version=$VERSION; nothing is built"
+
+  build-nexus:
+    name: build nexus
+    needs: plan
+    if: needs.plan.outputs.release == 'true' && !inputs.dry_run && inputs.image == 'nexus'
+    # The called workflow's job that closes the issue after a hand release
+    # needs issues: write, and a call may not grant less than it asks for.
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      sha: ${{ inputs.sha }}
+    secrets: inherit
+
+  build-conductor:
+    name: build conductor
+    needs: plan
+    if: needs.plan.outputs.release == 'true' && !inputs.dry_run && inputs.image == 'conductor'
+    # The called workflow's job that closes the issue after a hand release
+    # needs issues: write, and a call may not grant less than it asks for.
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/release-conductor.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      sha: ${{ inputs.sha }}
+    secrets: inherit
+
+  build-analyst-prep:
+    name: build analyst-prep
+    needs: plan
+    if: needs.plan.outputs.release == 'true' && !inputs.dry_run && inputs.image == 'analyst-prep'
+    # The called workflow's job that closes the issue after a hand release
+    # needs issues: write, and a call may not grant less than it asks for.
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/release-analyst-prep.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      sha: ${{ inputs.sha }}
+    secrets: inherit
+
+  # Only after the image is on Docker Hub: the tag is what makes it the base
+  # of the next release.
+  publish:
+    name: tag and GitHub Release
+    needs: [plan, build-nexus, build-conductor, build-analyst-prep]
+    if: >-
+      always() && needs.plan.outputs.release == 'true' && !inputs.dry_run &&
+      (needs.build-nexus.result == 'success' || needs.build-conductor.result == 'success' || needs.build-analyst-prep.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha }}
+
+      - name: Tag
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ inputs.sha }}
+          MESSAGE: ${{ inputs.image }} ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$SHA" -m "$MESSAGE"
+          # Pushed with GITHUB_TOKEN, so the tag does not start the tag
+          # workflow (which would skip anyway: the image exists).
+          git push origin "refs/tags/$TAG"
+
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          TITLE: ${{ inputs.image }} ${{ needs.plan.outputs.version }}
+          NOTES: ${{ needs.plan.outputs.notes }}
+          LATEST: ${{ inputs.image == 'nexus' }}
+        run: |
+          printf '%s\n' "$NOTES" > notes.md
+          gh release create "$TAG" --verify-tag --title "$TITLE" --notes-file notes.md --latest="$LATEST"
+
+      - name: Close a release failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/failure-issue.sh close "${{ inputs.image }}" "${{ needs.plan.outputs.version }}" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+  report-failure:
+    name: open a release failure issue
+    needs: [plan, build-nexus, build-conductor, build-analyst-prep, publish]
+    if: always() && !inputs.dry_run && contains(needs.*.result, 'failure')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version || 'unknown version' }}
+        run: bash scripts/release/failure-issue.sh open "${{ inputs.image }}" "$VERSION" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

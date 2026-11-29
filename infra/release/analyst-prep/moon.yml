@@ -1,0 +1,32 @@
+$schema: '../../../.moon/cache/schemas/project.json'
+
+# The `nexus-analyst-prep` image (infra/Dockerfile.analyst-prep,
+# .github/workflows/release-analyst-prep.yml, tags `analyst-prep-v*`): the
+# kernel SDK (its code, through `^:code`), the whole kernel template (the
+# agent edits its tests and kernel.json too, and its Cargo.lock decides the
+# vendored crates), the prep scripts and prompt, the analyst agent and the
+# pinned toolchain. Not the root Cargo.lock: the image builds nothing from the
+# root workspace. See infra/release/nexus/moon.yml.
+dependsOn:
+  - 'verdict/sdk'
+
+tasks:
+  image:
+    description: 'marker: the analyst-prep image is affected (release selection)'
+    command: 'true'
+    deps:
+      - '^:code'
+    inputs:
+      - '/infra/Dockerfile.analyst-prep'
+      - '/.dockerignore'
+      - '/rust-toolchain.toml'
+      - '/infra/agents/analyst.md'
+      - '/verdict/template/**/*'
+      - '!/verdict/template/moon.yml'
+      - '/verdict/prep/**/*'
+      - '!/verdict/prep/README.md'
+      - '!/verdict/prep/test_entrypoint.sh'
+      - '!/verdict/prep/moon.yml'
+    options:
+      cache: false
+      runInCI: false

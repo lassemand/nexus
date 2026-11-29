@@ -117,6 +117,10 @@ Examples:
 - `feature(events): add OrderShipped event`
 - `bug(db): fix race condition in payment repository`
 - `chore(deps): upgrade sqlx to 0.8`
+- `feature(events)!: remove the OrderPlaced v1 fields` (breaking)
+
+The prefix decides the version bump of every image the PR changes, when it is released automatically after merge (`docs/guides/releases.md`): `feature` is a minor bump; `bug`, `fix`, `chore`, `migration`, `test`, `perf` and `refactor` are a patch; `docs` is a patch only if the PR changed an image's code anyway. Mark a breaking change with `!` before the colon (`feature(x)!: ...`) or a non-empty `## Breaking changes` section in the PR body: below 1.0 that is a minor bump called out in the release notes, from 1.0 a major one. An unknown prefix counts as a patch, with a warning.
+
 ### PR description template
  
 ```markdown

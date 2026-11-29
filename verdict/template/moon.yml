@@ -8,6 +8,8 @@ tasks:
   fmt:
     description: 'rustfmt check of the template'
     command: 'cargo fmt -- --check'
+    deps:
+      - '^:lint'
     inputs:
       - '**/*'
       - 'group://globals'

@@ -23,6 +23,13 @@ commands to run.
 | `verdict/prep` | listed in `.moon/workspace.yml` | `syntax` (`bash -n`), `test` (`test_entrypoint.sh`; also reads `verdict/sdk`, `verdict/template`, `infra/agents/analyst.md`) |
 | `conductor/deploy` | listed | `shellcheck`, `test` (`entrypoint-test.sh`), `isolation` (`review-isolation-test.sh`; needs the switch helper installed with sudo and setcap first, so `moon ci` leaves it out and a separate job runs it) |
 | `infra/charts/nexus/prometheus` | listed | `rules`: `promtool check rules` and `promtool test rules` in `prom/prometheus:v3.15.0`; input `rules/**` |
+| `release/nexus`, `release/conductor`, `release/analyst-prep` | listed (`infra/release/<image>/`) | `image`: a marker that runs nothing and never in CI; it decides which images a merge releases (`docs/guides/releases.md`) |
+
+Every Cargo package also has `code`, a marker task like `image` (`runInCI:
+false`, runs `true`): its inputs are the crate's `code` file group (`src/**`,
+`Cargo.toml`, `build.rs`, `migrations/**`, `proto/**`) and it depends on the
+`code` of the crates below. `moon ci` never runs it; only the release
+selection reads it.
 
 Project ids are the folder paths (`verdict/sdk`, `conductor/deploy`); the Rust
 toolchain plugin adds the package name as an alias (`$projectAlias`, used in
@@ -43,7 +50,9 @@ environment, else `<repo>/target`. moon never caches or restores `target/`
    `Cargo.toml` and turns every `path = ...` dependency (normal, dev, build,
    per target, `workspace = true`) into a project dependency. Every task of a
    Rust project depends on the `lint` of the projects it depends on
-   (`implicitDeps: ['^:lint']`), and `--include-relations --downstream deep`
+   (`deps: ['^:lint']` on `lint` and `test` in `.moon/tasks/rust.yml`, and on
+   the project tasks that extend them or declare it; not `implicitDeps`,
+   which moon would also inject into `code`), and `--include-relations --downstream deep`
    adds every task above an affected `lint`, transitively. So a change to
    `model` selects `verdict/bench`, which reaches `model` only through
    `analyst`. A change seen only by tests (a migration read by another crate's
@@ -132,7 +141,7 @@ crate's own tasks, not the crates above it.
 
 ## Run-everything files
 
-These are inputs of every Rust task (`fileGroups.globals` in
+These are inputs of every Rust `lint` and `test` task (`fileGroups.globals` in
 `.moon/tasks/all.yml`), so a change to any of them runs every crate, both
 other workspaces, the WASM task and the prep test:
 
@@ -194,10 +203,12 @@ crate) still have to be declared by hand.
 |---|---|
 | `scripts/ci/check-moon-graph.py` | moon's project dependencies differ from the `path` dependencies in `cargo metadata` (root workspace, `verdict/bench`, `verdict/template`), or a workspace member is not a project |
 | `scripts/ci/check-cross-crate-inputs.py` | a file read from another project's folder is not a declared input |
-| `scripts/ci/test-affected.sh` | `moon ci`, through `moon-ci.sh`, runs other tasks than expected for a fixed list of touched files (given on stdin, no commits), or does not run everything when the base is unknown, the diff is empty or the clone is shallow |
+| `scripts/ci/test-affected.sh` | `moon ci`, through `moon-ci.sh`, runs other tasks than expected for a fixed list of touched files (given on stdin, no commits), or does not run everything when the base is unknown, the diff is empty or the clone is shallow; or the release selection (`scripts/release/release.py affected`) picks other images than expected (cases `release, ...`) |
+| `scripts/ci/check-release-projects.py` | a Dockerfile copies a binary or a file that its release project does not cover (`docs/guides/releases.md`) |
+| `scripts/release/test_release.py` | the release planner's version rules, base or ordering are wrong |
 
 `test-affected.sh` works in the scratch copy of `stub-workspace.sh`, where the
 moon configuration, `Cargo.toml`s and `Cargo.lock` are real, every other file
 is empty, and `cargo`, `docker` and `shellcheck` are stubs, so it builds
-nothing (about 10 s). CI runs all three in the `moon config checks` job.
+nothing (about 10 s). CI runs all of these in the `moon config checks` job.
 Update its expected sets when a project or a dependency changes on purpose.
