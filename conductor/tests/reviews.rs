@@ -2357,3 +2357,337 @@ async fn a_woken_head_whose_issue_is_then_in_review_is_retargeted_to_ignored(poo
     );
     assert!(moves(&s).is_empty());
 }
+
+fn verdict_counts_cmd(
+    verdict: &str,
+    sha: &str,
+    review: Option<u64>,
+    blocking: u32,
+    non_blocking: u32,
+) -> String {
+    let id = review
+        .map(|r| format!("\"review_id\":{r},"))
+        .unwrap_or_default();
+    format!(
+        "mkdir -p .review && printf '%s' '{{\"verdict\":\"{verdict}\",\"prs\":[{{\"number\":316,\"head_sha\":\"{sha}\",{id}\"blocking\":{blocking},\"non_blocking\":{non_blocking}}}],\"summary\":\"Looked.\"}}' > .review/verdict.json"
+    )
+}
+
+fn feedback_prompts(h: &Harness) -> Vec<(String, String)> {
+    h.fake
+        .delivered
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, text)| text.contains("event=\"review_feedback\""))
+        .cloned()
+        .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_approval_with_non_blocking_findings_reaches_the_author_once(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    own_branch(&s.h, &agent_set()).await;
+    s.h.fake.set_turn(
+        50,
+        Some(&verdict_counts_cmd("approve", &s.sha, Some(77), 0, 2)),
+    );
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    sink.submit(entered("In Review", "d1"));
+
+    assert!(wait_until(|| feedback_for_agent(&s.h).len() == 1).await);
+    assert!(wait_for_closed(&s.h).await);
+    settle().await;
+    let prompts = feedback_for_agent(&s.h);
+    assert_eq!(prompts.len(), 1);
+    let p = &prompts[0];
+    assert!(p.contains("\"review_id\":77"), "{p}");
+    assert!(p.contains("pull/316#pullrequestreview-77"));
+    assert!(p.contains("\"non_blocking\":2"));
+    assert!(p.contains("\"verdict\":\"approve\""));
+    assert!(p.contains("\"issue\":\"NEX-1\""));
+    assert!(p.contains("\"discarded\":false"));
+    assert!(p.contains("When Annette approves with comments"));
+    assert!(s.linear.moved.lock().unwrap().is_empty());
+    assert!(moves(&s).is_empty());
+    assert_eq!(send_backs(&s.h).await, 0);
+}
+
+fn feedback_for_agent(h: &Harness) -> Vec<String> {
+    feedback_prompts(h)
+        .into_iter()
+        .filter(|(slug, _)| slug == AGENT_SET)
+        .map(|(_, t)| t)
+        .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_approval_without_non_blocking_findings_sends_nothing(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    own_branch(&s.h, &agent_set()).await;
+    s.h.fake.set_turn(
+        50,
+        Some(&verdict_counts_cmd("approve", &s.sha, Some(77), 0, 0)),
+    );
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    sink.submit(entered("In Review", "d1"));
+
+    assert!(wait_for_closed(&s.h).await);
+    settle().await;
+    assert!(feedback_prompts(&s.h).is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_send_back_sends_no_review_feedback(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    own_branch(&s.h, &agent_set()).await;
+    s.h.fake.set_turn(
+        50,
+        Some(&verdict_counts_cmd(
+            "changes_requested",
+            &s.sha,
+            Some(77),
+            1,
+            3,
+        )),
+    );
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    sink.submit(entered("In Review", "d1"));
+
+    assert!(wait_until(|| !s.linear.moved.lock().unwrap().is_empty()).await);
+    assert!(wait_for_closed(&s.h).await);
+    settle().await;
+    assert!(feedback_prompts(&s.h).is_empty());
+    assert_eq!(send_backs(&s.h).await, 1);
+}
+
+async fn discard_while_running(
+    s: &Setup,
+    cmd: &str,
+) -> (
+    Arc<conductor::dispatcher::Dispatcher>,
+    conductor::dispatcher::DispatchSink,
+) {
+    s.h.fake.set_turn(800, Some(cmd));
+    let (d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(entered("In Review", "d1"));
+    assert!(
+        s.h.wait_for_state(&review_key(), PATIENCE, |st| matches!(
+            st,
+            GroupState::Busy { .. }
+        ))
+        .await
+    );
+    set_issue_state(&s.linear, "Done");
+    (d, sink)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_discarded_verdict_with_a_posted_review_reaches_the_author_and_moves_nothing(
+    pool: PgPool,
+) {
+    let s = setup(Harness::new(pool).with_fake(800, 0, None, false));
+    own_branch(&s.h, &agent_set()).await;
+    let _keep = discard_while_running(
+        &s,
+        &verdict_counts_cmd("changes_requested", &s.sha, Some(77), 1, 0),
+    )
+    .await;
+
+    assert!(wait_until(|| feedback_for_agent(&s.h).len() == 1).await);
+    assert!(wait_for_closed(&s.h).await);
+    settle().await;
+    let prompts = feedback_for_agent(&s.h);
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("\"discarded\":true"), "{}", prompts[0]);
+    assert!(prompts[0].contains("the issue is now Done"));
+    assert!(prompts[0].contains("\"verdict\":\"changes_requested\""));
+    assert!(s.linear.moved.lock().unwrap().is_empty());
+    assert!(moves(&s).is_empty());
+    assert!(s.linear.comments().is_empty());
+    assert_eq!(send_backs(&s.h).await, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_discarded_verdict_without_a_posted_review_sends_nothing(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(800, 0, None, false));
+    own_branch(&s.h, &agent_set()).await;
+    let _keep = discard_while_running(
+        &s,
+        &verdict_counts_cmd("changes_requested", &s.sha, None, 1, 0),
+    )
+    .await;
+
+    assert!(wait_for_closed(&s.h).await);
+    settle().await;
+    assert!(feedback_prompts(&s.h).is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_review_already_sent_is_not_sent_again(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    own_branch(&s.h, &agent_set()).await;
+    assert!(
+        store::claim_feedback(&s.h.pool, REPO, 316, 77, chrono::Utc::now())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store::claim_feedback(&s.h.pool, REPO, 316, 77, chrono::Utc::now())
+            .await
+            .unwrap()
+    );
+    s.h.fake.set_turn(
+        50,
+        Some(&verdict_counts_cmd("approve", &s.sha, Some(77), 0, 2)),
+    );
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    sink.submit(entered("In Review", "d1"));
+
+    assert!(wait_for_closed(&s.h).await);
+    settle().await;
+    assert!(feedback_prompts(&s.h).is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_closed_pull_request_gets_no_review_feedback(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(800, 0, None, false));
+    own_branch(&s.h, &agent_set()).await;
+    s.h.fake.set_turn(
+        800,
+        Some(&verdict_counts_cmd("approve", &s.sha, Some(77), 0, 2)),
+    );
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(entered("In Review", "d1"));
+    assert!(
+        s.h.wait_for_state(&review_key(), PATIENCE, |st| matches!(
+            st,
+            GroupState::Busy { .. }
+        ))
+        .await
+    );
+    s.github.prs.lock().unwrap().get_mut(&316).unwrap().open = false;
+
+    assert!(wait_for_closed(&s.h).await);
+    settle().await;
+    assert!(feedback_prompts(&s.h).is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_pull_request_no_set_owns_gets_no_feedback_and_no_set(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.h.fake.set_turn(
+        50,
+        Some(&verdict_counts_cmd("approve", &s.sha, Some(77), 0, 2)),
+    );
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    sink.submit(entered("In Review", "d1"));
+
+    assert!(wait_for_closed(&s.h).await);
+    settle().await;
+    assert!(feedback_prompts(&s.h).is_empty());
+    let groups = s.h.registry.snapshot().await.unwrap();
+    assert!(
+        groups.iter().all(|g| !g.key.slug().starts_with("gh-")),
+        "{:?}",
+        groups.iter().map(|g| g.key.slug()).collect::<Vec<_>>()
+    );
+}
+
+fn reviewer_labels(
+    ready: bool,
+) -> (
+    conductor::review::ReviewerLabels,
+    Arc<FakeGithub>,
+    tempfile::TempDir,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    if ready {
+        std::fs::write(dir.path().join("ready"), "").unwrap();
+    }
+    let github = Arc::new(FakeGithub::default());
+    let labels = conductor::review::ReviewerLabels {
+        github: github.clone(),
+        launch: conductor::dispatcher::ReviewLaunch {
+            launcher: "unused".into(),
+            identity_dir: dir.path().to_path_buf(),
+        },
+    };
+    (labels, github, dir)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_needs_human_labels_are_changed_as_the_reviewer(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let (labels, annette, _dir) = reviewer_labels(true);
+    s.h.fake.set_turn(50, Some(&verdict_cmd("approve", &s.sha)));
+    let (_d, sink) =
+        s.h.start_with_reviewer_labels(s.linear.clone(), s.github.clone(), Some(labels));
+
+    sink.submit(entered("In Review", "d1"));
+    assert!(wait_for_closed(&s.h).await);
+    assert!(wait_until(|| !annette.removed.lock().unwrap().is_empty()).await);
+    assert_eq!(
+        *annette.removed.lock().unwrap(),
+        vec![(316, "needs-human".to_string())]
+    );
+    assert!(s.github.removed.lock().unwrap().is_empty());
+
+    seed_send_backs(&s.h, 2).await;
+    sink.submit(entered("In Review", "d2"));
+    assert!(wait_until(|| !annette.added.lock().unwrap().is_empty()).await);
+    assert_eq!(
+        *annette.added.lock().unwrap(),
+        vec![(316, "needs-human".to_string())]
+    );
+    assert!(s.github.added.lock().unwrap().is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_review_label_is_removed_as_the_reviewer(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let (labels, annette, _dir) = reviewer_labels(true);
+    let (_d, sink) =
+        s.h.start_with_reviewer_labels(s.linear.clone(), s.github.clone(), Some(labels));
+
+    sink.submit(InboundEvent::ReviewCommand {
+        command: ReviewCommand {
+            repo: REPO.into(),
+            pr_number: 316,
+            comment_id: None,
+            label: Some("review".into()),
+            login: "lassemand".into(),
+        },
+        delivery_id: Some("l1".into()),
+    });
+
+    assert!(wait_until(|| !annette.removed.lock().unwrap().is_empty()).await);
+    assert_eq!(
+        *annette.removed.lock().unwrap(),
+        vec![(316, "review".to_string())]
+    );
+    assert!(s.github.removed.lock().unwrap().is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn labels_fall_back_to_the_author_app_while_the_identity_is_not_ready(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let (labels, annette, _dir) = reviewer_labels(false);
+    s.h.fake.set_turn(50, Some(&verdict_cmd("approve", &s.sha)));
+    let (_d, sink) =
+        s.h.start_with_reviewer_labels(s.linear.clone(), s.github.clone(), Some(labels));
+
+    sink.submit(entered("In Review", "d1"));
+
+    assert!(wait_until(|| !s.github.removed.lock().unwrap().is_empty()).await);
+    assert_eq!(
+        *s.github.removed.lock().unwrap(),
+        vec![(316, "needs-human".to_string())]
+    );
+    assert!(annette.removed.lock().unwrap().is_empty());
+}

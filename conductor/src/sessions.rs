@@ -834,6 +834,12 @@ fn summarise(queued: &QueuedEvent) -> String {
         InboundEvent::PrChecksPassed {
             repo, pr_number, ..
         } => format!("{received}  checks passed {repo}#{pr_number}"),
+        InboundEvent::ReviewFeedback {
+            repo,
+            pr_number,
+            review_id,
+            ..
+        } => format!("{received}  review feedback {repo}#{pr_number} review {review_id}"),
         InboundEvent::GithubPrPushed {
             repo, pr_number, ..
         } => format!("{received}  github push {repo}#{pr_number}"),

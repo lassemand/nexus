@@ -278,10 +278,36 @@ off every trading path.
   `gh label create review --repo <owner>/<repo> --description "Ask Annette for a review" --color 5319e7`.
   Needs the GitHub webhook to send `pull_request` events (below).
 - **The reviewer bot.** Comments by the reviewer app's bot login are never
-  dispatched to a session; a send-back reaches the author only through the
-  move to Todo. The login is read from the app at startup (see "The reviewer's
+  dispatched to a session; a send-back reaches the author through the
+  move to Todo, and any other posted review through `review_feedback` (next
+  item). The login is read from the app at startup (see "The reviewer's
   GitHub identity"); `review.botLogin` (`CONDUCTOR_REVIEW_BOT_LOGIN`) overrides
   it.
+
+- **`review_feedback` (NEX-296).** The limit only stops new automatic reviews; every posted review is answered. A
+  review that does not send the issue back would otherwise go unanswered,
+  because the reviewer bot's comments are never dispatched. Conductor queues a
+  `review_feedback` channel event for the set that owns the PR's branch (same
+  routing as `pr_comment`, but never a `gh-<repo>-pr-<n>` set) when the verdict
+  is `approve` and a PR has `non_blocking > 0`, and when a verdict is
+  **discarded** (for example the issue left In Review while the review ran)
+  and a PR in it has a posted review (`review_id`), whatever the verdict was.
+  It carries `repo`, `pr_number`, `head_sha`, `review_id`, `review_url`,
+  `blocking`, `non_blocking`, `verdict`, `issue`, `discarded` and
+  `discarded_reason`, and names `backend.md`, "When Annette approves with
+  comments". It changes no state and counts no send-back; `changes_requested`
+  is unchanged and sends none; a failed review posted nothing and sends none.
+  It is queued in the step that applies the verdict, seconds after the review
+  session ends. Once per `review_id`: the claim in `review_feedback_sent` and
+  the queued event are one transaction. No event for a closed or merged PR or
+  a branch no set owns (logged, `conductor_review_feedback_total{reason}`). A failed GitHub read or transaction is not retried; it is counted as `reason="error"`.
+- **Labels as Annette.** Removing the `review` label and adding and removing
+  `needs-human` are made with the reviewer app's installation token (minted by
+  the credential helper from the identity directory's `app.env` and key, never
+  given to the review session), so GitHub shows her, not the author app. Every
+  other GitHub call stays on the author app. While the identity is not ready
+  the label call falls back to the author app with a warning and
+  `conductor_review_label_identity_fallback_total`.
 
 ```bash
 scripts/conductor reviews list              # send-backs, last verdict and time per issue
@@ -304,6 +330,8 @@ ready starts no session (below). Metrics
 `conductor_review_failures_total{reason}` (`identity_not_ready`),
 `conductor_review_skipped_total{reason}` (`author_not_allowed`),
 `conductor_review_label_remove_failures_total`,
+`conductor_review_feedback_total{reason}`,
+`conductor_review_label_identity_fallback_total`,
 `conductor_review_duration_seconds`, `conductor_review_limit_reached_total`,
 `conductor_review_sessions{kind}`, `conductor_review_linear_identity{kind}`,
 `conductor_review_linear_auth_failures_total`; alert

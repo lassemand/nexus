@@ -150,7 +150,8 @@ pub fn group_key_for(event: &InboundEvent) -> GroupKey {
         | InboundEvent::GithubPrPushed { .. }
         | InboundEvent::GithubPrReady { .. }
         | InboundEvent::PrChecksFailed { .. }
-        | InboundEvent::PrChecksPassed { .. } => GroupKey::Unresolved,
+        | InboundEvent::PrChecksPassed { .. }
+        | InboundEvent::ReviewFeedback { .. } => GroupKey::Unresolved,
         InboundEvent::ReviewRequested { request } => GroupKey::Review(request.identifier.clone()),
     }
 }
@@ -1437,7 +1438,8 @@ impl RegistryTxn<'_> {
                     | InboundEvent::GithubPrPushed { .. }
                     | InboundEvent::GithubPrReady { .. }
                     | InboundEvent::PrChecksFailed { .. }
-                    | InboundEvent::PrChecksPassed { .. } => None,
+                    | InboundEvent::PrChecksPassed { .. }
+                    | InboundEvent::ReviewFeedback { .. } => None,
                 };
                 if let Some(issue) = issue {
                     self.append_issue_to(slug, &issue).await?;

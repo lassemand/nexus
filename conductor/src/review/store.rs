@@ -379,6 +379,29 @@ pub async fn claim_head<'e, E: sqlx::PgExecutor<'e>>(
     .is_some())
 }
 
+/// Records that this posted review was queued for the author. Returns `false`
+/// when it already was, which is what makes the event once per review. Takes a
+/// pool or a transaction's connection.
+pub async fn claim_feedback<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    repo: &str,
+    pr_number: u64,
+    review_id: u64,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "INSERT INTO review_feedback_sent (repo, pr_number, review_id, at) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING repo",
+    )
+    .bind(repo.to_ascii_lowercase())
+    .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+    .bind(i64::try_from(review_id).unwrap_or(i64::MAX))
+    .bind(now)
+    .fetch_optional(executor)
+    .await?
+    .is_some())
+}
+
 /// The action recorded for this head, if any.
 pub async fn head_action(
     pool: &PgPool,

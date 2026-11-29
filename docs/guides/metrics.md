@@ -251,6 +251,15 @@ Alerts `ConductorClaudeCredentialExpiring` (under 7 days, 1 h), `ConductorClaude
 
 Dashboard "Conductor": panel "Pull request CI results (per hour)".
 
+## conductor review feedback and review labels
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `conductor_review_feedback_total` | `reason` | What conductor did with a review Annette posted that does not send the issue back (NEX-296). `approved_with_comments`: an approval with non-blocking findings was queued as `review_feedback` for the owning set. `discarded`: a discarded verdict whose GitHub review was already posted was queued the same way. `no_owner`: no set owns the branch, nothing queued (and no `gh-<repo>-pr-<n>` set created). `closed`: the PR is closed or merged, nothing queued. `duplicate`: this review was already sent (once per `review_id`). `error`: GitHub or the database failed, so nothing was queued and the review is unanswered (not retried; investigate). |
+| `conductor_review_label_identity_fallback_total` | none | Label calls (removing `review`, adding and removing `needs-human`) made as the author app because the reviewer identity was not ready. Should stay at zero. |
+
+Dashboard "Conductor": panels "Review feedback to the author (per hour)" and "Review label calls on the author app (per hour)".
+
 ## Cluster pieces
 
 | Piece | Where |
