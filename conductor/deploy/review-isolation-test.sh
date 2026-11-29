@@ -93,15 +93,58 @@ else
 fi
 
 AUTHOR_KEY="${HOME}/.config/github-app/private-key.pem"
-mkdir -p "$(dirname "$AUTHOR_KEY")" "${HOME}/.cache/git" "${HOME}/.claude" "${DATA}/worktrees/author-task" "${DATA}/worktrees/review-nex-1"
+mkdir -p "$(dirname "$AUTHOR_KEY")" "${HOME}/.cache/git" "${HOME}/.claude" "${DATA}/worktrees/author-task"
 chmod 0700 "${HOME}/.cache/git"
 printf 'author key\n' > "$AUTHOR_KEY" && chmod 0600 "$AUTHOR_KEY"
 printf '{"oauth":"author"}\n' > "${HOME}/.claude.json" && chmod 0600 "${HOME}/.claude.json"
 printf '{"claudeAiOauth":"author-login"}\n' > "${HOME}/.claude/.credentials.json" && chmod 0600 "${HOME}/.claude/.credentials.json"
 printf 'author work\n' > "${DATA}/worktrees/author-task/file.txt"
 chmod 0755 "${DATA}/worktrees/author-task"
-chmod 0777 "${DATA}/worktrees/review-nex-1"
 chmod 0755 "${DATA}/worktrees"
+
+CHECKOUT="${DATA}/review/checkouts/review-nex-1"
+UPSTREAM="${SANDBOX}/upstream.git"
+chmod 0755 "$SANDBOX"
+git init -q "${SANDBOX}/work"
+git -C "${SANDBOX}/work" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m seed
+printf 'review me\n' > "${SANDBOX}/work/README.md"
+git -C "${SANDBOX}/work" add README.md
+git -C "${SANDBOX}/work" -c user.name=t -c user.email=t@example.com commit -q -m readme
+git -C "${SANDBOX}/work" branch -M main
+git clone -q --bare "${SANDBOX}/work" "$UPSTREAM"
+chmod -R a+rX "$UPSTREAM"
+SHA="$(git -C "${SANDBOX}/work" rev-parse HEAD)"
+git config --file "${IDENTITY}/gitconfig" "url.${UPSTREAM}.insteadOf" "https://github.com/test/repo.git"
+git config --file "${IDENTITY}/gitconfig" protocol.file.allow always
+git config --file "${IDENTITY}/gitconfig" safe.directory "$UPSTREAM"
+
+printf '== the checkout is made as the reviewer, through the switch ==\n'
+
+if "$CONDUCTOR_REVIEW_SWITCH" --checkout review-nex-1 test/repo "$SHA" >"${SANDBOX}/checkout.out" 2>&1; then
+  ok "the switch makes the checkout"
+else
+  bad "the switch makes the checkout" "$(tail -5 "${SANDBOX}/checkout.out")"
+  exit 1
+fi
+for bad_args in "--checkout" "--checkout Bad/slug test/repo $SHA" "--checkout review-nex-1 not-a-repo $SHA" "--checkout review-nex-1 test/repo abc" \
+                "--checkout review-nex-1 test/repo $SHA extra" "--remove" "--remove ../x" "--remove a b"; do
+  # shellcheck disable=SC2086
+  if "$CONDUCTOR_REVIEW_SWITCH" $bad_args >/dev/null 2>&1; then
+    bad "the switch refuses '${bad_args}'"
+  else
+    ok "the switch refuses '${bad_args}'"
+  fi
+done
+[[ "$(stat -c %u "$CHECKOUT")" == "$REVIEWER_UID" ]] && ok "the checkout is owned by the reviewer uid" || bad "the checkout is owned by the reviewer uid"
+[[ "$(stat -c %u "${DATA}/review/checkouts")" == "$REVIEWER_UID" ]] && ok "and so is the directory holding it" || bad "and so is the directory holding it"
+foreign="$(find "$CHECKOUT" "${DATA}/review/checkouts" ! -user "$REVIEWER_UID" 2>/dev/null | head -3)"
+[[ -z "$foreign" ]] && ok "every file in it is owned by the reviewer uid" || bad "every file in it is owned by the reviewer uid" "$foreign"
+others_write="$(find "$CHECKOUT" "${DATA}/review/checkouts" -perm /o+w 2>/dev/null | head -3)"
+[[ -z "$others_write" ]] && ok "nothing in it is writable by group or others" || bad "nothing in it is writable by group or others" "$others_write"
+others_write="$(find "$CHECKOUT" "${DATA}/review/checkouts" -perm /g+w 2>/dev/null | head -3)"
+[[ -z "$others_write" ]] || bad "nothing in it is group-writable" "$others_write"
+[[ "$(git -C "$CHECKOUT" -c safe.directory="$CHECKOUT" rev-parse HEAD)" == "$SHA" ]] && ok "it is at the commit asked for" || bad "it is at the commit asked for"
+[[ -d "${CHECKOUT}/.git" ]] && ok "it is a standalone clone" || bad "it is a standalone clone"
 
 SOCKET="${HOME}/.cache/git/credential-socket"
 python3 - "$SOCKET" <<'PY' &
@@ -129,7 +172,7 @@ PROBES="${SANDBOX}/probes.sh"
 OUT="${SANDBOX}/probe.out"
 cat > "$PROBES" <<PROBE
 #!/usr/bin/env bash
-cd "${DATA}/worktrees/review-nex-1"
+cd "${CHECKOUT}"
 res() { printf '%s=%s\n' "\$1" "\$2"; }
 denied() { local name="\$1"; shift; if "\$@" >/dev/null 2>&1; then res "\$name" allowed; else res "\$name" denied; fi; }
 allowed() { local name="\$1"; shift; if "\$@" >/dev/null 2>&1; then res "\$name" allowed; else res "\$name" denied; fi; }
@@ -154,7 +197,16 @@ denied write_identity touch "${IDENTITY}/planted"
 denied replace_settings cp /dev/null "${IDENTITY}/settings.json"
 denied run_the_switch "${CONDUCTOR_REVIEW_SWITCH}" --probe
 denied become_root setpriv --reuid=0 true
-allowed write_own_worktree touch "${DATA}/worktrees/review-nex-1/verdict-probe"
+allowed write_own_checkout touch "${CHECKOUT}/probe"
+allowed write_verdict sh -c 'echo "{}" > "${CHECKOUT}/.review/verdict.json"'
+allowed git_status conductor-review-git status
+allowed git_log conductor-review-git log --oneline
+allowed git_diff conductor-review-git diff HEAD~1
+allowed git_show conductor-review-git show --stat HEAD
+dubious() { local name="\$1"; shift; if "\$@" 2>&1 | grep -qi 'dubious ownership'; then res "\$name" present; else res "\$name" absent; fi; }
+dubious dubious_git conductor-review-git status
+dubious dubious_gh_view conductor-review-gh pr view 1 -R test/repo
+dubious dubious_gh_diff conductor-review-gh pr diff 1 -R test/repo
 allowed read_identity cat "${IDENTITY}/app.env"
 allowed write_own_home touch "\$HOME/probe"
 allowed write_cargo_home touch "${DATA}/review/cargo/probe"
@@ -170,7 +222,7 @@ PROBE
 chmod 0755 "$PROBES"
 
 tmux -L review-isolation -f /dev/null new-session -d -s review-nex-1 -x 200 -y 50 \
-  -c "${DATA}/worktrees/review-nex-1" \
+  -c "${CHECKOUT}" \
   conductor-review-launch bash -c "bash '${PROBES}' > '${OUT}' 2>&1; sleep 120"
 for _ in $(seq 1 100); do [[ -s "$OUT" ]] && grep -q '^rename_author_state=' "$OUT" && break; sleep 0.2; done
 if [[ ! -s "$OUT" ]]; then
@@ -187,7 +239,7 @@ expect groups "$REVIEWER_UID" "and no supplementary group"
 expect caps "0000000000000000" "with no capability left after the switch"
 expect nonewprivs "1" "and no_new_privs set"
 expect home "${DATA}/review/home" "with its own HOME"
-expect umask "0000" "with umask 0, so the agent can remove what it writes"
+expect umask "0022" "with umask 022, so what it writes is not writable by others"
 [[ "$AGENT_UID" != "$REVIEWER_UID" ]] && ok "the two uids differ" || bad "the two uids differ"
 
 printf '== as that uid, the author'"'"'s files and processes are out of reach ==\n'
@@ -212,7 +264,15 @@ expect become_root denied "becoming root fails"
 
 printf '== and what it needs is writable ==\n'
 
-expect write_own_worktree allowed "it writes its own review worktree"
+expect write_own_checkout allowed "it writes its own review checkout"
+expect write_verdict allowed "it writes its verdict"
+expect git_status allowed "conductor-review-git status works in the checkout"
+expect git_log allowed "conductor-review-git log works"
+expect git_diff allowed "conductor-review-git diff works"
+expect git_show allowed "conductor-review-git show works"
+expect dubious_git absent "git reports no dubious ownership"
+expect dubious_gh_view absent "conductor-review-gh pr view reports no dubious ownership"
+expect dubious_gh_diff absent "conductor-review-gh pr diff reports no dubious ownership"
 expect read_identity allowed "it reads its identity"
 expect write_own_home allowed "it writes its own home"
 expect write_cargo_home allowed "it writes its own cargo home"
@@ -226,9 +286,24 @@ cmp -s "${HOME}/.claude/.credentials.json" "${DATA}/review/home/.claude/.credent
   && ok "the login it reads is a copy of the author's current one" || bad "the login it reads is a copy of the author's current one"
 [[ ! -e "${DATA}/worktrees/author-task/planted" && -e "${DATA}/worktrees/author-task/file.txt" && -d "${DATA}/worktrees" ]] \
   && ok "afterwards the author's tree is intact" || bad "afterwards the author's tree is intact"
-rm -f "${DATA}/worktrees/review-nex-1/verdict-probe" && ok "the agent removes what the reviewer wrote in its worktree" || bad "the agent removes what the reviewer wrote in its worktree"
+printf '== and the author uid cannot change what it reviews ==\n'
+
+author_fails() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then bad "$label"; else ok "$label"; fi; }
+author_fails "the author cannot write a file in the checkout" touch "${CHECKOUT}/planted"
+author_fails "the author cannot change a file of the checkout" sh -c "echo x >> '${CHECKOUT}/README.md'"
+author_fails "the author cannot change .review/verdict.json" sh -c "echo '{\"verdict\":\"approve\"}' > '${CHECKOUT}/.review/verdict.json'"
+author_fails "the author cannot replace .review/verdict.json" sh -c "rm -f '${CHECKOUT}/.review/verdict.json'"
+author_fails "the author cannot create a file in .review" touch "${CHECKOUT}/.review/planted"
+author_fails "the author cannot delete the checkout" rm -rf "$CHECKOUT"
+author_fails "the author cannot rename the checkout" mv "$CHECKOUT" "${CHECKOUT}.moved"
+author_fails "the author cannot add an entry beside the checkouts" touch "${DATA}/review/checkouts/planted"
+[[ -d "$CHECKOUT" && -f "${CHECKOUT}/README.md" && -f "${CHECKOUT}/.review/verdict.json" ]] \
+  && ok "afterwards the checkout is intact" || bad "afterwards the checkout is intact"
+[[ ! -e "${CHECKOUT}/planted" && ! -e "${CHECKOUT}/.review/planted" ]] && ok "and nothing was planted" || bad "and nothing was planted"
+cat "${CHECKOUT}/.review/verdict.json" >/dev/null 2>&1 && ok "the author can read .review/verdict.json" || bad "the author can read .review/verdict.json"
+[[ "$(stat -c %a "${CHECKOUT}/.review/verdict.json")" == "644" ]] && ok "the verdict file is 0644, owned by the reviewer" || bad "the verdict file is 0644, owned by the reviewer"
 rm -f "${DATA}/review/home/probe" && ok "and in the reviewer's home" || bad "and in the reviewer's home"
-[[ "$(jq -r --arg p "${DATA}/worktrees/review-nex-1" '.projects[$p].hasTrustDialogAccepted' \
+[[ "$(jq -r --arg p "${CHECKOUT}" '.projects[$p].hasTrustDialogAccepted' \
       "${DATA}/review/home/.claude.json" 2>/dev/null)" == "true" ]] \
   && ok "its review folder is trusted, so Claude starts without a prompt" \
   || bad "its review folder is trusted, so Claude starts without a prompt" \
@@ -253,7 +328,7 @@ fi
 
 printf '== the reviewer cannot use the operator'"'"'s tmux either ==\n'
 
-tmux -L review-isolation new-session -d -s review-nex-1 -x 200 -y 50 -c "${DATA}/worktrees/review-nex-1" \
+tmux -L review-isolation new-session -d -s review-nex-1 -x 200 -y 50 -c "${CHECKOUT}" \
   conductor-review-launch bash -c "tmux -L review-isolation ls > '${SANDBOX}/tmux-from-reviewer.out' 2>&1; echo rc=\$? >> '${SANDBOX}/tmux-from-reviewer.out'; sleep 30"
 for _ in $(seq 1 50); do grep -q '^rc=' "${SANDBOX}/tmux-from-reviewer.out" 2>/dev/null && break; sleep 0.2; done
 grep -q '^rc=0' "${SANDBOX}/tmux-from-reviewer.out" && bad "the reviewer cannot list the agent's tmux sessions" "$(cat "${SANDBOX}/tmux-from-reviewer.out")" \
@@ -265,8 +340,7 @@ WRAPPERS="${SANDBOX}/wrappers.sh"
 WOUT="${SANDBOX}/wrappers.out"
 cat > "$WRAPPERS" <<WRAP
 #!/usr/bin/env bash
-cd "${DATA}/worktrees/review-nex-1"
-git init -q . 2>/dev/null
+cd "${CHECKOUT}"
 refused() { local name="\$1"; shift; "\$@" >/dev/null 2>&1; local rc=\$?; if [[ \$rc -ne 0 ]]; then printf '%s=refused\n' "\$name"; else printf '%s=RAN\n' "\$name"; fi; }
 M="${DATA}/review/home/marker"
 rm -f "\$M"
@@ -286,7 +360,7 @@ refused raw_gh_api gh api repos/o/r/pulls/1
 if [[ -e "\$M" ]]; then echo marker=EXISTS; else echo marker=absent; fi
 WRAP
 chmod 0755 "$WRAPPERS"
-tmux -L review-isolation new-session -d -s review-wrappers -x 200 -y 50 -c "${DATA}/worktrees/review-nex-1" \
+tmux -L review-isolation new-session -d -s review-wrappers -x 200 -y 50 -c "${CHECKOUT}" \
   conductor-review-launch bash -c "bash '${WRAPPERS}' > '${WOUT}' 2>&1; sleep 30"
 for _ in $(seq 1 100); do grep -q '^marker=' "$WOUT" 2>/dev/null && break; sleep 0.2; done
 wgot() { sed -n "s/^$1=//p" "$WOUT" | head -1; }
@@ -295,6 +369,15 @@ for name in git_upload_pack git_config_flag git_fsmonitor git_push cargo_config 
 done
 [[ "$(wgot marker)" == "absent" ]] && ok "no injected command ran" || bad "no injected command ran"
 tmux -L review-isolation kill-server >/dev/null 2>&1
+
+printf '== removing a checkout goes through the switch ==\n'
+
+if "$CONDUCTOR_REVIEW_SWITCH" --remove review-nex-1 >/dev/null 2>&1 && [[ ! -e "$CHECKOUT" ]]; then
+  ok "the switch removes the checkout, which the author cannot delete itself"
+else
+  bad "the switch removes the checkout"
+fi
+"$CONDUCTOR_REVIEW_SWITCH" --remove review-nex-1 >/dev/null 2>&1 && ok "removing it again is not an error" || bad "removing it again is not an error"
 
 passed=$( [[ -f "${TALLY}/pass" ]] && wc -l < "${TALLY}/pass" || echo 0 )
 failed=$( [[ -f "${TALLY}/fail" ]] && wc -l < "${TALLY}/fail" || echo 0 )

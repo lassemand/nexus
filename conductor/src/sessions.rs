@@ -935,43 +935,51 @@ async fn close(
     }
 
     let mode = CloseMode::Manual { force };
-    let (branches, _issues) =
-        match close_group(registry, &env.repo_root, &group.key, mode, Some(runtime)).await? {
-            CloseOutcome::Closed { branches, issues } => (branches, issues),
-            CloseOutcome::Gone => {
-                writeln!(out, "{slug} was already gone")?;
-                return Ok(0);
-            }
-            CloseOutcome::WorktreeDirty(e) => {
-                let path = group.worktree.to_string_lossy();
+    let (branches, _issues) = match close_group(
+        registry,
+        &env.repo_root,
+        &group.key,
+        mode,
+        Some(runtime),
+        env.review_launch.as_ref(),
+    )
+    .await?
+    {
+        CloseOutcome::Closed { branches, issues } => (branches, issues),
+        CloseOutcome::Gone => {
+            writeln!(out, "{slug} was already gone")?;
+            return Ok(0);
+        }
+        CloseOutcome::WorktreeDirty(e) => {
+            let path = group.worktree.to_string_lossy();
+            writeln!(
+                out,
+                "could not remove the worktree at {path}, so {slug} was left alone: {e}"
+            )?;
+            if !force {
                 writeln!(
                     out,
-                    "could not remove the worktree at {path}, so {slug} was left alone: {e}"
+                    "if the worktree has uncommitted changes, --force discards them"
                 )?;
-                if !force {
-                    writeln!(
-                        out,
-                        "if the worktree has uncommitted changes, --force discards them"
-                    )?;
-                }
-                return Ok(EXIT_REFUSED);
             }
-            // Only reachable without --force, when state changed after the lookup.
-            CloseOutcome::Busy => {
-                writeln!(
-                    out,
-                    "{slug} became busy or was attached; use --force to kill it and close anyway"
-                )?;
-                return Ok(EXIT_REFUSED);
-            }
-            CloseOutcome::HasPending => {
-                writeln!(
-                    out,
-                    "{slug} has queued event(s); use --force to discard them and close"
-                )?;
-                return Ok(EXIT_REFUSED);
-            }
-        };
+            return Ok(EXIT_REFUSED);
+        }
+        // Only reachable without --force, when state changed after the lookup.
+        CloseOutcome::Busy => {
+            writeln!(
+                out,
+                "{slug} became busy or was attached; use --force to kill it and close anyway"
+            )?;
+            return Ok(EXIT_REFUSED);
+        }
+        CloseOutcome::HasPending => {
+            writeln!(
+                out,
+                "{slug} has queued event(s); use --force to discard them and close"
+            )?;
+            return Ok(EXIT_REFUSED);
+        }
+    };
 
     if !group.worktree.as_os_str().is_empty() {
         writeln!(out, "removed worktree {}", group.worktree.display())?;

@@ -120,6 +120,25 @@ pub struct SessionEnvArgs {
     )]
     pub review_launcher: String,
 
+    /// The uid-switch helper that creates and removes review checkouts as the
+    /// reviewer uid (`conductor/deploy/review-switch.c`).
+    #[arg(
+        long,
+        env = "CONDUCTOR_REVIEW_SWITCH",
+        default_value = "/usr/local/libexec/conductor-review-switch"
+    )]
+    pub review_switch: PathBuf,
+
+    /// Directory of the review checkouts, owned by the reviewer uid. Defaults
+    /// to `checkouts` beside the identity directory; must agree with the path
+    /// compiled into the switch.
+    #[arg(long, env = "CONDUCTOR_REVIEW_CHECKOUT_ROOT")]
+    pub review_checkout_root: Option<PathBuf>,
+
+    /// The reviewer's uid; review files must belong to it.
+    #[arg(long, env = "CONDUCTOR_REVIEW_UID", default_value_t = 1001)]
+    pub review_uid: u32,
+
     /// Pass `--dangerously-skip-permissions` to Claude.
     ///
     /// Governs dispatched runs and `sessions attach` alike. The interactive
@@ -151,9 +170,24 @@ impl SessionEnvArgs {
             review_launch: self
                 .review_identity_dir
                 .filter(|p| !p.is_empty())
-                .map(|identity_dir| ReviewLaunch {
-                    launcher: self.review_launcher,
-                    identity_dir: PathBuf::from(identity_dir),
+                .map(|identity_dir| {
+                    let identity_dir = PathBuf::from(identity_dir);
+                    let checkout_root = self
+                        .review_checkout_root
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| {
+                            identity_dir
+                                .parent()
+                                .unwrap_or(&identity_dir)
+                                .join("checkouts")
+                        });
+                    ReviewLaunch {
+                        launcher: self.review_launcher,
+                        identity_dir,
+                        switch: self.review_switch,
+                        checkout_root,
+                        reviewer_uid: self.review_uid,
+                    }
                 }),
             skip_permissions: self.skip_permissions,
             start_timeout: Duration::from_secs(self.start_timeout_secs),
@@ -912,6 +946,7 @@ impl Dispatcher {
             key,
             CloseMode::Auto,
             Some(self.runtime.as_ref()),
+            self.config.review_launch.as_ref(),
         )
         .await?
         {
@@ -1558,9 +1593,22 @@ pub struct ReviewLaunch {
     /// What the entrypoint prepared: `settings.json`, `mcp.json`,
     /// `gitconfig`, `app.env`, the key, `bot-login` and, last, `ready`.
     pub identity_dir: PathBuf,
+    /// The uid-switch helper, which runs the checkout and removal as the
+    /// reviewer uid.
+    pub switch: PathBuf,
+    /// Where review checkouts live, one directory per set, owned by the
+    /// reviewer uid.
+    pub checkout_root: PathBuf,
+    /// The reviewer's uid, which every review checkout and verdict must belong to.
+    pub reviewer_uid: u32,
 }
 
 impl ReviewLaunch {
+    /// The checkout directory of a review set.
+    pub fn checkout_path(&self, slug: &str) -> PathBuf {
+        self.checkout_root.join(slug)
+    }
+
     /// Whether the entrypoint finished preparing the identity.
     pub fn is_ready(&self) -> bool {
         self.identity_dir.join("ready").is_file()
@@ -1716,7 +1764,11 @@ pub async fn launch_session(
             let commit = base_ref
                 .as_deref()
                 .ok_or_else(|| "review set has no commit to check out".to_string())?;
-            ensure_detached_worktree(&spec.repo_root, &spec.worktree_root, &slug, commit)
+            let launch = spec
+                .review_launch
+                .as_ref()
+                .ok_or_else(|| "no reviewer identity to check out as".to_string())?;
+            ensure_review_checkout(&spec.repo_root, launch, &spec.worktree_root, &slug, commit)
                 .await
                 .map_err(|e| e.to_string())?
         } else {
@@ -1919,100 +1971,78 @@ pub async fn ensure_worktree(
 }
 
 /// Prepares a review set's checkout: a standalone clone of the repository,
-/// detached at the commit under review.
+/// detached at the commit under review, made and owned by the reviewer uid.
 ///
-/// A standalone clone rather than a `git worktree`: a worktree shares the
-/// author's `.git` (objects, config, hooks, the worktree's own index), and the
-/// review session runs as another uid that must not be able to write there.
-/// The clone is made here, as the agent uid, then opened up (`a+rwX`) so the
-/// reviewer uid can use it; it is the one tree the reviewer may write.
+/// The clone is made by the uid-switch helper (`--checkout`), which runs
+/// `review-session.sh` as the reviewer: it clones from GitHub with the
+/// reviewer app's read-only credentials and checks the commit out. The
+/// directory and every file in it belong to the reviewer and are not writable
+/// by anyone else, so nothing running as the author can change what is
+/// reviewed or the verdict. Conductor never runs git inside the checkout.
 ///
-/// Conductor never runs git inside the clone afterwards: its config and hooks
-/// belong to the reviewer, and git would run them as the agent. A path that
-/// exists is therefore removed and cloned again, so a checkout a failed close
+/// An existing checkout of the set is removed first, so one a failed close
 /// left behind never reviews an older commit than the prompt names.
-pub async fn ensure_detached_worktree(
+pub async fn ensure_review_checkout(
     repo_root: &Path,
-    worktree_root: &Path,
+    launch: &ReviewLaunch,
+    legacy_root: &Path,
     slug: &str,
     commit: &str,
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
-    let path = worktree_root.join(slug);
-    if path.exists() {
-        if !path.join(".git").exists() {
-            return Err(format!(
-                "{} exists but is not a git checkout; refusing to touch it",
-                path.display()
-            )
-            .into());
-        }
-        remove_review_checkout(repo_root, &path).await?;
+    let legacy = legacy_root.join(slug);
+    if legacy.exists() {
+        remove_review_checkout(repo_root, Some(launch), &legacy).await?;
     }
-    std::fs::create_dir_all(worktree_root)?;
-    fetch_commit(repo_root, commit).await?;
-
-    let review_ref = format!("refs/conductor/review/{slug}");
-    run_git(repo_root, &["update-ref", &review_ref, commit]).await?;
-    let origin = run_git(repo_root, &["remote", "get-url", "origin"]).await?;
-    let origin = origin.trim();
-
-    let staging = worktree_root.join(format!(".{slug}.staging"));
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)?;
+    let origin = run_git(repo_root, &["config", "--get", "remote.origin.url"]).await?;
+    let repo = crate::review::github_repo_from_remote(&origin)
+        .ok_or("cannot tell the GitHub repository from `origin`")?;
+    run_switch(launch, &["--checkout", slug, &repo, commit]).await?;
+    let path = launch.checkout_path(slug);
+    if !path.join(".git").is_dir() {
+        return Err(format!("{} was not created", path.display()).into());
     }
-    let result = async {
-        std::fs::create_dir(&staging)?;
-        run_git(&staging, &["init", "--quiet"]).await?;
-        run_git(&staging, &["remote", "add", "origin", origin]).await?;
-        let repo = repo_root.to_string_lossy().into_owned();
-        run_git(
-            &staging,
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                &repo,
-                &format!("+{review_ref}:refs/conductor/review-head"),
-                "+refs/remotes/origin/*:refs/remotes/origin/*",
-            ],
-        )
-        .await?;
-        run_git(&staging, &["checkout", "--quiet", "--detach", commit]).await?;
-        let head = run_git(&staging, &["rev-parse", "HEAD"]).await?;
-        let wanted = run_git(&staging, &["rev-parse", &format!("{commit}^{{commit}}")]).await?;
-        if head.trim() != wanted.trim() {
-            return Err(format!(
-                "the clone is at {} after checking out {commit}",
-                head.trim()
-            )
-            .into());
-        }
-        open_to_reviewer(&staging).await?;
-        std::fs::rename(&staging, &path)?;
-        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-    }
-    .await;
-    if let Err(e) = result {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(e);
-    }
+    check_review_ownership(launch, &path)?;
     tracing::info!(worktree = %path.display(), %commit, "review checkout ready");
     Ok(path)
 }
 
-/// Gives every user the access the owner has, so the reviewer uid can work in
-/// a tree the agent uid created. Only ever applied to a review checkout.
-async fn open_to_reviewer(path: &Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let out = Command::new("chmod")
-        .arg("-R")
-        .arg("a+rwX")
-        .arg(path)
+/// Refuses a checkout, or the directory holding it, that the reviewer uid does
+/// not own or that others can write: it would not be what the helper made.
+fn check_review_ownership(
+    launch: &ReviewLaunch,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use std::os::unix::fs::MetadataExt;
+    for dir in [launch.checkout_root.as_path(), path] {
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.uid() != launch.reviewer_uid || meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "{} is not a directory owned by uid {} and closed to other writers",
+                dir.display(),
+                launch.reviewer_uid
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Runs the uid-switch helper with a fixed mode and returns when it is done.
+async fn run_switch(
+    launch: &ReviewLaunch,
+    args: &[&str],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let out = Command::new(&launch.switch)
+        .args(args)
+        .env("CONDUCTOR_REVIEW_IDENTITY_DIR", &launch.identity_dir)
+        .stdin(std::process::Stdio::null())
         .output()
         .await?;
     if !out.status.success() {
         return Err(format!(
-            "chmod of {} failed: {}",
-            path.display(),
+            "{} {} failed: {}",
+            launch.switch.display(),
+            args.first().copied().unwrap_or(""),
             String::from_utf8_lossy(&out.stderr).trim()
         )
         .into());
@@ -2020,34 +2050,33 @@ async fn open_to_reviewer(path: &Path) -> Result<(), Box<dyn std::error::Error +
     Ok(())
 }
 
-/// Removes a review checkout without running anything inside it. A checkout
-/// from before reviews used clones is a worktree (`.git` is a file); that one
-/// is removed through the author's repository.
+/// Removes a review checkout without running anything inside it.
+///
+/// A checkout under the review root belongs to the reviewer uid and is removed
+/// through the helper (`--remove`). One from before reviews moved there is the
+/// author's: a worktree (`.git` is a file) is removed through the author's
+/// repository, a clone is deleted directly.
 pub async fn remove_review_checkout(
     repo_root: &Path,
+    launch: Option<&ReviewLaunch>,
     path: &Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(launch) = launch {
+        if path.parent() == Some(launch.checkout_root.as_path()) {
+            let slug = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("the checkout path has no name")?;
+            run_switch(launch, &["--remove", slug]).await?;
+            return Ok(());
+        }
+    }
     if path.join(".git").is_file() {
         let path_str = path.to_string_lossy().into_owned();
         run_git(repo_root, &["worktree", "remove", "--force", &path_str]).await?;
         return Ok(());
     }
     std::fs::remove_dir_all(path)?;
-    Ok(())
-}
-
-/// Fetches `commit` from `origin`, or everything when the server will not give
-/// out a bare commit.
-async fn fetch_commit(
-    repo_root: &Path,
-    commit: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    if run_git(repo_root, &["fetch", "origin", commit])
-        .await
-        .is_err()
-    {
-        run_git(repo_root, &["fetch", "origin"]).await?;
-    }
     Ok(())
 }
 
@@ -2328,6 +2357,9 @@ mod tests {
             review_launch: Some(ReviewLaunch {
                 launcher: "conductor-review-session".into(),
                 identity_dir: dir.path().to_path_buf(),
+                switch: "/switch".into(),
+                checkout_root: "/checkouts".into(),
+                reviewer_uid: 1001,
             }),
             skip_permissions: false,
             start_timeout: Duration::from_secs(1),
@@ -2366,6 +2398,9 @@ mod tests {
             review_launch: Some(ReviewLaunch {
                 launcher: "conductor-review-session".into(),
                 identity_dir: dir.path().to_path_buf(),
+                switch: "/switch".into(),
+                checkout_root: "/checkouts".into(),
+                reviewer_uid: 1001,
             }),
             skip_permissions: true,
             start_timeout: Duration::from_secs(1),
@@ -2432,14 +2467,23 @@ mod tests {
             Some(ReviewLaunch {
                 launcher: "conductor-review-session".into(),
                 identity_dir: unready.path().to_path_buf(),
+                switch: "/switch".into(),
+                checkout_root: "/checkouts".into(),
+                reviewer_uid: 1001,
             }),
             Some(ReviewLaunch {
                 launcher: "conductor-review-session".into(),
                 identity_dir: "/does/not/exist".into(),
+                switch: "/switch".into(),
+                checkout_root: "/checkouts".into(),
+                reviewer_uid: 1001,
             }),
             Some(ReviewLaunch {
                 launcher: "conductor-review-session".into(),
                 identity_dir: ready.path().to_path_buf(),
+                switch: "/switch".into(),
+                checkout_root: "/checkouts".into(),
+                reviewer_uid: 1001,
             }),
         ];
         for launch in launches {
@@ -2713,6 +2757,9 @@ mod config_tests {
                 cargo_target_dir: None,
                 review_identity_dir: None,
                 review_launcher: "conductor-review-session".into(),
+                review_switch: "/switch".into(),
+                review_checkout_root: None,
+                review_uid: 1001,
                 skip_permissions: true,
             },
             run_timeout_min: 120,

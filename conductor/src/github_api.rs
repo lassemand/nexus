@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::review::ci_gate::CheckRun;
-use crate::review::{PullRequest, ReviewGithub};
+use crate::review::{PostedReview, PullRequest, ReviewGithub};
 
 /// How long a minted installation token is reused; GitHub issues them for an hour.
 const APP_TOKEN_TTL: Duration = Duration::from_secs(50 * 60);
@@ -315,6 +315,39 @@ impl ReviewGithub for GithubRest {
             body: pr.body.unwrap_or_default(),
             author: pr.user.map(|u| u.login).unwrap_or_default(),
             draft: pr.draft,
+        })
+    }
+
+    async fn pull_request_review(
+        &self,
+        repo: &str,
+        number: u64,
+        review_id: u64,
+    ) -> Result<PostedReview, GithubApiError> {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            user: Option<User>,
+            commit_id: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct User {
+            login: String,
+        }
+        let response = self
+            .send(
+                reqwest::Method::GET,
+                &format!("/repos/{repo}/pulls/{number}/reviews/{review_id}"),
+                None,
+            )
+            .await?;
+        Self::check(&response, &[])?;
+        let body: Body = response
+            .json()
+            .await
+            .map_err(|e| GithubApiError::Malformed(e.without_url().to_string()))?;
+        Ok(PostedReview {
+            author: body.user.map(|u| u.login).unwrap_or_default(),
+            commit_id: body.commit_id.unwrap_or_default(),
         })
     }
 

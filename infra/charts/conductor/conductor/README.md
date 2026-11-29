@@ -194,15 +194,23 @@ off every trading path.
 
 - **Its own set and slots.** Each review runs in the set
   `review-<identifier>` (e.g. `review-nex-270`), in a standalone clone detached
-  at the pull request head (`/data/worktrees/review-<id>`, writable by the
-  reviewer uid), never in the author's worktree. It has its own limit,
+  at the pull request head (`/data/review/checkouts/review-<id>`, created by and
+  owned by the reviewer uid, read-only to the author uid), never in the
+  author's worktree. It has its own limit,
   `review.maxSessions` (`CONDUCTOR_MAX_REVIEW_SESSIONS`), so a review never
   takes a slot from implementation work. The set is closed once the verdict is
   handled (worktree and registry row removed, transcript kept), so every
   review starts fresh and reads earlier reviews from GitHub.
-- **The verdict.** The reviewer writes `<worktree>/.review/verdict.json`;
+- **The verdict.** The reviewer writes `<checkout>/.review/verdict.json`;
   conductor reads it when the turn ends (the `Stop` hook) and checks that every
-  pull request is covered with the head SHA it was given. Conductor, not the
+  pull request is covered with the head SHA it was given. The file must belong
+  to the reviewer uid (`CONDUCTOR_REVIEW_UID`, 1001) and must not be writable by
+  others. Every `review_id` in it is then checked against GitHub, with the
+  author app's client (`GET /repos/{repo}/pulls/{n}/reviews/{id}`): the review
+  exists on that pull request, its author is Annette's bot login, and its
+  `commit_id` is the entry's `head_sha`. A verdict that fails any check is a
+  failed review (Linear comment `the verdict was rejected: <why>`), counted in
+  `conductor_review_verdicts_rejected_total{check}`. Conductor, not the
   agent, does the side effects:
   - `changes_requested`: a Linear comment starting `Review send-back k of N`
     with the summary and review links, then the issue moves to **Todo**, which
@@ -214,7 +222,8 @@ off every trading path.
     left alone, and an automatic trigger for such an issue starts nothing;
   - `approve`: a Linear comment, `needs-human` removed, the issue stays in
     review for you to merge;
-  - **failed** (no verdict file, invalid JSON, wrong SHAs, a turn longer than
+  - **failed** (no verdict file, invalid JSON, wrong SHAs, a file the reviewer
+    uid does not own, a review GitHub does not show as Annette's on that head, a turn longer than
     `review.timeout`, or a Linear write that kept failing for 10 minutes): a
     Linear comment with the reason, no state change, no send-back counted;
   - a pull request whose head moved during the review: the verdict is
@@ -535,7 +544,7 @@ git credential cache socket, `/data/home/.claude.json` or `~/.claude`
 credentials, a conductor process's `/proc/<pid>/environ`, or the tmux server's;
 and cannot write any author worktree, the author's home, or the identity
 directory (so it cannot rewrite its own settings). It can read and write its
-own review checkout, `home/`, `cargo/` and `target/` (so a review compiles in
+own review checkout (`/data/review/checkouts/<set>`), `home/`, `cargo/` and `target/` (so a review compiles in
 its own target directory, not the shared `CARGO_TARGET_DIR`: a build artifact
 the reviewer can write must not be one the author builds from. The cost is one
 more workspace build on `/data` per crate set touched, the first time, and
@@ -548,7 +557,7 @@ reclaims it).
   (compiled in; it cannot name root or anyone else), only runs for uid 1000 (the
   file is `root:agent 0750` and it checks its real uid), execs one fixed
   program, clears the environment down to an allow-list, drops supplementary
-  groups, sets `no_new_privs` and `umask 0`. The alternative, a second
+  groups, sets `no_new_privs` and `umask 022`, and has two more fixed modes (`--checkout <slug> <owner/name> <commit>`, `--remove <slug>`) that run `conductor-review-session` as 1001 with arguments validated in C against fixed character sets, never a shell. The alternative, a second
   container running the review tmux server as another uid, would need a shared
   volume with the author's container, a second set of credentials and probes,
   a way for conductor to drive a tmux server in another container (a socket
@@ -564,13 +573,27 @@ reclaims it).
   root filesystem, one `chmod 1777 /data`) sets the bit before conductor
   starts; the entrypoint refuses to declare the reviewer ready while `/data` is
   world-writable without it. `/data/home` and `/data/state` are `0700`.
-- *The review checkout is a clone, not a worktree.* A `git worktree` shares the
-  author's `.git` (objects, config, hooks, the worktree index), which uid 1001
-  must not write. Conductor makes a standalone clone (`git init` + `fetch` from
-  the author's repository, `origin` pointing at GitHub) as uid 1000, opens it
-  with `chmod -R a+rwX`, and never runs git inside it afterwards (its config and
-  hooks are the reviewer's), removing it with `remove_dir_all`. The verdict
-  file is read as a regular file of bounded size, never through a link.
+- *The review checkout is a clone, made and owned by the reviewer.* A `git
+  worktree` shares the author's `.git`, which uid 1001 must not write, so the
+  checkout is a standalone clone. Conductor runs
+  `conductor-review-switch --checkout <set> <owner/name> <commit>`, and
+  `conductor-review-session` then clones from GitHub as 1001 with the reviewer
+  app's read-only credentials (`git init`, `fetch` of the commit, `checkout
+  --detach`, verified against the commit asked for) into
+  `/data/review/checkouts/<set>`, and creates `.review/`. Directory and files
+  belong to 1001 with umask 022: only 1001 can write them, the author uid can
+  read them (it needs only `.review/verdict.json`), and no directory in the
+  path is world-writable except the sticky `/data` and `/data/review` (sticky
+  so 1001 can create `checkouts` there and cannot touch the author's entries).
+  Conductor never runs git inside the checkout, removes it with `--remove`
+  (the author uid cannot), still removes a checkout from before the move under
+  `/data/worktrees/review-*`, and refuses a checkout or `checkouts` directory the
+  reviewer does not own. The verdict file is read as a regular file of bounded
+  size, never through a link, and must be owned by the reviewer uid. Because the
+  author owns `/data/review`, it could still rename `checkouts` away and put its
+  own directory there; such a tree is refused (wrong owner), and a verdict file
+  it wrote fails the ownership check. Git trusts the checkout because 1001 owns
+  it; the identity gitconfig no longer sets `safe.directory "*"`.
 - *The model login.* The reviewer cannot read `/data/home/.claude`, so
   `conductor-review-launch` copies the current `~/.claude/.credentials.json` into
   `home/.claude/` before each switch (subscription mode); with

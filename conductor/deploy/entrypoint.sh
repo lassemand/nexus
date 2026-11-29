@@ -563,6 +563,9 @@ configure_mcp() {
 # prepares everything conductor-review-launch and conductor-review-session
 # need under ${DATA_DIR}/review:
 #
+#   checkouts/ the review checkouts, created and owned by the reviewer uid
+#              (made through conductor-review-switch, never by this uid); this
+#              directory is sticky (1777) only so the reviewer can create it
 #   identity/  read-only for the reviewer: app.env, private-key.pem, gitconfig,
 #              mcp.json, settings.json, bot-login, ready (or not-ready)
 #   home/      the reviewer's HOME, writable by it
@@ -605,7 +608,8 @@ configure_review_identity() {
   local agent_src="${CONDUCTOR_AGENT_DIR:-/etc/conductor/agents}/reviewer.md"
 
   mkdir -p "$root" "$dir" "$rhome" "${root}/cargo" "${root}/target"
-  chmod 0755 "$root" "$dir"
+  chmod 0755 "$dir"
+  chmod 1777 "$root"
   chmod 0777 "$rhome" "${root}/cargo" "${root}/target"
   rm -f "${dir}/ready" "${dir}/bot-login" "${dir}/not-ready"
 
@@ -671,7 +675,8 @@ configure_review_identity() {
   rm -f "${dir}/gitconfig"
   git config --file "${dir}/gitconfig" user.name "Annette (automated reviewer)"
   git config --file "${dir}/gitconfig" user.email "annette-review@nexus.local"
-  git config --file "${dir}/gitconfig" safe.directory "*"
+  git config --file "${dir}/gitconfig" protocol.allow never
+  git config --file "${dir}/gitconfig" protocol.https.allow always
   git config --file "${dir}/gitconfig" \
     "credential.https://github.com.helper" \
     "cache --timeout=${CONDUCTOR_GIT_CREDENTIAL_TTL:-3300} --socket ${cache_dir}/credential-socket"

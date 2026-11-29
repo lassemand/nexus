@@ -843,6 +843,8 @@ not_ready_case() {
   [[ ! -e "${dir}/not-ready" ]] && ok "and has no not-ready reason" || bad "and has no not-ready reason"
   check "the bot login is read from the app" "$(cat "${dir}/bot-login" 2>/dev/null)" "annette-review[bot]"
   check "the identity directory is read-only for the reviewer" "$(stat -c %a "$dir")" "755"
+  check "the review root is sticky, so the reviewer can create its checkouts there and nothing else moves" "$(stat -c %a "${SANDBOX}/review")" "1777"
+  check "the gitconfig does not widen safe.directory" "$(git config --file "${dir}/gitconfig" --get-all safe.directory | wc -l | tr -d ' ')" "0"
   check "the reviewer's home is writable by it" "$(stat -c %a "${SANDBOX}/review/home")" "777"
   check "the agent's home is private" "$(stat -c %a "$HOME")" "700"
   check "mcp uses the reviewer app" \

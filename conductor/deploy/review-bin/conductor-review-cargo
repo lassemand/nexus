@@ -24,7 +24,7 @@ esac
 
 worktree="$(pwd -P)"
 case "$worktree" in
-  "${CONDUCTOR_REVIEW_WORKTREE_ROOT:-/data/worktrees}"/review-*) ;;
+  "${CONDUCTOR_REVIEW_CHECKOUTS:-/data/review/checkouts}"/review-*) ;;
   *) die "run cargo inside the review worktree" ;;
 esac
 

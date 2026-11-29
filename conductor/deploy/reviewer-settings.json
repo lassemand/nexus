@@ -5,7 +5,7 @@
       "Grep",
       "Glob",
       "Edit(./.review/**)",
-      "Edit(//data/worktrees/review-*/.review/**)",
+      "Edit(//data/review/checkouts/review-*/.review/**)",
       "Bash(conductor-review-git log:*)",
       "Bash(conductor-review-git diff:*)",
       "Bash(conductor-review-git show:*)",
