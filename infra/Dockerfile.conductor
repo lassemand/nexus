@@ -222,6 +222,7 @@ COPY conductor/deploy/github-app-credential-helper.sh /usr/local/bin/github-app-
 # credentials; the entrypoint copies the settings into the reviewer identity.
 COPY conductor/deploy/review-session.sh /usr/local/bin/conductor-review-session
 COPY conductor/deploy/review-launch.sh /usr/local/bin/conductor-review-launch
+COPY conductor/deploy/data-init.sh /usr/local/bin/conductor-data-init
 # The only git, cargo and gh a review session may run: each allows a fixed list
 # of operations and rejects every argument and variable that names a program.
 COPY conductor/deploy/review-bin/ /usr/local/bin/
@@ -229,7 +230,7 @@ COPY conductor/deploy/reviewer-settings.json /usr/local/share/conductor/reviewer
 RUN chmod 0755 /usr/local/bin/conductor-entrypoint /usr/local/bin/github-app-credential-helper \
       /usr/local/bin/conductor-review-session /usr/local/bin/conductor-review-launch \
       /usr/local/bin/conductor-review-git /usr/local/bin/conductor-review-cargo \
-      /usr/local/bin/conductor-review-gh
+      /usr/local/bin/conductor-review-gh /usr/local/bin/conductor-data-init
 
 # The uid switch: a C program with file capabilities cap_setuid and cap_setgid
 # that can only become uid/gid 1001 and exec conductor-review-session. Only

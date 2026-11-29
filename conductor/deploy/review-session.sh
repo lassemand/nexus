@@ -87,8 +87,8 @@ if [[ "$1" == "--checkout" ]]; then
   cd "$staging"
   "${git[@]}" init --quiet
   "${git[@]}" remote add origin "https://github.com/${repo}.git"
-  if ! "${git[@]}" fetch --quiet --no-tags origin "$commit" 2>/dev/null; then
-    "${git[@]}" fetch --quiet --no-tags origin '+refs/heads/*:refs/remotes/origin/*' '+refs/pull/*/head:refs/remotes/origin/pull/*'
+  if ! timeout -k 5 120 "${git[@]}" fetch --quiet --no-tags origin "$commit" 2>/dev/null; then
+    timeout -k 5 150 "${git[@]}" fetch --quiet --no-tags origin '+refs/heads/*:refs/remotes/origin/*' '+refs/pull/*/head:refs/remotes/origin/pull/*'
   fi
   "${git[@]}" checkout --quiet --detach "$commit"
   head="$("${git[@]}" rev-parse HEAD)"

@@ -586,11 +586,18 @@ reclaims it).
   read them (it needs only `.review/verdict.json`), and the only world-writable
   directory in the path is the sticky `/data` that the chart already needs.
   `/data/review` is the author's (0755) and `/data/review/checkouts` is 1001's
-  (0755); the root `data-sticky-bit` init container creates both (the author uid
-  cannot make a directory 1001 owns), and the entrypoint keeps the identity not
-  ready while `checkouts` is not owned by 1001. A clone is killed after 5
-  minutes (a removal after 1) and runs outside the dispatcher's repository lock;
-  git also aborts a transfer slower than 1 kB/s for 60 s. `--remove` needs no
+  (0755); the root `data-sticky-bit` init container creates both with
+  `conductor/deploy/data-init.sh` (the author uid cannot make a directory 1001
+  owns). It has only CHOWN and FOWNER, no DAC_OVERRIDE, so the script hands
+  `/data/review` to root while it makes `checkouts` and back to uid 1000 last;
+  the image verification and release workflows run it with exactly those
+  capabilities on a fresh volume and on one where `/data/review` already
+  exists. The entrypoint keeps the identity not ready while `checkouts` is not
+  owned by 1001. A clone runs outside the dispatcher's repository lock. Its
+  network steps are bounded inside the session script with `timeout` (120 s and
+  150 s, running as 1001, which conductor cannot signal), git aborts a transfer
+  slower than 1 kB/s for 60 s, and conductor stops waiting after 5 minutes (a
+  removal after 1). `--remove` needs no
   identity, so a set can be closed while the identity is not ready.
   Conductor never runs git inside the checkout, removes it with `--remove`
   (the author uid cannot), still removes a checkout from before the move under

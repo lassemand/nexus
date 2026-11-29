@@ -2025,7 +2025,10 @@ fn check_review_ownership(
     Ok(())
 }
 
-/// Longest a review checkout (a clone from GitHub) may take.
+/// Longest conductor waits for a review checkout (a clone from GitHub). The
+/// helper runs as another uid, which conductor cannot signal, so the real
+/// bounds are the `timeout` calls inside `review-session.sh`; this only stops
+/// the wait.
 const SWITCH_CHECKOUT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Longest a review checkout removal may take.
 const SWITCH_REMOVE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -2048,7 +2051,7 @@ async fn run_switch(
         .output();
     let out = tokio::time::timeout(limit, child).await.map_err(|_| {
         format!(
-            "{} {} took longer than {}s and was killed",
+            "{} {} took longer than {}s",
             launch.switch.display(),
             args.first().copied().unwrap_or(""),
             limit.as_secs()

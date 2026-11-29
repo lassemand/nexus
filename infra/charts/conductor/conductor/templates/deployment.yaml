@@ -69,13 +69,7 @@ spec:
         - name: data-sticky-bit
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: IfNotPresent
-          command:
-            - /bin/sh
-            - -c
-            - >-
-              chmod 1777 /data
-              && install -d -o 1000 -g 1000 -m 0755 /data/review
-              && install -d -o 1001 -g 1001 -m 0755 /data/review/checkouts
+          command: ["/bin/sh", "/usr/local/bin/conductor-data-init"]
           securityContext:
             runAsUser: 0
             runAsGroup: 0

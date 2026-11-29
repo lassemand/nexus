@@ -135,8 +135,22 @@ jobs:
           # sticky directory may rename any entry in it, which voids the test.
           sudo chown root:1000 "$data"
           sudo chmod 3777 "$data"
+          # The chart's init container, with its exact capabilities: on a fresh
+          # volume, and again on one where /data/review already exists, owned
+          # by the agent, from an earlier rollout.
+          init_data() {
+            docker run --rm --user 0:0 --read-only --cap-drop ALL \
+              --cap-add FOWNER --cap-add CHOWN \
+              -v "$data:/data" nexus-conductor:candidate /bin/sh /usr/local/bin/conductor-data-init
+          }
+          init_data
+          init_data
+          [[ "$(stat -c '%u:%a' "$data/review")" == "1000:755" ]]
+          [[ "$(stat -c '%u:%a' "$data/review/checkouts")" == "1001:755" ]]
+          sudo rm -rf "$data/review"
           sudo install -d -o 1000 -g 1000 -m 0755 "$data/review"
-          sudo install -d -o 1001 -g 1001 -m 0755 "$data/review/checkouts"
+          init_data
+          [[ "$(stat -c '%u:%a' "$data/review/checkouts")" == "1001:755" ]]
           docker run --rm --user 1000:1000 \
             -v "$data:/data" -v "$PWD/conductor/deploy:/test:ro" \
             nexus-conductor:candidate bash /test/review-isolation-test.sh
