@@ -70,9 +70,18 @@ the newest git tag of the image whose image exists on Docker Hub (a hand tag
 whose build failed, like `conductor-v0.1.16`, is skipped). Everything since,
 including anything that failed or was skipped, is in the next release. The
 new version is above every tag and every image of that stream, so it never
-collides with a failed one. An image with tags but no image at all yet (the
-first `analyst-prep-v0.1.0` never built) gets its first release on the next
-run. A stream needs at least one tag, pushed by hand.
+collides with a failed one. A stream needs at least one tag, pushed by hand.
+
+An image with tags but **no image on Docker Hub for any of them** is not
+released automatically: the planner cannot tell a stream that never built
+(the first `analyst-prep-v0.1.0`) from an answer it cannot trust (a wrong
+namespace, a renamed or private repository), and trusting the latter would
+release every image on every run. The run fails and opens the failure issue.
+Release such an image once by hand: Actions → Release → Run workflow with the
+image and `first_release` (the version goes above every tag); from then on it
+is released automatically. The planner reads the Docker Hub namespace the
+build workflows push to (`DOCKERHUB_USERNAME`; `lmapwns` locally, or
+`DOCKERHUB_NAMESPACE`).
 
 If anything cannot be determined (moon fails, a ref or tag cannot be read,
 GitHub or Docker Hub fails), the run fails and opens an issue: never a guess.
@@ -138,7 +147,9 @@ release's own tag, if it ever started one), they build nothing.
   becomes the next base. It also closes an open failure issue of the image.
 - **Actions → Release → Run workflow** (`workflow_dispatch`, on `main`):
   `image` (one or all), `bump` (`auto`, or force `patch`/`minor`/`major`),
-  `force` (release even if unaffected, as a patch unless a bump is chosen) and
+  `force` (release even if unaffected, as a patch unless a bump is chosen),
+  `first_release` (allow an image none of whose tags has an image yet, see
+  above) and
   `dry_run` (only print the plan; any branch; never cancels a waiting
   release).
 - **Locally**, nothing is built or tagged:
@@ -166,11 +177,16 @@ by hand) closes the issue.
 2. A broken build or smoke check: fix it in a pull request; its merge releases
    everything that was waiting.
 3. A flaky failure: Actions → Release → Run workflow with that image.
-4. "already exists; a release never overwrites an image": an image was pushed
+4. "no tag ... has an image ... on Docker Hub": either the image was never
+   built (run the workflow once with `first_release`) or the planner reads the
+   wrong namespace or repository (fix that; do not use `first_release`).
+5. "cannot tell whether ... exists": Docker Hub did not answer (rate limit,
+   network, auth). Re-run; the step never treats that as a missing image.
+6. "already exists; a release never overwrites an image": an image was pushed
    but its tag was not (the tag push failed). The next run picks the next
    version above it and includes the same changes; nothing to do unless you
    want the tag, which you can push by hand on the commit of that build.
-5. The plan failed (moon, a tag, Docker Hub or GitHub): the job log says what
+7. The plan failed (moon, a tag, Docker Hub or GitHub): the job log says what
    could not be read. Re-run once it is fixed.
 
 ## Setup

@@ -332,7 +332,9 @@ class DockerHub:
                 try:
                     page = http_json(url)
                 except NotFound:
-                    # No such repository: nothing was ever pushed.
+                    # No such repository (or a wrong namespace, or a private
+                    # one): no images. plan_image refuses to act on that
+                    # unless a first release was asked for.
                     break
                 if not isinstance(page, dict):
                     raise ReleaseError(f"unexpected answer from Docker Hub for {repository}")
@@ -436,6 +438,7 @@ def plan_image(
     base_ref: Optional[str] = None,
     bump: str = "auto",
     force: bool = False,
+    first_release: bool = False,
     cwd: Optional[Path] = None,
     affected: Callable[[Image, list[str]], bool] = None,
 ) -> Plan:
@@ -444,8 +447,18 @@ def plan_image(
     registry_tags = registry.tags(image.repository)
     last = last_successful_release(image, registry_tags, cwd)
     if last is None and not base_ref:
-        # Tags, but no image from any of them: everything is new. The next
-        # version is above every tag, so it never collides with a failed one.
+        # Tags, but no image from any of them. That is either a stream that
+        # never built (everything is new) or a registry answer that cannot be
+        # trusted (a wrong namespace, a renamed or private repository), which
+        # would release every image on every run. Only a hand-requested first
+        # release may go on; the next version is above every tag, so it never
+        # collides with a failed one.
+        if not first_release:
+            raise ReleaseError(
+                f"no tag {image.tag_prefix}<x.y.z> has an image {registry.namespace}/{image.repository}:<x.y.z> "
+                f"on Docker Hub; if {image.name} was really never built, release it once with "
+                f"Actions -> Release -> Run workflow (first_release) or `plan --first-release` "
+                f"(docs/guides/releases.md)")
         top = highest_version(image, registry_tags, cwd)
         level = PATCH if bump == "auto" else override_level(bump, top)
         version = apply_bump(top, level)
@@ -546,6 +559,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--base", help="compare with this ref instead of each image's last successful release")
     p.add_argument("--bump", choices=["auto", "patch", "minor", "major"], default="auto")
     p.add_argument("--force", action="store_true", help="release even if unaffected")
+    p.add_argument("--first-release", action="store_true",
+                   help="allow a release of an image none of whose tags has an image on Docker Hub")
     p.add_argument("--json", type=Path, help="write the plan as JSON here")
     p.add_argument("--markdown", type=Path, help="write the summary as Markdown here")
     a = sub.add_parser("affected", help="does moon select the image for these touched files?")
@@ -563,7 +578,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         os.environ.get("GITHUB_API_URL", "https://api.github.com"))
         names = list(IMAGES) if args.image == "all" else [args.image]
         plans = [plan_image(IMAGES[n], args.head, registry=registry, github=github, base_ref=args.base,
-                            bump=args.bump, force=args.force) for n in names]
+                            bump=args.bump, force=args.force, first_release=args.first_release) for n in names]
     except ReleaseError as e:
         print(f"release: {e}", file=sys.stderr)
         return 2

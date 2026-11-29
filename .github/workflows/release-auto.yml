@@ -33,6 +33,10 @@ on:
         description: 'Release even if unaffected'
         type: boolean
         default: false
+      first_release:
+        description: 'First release of an image none of whose tags has an image on Docker Hub'
+        type: boolean
+        default: false
       dry_run:
         description: 'Only print the plan: affected or not and why, PRs, bump, next version'
         type: boolean
@@ -59,6 +63,7 @@ jobs:
       sha: ${{ github.event.workflow_run.head_sha || github.sha }}
       bump: ${{ inputs.bump || 'auto' }}
       force: ${{ inputs.force == true }}
+      first_release: ${{ inputs.first_release == true }}
       dry_run: ${{ inputs.dry_run == true }}
     secrets: inherit
 
@@ -77,6 +82,7 @@ jobs:
       sha: ${{ github.event.workflow_run.head_sha || github.sha }}
       bump: ${{ inputs.bump || 'auto' }}
       force: ${{ inputs.force == true }}
+      first_release: ${{ inputs.first_release == true }}
       dry_run: ${{ inputs.dry_run == true }}
     secrets: inherit
 
@@ -95,5 +101,6 @@ jobs:
       sha: ${{ github.event.workflow_run.head_sha || github.sha }}
       bump: ${{ inputs.bump || 'auto' }}
       force: ${{ inputs.force == true }}
+      first_release: ${{ inputs.first_release == true }}
       dry_run: ${{ inputs.dry_run == true }}
     secrets: inherit

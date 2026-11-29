@@ -180,7 +180,9 @@ concurrency group; the image is built through the workflow's `workflow_call`,
 then the commit is tagged and a GitHub Release created. A failure opens the
 issue `Release failed: <image> <version>`, closed by the next success. Hand
 releases: push a tag, or Actions → Release → Run workflow (bump, force,
-`dry_run`); locally `scripts/release/release.py plan` prints the plan. The
+`dry_run`, `first_release` for an image none of whose tags has an image yet,
+such as analyst-prep today; without it such an image fails closed); locally
+`scripts/release/release.py plan` prints the plan. The
 `production` environment must admit branch `main` (and tag
 `analyst-prep-v*`).
 

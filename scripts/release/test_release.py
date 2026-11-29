@@ -99,6 +99,8 @@ class Bump(unittest.TestCase):
 
 
 class FakeRegistry:
+    namespace = "test"
+
     def __init__(self, tags=()):
         self.by_repo = {"nexus": set(tags)}
 
@@ -303,10 +305,19 @@ class PlanTests(unittest.TestCase):
         # Like analyst-prep: its only tag never produced an image.
         self.registry = FakeRegistry(set())
         self.repo.merge_pr("chore(infra): chart", "infra/values.yaml")
-        p = self.plan()
+        p = self.plan(first_release=True)
         self.assertEqual((p.release, p.version, p.base_tag), (True, "0.1.1", None))
         self.assertTrue(p.warnings)
         self.assertIn("0.1.1", p.notes())
+
+    def test_no_image_without_first_release_fails_closed(self):
+        # A wrong namespace or a private repository looks the same: never
+        # release every image because of it.
+        self.registry = FakeRegistry(set())
+        self.repo.merge_pr("chore(infra): chart", "infra/values.yaml")
+        with self.assertRaises(r.ReleaseError) as e:
+            self.plan()
+        self.assertIn("first_release", str(e.exception))
 
     def test_no_tag_at_all_fails(self):
         self.repo.git("tag", "-d", "v0.1.0")

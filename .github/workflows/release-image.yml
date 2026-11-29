@@ -30,6 +30,11 @@ on:
         required: false
         type: boolean
         default: false
+      first_release:
+        description: 'Allow a release of an image none of whose tags has an image on Docker Hub'
+        required: false
+        type: boolean
+        default: false
       dry_run:
         description: 'Plan only: print what would be released'
         required: false
@@ -78,10 +83,15 @@ jobs:
           SHA: ${{ inputs.sha }}
           BUMP: ${{ inputs.bump }}
           FORCE: ${{ inputs.force }}
+          FIRST_RELEASE: ${{ inputs.first_release }}
+          # The namespace the build workflows push to; the planner reads the
+          # same one, so a mismatch cannot make it see no images.
+          DOCKERHUB_NAMESPACE: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           set -euo pipefail
           args=(--image "$IMAGE" --head "$SHA" --bump "$BUMP" --json plan.json --markdown summary.md)
           if [[ "$FORCE" == "true" ]]; then args+=(--force); fi
+          if [[ "$FIRST_RELEASE" == "true" ]]; then args+=(--first-release); fi
           python3 scripts/release/release.py plan "${args[@]}"
           cat summary.md >> "$GITHUB_STEP_SUMMARY"
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
