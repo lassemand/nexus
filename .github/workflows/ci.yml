@@ -204,9 +204,13 @@ jobs:
           sudo useradd --uid "$reviewer_uid" --no-create-home --shell /usr/sbin/nologin reviewerci
           data=/tmp/rdata
           mkdir -p "$data"
-          chmod 1777 "$data"
-          install -d -m 0755 "$data/review"
-          sudo install -d -o "$reviewer_uid" -g "$reviewer_uid" -m 0755 "$data/review/checkouts"
+          sudo chown root:"$(id -g)" "$data"
+          sudo chmod 3777 "$data"
+          sudo docker run --rm --user 0:0 --cap-drop ALL --cap-add FOWNER --cap-add CHOWN \
+            -v "$data:/data" -v "$PWD/conductor/deploy/data-init.sh:/init.sh:ro" \
+            ubuntu:24.04 /bin/sh /init.sh
+          sudo chown "$(id -u)" "$data/review"
+          sudo chown "$reviewer_uid:$reviewer_uid" "$data/review/checkouts"
           sudo install -d -m 0755 /usr/local/libexec
           sudo gcc -O2 -Wall -Wextra -Werror \
             -DAGENT_UID="$(id -u)" -DREVIEWER_UID="$reviewer_uid" \
