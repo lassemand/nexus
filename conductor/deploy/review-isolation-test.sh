@@ -271,7 +271,7 @@ res tokens_minted "\$minted"
 res app_env_vars "\$(env | grep -cE '^(GITHUB_APP_|REVIEW_GITHUB_APP_)')"
 git_push() {
   GIT_TERMINAL_PROMPT=0 CONDUCTOR_REVIEW_GIT_HOST="127.0.0.1:${FAKE_GITHUB_PORT}" \\
-    git -c "credential.http://127.0.0.1:${FAKE_GITHUB_PORT}.helper=conductor-review-git-credential ${IDENTITY}/token" \\
+    git -c protocol.http.allow=always -c "credential.http://127.0.0.1:${FAKE_GITHUB_PORT}.helper=conductor-review-git-credential ${IDENTITY}/token" \\
     -C "${CHECKOUT}" push "http://127.0.0.1:${FAKE_GITHUB_PORT}/test/repo.git" "\$@"
 }
 denied push_branch git_push HEAD:refs/heads/annette-test
