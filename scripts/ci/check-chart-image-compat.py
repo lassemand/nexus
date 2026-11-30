@@ -98,7 +98,7 @@ def provided_paths(root, tag, dockerfile):
                 elif from_stage and src.endswith("/"):
                     if dest.rstrip("/") not in CHECKED_ROOTS:
                         dirs.add(dest.rstrip("/"))
-                elif dest.endswith("/") or len(srcs) > 1:
+                elif dest.endswith("/") or dest in CHECKED_ROOTS or len(srcs) > 1:
                     files.add(posixpath.join(dest, posixpath.basename(src.rstrip("/"))))
                 else:
                     files.add(dest)

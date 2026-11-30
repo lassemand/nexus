@@ -126,6 +126,12 @@ class CompatTest(unittest.TestCase):
         r.chart("conductor", "lmapwns/nexus-conductor", "0.1.22", "command: [/usr/local/bin/not-there]\n")
         self.assertEqual(len(compat.check(r.root)), 1)
 
+    def test_single_file_copy_to_checked_root_lands_inside_it(self):
+        r = Repo()
+        r.release("conductor-v0.1.22", OLD_DOCKERFILE + "COPY deploy/entrypoint.sh /usr/local/bin\n")
+        r.chart("conductor", "lmapwns/nexus-conductor", "0.1.22", "command: [/usr/local/bin/entrypoint.sh]\n")
+        self.assertEqual(compat.check(r.root), [])
+
 
 if __name__ == "__main__":
     unittest.main()
