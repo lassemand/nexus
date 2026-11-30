@@ -18,6 +18,9 @@ and `mountPath` lines) must be provided, or be in BASE_IMAGE_PATHS.
 Not covered: new CLI flags, subcommands or environment variables the chart
 passes to a binary. The two-step rule (docs/guides/ci.md) still applies.
 
+Only the top-level `image.repository`/`image.tag` of a chart is read; an image pinned
+elsewhere in the values (the analyst chart's `analyst.prepImage`) is not covered.
+
 Usage: scripts/ci/check-chart-image-compat.py [repo-root]   (needs git, tags)
 """
 
@@ -32,6 +35,7 @@ IMAGES = {
     "lmapwns/nexus-conductor": ("conductor-v", "infra/Dockerfile.conductor"),
     "lmapwns/nexus-analyst-prep": ("analyst-prep-v", "infra/Dockerfile.analyst-prep"),
 }
+CHECKED_ROOTS = {"/usr/local/bin", "/usr/local/libexec", "/usr/local/share", "/app"}
 BASE_IMAGE_PATHS = {"/usr/local/bin/python3", "/usr/local/bin/pip"}
 PATH_RE = re.compile(
     r"(?<![\w./-])(/usr/local/(?:bin|libexec|share)/[\w.@+/-]*[\w@+]|/app/[\w.@+/-]*[\w@+])"
@@ -89,14 +93,15 @@ def provided_paths(root, tag, dockerfile):
                         entries = None
                 if entries and entries != [src.rstrip("/")]:
                     base = src.rstrip("/")
-                    dirs.add(dest)
                     for e in entries:
                         files.add(posixpath.join(dest, posixpath.relpath(e, base)))
+                elif from_stage and src.endswith("/"):
+                    if dest.rstrip("/") not in CHECKED_ROOTS:
+                        dirs.add(dest.rstrip("/"))
                 elif dest.endswith("/") or len(srcs) > 1:
                     files.add(posixpath.join(dest, posixpath.basename(src.rstrip("/"))))
                 else:
                     files.add(dest)
-                    dirs.add(dest)
         elif word == "RUN":
             for cmd in re.split(r"&&|;|\|\|", rest):
                 toks = cmd.split()
@@ -157,7 +162,7 @@ def check(root):
             )
             continue
         for path, template in referenced_paths(chart_dir).items():
-            if path in BASE_IMAGE_PATHS or path in files or path in dirs:
+            if path in BASE_IMAGE_PATHS or path in files or any(f.startswith(path + "/") for f in files):
                 continue
             if any(path.startswith(d.rstrip("/") + "/") for d in dirs):
                 continue

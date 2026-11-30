@@ -246,6 +246,8 @@ error, not a pass; the job checks out with `fetch-depth: 0` for that reason. It
 runs in the `moon config checks` job on every pull request (it is quick), not as
 a moon task.
 
+Only the top-level `image.repository`/`image.tag` of a chart is read; an image pinned elsewhere in the values (the analyst chart's `analyst.prepImage`) is not covered.
+
 Not covered: new CLI flags, subcommands or environment variables a chart passes
 to a binary the old image does not understand. The two-step rule still applies
 to them.

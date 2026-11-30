@@ -18,6 +18,7 @@ COPY . .
 FROM debian AS runtime
 COPY --from=builder /build/target/release/conductor /usr/local/bin/conductor
 COPY deploy/entrypoint.sh /usr/local/bin/conductor-entrypoint
+COPY conductor/review-bin/ /usr/local/bin/
 """
 NEW_DOCKERFILE = OLD_DOCKERFILE + "COPY deploy/data-init.sh /usr/local/bin/conductor-data-init\n"
 TEMPLATE = """containers:
@@ -45,6 +46,7 @@ class Repo:
         f.write_text(text)
 
     def release(self, tag, dockerfile):
+        self.write("conductor/review-bin/tool", "x")
         self.write("infra/Dockerfile.conductor", dockerfile)
         self.write("deploy/entrypoint.sh", "x")
         sh(self.root, "add", "-A")
@@ -105,13 +107,24 @@ class CompatTest(unittest.TestCase):
 
     def test_directory_copy_and_mount_path(self):
         r = Repo()
-        r.write("conductor/review-bin/tool", "x")
-        r.release("conductor-v0.1.22", OLD_DOCKERFILE + "COPY conductor/review-bin/ /usr/local/bin/\n")
+        r.release("conductor-v0.1.22", OLD_DOCKERFILE)
         r.chart(
             "conductor", "lmapwns/nexus-conductor", "0.1.22",
             "command: [/usr/local/bin/tool]\nmountPath: /usr/local/bin/from-configmap\n",
         )
         self.assertEqual(compat.check(r.root), [])
+
+    def test_directory_copy_into_root_does_not_allow_other_paths(self):
+        r = Repo()
+        r.release("conductor-v0.1.22", OLD_DOCKERFILE)
+        r.chart("conductor", "lmapwns/nexus-conductor", "0.1.22", "command: [/usr/local/bin/not-there]\n")
+        self.assertEqual(len(compat.check(r.root)), 1)
+
+    def test_single_file_copy_to_dir_without_slash_does_not_allow_other_paths(self):
+        r = Repo()
+        r.release("conductor-v0.1.22", OLD_DOCKERFILE + "COPY deploy/entrypoint.sh /usr/local/bin\n")
+        r.chart("conductor", "lmapwns/nexus-conductor", "0.1.22", "command: [/usr/local/bin/not-there]\n")
+        self.assertEqual(len(compat.check(r.root)), 1)
 
 
 if __name__ == "__main__":
