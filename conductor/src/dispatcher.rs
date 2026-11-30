@@ -1817,8 +1817,9 @@ pub async fn launch_session(
     )];
 
     tracing::info!(group = %slug, resume, "starting session");
-    start_after_refresh(runtime, &slug, &worktree, &argv, &env, || {
-        crate::agents::refresh_agents_from_env(spec.review_launch.as_ref());
+    let review_launch = spec.review_launch.clone();
+    start_after_refresh(runtime, &slug, &worktree, &argv, &env, move || {
+        crate::agents::refresh_agents_from_env(review_launch.as_ref());
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1830,7 +1831,7 @@ pub async fn launch_session(
     start_outcome(reached, spec.start_timeout)
 }
 
-/// Runs `refresh` (the agent definitions), then starts the session, so the
+/// Runs `refresh` (the agent definitions) on a blocking thread, then starts the session, so the
 /// session never reads a definition older than the start.
 async fn start_after_refresh(
     runtime: &dyn SessionRuntime,
@@ -1838,9 +1839,11 @@ async fn start_after_refresh(
     worktree: &Path,
     argv: &[String],
     env: &[(String, String)],
-    refresh: impl FnOnce(),
+    refresh: impl FnOnce() + Send + 'static,
 ) -> Result<(), crate::tmux::TmuxError> {
-    refresh();
+    if let Err(e) = tokio::task::spawn_blocking(refresh).await {
+        tracing::warn!(error = %e, "agent definition refresh did not finish");
+    }
     runtime.start(slug, worktree, argv, env).await
 }
 

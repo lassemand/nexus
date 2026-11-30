@@ -78,10 +78,14 @@ pub fn open_dir_nofollow(path: &Path) -> std::io::Result<OwnedFd> {
 }
 
 fn read_in(dir: &OwnedFd, name: &str) -> Option<Vec<u8>> {
-    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
     let fd = nix::fcntl::openat(Some(dir.as_raw_fd()), name, flags, Mode::empty()).ok()?;
+    let mut file = fs::File::from(owned(fd));
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
     let mut out = Vec::new();
-    fs::File::from(owned(fd)).read_to_end(&mut out).ok()?;
+    file.read_to_end(&mut out).ok()?;
     Some(out)
 }
 
@@ -309,6 +313,24 @@ mod tests {
         let sym_agents = t.path().join("sym_agents");
         std::os::unix::fs::symlink(real.join("agents"), &sym_agents).unwrap();
         assert!(open_dir_nofollow(&sym_agents).is_err());
+    }
+
+    #[test]
+    fn a_fifo_at_the_destination_is_replaced_without_blocking() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("d");
+        fs::create_dir(&dir).unwrap();
+        nix::unistd::mkfifo(&dir.join("reviewer.md"), Mode::from_bits_truncate(0o666)).unwrap();
+        let fd = open_dir(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = write_atomic(&fd, "reviewer.md", b"new", 0o666);
+            let _ = tx.send(r.is_ok());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+        let meta = fs::symlink_metadata(dir.join("reviewer.md")).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(fs::read_to_string(dir.join("reviewer.md")).unwrap(), "new");
     }
 
     #[test]
