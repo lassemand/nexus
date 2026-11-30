@@ -799,3 +799,16 @@ Making this genuinely multi-replica would mean scoping liveness by host
   `/data/repo` and `/data/worktrees`, but `hasTrustDialogAccepted` is keyed by
   absolute path and worktrees appear at runtime as `/data/worktrees/<slug>`. If
   parent trust does not cascade, `sessions attach` will hang on a trust prompt.
+
+## Agent definitions
+
+`infra/agents/*.md` are shipped as the ConfigMap `conductor-agents`, mounted
+as a directory at `/etc/conductor/agents` (never `subPath`, which Kubernetes
+does not update). The entrypoint copies them at pod start, and conductor
+copies them again, atomically (temporary file, then rename; unchanged files
+are left alone), right before every session start and resume: `*.md` to
+`$HOME/.claude/agents/` and `reviewer.md` to the reviewer's home with mode
+0666. A running turn is never touched; a merged change is in effect for the
+next session start or resume, within a minute or two of ArgoCD's sync (the
+time Kubernetes takes to update the mount). No pod restart is needed. A
+missing or empty mount only logs a warning.

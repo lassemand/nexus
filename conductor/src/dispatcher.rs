@@ -1816,6 +1816,8 @@ pub async fn launch_session(
         target.to_string_lossy().into_owned(),
     )];
 
+    crate::agents::refresh_agents_from_env(spec.review_launch.as_ref());
+
     tracing::info!(group = %slug, resume, "starting session");
     runtime
         .start(&slug, &worktree, &argv, &env)
