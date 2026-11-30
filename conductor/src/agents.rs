@@ -5,12 +5,16 @@
 //! copies, so [`refresh_agents`] runs before every session start and resume.
 
 use std::fs;
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use nix::fcntl::OFlag;
+use nix::sys::stat::Mode;
 
 use crate::dispatcher::ReviewLaunch;
 
@@ -23,53 +27,111 @@ pub const REVIEWER_FILE: &str = "reviewer.md";
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static REFRESH_LOCK: Mutex<()> = Mutex::new(());
 
-fn unique_tmp(dir: &Path, name: &str) -> PathBuf {
+fn unique_tmp(name: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".{name}.{}.{n}.{nanos:x}.tmp", std::process::id()))
+    format!(".{name}.{}.{n}.{nanos:x}.tmp", std::process::id())
 }
 
-/// Writes `contents` to `dest` through a temporary file in the same directory
-/// and a rename, so a reader sees the old file or the new one, never half.
-/// The temporary file has a unique name, is created with `O_EXCL` and
-/// `O_NOFOLLOW` (an existing entry, a planted symlink included, makes the write
-/// fail) and gets its mode on the open handle. Does nothing, and returns
-/// `false`, when `dest` already holds `contents`.
-pub fn write_atomic(dest: &Path, contents: &[u8], mode: u32) -> std::io::Result<bool> {
-    if fs::read(dest).map(|c| c == contents).unwrap_or(false) {
+fn errno(e: nix::errno::Errno) -> std::io::Error {
+    std::io::Error::from_raw_os_error(e as i32)
+}
+
+fn owned(fd: RawFd) -> OwnedFd {
+    // SAFETY: `fd` was just returned by a successful open and nothing else owns it.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+fn dir_flags() -> OFlag {
+    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+}
+
+/// Opens `path` as a directory, following a symlink only if the last
+/// component is one. For directories only the author can change.
+pub fn open_dir(path: &Path) -> std::io::Result<OwnedFd> {
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    nix::fcntl::open(path, flags, Mode::empty())
+        .map(owned)
+        .map_err(errno)
+}
+
+/// Opens an absolute `path` one component at a time from `/`, each with
+/// `O_DIRECTORY|O_NOFOLLOW`, so no component can be a symlink, and returns a
+/// descriptor on the directory itself. Later work relative to that descriptor
+/// cannot be redirected by renaming or replacing the path.
+pub fn open_dir_nofollow(path: &Path) -> std::io::Result<OwnedFd> {
+    let mut fd = nix::fcntl::open("/", dir_flags(), Mode::empty())
+        .map(owned)
+        .map_err(errno)?;
+    for part in path.components() {
+        if let Component::Normal(name) = part {
+            let next = nix::fcntl::openat(Some(fd.as_raw_fd()), name, dir_flags(), Mode::empty())
+                .map(owned)
+                .map_err(errno)?;
+            fd = next;
+        }
+    }
+    Ok(fd)
+}
+
+fn read_in(dir: &OwnedFd, name: &str) -> Option<Vec<u8>> {
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let fd = nix::fcntl::openat(Some(dir.as_raw_fd()), name, flags, Mode::empty()).ok()?;
+    let mut out = Vec::new();
+    fs::File::from(owned(fd)).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+/// Writes `contents` as `name` in the directory `dir` through a temporary file
+/// in the same directory and a rename, so a reader sees the old file or the new
+/// one, never half. Everything is relative to the open descriptor, so a path
+/// swapped for a symlink after `dir` was opened changes nothing. The temporary
+/// file has a unique name, is created with `O_EXCL` and `O_NOFOLLOW` and gets
+/// its mode on the open handle. Does nothing, and returns `false`, when `name`
+/// already holds `contents`.
+pub fn write_atomic(
+    dir: &OwnedFd,
+    name: &str,
+    contents: &[u8],
+    mode: u32,
+) -> std::io::Result<bool> {
+    if read_in(dir, name).as_deref() == Some(contents) {
         return Ok(false);
     }
-    let dir = dest.parent().unwrap_or_else(|| Path::new("."));
-    let name = dest
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = unique_tmp(dir, &name);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(nix::libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(&tmp)?;
+    let tmp = unique_tmp(name);
+    let flags =
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let fd = nix::fcntl::openat(
+        Some(dir.as_raw_fd()),
+        tmp.as_str(),
+        flags,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(errno)?;
+    let mut f = fs::File::from(owned(fd));
     let result = (|| {
         f.write_all(contents)?;
         f.set_permissions(fs::Permissions::from_mode(mode))?;
         f.sync_all()?;
-        fs::rename(&tmp, dest)
+        nix::fcntl::renameat(
+            Some(dir.as_raw_fd()),
+            tmp.as_str(),
+            Some(dir.as_raw_fd()),
+            name,
+        )
+        .map_err(errno)
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = nix::unistd::unlinkat(
+            Some(dir.as_raw_fd()),
+            tmp.as_str(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        );
     }
     result.map(|()| true)
-}
-
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false)
 }
 
 fn sources(src: &Path) -> Vec<(String, Vec<u8>)> {
@@ -102,14 +164,26 @@ pub fn refresh_agents(src: &Path, author_dir: &Path, reviewer_dir: Option<&Path>
         return 0;
     }
     let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let author = open_dir(author_dir)
+        .map_err(|e| tracing::warn!(dir = %author_dir.display(), error = %e, "cannot open the agents directory"))
+        .ok();
+    let reviewer = reviewer_dir.and_then(|d| {
+        open_dir_nofollow(d)
+            .map_err(|e| tracing::warn!(dir = %d.display(), error = %e, "cannot open the reviewer agents directory"))
+            .ok()
+            .map(|fd| (d, fd))
+    });
     let mut changed = 0;
     for (name, bytes) in &files {
-        let mut targets = vec![(author_dir.join(name), 0o644)];
-        if let (Some(dir), true) = (reviewer_dir, name == REVIEWER_FILE) {
-            targets.push((dir.join(name), 0o666));
+        let mut targets: Vec<(PathBuf, &OwnedFd, u32)> = Vec::new();
+        if let Some(fd) = &author {
+            targets.push((author_dir.join(name), fd, 0o644));
         }
-        for (dest, mode) in targets {
-            match write_atomic(&dest, bytes, mode) {
+        if let (Some((dir, fd)), true) = (&reviewer, name == REVIEWER_FILE) {
+            targets.push((dir.join(name), fd, 0o666));
+        }
+        for (dest, fd, mode) in targets {
+            match write_atomic(fd, name, bytes, mode) {
                 Ok(true) => {
                     changed += 1;
                     tracing::info!(file = %dest.display(), "agent definition refreshed");
@@ -136,9 +210,8 @@ pub fn refresh_agents_from_env(review: Option<&ReviewLaunch>) -> usize {
     };
     let reviewer_dir = review
         .and_then(|l| l.identity_dir.parent())
-        .map(|root| root.join("home/.claude"))
-        .filter(|d| is_real_dir(d) && is_real_dir(&d.join("agents")))
-        .map(|d| d.join("agents"));
+        .map(|root| root.join("home/.claude/agents"))
+        .filter(|d| d.is_dir());
     refresh_agents(
         Path::new(&src),
         &home.join(".claude/agents"),
@@ -193,40 +266,49 @@ mod tests {
     }
 
     #[test]
-    fn a_planted_symlink_at_the_temp_path_is_never_followed() {
+    fn a_planted_symlink_is_never_written_through() {
         let t = tempfile::tempdir().unwrap();
         let target = t.path().join("victim");
         fs::write(&target, "secret").unwrap();
         let dir = t.path().join("d");
         fs::create_dir(&dir).unwrap();
-        let tmp = unique_tmp(&dir, "x.md");
-        std::os::unix::fs::symlink(&target, &tmp).unwrap();
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(&tmp);
-        assert!(f.is_err());
-        for _ in 0..50 {
-            let a = unique_tmp(&dir, "x.md");
-            assert_ne!(a, unique_tmp(&dir, "x.md"));
-        }
         std::os::unix::fs::symlink(&target, dir.join("x.md")).unwrap();
-        write_atomic(&dir.join("x.md"), b"new", 0o666).unwrap();
+        let fd = open_dir(&dir).unwrap();
+        write_atomic(&fd, "x.md", b"new", 0o666).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "secret");
         assert_eq!(fs::read_to_string(dir.join("x.md")).unwrap(), "new");
+        for _ in 0..50 {
+            assert_ne!(unique_tmp("x.md"), unique_tmp("x.md"));
+        }
     }
 
     #[test]
-    fn a_symlinked_reviewer_directory_is_refused() {
+    fn a_directory_swapped_for_a_symlink_after_opening_changes_nothing() {
         let t = tempfile::tempdir().unwrap();
-        let root = t.path().join("review");
-        fs::create_dir_all(root.join("home/.claude")).unwrap();
+        let agents = t.path().join("agents");
         let elsewhere = t.path().join("elsewhere");
+        fs::create_dir(&agents).unwrap();
         fs::create_dir(&elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, root.join("home/.claude/agents")).unwrap();
-        assert!(!is_real_dir(&root.join("home/.claude/agents")));
-        assert!(is_real_dir(&root.join("home/.claude")));
+        let fd = open_dir_nofollow(&agents).unwrap();
+        fs::rename(&agents, t.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &agents).unwrap();
+        write_atomic(&fd, "reviewer.md", b"new", 0o666).unwrap();
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert!(t.path().join("moved/reviewer.md").exists());
+    }
+
+    #[test]
+    fn a_symlink_in_the_path_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        fs::create_dir_all(real.join("agents")).unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(open_dir_nofollow(&link.join("agents")).is_err());
+        assert!(open_dir_nofollow(&real.join("agents")).is_ok());
+        let sym_agents = t.path().join("sym_agents");
+        std::os::unix::fs::symlink(real.join("agents"), &sym_agents).unwrap();
+        assert!(open_dir_nofollow(&sym_agents).is_err());
     }
 
     #[test]
