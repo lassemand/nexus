@@ -155,6 +155,8 @@ Drop a Helm chart directory under `infra/charts/<namespace>/<chart>/` containing
 
 Node metrics (`node_*` from node-exporter) describe the OrbStack Linux VM that hosts the cluster, not the Mac mini's macOS.
 
+A chart only runs against the image it pins now, so a chart change that needs something new in the image ships after that image's release, in a second PR (`docs/guides/ci.md`, `scripts/ci/check-chart-image-compat.py`).
+
 ### Releases
 
 Images are released automatically, never by a hand-pushed tag in the normal

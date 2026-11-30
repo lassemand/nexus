@@ -63,6 +63,12 @@ Speed is of high importance to this system: market data, releases and announceme
 
 ---
 
+## Chart and image: two steps
+
+A chart takes effect against the image it pins **now**, not the one your PR builds. Never change a chart to use something new in the image (a script, binary, file) in the same PR that adds it. Merge and release the image first, then change the chart in a second PR (`docs/guides/ci.md`, checked by `scripts/ci/check-chart-image-compat.py`). New flags or environment variables for a binary are not checked, but the rule applies.
+
+---
+
 ## Database — sqlx
  
 - Use `sqlx` for all database access; no ORM

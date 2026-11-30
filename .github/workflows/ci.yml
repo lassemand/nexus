@@ -88,6 +88,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -113,6 +115,11 @@ jobs:
 
       - name: Release planner
         run: python3 scripts/release/test_release.py
+
+      - name: Charts only use what their pinned image provides
+        run: |
+          python3 scripts/ci/test_chart_image_compat.py
+          scripts/ci/check-chart-image-compat.py
 
   ci:
     name: moon ci
