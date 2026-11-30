@@ -821,10 +821,8 @@ fn rows_one_share_off_their_aggregate_are_published_as_written() {
     assert_eq!(
         rows,
         [
-            // Exercise: 85,067 twice against a stated 170,133.
             row("2026-05-20", "131.8", "85067"),
             row("2026-05-20", "144.4", "85067"),
-            // Sale: labelled dates, and `207,57` with a decimal comma.
             row("2026-05-18", "206.20", "30603"),
             row("2026-05-18", "205.16", "348441"),
             row("2026-05-20", "207.57", "170133"),

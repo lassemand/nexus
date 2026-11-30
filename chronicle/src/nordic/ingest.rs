@@ -206,8 +206,6 @@ pub async fn ingest_company(
             outcome.insiders_published += 1;
             newest_published = newest_published.max(Some(*published_at));
         }
-        // Every incremental run reads the newest page again, older items
-        // included; a failure counts only in the run that first reads it.
         outcome.new_parse_errors = if backfill {
             batch.stats.parse_errors
         } else {
