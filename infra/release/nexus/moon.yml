@@ -1,0 +1,29 @@
+$schema: '../../../.moon/cache/schemas/project.json'
+
+# The `nexus` image (infra/Dockerfile, .github/workflows/release.yml, tags
+# `v*`): the binaries of these crates, the crates below them (moon's crate
+# graph, through `^:code`), chronicle's migrations (in chronicle's `code`) and
+# sqlx-cli. `image` runs nothing in CI; scripts/release/ runs it to learn
+# whether a range of commits changes the image (docs/guides/releases.md).
+dependsOn:
+  - 'chronicle'
+  - 'signal'
+  - 'insight'
+  - 'analyst'
+
+tasks:
+  image:
+    description: 'marker: the nexus image is affected (release selection)'
+    command: 'true'
+    deps:
+      - '^:code'
+    inputs:
+      - '/infra/Dockerfile'
+      - '/.dockerignore'
+      - '/Cargo.toml'
+      - '/Cargo.lock'
+      - '/rust-toolchain.toml'
+      - '/.cargo/**/*'
+    options:
+      cache: false
+      runInCI: false

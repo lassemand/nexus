@@ -12,5 +12,6 @@ tasks:
     command: 'cargo fmt --all -- --check'
     inputs:
       - '/**/*'
+      - 'group://globals'
     options:
       cache: false

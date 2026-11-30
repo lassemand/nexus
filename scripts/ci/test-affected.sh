@@ -204,6 +204,69 @@ else
   failures=$((failures + 1))
 fi
 
+# Release selection (docs/guides/releases.md): which images a list of touched
+# files releases, through `scripts/release/release.py affected`, the function
+# the release plan uses. Each image is asked alone, as the plan does (each has
+# its own base).
+images="nexus conductor analyst-prep"
+# check_release <name> <expected images, space separated> -- <touched files>...
+check_release() {
+  local name="$1" expected="$2" image got="" want answer
+  shift 3
+  printf '%s\n' "$@" > "$work/changed"
+  for image in $images; do
+    if ! answer="$(cd "$copy" && MOON="$moon" python3 scripts/release/release.py affected --image "$image" --files-from "$work/changed" 2> "$work/out")"; then
+      echo "FAIL release, $name: release.py failed for $image"
+      cat "$work/out"
+      failures=$((failures + 1))
+      return
+    fi
+    if [[ "$answer" == "yes" ]]; then got="$got $image"; fi
+  done
+  want="$(tr ' ' '\n' <<< "$expected" | sort | xargs)"
+  got="$(tr ' ' '\n' <<< "$got" | sort | xargs)"
+  if [[ "$got" == "$want" ]]; then
+    echo "ok   release, $name: ${want:-nothing}"
+  else
+    echo "FAIL release, $name: expected '${want:-nothing}', got '${got:-nothing}'"
+    failures=$((failures + 1))
+  fi
+}
+
+check_release "chronicle/src" "nexus" -- chronicle/src/nordic/live.rs
+check_release "chronicle migration (copied into the image)" "nexus" -- chronicle/migrations/20990101000000_x.sql
+check_release "signal migration (embedded)" "nexus" -- signal/migrations/20990101000000_x.sql
+check_release "conductor/src" "conductor" -- conductor/src/main.rs
+check_release "conductor migration" "conductor" -- conductor/migrations/20990101000000_x.sql
+check_release "conductor/deploy/entrypoint.sh" "conductor" -- conductor/deploy/entrypoint.sh
+check_release "conductor/deploy test script only" "" -- conductor/deploy/entrypoint-test.sh conductor/deploy/review-isolation-test.sh
+# analyst depends on verdict-sdk ([dependencies] of analyst/Cargo.toml), so
+# the SDK is in the nexus image too.
+check_release "verdict/sdk/src" "analyst-prep nexus" -- verdict/sdk/src/lib.rs
+check_release "verdict/sdk tests only" "" -- verdict/sdk/tests/wasm_abi.rs
+check_release "verdict/template" "analyst-prep" -- verdict/template/src/lib.rs
+check_release "verdict/prep prompt" "analyst-prep" -- verdict/prep/PROMPT.md
+check_release "verdict/prep README and test" "" -- verdict/prep/README.md verdict/prep/test_entrypoint.sh
+check_release "sample kernel and bench (not in an image)" "" -- verdict/kernels/sample/src/lib.rs verdict/bench/src/lib.rs
+check_release "model/src: every image above model" "nexus" -- model/src/lib.rs
+check_release "model proto" "nexus" -- model/proto/x.proto
+check_release "telemetry/src: nexus and conductor" "conductor nexus" -- telemetry/src/lib.rs
+check_release "cli/src (not in an image)" "" -- cli/src/main.rs
+check_release "Cargo.lock: every Rust workspace image" "conductor nexus" -- Cargo.lock
+check_release "root Cargo.toml" "conductor nexus" -- Cargo.toml
+check_release "rust-toolchain.toml: every image" "analyst-prep conductor nexus" -- rust-toolchain.toml
+check_release "chronicle/README.md" "" -- chronicle/README.md
+check_release "docs only" "" -- docs/guides/x.md CLAUDE.md
+check_release "crate tests only" "" -- chronicle/tests/smoke_test.rs conductor/tests/x.rs
+check_release "infra/charts only" "" -- infra/charts/signal/signal/values.yaml infra/charts/conductor/conductor/values.yaml
+check_release "infra/agents/backend.md" "" -- infra/agents/backend.md
+check_release "infra/agents/analyst.md" "analyst-prep" -- infra/agents/analyst.md
+check_release "CI and moon configuration" "" -- .github/workflows/ci.yml .github/workflows/release.yml .moon/tasks/rust.yml .moon/workspace.yml
+check_release "release scripts" "" -- scripts/release/release.py
+check_release "Dockerfile" "nexus" -- infra/Dockerfile
+check_release "conductor Dockerfile" "conductor" -- infra/Dockerfile.conductor
+check_release "analyst-prep Dockerfile" "analyst-prep" -- infra/Dockerfile.analyst-prep
+
 if [[ $failures -ne 0 ]]; then
   echo "$failures case(s) failed" >&2
   exit 1

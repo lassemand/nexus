@@ -11,6 +11,8 @@ tasks:
   fmt:
     description: 'rustfmt check of the bench workspace'
     command: 'cargo fmt --all -- --check'
+    deps:
+      - '^:lint'
     inputs:
       - '**/*'
       - 'group://globals'

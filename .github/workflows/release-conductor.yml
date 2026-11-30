@@ -12,22 +12,50 @@ on:
   push:
     tags:
       - 'conductor-v*'
+  workflow_call:
+    inputs:
+      version:
+        description: 'Version to build, x.y.z'
+        required: true
+        type: string
+      sha:
+        description: 'Commit to build'
+        required: true
+        type: string
 
 jobs:
   docker:
     name: Build and push conductor image
     runs-on: ubuntu-24.04-arm
     environment: production
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha || github.sha }}
 
+      # The version comes from the call, else from the tag; never `latest`.
       - name: Derive version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          # conductor-v1.2.3 -> 1.2.3
-          echo "version=${GITHUB_REF_NAME#conductor-v}" >> "$GITHUB_OUTPUT"
+          if [[ -n "$INPUT_VERSION" ]]; then
+            version="$INPUT_VERSION"
+          elif [[ "$GITHUB_REF" == refs/tags/conductor-v* ]]; then
+            version="${GITHUB_REF_NAME#conductor-v}"
+          else
+            echo "::error::no version: neither a call with a version nor a tag conductor-v*"
+            exit 1
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version '$version' is not x.y.z"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Read pinned Claude Code version
         id: claude
@@ -53,10 +81,21 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # A tag pushed for an image that exists (the automatic release tags
+      # after building) builds nothing. A call never overwrites an image.
+      - name: Skip an existing image
+        id: exists
+        if: github.event_name == 'push' || inputs.version != ''
+        env:
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/nexus-conductor:${{ steps.version.outputs.version }}
+          CALLED: ${{ inputs.version != '' }}
+        run: bash scripts/release/image-exists.sh "$IMAGE" "$CALLED"
+
       # Built and loaded locally first, so the smoke checks below decide
       # whether it is fit to publish. Publishing and then checking would leave
       # a broken :latest in place for whoever pulled in between.
       - name: Build image
+        if: steps.exists.outputs.exists != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -80,6 +119,7 @@ jobs:
       # deliberately not here: it is slow, and NEX-133 keeps it as a one-off
       # manual check.
       - name: Smoke-check the image
+        if: steps.exists.outputs.exists != 'true'
         env:
           EXPECTED_CLAUDE: ${{ steps.claude.outputs.version }}
         run: |
@@ -158,6 +198,7 @@ jobs:
           echo "All smoke checks passed."
 
       - name: Push image
+        if: steps.exists.outputs.exists != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -172,3 +213,20 @@ jobs:
             ${{ secrets.DOCKERHUB_USERNAME }}/nexus-conductor:latest
           cache-from: type=gha,scope=conductor
           cache-to: type=gha,mode=max,scope=conductor
+
+  # A hand release is a successful release too: it closes the failure issue.
+  # (A call leaves that to release-image.yml, after tagging.)
+  close-failure-issue:
+    name: Close a release failure issue
+    needs: docker
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Close
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/failure-issue.sh close conductor "${GITHUB_REF_NAME#conductor-v}" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

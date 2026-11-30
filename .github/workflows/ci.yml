@@ -80,7 +80,8 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # The moon setup's own checks: graph against cargo metadata, declared
-  # cross-crate inputs, and the selection test (docs/guides/ci.md).
+  # cross-crate inputs, the selection test (docs/guides/ci.md), and the
+  # release projects and planner (docs/guides/releases.md).
   moon-config:
     name: moon config checks
     runs-on: ubuntu-latest
@@ -104,6 +105,14 @@ jobs:
 
       - name: Affected selection
         run: bash scripts/ci/test-affected.sh
+
+      # The automatic release (docs/guides/releases.md): the release projects
+      # cover what their Dockerfiles copy, and the planner's version rules.
+      - name: Release projects cover their images
+        run: scripts/ci/check-release-projects.py
+
+      - name: Release planner
+        run: python3 scripts/release/test_release.py
 
   ci:
     name: moon ci

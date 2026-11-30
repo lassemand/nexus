@@ -1,28 +1,57 @@
 name: Release nexus image
 
+# A tag `v<x.y.z>` pushed by hand, or a call from the automatic release
+# (release-image.yml, after green CI on main; docs/guides/releases.md), which
+# passes the version and the commit, and tags only after this succeeded.
+
 on:
   push:
     tags:
       - 'v*'
+  workflow_call:
+    inputs:
+      version:
+        description: 'Version to build, x.y.z'
+        required: true
+        type: string
+      sha:
+        description: 'Commit to build'
+        required: true
+        type: string
 
 jobs:
   docker:
     name: Build and push Docker image
     runs-on: ubuntu-24.04-arm
     environment: production
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.sha || github.sha }}
 
+      # The version comes from the call, else from the tag; never `latest`.
       - name: Derive version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          if [[ -n "$INPUT_VERSION" ]]; then
+            version="$INPUT_VERSION"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
           else
-            echo "version=latest" >> "$GITHUB_OUTPUT"
+            echo "::error::no version: neither a call with a version nor a tag v*"
+            exit 1
           fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version '$version' is not x.y.z"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -35,7 +64,18 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      # A tag pushed for an image that exists (the automatic release tags
+      # after building) builds nothing. A call never overwrites an image.
+      - name: Skip an existing image
+        id: exists
+        if: github.event_name == 'push' || inputs.version != ''
+        env:
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/nexus:${{ steps.version.outputs.version }}
+          CALLED: ${{ inputs.version != '' }}
+        run: bash scripts/release/image-exists.sh "$IMAGE" "$CALLED"
+
       - name: Build and push image
+        if: steps.exists.outputs.exists != 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -48,3 +88,20 @@ jobs:
             ${{ secrets.DOCKERHUB_USERNAME }}/nexus:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # A hand release is a successful release too: it closes the failure issue.
+  # (A call leaves that to release-image.yml, after tagging.)
+  close-failure-issue:
+    name: Close a release failure issue
+    needs: docker
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Close
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/failure-issue.sh close nexus "${GITHUB_REF_NAME#v}" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

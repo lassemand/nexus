@@ -1,0 +1,106 @@
+name: Release
+
+# Releases every image whose contents changed, after CI passed on main
+# (docs/guides/releases.md). Each image runs release-image.yml in its own
+# concurrency group: two quick merges give two ordered releases, or one
+# combined release when the second run replaces a pending one, and never a
+# skipped or duplicated version (the base is recomputed when the run starts).
+#
+# A red CI run releases nothing; the next green one includes its changes,
+# because each image is compared with its last successful release.
+#
+# "Run workflow" releases by hand: one image or all, a bump override, even if
+# unaffected, or only print the plan (dry_run; any branch).
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image:
+        description: 'Image to release'
+        type: choice
+        options: [all, nexus, conductor, analyst-prep]
+        default: all
+      bump:
+        description: 'Version bump (auto: from the PR titles)'
+        type: choice
+        options: [auto, patch, minor, major]
+        default: auto
+      force:
+        description: 'Release even if unaffected'
+        type: boolean
+        default: false
+      first_release:
+        description: 'First release of an image none of whose tags has an image on Docker Hub'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Only print the plan: affected or not and why, PRs, bump, next version'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: read
+
+jobs:
+  nexus:
+    name: nexus
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.image == 'all' || inputs.image == 'nexus')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
+    concurrency:
+      group: release-image-nexus${{ inputs.dry_run && '-dry-run' || '' }}
+      cancel-in-progress: false
+    uses: ./.github/workflows/release-image.yml
+    with:
+      image: nexus
+      sha: ${{ github.event.workflow_run.head_sha || github.sha }}
+      bump: ${{ inputs.bump || 'auto' }}
+      force: ${{ inputs.force == true }}
+      first_release: ${{ inputs.first_release == true }}
+      dry_run: ${{ inputs.dry_run == true }}
+    secrets: inherit
+
+  conductor:
+    name: conductor
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.image == 'all' || inputs.image == 'conductor')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
+    concurrency:
+      group: release-image-conductor${{ inputs.dry_run && '-dry-run' || '' }}
+      cancel-in-progress: false
+    uses: ./.github/workflows/release-image.yml
+    with:
+      image: conductor
+      sha: ${{ github.event.workflow_run.head_sha || github.sha }}
+      bump: ${{ inputs.bump || 'auto' }}
+      force: ${{ inputs.force == true }}
+      first_release: ${{ inputs.first_release == true }}
+      dry_run: ${{ inputs.dry_run == true }}
+    secrets: inherit
+
+  analyst-prep:
+    name: analyst-prep
+    if: >-
+      (github.event_name == 'workflow_dispatch' && (inputs.image == 'all' || inputs.image == 'analyst-prep')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
+    concurrency:
+      group: release-image-analyst-prep${{ inputs.dry_run && '-dry-run' || '' }}
+      cancel-in-progress: false
+    uses: ./.github/workflows/release-image.yml
+    with:
+      image: analyst-prep
+      sha: ${{ github.event.workflow_run.head_sha || github.sha }}
+      bump: ${{ inputs.bump || 'auto' }}
+      force: ${{ inputs.force == true }}
+      first_release: ${{ inputs.first_release == true }}
+      dry_run: ${{ inputs.dry_run == true }}
+    secrets: inherit

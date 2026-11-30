@@ -14,6 +14,10 @@ projects:
     conductor/deploy: 'conductor/deploy'
     verdict/prep: 'verdict/prep'
     infra/charts/nexus/prometheus: 'infra/charts/nexus/prometheus'
+    # One per image: what a release of it contains (docs/guides/releases.md).
+    release/nexus: 'infra/release/nexus'
+    release/conductor: 'infra/release/conductor'
+    release/analyst-prep: 'infra/release/analyst-prep'
 
 vcs:
   client: 'git'

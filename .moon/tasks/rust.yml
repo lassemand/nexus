@@ -5,15 +5,16 @@ $schema: '../cache/schemas/tasks.json'
 inheritedBy:
   toolchain: 'rust'
 
-implicitInputs:
-  - 'group://globals'
-
-# A crate's tasks depend on the `lint` of each crate it depends on (the edges
-# the Rust plugin reads from Cargo.toml). With `--downstream deep`, a change to
-# a crate thus selects every crate above it. The commands in
-# docs/guides/ci.md pass `--upstream none`, so these deps run nothing.
-implicitDeps:
-  - '^:lint'
+# The source of a crate as it goes into a binary: no tests, no README, no
+# docs. Read by `code` below, which the release projects depend on
+# (infra/release/, docs/guides/releases.md).
+fileGroups:
+  code:
+    - 'src/**/*'
+    - 'Cargo.toml'
+    - 'build.rs'
+    - 'migrations/**/*'
+    - 'proto/**/*'
 
 # One target directory for every task, unless the environment sets one.
 env:
@@ -22,14 +23,42 @@ env:
 taskOptions:
   cache: false
 
+# Not `implicitDeps` / `implicitInputs`: moon injects those into every task of
+# the project, `code` included, and `code` must see neither the README of a
+# crate below it (through its `lint`) nor the run-everything files. So `lint`
+# and `test` declare them themselves, and project tasks that extend them
+# inherit both.
+#
+# A crate's tasks depend on the `lint` of each crate it depends on (the edges
+# the Rust plugin reads from Cargo.toml). With `--downstream deep`, a change to
+# a crate thus selects every crate above it. The commands in
+# docs/guides/ci.md pass `--upstream none`, so these deps run nothing.
 tasks:
   lint:
     description: 'clippy on this crate, all targets and features'
     command: 'cargo clippy -p $projectAlias --all-targets --all-features -- -D warnings'
+    deps:
+      - '^:lint'
     inputs:
       - '**/*'
+      - 'group://globals'
   test:
     description: 'tests of this crate'
     command: 'cargo test -p $projectAlias'
+    deps:
+      - '^:lint'
     inputs:
       - '**/*'
+      - 'group://globals'
+  # Runs nothing and never runs in CI: it exists so that its inputs (the
+  # `code` file group) and its deps on the `code` of every crate below make a
+  # change to a crate's code affect the release projects above it, deeply.
+  code:
+    description: 'marker: the code of this crate that goes into a binary (release selection)'
+    command: 'true'
+    deps:
+      - '^:code'
+    inputs:
+      - 'group://code'
+    options:
+      runInCI: false

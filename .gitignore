@@ -26,3 +26,6 @@ verdict/template/target/
 # moon: local cache and Docker scaffolding (docs/guides/ci.md)
 .moon/cache/
 .moon/docker/
+
+# Python bytecode (scripts/)
+__pycache__/

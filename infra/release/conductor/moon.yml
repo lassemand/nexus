@@ -1,0 +1,30 @@
+$schema: '../../../.moon/cache/schemas/project.json'
+
+# The `nexus-conductor` image (infra/Dockerfile.conductor,
+# .github/workflows/release-conductor.yml, tags `conductor-v*`): the conductor
+# binary, the crates below it, and the scripts and files the Dockerfile copies
+# from conductor/deploy (not its tests). The agent files reach the pod through
+# a ConfigMap, not the image. See infra/release/nexus/moon.yml.
+dependsOn:
+  - 'conductor'
+
+tasks:
+  image:
+    description: 'marker: the conductor image is affected (release selection)'
+    command: 'true'
+    deps:
+      - '^:code'
+    inputs:
+      - '/infra/Dockerfile.conductor'
+      - '/.dockerignore'
+      - '/Cargo.toml'
+      - '/Cargo.lock'
+      - '/rust-toolchain.toml'
+      - '/.cargo/**/*'
+      - '/conductor/deploy/**/*'
+      - '!/conductor/deploy/**/*.md'
+      - '!/conductor/deploy/*-test.sh'
+      - '!/conductor/deploy/moon.yml'
+    options:
+      cache: false
+      runInCI: false
