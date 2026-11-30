@@ -212,9 +212,11 @@ groups:
         annotations:
           summary: "nordic-reports could not parse {{ $value }} Finnish or Danish insider releases"
           description: >-
-            The last nordic-reports run read {{ $value }} managers' transaction
-            releases it could not parse; they are not published. Find them in the
-            logs (`managers' transaction not parsed, skipped`).
+            The last nordic-reports run read {{ $value }} new managers' transaction
+            releases it could not parse; they are not published. A release is
+            counted only in the run that first reads it, so the alert clears on
+            the next run. Find them in the logs (`managers' transaction not
+            parsed, skipped`).
 
   - name: nexus.database
     rules:

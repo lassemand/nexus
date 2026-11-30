@@ -46,6 +46,9 @@ pub struct CompanyOutcome {
     pub insiders_published: usize,
     /// What the managers' transaction releases came to.
     pub insiders: InsiderStats,
+    /// Parse errors of releases this run read for the first time (all of them
+    /// without a cursor or with `--backfill`): what the run reports and counts.
+    pub new_parse_errors: usize,
 }
 
 /// Summary of a [`process_companies`] run.
@@ -61,7 +64,8 @@ pub struct RunSummary {
     pub calendars_refreshed: Vec<String>,
     /// Insider transactions published.
     pub insiders_published: usize,
-    /// Managers' transaction releases that did not parse.
+    /// Managers' transaction releases that did not parse, counted in the run
+    /// that first read them ([`CompanyOutcome::new_parse_errors`]).
     pub mar_parse_errors: usize,
     /// Releases rejected for a zero price on a BUY or SELL.
     pub mar_suspicious_zero_price: usize,
@@ -202,7 +206,19 @@ pub async fn ingest_company(
             outcome.insiders_published += 1;
             newest_published = newest_published.max(Some(*published_at));
         }
-        count_insider_metrics(company, &batch.stats, outcome.insiders_published);
+        // Every incremental run reads the newest page again, older items
+        // included; a failure counts only in the run that first reads it.
+        outcome.new_parse_errors = if backfill {
+            batch.stats.parse_errors
+        } else {
+            batch.stats.parse_errors_after(start)
+        };
+        count_insider_metrics(
+            company,
+            &batch.stats,
+            outcome.new_parse_errors,
+            outcome.insiders_published,
+        );
         outcome.insiders = batch.stats;
         // A release that does not parse today will not parse tomorrow: it must
         // not hold the cursor back, so every managers' transaction read counts.
@@ -244,11 +260,16 @@ fn count_company(outcome: &'static str) {
 
 /// Counters for the managers' transaction releases of one company, labelled
 /// with its MIC and country (`FI`, `DK`).
-fn count_insider_metrics(company: &Company, stats: &InsiderStats, published: usize) {
+fn count_insider_metrics(
+    company: &Company,
+    stats: &InsiderStats,
+    parse_errors: usize,
+    published: usize,
+) {
     let mic = company.exchange_mic.clone();
     let country = model::nordic::country_for_mic(&mic).map_or("", |c| c.code);
     let counts = [
-        ("nordic_mar_parse_errors_total", stats.parse_errors),
+        ("nordic_mar_parse_errors_total", parse_errors),
         (
             "nordic_mar_suspicious_zero_price_total",
             stats.suspicious_zero_price,
@@ -334,7 +355,13 @@ pub async fn ingest_insiders_only(
         insider_sink.send(&insider_key(msg), msg).await?;
         outcome.insiders_published += 1;
     }
-    count_insider_metrics(company, &batch.stats, outcome.insiders_published);
+    outcome.new_parse_errors = batch.stats.parse_errors;
+    count_insider_metrics(
+        company,
+        &batch.stats,
+        outcome.new_parse_errors,
+        outcome.insiders_published,
+    );
     outcome.insiders = batch.stats;
     Ok(outcome)
 }
@@ -361,7 +388,7 @@ pub async fn process_insiders_only(
                 info!(ticker = %c.ticker, pages = o.pages, insiders_published = o.insiders_published,
                       insiders = ?o.insiders, "insiders re-read");
                 summary.insiders_published += o.insiders_published;
-                summary.mar_parse_errors += o.insiders.parse_errors;
+                summary.mar_parse_errors += o.new_parse_errors;
                 summary.mar_suspicious_zero_price += o.insiders.suspicious_zero_price;
                 count_company("ok");
             }
@@ -492,7 +519,7 @@ pub async fn process_companies(
                       cursor = ?o.cursor, insiders_published = o.insiders_published,
                       insiders = ?o.insiders, "ingested");
                 summary.insiders_published += o.insiders_published;
-                summary.mar_parse_errors += o.insiders.parse_errors;
+                summary.mar_parse_errors += o.new_parse_errors;
                 summary.mar_suspicious_zero_price += o.insiders.suspicious_zero_price;
                 count_company("ok");
                 if o.calendar_announced {

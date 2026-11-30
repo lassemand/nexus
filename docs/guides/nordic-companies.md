@@ -151,6 +151,10 @@ Both use the same selection, parser and messages. `nordic-reports` routes a Finn
   `url`, error) and counted (`nordic_mar_parse_errors_total`,
   `nordic_mar_suspicious_zero_price_total`, both per `exchange_mic`; the totals are
   also in the end-of-run log line) but does not hold the cursor back.
+- An incremental run reads the company's newest feed page again, older items included,
+  so a release that never parses is read (and logged) every night. It is **counted
+  once**, in the run that first reads it after the cursor; without a cursor or with
+  `--backfill` every failure counts (NEX-303).
 - A zero price on a BUY or SELL is never published; incentives and grants at 0.00 EUR
   are normal and stored as `GRANT` (code `A`).
 
@@ -274,6 +278,11 @@ the item stays a `company_announcement` too.
 - **Refused, never guessed**: a block whose pairs do not add up to its stated aggregated
   volume, or a release whose prices of one currency differ by more than a factor of 100
   (a misread separator), is a parse error; the language twin, if any, is used instead.
+  A difference of exactly **one share** is an issuer's typo, not a misread number (that
+  moves a value by a factor of 1000): the pairs are published as written, with a warning
+  (NEX-303).
+- **Labelled rows**: when the rows are marked `(a)`, `(b)`… and the date field gives one
+  date per label, each row takes the date of its label (NEX-299).
 - `published_date` is the release date in Copenhagen.
 - **PDF-only** releases (the form is an attachment) count as `form_not_in_text`; releases in
   the older Danish short form (number and market value, no unit price) count as
@@ -313,7 +322,8 @@ the item stays a `company_announcement` too.
 Measured on the registered Danish companies' full MFN history from 2016-07-03 (2026-11): of
 361 managers' transaction releases, 176 (48.8 %) are PDF-only, 92 (25.5 %) use the short
 form, 88 (24.4 %) are published and 5 (1.4 %) are refused (dates listed as `(a) 17 December,
-(b) 18 December`, an off-by-one aggregate, a price outlier). Issuers differ completely: one
+(b) 18 December`, an off-by-one aggregate, a price outlier; the first two are read since
+NEX-299 and NEX-303). Issuers differ completely: one
 writes every form in the text, one only in PDFs, one only in the short form.
 
 Backfill every Danish company (one Job per Danish MIC; without `NORDIC_TICKER` every company
