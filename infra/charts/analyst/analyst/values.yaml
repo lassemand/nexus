@@ -1,6 +1,6 @@
 image:
   repository: "lmapwns/nexus"
-  tag: "0.10.0"
+  tag: "0.14.0"
 # 0 until the preparation Job launcher, releases and trades (NEX-253 to NEX-255) are merged
 # and the Vault keys in README.md exist; then set to 1. Never more than 1: the trade
 # timers are in-process, so a second replica would double the quotes.

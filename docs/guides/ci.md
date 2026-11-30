@@ -205,6 +205,7 @@ crate) still have to be declared by hand.
 | `scripts/ci/check-cross-crate-inputs.py` | a file read from another project's folder is not a declared input |
 | `scripts/ci/test-affected.sh` | `moon ci`, through `moon-ci.sh`, runs other tasks than expected for a fixed list of touched files (given on stdin, no commits), or does not run everything when the base is unknown, the diff is empty or the clone is shallow; or the release selection (`scripts/release/release.py affected`) picks other images than expected (cases `release, ...`) |
 | `scripts/ci/check-release-projects.py` | a Dockerfile copies a binary or a file that its release project does not cover (`docs/guides/releases.md`) |
+| `scripts/ci/check-chart-image-compat.py` (tests: `test_chart_image_compat.py`) | a chart template under `infra/charts/` refers to an absolute path (`/usr/local/bin`, `/usr/local/libexec`, `/usr/local/share`, `/app`) that the image the chart **pins** does not provide (see "Chart and image: two steps") |
 | `scripts/release/test_release.py` | the release planner's version rules, base or ordering are wrong |
 
 `test-affected.sh` works in the scratch copy of `stub-workspace.sh`, where the
@@ -212,3 +213,41 @@ moon configuration, `Cargo.toml`s and `Cargo.lock` are real, every other file
 is empty, and `cargo`, `docker` and `shellcheck` are stubs, so it builds
 nothing (about 10 s). CI runs all of these in the `moon config checks` job.
 Update its expected sets when a project or a dependency changes on purpose.
+
+## Chart and image: two steps
+
+ArgoCD applies a chart as soon as it merges, but an image changes only after a
+release tag is pushed, built and picked up by Image Updater. A chart change
+therefore runs against the image the chart pins **now**, not the one the same
+pull request builds (NEX-297 took conductor down for 35 minutes this way: a new
+init container ran a script the pinned image did not have, and Hookdeck does
+not retry the webhooks lost meanwhile).
+
+A chart may only rely on what its currently pinned image provides. A change
+that needs something new in the image ships in two pull requests:
+
+1. Change the image (Dockerfile, scripts, binaries), merge, release; Image
+   Updater bumps the pin.
+2. Then change the chart to use it.
+
+The alternative is a template that works with both images (the init container
+runs the script only if it exists), acceptable only when the old image really
+does not need the step.
+
+`scripts/ci/check-chart-image-compat.py` enforces the file part. For each chart
+whose `image.repository` is `lmapwns/nexus`, `nexus-conductor` or
+`nexus-analyst-prep`, it reads the pinned tag, finds the git tag (`v<x>`,
+`conductor-v<x>`, `analyst-prep-v<x>`), reads the Dockerfile at that tag with
+`git show` (no Docker) and collects the last stage's `COPY`/`ADD` destinations,
+`-o` outputs and `ln`/`cp`/`mv`/`install` targets. Every such path the chart's
+templates mention (comments and `mountPath` lines excluded) must be provided or
+be in the script's `BASE_IMAGE_PATHS`. A pinned tag with no git tag is an
+error, not a pass; the job checks out with `fetch-depth: 0` for that reason. It
+runs in the `moon config checks` job on every pull request (it is quick), not as
+a moon task.
+
+Only the top-level `image.repository`/`image.tag` of a chart is read; an image pinned elsewhere in the values (the analyst chart's `analyst.prepImage`) is not covered.
+
+Not covered: new CLI flags, subcommands or environment variables a chart passes
+to a binary the old image does not understand. The two-step rule still applies
+to them.
