@@ -17,6 +17,7 @@ use conductor::linear::IssueStateChange;
 use conductor::linear_api::LinearApiError;
 use conductor::registry::{GroupKey, GroupState};
 use conductor::review::ci_gate::CheckRun;
+use conductor::review::threads::{ThreadInfo, ThreadSession, ThreadsApi};
 use conductor::review::{
     store, PostedReview, PullRequest, ReviewGithub, ReviewIssue, ReviewLinear, Trigger,
 };
@@ -447,6 +448,126 @@ async fn approve_comments_and_leaves_the_issue_in_review(pool: PgPool) {
     let state = store::state(&s.h.pool, ISSUE_ID).await.unwrap().unwrap();
     assert_eq!(state.reviews_total, 1);
     assert_eq!(state.last_verdict.as_deref(), Some("approve"));
+}
+
+struct FakeThreads {
+    threads: HashMap<String, ThreadInfo>,
+    resolved: Arc<Mutex<Vec<String>>>,
+    refuse: Vec<String>,
+}
+
+struct FakeThreadSession {
+    threads: HashMap<String, ThreadInfo>,
+    resolved: Arc<Mutex<Vec<String>>>,
+    refuse: Vec<String>,
+}
+
+#[async_trait::async_trait]
+impl ThreadsApi for FakeThreads {
+    async fn open(&self) -> Result<Box<dyn ThreadSession>, GithubApiError> {
+        Ok(Box::new(FakeThreadSession {
+            threads: self.threads.clone(),
+            resolved: Arc::clone(&self.resolved),
+            refuse: self.refuse.clone(),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl ThreadSession for FakeThreadSession {
+    async fn inspect(&self, id: &str) -> Result<Option<ThreadInfo>, GithubApiError> {
+        Ok(self.threads.get(id).cloned())
+    }
+    async fn resolve(&self, id: &str) -> Result<(), GithubApiError> {
+        if self.refuse.iter().any(|r| r == id) {
+            return Err(GithubApiError::Malformed(
+                "Resource not accessible by integration".into(),
+            ));
+        }
+        self.resolved.lock().unwrap().push(id.to_string());
+        Ok(())
+    }
+}
+
+fn thread(number: u64, author: &str, resolved: bool) -> ThreadInfo {
+    ThreadInfo {
+        repo: REPO.into(),
+        number,
+        first_author: author.into(),
+        resolved,
+    }
+}
+
+fn verdict_with_threads(verdict: &str, sha: &str, threads: &[&str]) -> String {
+    let ids = threads
+        .iter()
+        .map(|t| format!("\"{t}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "mkdir -p .review && printf '%s' '{{\"verdict\":\"{verdict}\",\"prs\":[{{\"number\":316,\"head_sha\":\"{sha}\",\"review_id\":77,\"blocking\":0,\"non_blocking\":0,\"resolved_threads\":[{ids}]}}],\"summary\":\"Checked.\"}}' > .review/verdict.json"
+    )
+}
+
+async fn resolves_listed_threads(pool: PgPool, verdict: &str, expect_comment: &str) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.h.fake.set_turn(
+        50,
+        Some(&verdict_with_threads(
+            verdict,
+            &s.sha,
+            &[
+                "PRRT_ok",
+                "PRRT_human",
+                "PRRT_elsewhere",
+                "PRRT_done",
+                "PRRT_refused",
+            ],
+        )),
+    );
+    let resolved = Arc::new(Mutex::new(Vec::new()));
+    let threads = Arc::new(FakeThreads {
+        threads: HashMap::from([
+            ("PRRT_ok".to_string(), thread(316, "annette-review", false)),
+            ("PRRT_human".to_string(), thread(316, "someone", false)),
+            (
+                "PRRT_elsewhere".to_string(),
+                thread(999, "annette-review", false),
+            ),
+            ("PRRT_done".to_string(), thread(316, "annette-review", true)),
+            (
+                "PRRT_refused".to_string(),
+                thread(316, "annette-review", false),
+            ),
+        ]),
+        resolved: Arc::clone(&resolved),
+        refuse: vec!["PRRT_refused".into()],
+    });
+    let (_d, sink) =
+        s.h.start_with_threads(s.linear.clone(), s.github.clone(), None, Some(threads));
+
+    sink.submit(entered("In Review", "d1"));
+
+    assert!(wait_for_closed(&s.h).await);
+    assert!(wait_until(|| !s.linear.comments().is_empty()).await);
+    assert_eq!(*resolved.lock().unwrap(), vec!["PRRT_ok".to_string()]);
+    let comment = s.linear.comments()[0].clone();
+    assert!(comment.starts_with(expect_comment), "{comment}");
+    assert!(comment.contains("could not resolve"), "{comment}");
+    assert!(comment.contains("PRRT_refused"), "{comment}");
+    for skipped in ["PRRT_ok", "PRRT_human", "PRRT_elsewhere", "PRRT_done"] {
+        assert!(!comment.contains(skipped), "{skipped} in {comment}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_approval_resolves_the_threads_she_accepts_and_lists_the_ones_left_open(pool: PgPool) {
+    resolves_listed_threads(pool, "approve", "Review approved").await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_send_back_resolves_accepted_threads_too_and_still_sends_back(pool: PgPool) {
+    resolves_listed_threads(pool, "changes_requested", "Review send-back 1 of").await;
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1685,6 +1806,71 @@ async fn an_identity_that_is_not_ready_starts_no_session_and_says_why(pool: PgPo
     assert!(s.linear.moved.lock().unwrap().is_empty());
 }
 
+fn fake_app(dir: &std::path::Path, answer: &str) -> conductor::review::app::ReviewerApp {
+    use std::os::unix::fs::PermissionsExt;
+    let helper = dir.join("app-helper");
+    std::fs::write(&helper, format!("#!/bin/sh\ncat <<'EOF'\n{answer}\nEOF\n")).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    conductor::review::app::ReviewerApp {
+        helper,
+        app_id: "1".into(),
+        installation_id: "2".into(),
+        key_path: dir.join("key.pem"),
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_token_with_contents_write_starts_no_session_and_says_the_identity_is_not_ready(
+    pool: PgPool,
+) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    let mut launch = h.config.review_launch.clone().unwrap();
+    launch.app = Some(fake_app(
+        &h.state,
+        r#"{"token":"ghs_bad","permissions":{"contents":"write","pull_requests":"write"}}"#,
+    ));
+    h.config.review_launch = Some(launch.clone());
+    h.config.review.launch = Some(launch.clone());
+    let s = setup(h);
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    sink.submit(entered("In Review", "d1"));
+
+    assert!(wait_until(|| !s.linear.comments().is_empty()).await);
+    let comment = s.linear.comments()[0].clone();
+    assert!(
+        comment.starts_with("Review not started: the reviewer identity is not ready (")
+            && comment.contains("contents: write"),
+        "{comment}"
+    );
+    assert!(!comment.contains("ghs_bad"));
+    assert!(s.h.group(&review_key()).await.is_none());
+    assert!(!launch.identity_dir.join("token").exists());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_read_only_token_is_written_for_the_session_before_it_starts(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    let mut launch = h.config.review_launch.clone().unwrap();
+    launch.app = Some(fake_app(
+        &h.state,
+        r#"{"token":"ghs_read","permissions":{"contents":"read","pull_requests":"write","issues":"read","metadata":"read"}}"#,
+    ));
+    h.config.review_launch = Some(launch.clone());
+    h.config.review.launch = Some(launch.clone());
+    let s = setup(h);
+    s.h.fake.set_turn(50, Some(&verdict_cmd("approve", &s.sha)));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    sink.submit(entered("In Review", "d1"));
+
+    assert!(wait_for_closed(&s.h).await);
+    assert_eq!(
+        std::fs::read_to_string(launch.identity_dir.join("token")).unwrap(),
+        "ghs_read"
+    );
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn no_review_identity_directory_at_all_also_starts_no_session(pool: PgPool) {
     let mut h = Harness::new(pool).with_fake(50, 0, None, false);
@@ -2682,6 +2868,7 @@ fn reviewer_labels(
     let labels = conductor::review::ReviewerLabels {
         github: github.clone(),
         launch: conductor::dispatcher::ReviewLaunch {
+            app: None,
             launcher: "unused".into(),
             identity_dir: dir.path().to_path_buf(),
             switch: "unused".into(),

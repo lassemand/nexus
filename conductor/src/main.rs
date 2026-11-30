@@ -207,7 +207,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             tracing::info!(allowed_authors = ?config.review.allowed_authors, "pull requests by these authors are reviewed");
             let reviewer_labels = reviewer_labels(&github_api_url, config.review_launch.as_ref());
-            let reviews = review_deps(&config.review, github.clone(), reviewer_labels)?;
+            let threads = reviewer_threads(&github_api_url, config.review_launch.as_ref());
+            if let Some(launch) = &config.review_launch {
+                if let Some(app) = &launch.app {
+                    let worst = config.review.timeout
+                        + config.start_timeout
+                        + conductor::review::STUCK_GRACE;
+                    if let Err(why) = conductor::review::app::token_outlives(worst) {
+                        return Err(why.into());
+                    }
+                    tokio::spawn(conductor::review::app::renew_forever(
+                        app.clone(),
+                        launch.identity_dir.clone(),
+                    ));
+                }
+            }
+            let reviews = review_deps(&config.review, github.clone(), reviewer_labels, threads)?;
             match &config.model {
                 Some(model) => tracing::info!("claude model: {model}"),
                 None => {
@@ -293,6 +308,7 @@ fn review_deps(
     config: &ReviewConfig,
     github: Option<Arc<GithubRest>>,
     reviewer_labels: Option<ReviewerLabels>,
+    threads: Option<Arc<dyn conductor::review::threads::ThreadsApi>>,
 ) -> Result<Option<ReviewDeps>, Box<dyn std::error::Error>> {
     if !config.enabled {
         tracing::info!("CONDUCTOR_REVIEW_ENABLED is false; automatic and manual reviews are off");
@@ -334,6 +350,7 @@ fn review_deps(
         linear: Arc::new(linear),
         github,
         reviewer_labels,
+        threads,
     }))
 }
 
@@ -345,11 +362,8 @@ fn reviewer_labels(
     launch: Option<&conductor::dispatcher::ReviewLaunch>,
 ) -> Option<ReviewerLabels> {
     let launch = launch?;
-    let helper = std::env::var("GITHUB_APP_CREDENTIAL_HELPER")
-        .ok()
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| "/usr/local/bin/github-app-credential-helper".into());
-    let token = GithubToken::for_identity(&launch.identity_dir, std::path::PathBuf::from(helper))?;
+    let app = launch.app.as_ref()?;
+    let token = GithubToken::for_reviewer_app(app, &conductor::review::app::label_permissions());
     match GithubRest::new(api_url, token) {
         Ok(client) => Some(ReviewerLabels {
             github: Arc::new(client),
@@ -357,6 +371,22 @@ fn reviewer_labels(
         }),
         Err(e) => {
             tracing::warn!(error = %e, "cannot build the reviewer's GitHub client; labels use the author app");
+            None
+        }
+    }
+}
+
+/// The client that resolves review threads with a write token minted per
+/// verdict; `None` without the reviewer app, which resolves nothing.
+fn reviewer_threads(
+    api_url: &str,
+    launch: Option<&conductor::dispatcher::ReviewLaunch>,
+) -> Option<Arc<dyn conductor::review::threads::ThreadsApi>> {
+    let app = launch?.app.clone()?;
+    match conductor::review::threads::GraphqlThreads::new(api_url, app) {
+        Ok(client) => Some(Arc::new(client)),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot build the thread resolver; threads stay open");
             None
         }
     }

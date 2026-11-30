@@ -77,33 +77,18 @@ impl GithubToken {
             })
     }
 
-    /// A token for the reviewer app, minted by `helper` from what the
-    /// entrypoint prepared in `identity_dir` (`app.env` and `private-key.pem`);
-    /// `None` when that is missing or unreadable. The author's own app
-    /// variables are overridden, never used.
-    pub fn for_identity(identity_dir: &std::path::Path, helper: PathBuf) -> Option<Self> {
-        let text = std::fs::read_to_string(identity_dir.join("app.env")).ok()?;
-        let value = |key: &str| {
-            text.lines()
-                .find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
-        let app_id = value("REVIEW_APP_ID")?;
-        let installation_id = value("REVIEW_INSTALLATION_ID")?;
-        let key = identity_dir.join("private-key.pem");
-        Some(GithubToken::AppHelper {
-            helper,
-            env: vec![
-                ("GITHUB_APP_ID".into(), app_id),
-                ("GITHUB_APP_INSTALLATION_ID".into(), installation_id),
-                (
-                    "GITHUB_APP_PRIVATE_KEY_PATH".into(),
-                    key.to_string_lossy().into_owned(),
-                ),
-            ],
+    /// A token for the reviewer app, minted by its helper from the key only
+    /// conductor's uid can read, limited to `permissions`. The author's own app
+    /// variables are overridden, never used. The token lives in memory.
+    pub fn for_reviewer_app(
+        app: &crate::review::app::ReviewerApp,
+        permissions: &serde_json::Value,
+    ) -> Self {
+        GithubToken::AppHelper {
+            helper: app.helper.clone(),
+            env: app.helper_env(Some(permissions)),
             cached: Mutex::new(None),
-        })
+        }
     }
 
     async fn get(&self) -> Result<String, GithubApiError> {
@@ -620,24 +605,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_reviewer_identity_mints_with_its_own_app_and_signs_requests() {
+    async fn the_reviewer_app_mints_with_its_own_ids_and_limited_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("helper");
         std::fs::write(
             &helper,
-            "#!/bin/sh\ncat >/dev/null\necho password=tok-$GITHUB_APP_ID-$GITHUB_APP_INSTALLATION_ID\n",
+            "#!/bin/sh\ncat >/dev/null\n[ \"$GITHUB_APP_PERMISSIONS\" = '{\"pull_requests\":\"write\"}' ] || exit 1\necho password=tok-$GITHUB_APP_ID-$GITHUB_APP_INSTALLATION_ID\n",
         )
         .unwrap();
         std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
-        let identity = dir.path().join("identity");
-        std::fs::create_dir(&identity).unwrap();
-        std::fs::write(
-            identity.join("app.env"),
-            "REVIEW_APP_ID=11\nREVIEW_INSTALLATION_ID=22\n",
-        )
-        .unwrap();
-        let token = GithubToken::for_identity(&identity, helper).unwrap();
+        let app = crate::review::app::ReviewerApp {
+            helper,
+            app_id: "11".into(),
+            installation_id: "22".into(),
+            key_path: dir.path().join("key.pem"),
+        };
+        let token = GithubToken::for_reviewer_app(&app, &crate::review::app::label_permissions());
 
         let server = MockServer::start().await;
         Mock::given(method("DELETE"))
@@ -649,11 +633,5 @@ mod tests {
             .await;
         let c = GithubRest::new(&server.uri(), token).unwrap();
         c.remove_label("o/r", 7, "review").await.unwrap();
-    }
-
-    #[test]
-    fn an_identity_without_app_env_has_no_token() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(GithubToken::for_identity(dir.path(), PathBuf::from("/bin/true")).is_none());
     }
 }

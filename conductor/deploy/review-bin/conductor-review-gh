@@ -80,16 +80,10 @@ case "$cmd" in
 esac
 
 dir="${CONDUCTOR_REVIEW_IDENTITY_DIR:-}"
-[[ -n "$dir" && -f "${dir}/app.env" ]] || die "the reviewer identity is not set up"
-helper="${GITHUB_APP_CREDENTIAL_HELPER:-/usr/local/bin/github-app-credential-helper}"
+[[ -n "$dir" && -f "${dir}/token" && ! -L "${dir}/token" ]] || die "the reviewer's token is not set up"
 (
-  # shellcheck source=/dev/null
-  . "${dir}/app.env"
-  export GITHUB_APP_ID="$REVIEW_APP_ID"
-  export GITHUB_APP_INSTALLATION_ID="$REVIEW_INSTALLATION_ID"
-  export GITHUB_APP_PRIVATE_KEY_PATH="${dir}/private-key.pem"
-  token="$(printf 'protocol=https\nhost=github.com\n\n' | "$helper" get | sed -n 's/^password=//p')" || token=""
-  [[ -n "$token" ]] || { echo "conductor-review-gh: minting the reviewer app's token failed" >&2; exit 1; }
+  token="$(tr -d '[:space:]' < "${dir}/token")"
+  [[ -n "$token" ]] || { echo "conductor-review-gh: the reviewer's token file is empty" >&2; exit 1; }
 
   while IFS= read -r var; do
     case "$var" in GH_*|GITHUB_*|GIT_*|LD_PRELOAD|LD_LIBRARY_PATH|BROWSER|EDITOR|VISUAL|PAGER) unset "$var" ;; esac

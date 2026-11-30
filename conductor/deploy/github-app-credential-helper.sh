@@ -32,13 +32,18 @@ INSTALLATION_ID="${GITHUB_APP_INSTALLATION_ID:-}"
 KEY_PATH="${GITHUB_APP_PRIVATE_KEY_PATH:-$HOME/.config/github-app/private-key.pem}"
 API="${GITHUB_API_URL:-https://api.github.com}"
 
+# `token` mints an installation token and prints GitHub's whole answer
+# (`token`, `expires_at`, `permissions`) as JSON, so conductor can check what
+# the token may do before it hands the token on. `GITHUB_APP_PERMISSIONS`, a
+# JSON object, limits any minted token to that subset of the app's permissions.
+#
 # `app-slug` prints the app's slug (`GET /app`), from which its bot login
 # `<slug>[bot]` follows; the entrypoint uses it for the reviewer app.
 # Otherwise only `get` produces output. `store` and `erase` are stateless
 # no-ops here: the chained credential-cache holds the token, and git sends
 # `erase` to it when a credential is rejected.
 mode="${1:-}"
-[[ "$mode" == "get" || "$mode" == "app-slug" ]] || exit 0
+[[ "$mode" == "get" || "$mode" == "app-slug" || "$mode" == "token" ]] || exit 0
 
 if [[ "$mode" == "get" ]]; then
   # Drain stdin. Git will wait on us otherwise, and the host it is asking
@@ -91,9 +96,19 @@ if [[ "$mode" == "app-slug" ]]; then
   exit 0
 fi
 
+body='{}'
+if [[ -n "${GITHUB_APP_PERMISSIONS:-}" ]]; then
+  body="$(jq -cn --argjson permissions "$GITHUB_APP_PERMISSIONS" '{permissions: $permissions}')" || {
+    echo "github-app-credential-helper: GITHUB_APP_PERMISSIONS is not a JSON object" >&2
+    exit 1
+  }
+fi
+
 response="$(curl -fsS -X POST \
   -H "Authorization: Bearer ${jwt}" \
   -H "Accept: application/vnd.github+json" \
+  -H "Content-Type: application/json" \
+  -d "$body" \
   "${API}/app/installations/${INSTALLATION_ID}/access_tokens" 2>&1)" || {
     # Deliberately not echoing $response: it is an API error body, but this
     # path is one typo away from carrying a credential into the log.
@@ -105,6 +120,11 @@ token="$(printf '%s' "$response" | jq -r '.token // empty')"
 if [[ -z "$token" ]]; then
   echo "github-app-credential-helper: response contained no token" >&2
   exit 1
+fi
+
+if [[ "$mode" == "token" ]]; then
+  printf '%s\n' "$response" | jq -c '{token, expires_at, permissions}'
+  exit 0
 fi
 
 # x-access-token is the username GitHub expects for an installation token.

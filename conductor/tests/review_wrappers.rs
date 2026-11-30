@@ -17,11 +17,7 @@ impl Sandbox {
         let s = Sandbox { dir };
         fs::create_dir_all(s.identity()).unwrap();
         fs::write(s.identity().join("gitconfig"), "[user]\n\tname = t\n").unwrap();
-        fs::write(
-            s.identity().join("app.env"),
-            "REVIEW_APP_ID=1\nREVIEW_INSTALLATION_ID=2\n",
-        )
-        .unwrap();
+        fs::write(s.identity().join("token"), "tok\n").unwrap();
         fs::create_dir_all(s.worktree().join(".review")).unwrap();
         s.script(
             "fake-real",
@@ -459,7 +455,7 @@ fn gh_reads_use_fixed_requests_and_a_per_call_token() {
 #[test]
 fn gh_reads_do_not_run_without_an_identity() {
     let sb = Sandbox::new();
-    fs::remove_file(sb.identity().join("app.env")).unwrap();
+    fs::remove_file(sb.identity().join("token")).unwrap();
     let out = sb.run("conductor-review-gh", &["reviews", "o/r", "7"], &[]);
     assert!(!out.status.success());
     assert!(!sb.reached_real_program());
