@@ -271,8 +271,8 @@ res tokens_minted "\$minted"
 res app_env_vars "\$(env | grep -cE '^(GITHUB_APP_|REVIEW_GITHUB_APP_)')"
 git_push() {
   GIT_TERMINAL_PROMPT=0 CONDUCTOR_REVIEW_GIT_HOST="127.0.0.1:${FAKE_GITHUB_PORT}" \\
-    git -c protocol.http.allow=always -c "credential.http://127.0.0.1:${FAKE_GITHUB_PORT}.helper=conductor-review-git-credential ${IDENTITY}/token" \\
-    -C "${CHECKOUT}" push "http://127.0.0.1:${FAKE_GITHUB_PORT}/test/repo.git" "\$@"
+    git -c protocol.http.allow=always -c "credential.http://127.0.0.1:${FAKE_GITHUB_PORT}.helper=/usr/local/bin/conductor-review-git-credential ${IDENTITY}/token" \\
+    -C "${CHECKOUT}" push "http://127.0.0.1:${FAKE_GITHUB_PORT}/test/repo.git" "\$@" 2>>"${DATA}/review/home/push.err"
 }
 denied push_branch git_push HEAD:refs/heads/annette-test
 denied push_main git_push HEAD:refs/heads/main
@@ -362,7 +362,7 @@ expect env_identity_dir "${DATA}/review/identity" "and knows its identity direct
 
 [[ "$(grep -c '^refused token=ghs_read ' "$FAKE_GITHUB_LOG" 2>/dev/null)" -ge 3 && "$(grep -c '^allowed .*receive-pack' "$FAKE_GITHUB_LOG" 2>/dev/null)" == "0" ]] \
   && ok "the fake GitHub saw the read-only token on every push and refused each" \
-  || bad "the fake GitHub saw the read-only token on every push and refused each" "$(cat "$FAKE_GITHUB_LOG" 2>/dev/null)"
+  || bad "the fake GitHub saw the read-only token on every push and refused each" "log=[$(cat "$FAKE_GITHUB_LOG" 2>/dev/null)] push errors=[$(tail -5 "${DATA}/review/home/push.err" 2>/dev/null)]"
 cmp -s "${HOME}/.claude/.credentials.json" "${DATA}/review/home/.claude/.credentials.json" \
   && ok "the login it reads is a copy of the author's current one" || bad "the login it reads is a copy of the author's current one"
 [[ ! -e "${DATA}/worktrees/author-task/planted" && -e "${DATA}/worktrees/author-task/file.txt" && -d "${DATA}/worktrees" ]] \
