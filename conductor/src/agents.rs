@@ -6,8 +6,11 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::dispatcher::ReviewLaunch;
 
@@ -17,9 +20,24 @@ pub const DEFAULT_AGENT_DIR: &str = "/etc/conductor/agents";
 /// The reviewer definition's file name.
 pub const REVIEWER_FILE: &str = "reviewer.md";
 
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static REFRESH_LOCK: Mutex<()> = Mutex::new(());
+
+fn unique_tmp(dir: &Path, name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{name}.{}.{n}.{nanos:x}.tmp", std::process::id()))
+}
+
 /// Writes `contents` to `dest` through a temporary file in the same directory
 /// and a rename, so a reader sees the old file or the new one, never half.
-/// Does nothing, and returns `false`, when `dest` already holds `contents`.
+/// The temporary file has a unique name, is created with `O_EXCL` and
+/// `O_NOFOLLOW` (an existing entry, a planted symlink included, makes the write
+/// fail) and gets its mode on the open handle. Does nothing, and returns
+/// `false`, when `dest` already holds `contents`.
 pub fn write_atomic(dest: &Path, contents: &[u8], mode: u32) -> std::io::Result<bool> {
     if fs::read(dest).map(|c| c == contents).unwrap_or(false) {
         return Ok(false);
@@ -29,18 +47,29 @@ pub fn write_atomic(dest: &Path, contents: &[u8], mode: u32) -> std::io::Result<
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let tmp = unique_tmp(dir, &name);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(&tmp)?;
     let result = (|| {
-        let mut f = fs::File::create(&tmp)?;
         f.write_all(contents)?;
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
         f.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
         fs::rename(&tmp, dest)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result.map(|()| true)
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
 }
 
 fn sources(src: &Path) -> Vec<(String, Vec<u8>)> {
@@ -72,6 +101,7 @@ pub fn refresh_agents(src: &Path, author_dir: &Path, reviewer_dir: Option<&Path>
         tracing::warn!(dir = %src.display(), "no agent definitions to refresh");
         return 0;
     }
+    let _guard = REFRESH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut changed = 0;
     for (name, bytes) in &files {
         let mut targets = vec![(author_dir.join(name), 0o644)];
@@ -106,8 +136,9 @@ pub fn refresh_agents_from_env(review: Option<&ReviewLaunch>) -> usize {
     };
     let reviewer_dir = review
         .and_then(|l| l.identity_dir.parent())
-        .map(|root| root.join("home/.claude/agents"))
-        .filter(|d| d.is_dir());
+        .map(|root| root.join("home/.claude"))
+        .filter(|d| is_real_dir(d) && is_real_dir(&d.join("agents")))
+        .map(|d| d.join("agents"));
     refresh_agents(
         Path::new(&src),
         &home.join(".claude/agents"),
@@ -159,5 +190,62 @@ mod tests {
             fs::read_to_string(author.join("backend.md")).unwrap(),
             "keep"
         );
+    }
+
+    #[test]
+    fn a_planted_symlink_at_the_temp_path_is_never_followed() {
+        let t = tempfile::tempdir().unwrap();
+        let target = t.path().join("victim");
+        fs::write(&target, "secret").unwrap();
+        let dir = t.path().join("d");
+        fs::create_dir(&dir).unwrap();
+        let tmp = unique_tmp(&dir, "x.md");
+        std::os::unix::fs::symlink(&target, &tmp).unwrap();
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&tmp);
+        assert!(f.is_err());
+        for _ in 0..50 {
+            let a = unique_tmp(&dir, "x.md");
+            assert_ne!(a, unique_tmp(&dir, "x.md"));
+        }
+        std::os::unix::fs::symlink(&target, dir.join("x.md")).unwrap();
+        write_atomic(&dir.join("x.md"), b"new", 0o666).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "secret");
+        assert_eq!(fs::read_to_string(dir.join("x.md")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_symlinked_reviewer_directory_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("review");
+        fs::create_dir_all(root.join("home/.claude")).unwrap();
+        let elsewhere = t.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("home/.claude/agents")).unwrap();
+        assert!(!is_real_dir(&root.join("home/.claude/agents")));
+        assert!(is_real_dir(&root.join("home/.claude")));
+    }
+
+    #[test]
+    fn concurrent_refreshes_leave_whole_files_and_no_temp_files() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, author) = (t.path().join("s"), t.path().join("a"));
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&author).unwrap();
+        fs::write(src.join("backend.md"), "x".repeat(100_000)).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (s, a) = (src.clone(), author.clone());
+                std::thread::spawn(move || refresh_agents(&s, &a, None))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(fs::read(author.join("backend.md")).unwrap().len(), 100_000);
+        assert_eq!(fs::read_dir(&author).unwrap().count(), 1);
     }
 }

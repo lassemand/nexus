@@ -1816,19 +1816,32 @@ pub async fn launch_session(
         target.to_string_lossy().into_owned(),
     )];
 
-    crate::agents::refresh_agents_from_env(spec.review_launch.as_ref());
-
     tracing::info!(group = %slug, resume, "starting session");
-    runtime
-        .start(&slug, &worktree, &argv, &env)
-        .await
-        .map_err(|e| e.to_string())?;
+    start_after_refresh(runtime, &slug, &worktree, &argv, &env, || {
+        crate::agents::refresh_agents_from_env(spec.review_launch.as_ref());
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
     let reached = wait_for_group_state(registry, &slug, spec.start_timeout, events, |s| {
         !matches!(s, GroupState::Starting { .. })
     })
     .await;
     start_outcome(reached, spec.start_timeout)
+}
+
+/// Runs `refresh` (the agent definitions), then starts the session, so the
+/// session never reads a definition older than the start.
+async fn start_after_refresh(
+    runtime: &dyn SessionRuntime,
+    slug: &str,
+    worktree: &Path,
+    argv: &[String],
+    env: &[(String, String)],
+    refresh: impl FnOnce(),
+) -> Result<(), crate::tmux::TmuxError> {
+    refresh();
+    runtime.start(slug, worktree, argv, env).await
 }
 
 /// The session's `CARGO_TARGET_DIR`: the shared directory when one is
@@ -2281,6 +2294,64 @@ fn delivery_id(event: &InboundEvent) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    struct OrderRuntime(std::sync::Arc<StdMutex<Vec<&'static str>>>);
+
+    #[async_trait::async_trait]
+    impl SessionRuntime for OrderRuntime {
+        async fn start(
+            &self,
+            _: &str,
+            _: &Path,
+            _: &[String],
+            _: &[(String, String)],
+        ) -> Result<(), crate::tmux::TmuxError> {
+            self.0.lock().unwrap().push("start");
+            Ok(())
+        }
+        async fn exists(&self, _: &str) -> bool {
+            true
+        }
+        async fn pane_pid(&self, _: &str) -> Option<u32> {
+            None
+        }
+        async fn clients(&self, _: &str) -> Vec<String> {
+            vec![]
+        }
+        async fn list_sessions(&self) -> Result<Vec<String>, crate::tmux::TmuxError> {
+            Ok(vec![])
+        }
+        async fn deliver(&self, _: &str, _: &str) -> Result<(), crate::tmux::TmuxError> {
+            Ok(())
+        }
+        async fn submit(&self, _: &str) -> Result<(), crate::tmux::TmuxError> {
+            Ok(())
+        }
+        async fn interrupt(&self, _: &str) -> Result<(), crate::tmux::TmuxError> {
+            Ok(())
+        }
+        async fn kill(&self, _: &str) -> Result<(), crate::tmux::TmuxError> {
+            Ok(())
+        }
+        async fn detach_clients(&self, _: &str) -> Result<(), crate::tmux::TmuxError> {
+            Ok(())
+        }
+        fn attach_command(&self, _: &str, _: bool) -> Vec<String> {
+            vec![]
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_refresh_runs_before_the_session_starts() {
+        let order = std::sync::Arc::new(StdMutex::new(Vec::new()));
+        let rt = OrderRuntime(order.clone());
+        let o2 = order.clone();
+        start_after_refresh(&rt, "s", Path::new("/w"), &[], &[], move || {
+            o2.lock().unwrap().push("refresh")
+        })
+        .await
+        .unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["refresh", "start"]);
+    }
 
     #[test]
     fn description_model_parsing() {
