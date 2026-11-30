@@ -276,8 +276,9 @@ sync_repo() {
 # ── agent definitions ────────────────────────────────────────────────────────
 
 install_agents() {
-  # Copied on every start so the ConfigMap stays the source of truth and an
-  # edit there takes effect on the next restart.
+  # Copied at pod start; conductor refreshes the same files (and the reviewer's
+  # copy) before every session start and resume, so an edit to the ConfigMap
+  # needs no restart.
   local src="${CONDUCTOR_AGENT_DIR:-/etc/conductor/agents}"
   if compgen -G "${src}/*.md" >/dev/null; then
     cp -f "${src}"/*.md "$HOME/.claude/agents/"

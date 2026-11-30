@@ -1,8 +1,9 @@
 # Agent definitions (the files live in infra/agents/; files/agents here is a
 # relative symlink to it, because Helm only reads files inside the chart),
-# copied into $HOME/.claude/agents/ by the entrypoint on
-# every start — so this ConfigMap is the source of truth and an edit here takes
-# effect on the next restart.
+# copied into $HOME/.claude/agents/ (and reviewer.md into the reviewer's home)
+# by the entrypoint at pod start and by conductor before every session start
+# and resume — so this ConfigMap is the source of truth and an edit here takes
+# effect on the next session start, with no pod restart.
 #
 # backend.md is a verbatim copy of the definition that was on the Mac. Later
 # changes have to be made here, not there; the two are no longer linked.
