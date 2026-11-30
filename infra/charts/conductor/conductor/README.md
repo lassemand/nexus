@@ -501,7 +501,10 @@ app has, so the key never reaches the review session:
   session through `identity/token` (replaced atomically). It is world-readable
   because conductor cannot hand a file to uid 1001 without privileges; the
   directory is writable only by conductor and the token is read-only on the
-  repository.
+  repository. Deviation from "readable by uid 1001 only": a third uid in the pod
+  would read it (Pull requests write, so it could post a review as Annette); the
+  pod has only conductor's uid and 1001 today, and conductor's uid can read her
+  key anyway.
 - **Who reads it.** `github-mcp-server` is started by
   `conductor-review-github-mcp`, which passes the file's content as
   `GITHUB_PERSONAL_ACCESS_TOKEN` (the deployed version, 1.12.2, reads it once at

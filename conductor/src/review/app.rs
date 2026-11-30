@@ -220,11 +220,17 @@ impl ReviewerApp {
 /// The file is world-readable: conductor cannot hand a file to another uid
 /// without privileges, and the directory is read-only for everyone but
 /// conductor. The token is read-only on the repository and expires within the
-/// hour.
+/// hour. Each write uses its own temporary name, so concurrent writers never
+/// unlink each other's file.
 pub fn write_token_file(dir: &Path, token: &str) -> Result<(), TokenError> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = dir.join(format!(".{TOKEN_FILE}.{}", std::process::id()));
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".{TOKEN_FILE}.{}.{}",
+        std::process::id(),
+        WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let result = (|| -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         let mut file = std::fs::OpenOptions::new()

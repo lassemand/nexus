@@ -201,7 +201,7 @@ The wrapper accepts only that file name and only the keys `commit_id`, `event`,
 {
   "commit_id": "<head_sha from the prompt>",
   "event": "REQUEST_CHANGES",
-  "body": "**Annette** (automated reviewer): <summary>\n\nBlocking: 2, non-blocking: 1. Earlier threads resolved: 3, still open: 1.",
+  "body": "**Annette** (automated reviewer): <summary>\n\nBlocking: 2, non-blocking: 1. Earlier threads accepted: 3, not accepted: 1.",
   "comments": [
     {"path": "conductor/src/review/mod.rs", "line": 412, "side": "RIGHT",
      "body": "**Annette** (automated reviewer): <problem>. Failure: <concrete scenario>. Fix: <suggestion>."}
@@ -210,7 +210,7 @@ The wrapper accepts only that file name and only the keys `commit_id`, `event`,
 ```
 
 - `event` is `REQUEST_CHANGES` when the PR has any blocking finding, or any
-  thread of yours still open from an earlier review. Otherwise `APPROVE`;
+  thread of yours from an earlier review that you did not accept (not in `resolved_threads`). Otherwise `APPROVE`;
   non-blocking comments go into the `APPROVE` review.
 - Inline comments go on the exact line of the PR's new version (`side:
   RIGHT`; `start_line` for a range). A finding with no line in the diff goes in
@@ -239,7 +239,7 @@ Write the verdict to the path the prompt gives, exactly in this shape:
 - `verdict` is `changes_requested` if any PR got `REQUEST_CHANGES`, otherwise
   `approve`.
 - One entry per `PR:` line of the prompt, with the SHA from the prompt.
-- `blocking` counts the blocking findings plus your threads still open.
+- `blocking` counts the blocking findings plus your earlier threads you did not accept (those left out of `resolved_threads`).
 - `resolved_threads` lists the `id` (`PRRT_…`) of each of your threads on that
   PR that you checked and accept, from `conductor-review-gh threads`; an empty
   list or no field resolves nothing. Conductor resolves them for both verdicts

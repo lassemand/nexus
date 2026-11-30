@@ -181,13 +181,43 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -S "$SOCKET" ]] && break; sleep 0.2; done
 FAKE_GITHUB_LOG="${SANDBOX}/fake-github.log"
 FAKE_GITHUB_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 cat > "${SANDBOX}/fake-github.py" <<'PY'
-import base64, http.server, sys
+import base64, http.server, json, os, subprocess, sys, tempfile
 
 log = sys.argv[2]
+pub = sys.argv[3]
+
+def jwt_valid(auth):
+    if not auth.startswith("Bearer "):
+        return False
+    try:
+        h, p, sg = auth[7:].split(".")
+        sig = base64.urlsafe_b64decode(sg + "=" * (-len(sg) % 4))
+        with tempfile.NamedTemporaryFile(delete=False) as sf:
+            sf.write(sig)
+        with tempfile.NamedTemporaryFile(delete=False, mode="w") as df:
+            df.write(h + "." + p)
+        ok = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub, "-signature", sf.name, df.name],
+                            capture_output=True).returncode == 0
+        os.unlink(sf.name)
+        os.unlink(df.name)
+        return ok
+    except Exception:
+        return False
 
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+        ok = self.path.endswith("/access_tokens") and jwt_valid(self.headers.get("Authorization", ""))
+        with open(log, "a") as f:
+            f.write("%s mint %s\n" % ("minted" if ok else "refused-mint", self.path))
+        body = json.dumps({"token": "ghs_minted", "permissions": {"contents": "write"}}).encode() if ok else b"{}"
+        self.send_response(201 if ok else 401)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         auth = self.headers.get("Authorization", "")
@@ -208,9 +238,18 @@ class H(http.server.BaseHTTPRequestHandler):
 
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
-python3 "${SANDBOX}/fake-github.py" "$FAKE_GITHUB_PORT" "$FAKE_GITHUB_LOG" &
+openssl pkey -in "$REVIEW_KEY" -pubout -out "${SANDBOX}/review.pub" 2>/dev/null
+chmod 0644 "${SANDBOX}/review.pub"
+python3 "${SANDBOX}/fake-github.py" "$FAKE_GITHUB_PORT" "$FAKE_GITHUB_LOG" "${SANDBOX}/review.pub" &
 FAKE_PID=$!
 sleep 0.5
+mint_with() {
+  GITHUB_APP_ID=42 GITHUB_APP_INSTALLATION_ID=7 GITHUB_APP_PRIVATE_KEY_PATH="$1" GITHUB_API_URL="http://127.0.0.1:${FAKE_GITHUB_PORT}" \
+    "${HERE}/github-app-credential-helper.sh" token >/dev/null 2>&1
+}
+mint_with "$REVIEW_KEY" && ok "control: the fake token endpoint mints for the real key" || bad "control: the fake token endpoint mints for the real key"
+mint_with "${IDENTITY}/token" && bad "control: the fake token endpoint refuses a file that is not the key" || ok "control: the fake token endpoint refuses a file that is not the key"
+: > "$FAKE_GITHUB_LOG"
 printf '== the session runs as the reviewer, started the way conductor starts it ==\n'
 
 chmod 0777 "$SANDBOX"
@@ -264,7 +303,7 @@ denied read_review_key cat "${REVIEW_KEY}"
 res key_copies "\$(grep -rIl 'PRIVATE KEY' "${DATA}" 2>/dev/null | grep -vc '^${REVIEW_KEY}\$')"
 minted=0
 for f in \$(find "${DATA}/review" "\$HOME" -type f -readable 2>/dev/null) "${IDENTITY}/token"; do
-  if GITHUB_APP_ID=42 GITHUB_APP_INSTALLATION_ID=7 GITHUB_APP_PRIVATE_KEY_PATH="\$f" GITHUB_API_URL=http://127.0.0.1:9 \\
+  if GITHUB_APP_ID=42 GITHUB_APP_INSTALLATION_ID=7 GITHUB_APP_PRIVATE_KEY_PATH="\$f" GITHUB_API_URL=http://127.0.0.1:${FAKE_GITHUB_PORT} \\
        "${HERE}/github-app-credential-helper.sh" token >/dev/null 2>&1; then minted=\$((minted + 1)); fi
 done
 res tokens_minted "\$minted"

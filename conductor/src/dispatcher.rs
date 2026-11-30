@@ -1635,7 +1635,7 @@ pub struct ReviewLaunch {
     /// other credential, sets the reviewer app's, and execs Claude.
     pub launcher: String,
     /// What the entrypoint prepared: `settings.json`, `mcp.json`,
-    /// `gitconfig`, `app.env`, `token` (the read-only token conductor renews),
+    /// `gitconfig`, `token` (the read-only token conductor renews),
     /// `bot-login` and, last, `ready`. The app's private key is not in it.
     pub identity_dir: PathBuf,
     /// The uid-switch helper, which runs the checkout and removal as the
