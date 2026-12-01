@@ -1,13 +1,13 @@
 //! Danish managers' transactions (NEX-282): ESMA-template releases on MFN
 //! parsed into `DK_MAR` insider messages, by the poll and by nordic-live.
 //!
-//! `fixtures/mfn/danish/managers_transactions.json` holds 17 real MFN items
+//! `fixtures/mfn/danish/managers_transactions.json` holds 18 real MFN items
 //! (Novo Nordisk, Demant, Rockwool, GN Store Nord, Royal Unibrew, Torm, Vestas):
 //! English and Danish forms, language twins, several persons and transaction
 //! blocks in one release, an amendment, wrapped table cells, a plain layout,
-//! one date per labelled price/volume row, a PDF-only release, an old short
-//! form, and a buyback and a major-shareholder notice that must not be
-//! selected.
+//! one date per labelled price/volume row, rows one share off their stated
+//! aggregate, a PDF-only release, an old short form, and a buyback and a
+//! major-shareholder notice that must not be selected.
 
 use async_trait::async_trait;
 use backon::ExponentialBuilder;
@@ -51,6 +51,7 @@ const VESTAS_BUYBACK: &str = "2baf40c9";
 const VESTAS_MAJOR: &str = "1d9a6bf7";
 const TORM_SHORT_FORM: &str = "5d861fe0";
 const TORM_LABELLED_DATES: &str = "628d90b0";
+const TORM_ONE_SHARE_OFF: &str = "6fddc9d8";
 
 fn raw_items() -> Vec<serde_json::Value> {
     serde_json::from_str(FIXTURE).unwrap()
@@ -807,4 +808,36 @@ fn which_spellings_can_name_one_person() {
         "Karen Fjelsted Rasmussen"
     ));
     assert!(!similar_names("Ann Marie Lund Holm", "Ann Mette Lund Hald"));
+}
+
+#[test]
+fn rows_one_share_off_their_aggregate_are_published_as_written() {
+    let ts = parse(TORM_ONE_SHARE_OFF).unwrap();
+    let rows: Vec<_> = ts
+        .iter()
+        .map(|t| (t.transaction_date.to_string(), t.unit_price, t.volume))
+        .collect();
+    let row = |d: &str, p: &str, v: &str| (d.to_string(), Some(dec(p)), dec(v));
+    assert_eq!(
+        rows,
+        [
+            row("2026-05-20", "131.8", "85067"),
+            row("2026-05-20", "144.4", "85067"),
+            row("2026-05-18", "206.20", "30603"),
+            row("2026-05-18", "205.16", "348441"),
+            row("2026-05-20", "207.57", "170133"),
+        ]
+    );
+}
+
+#[test]
+fn rows_more_than_one_share_off_their_aggregate_are_refused() {
+    let text = news(TORM_ONE_SHARE_OFF)
+        .text
+        .unwrap()
+        .replace("170,133", "170,132");
+    assert!(matches!(
+        esma_release::parse(&text, DANISH),
+        Err(MarParseError::AggregateMismatch { .. })
+    ));
 }

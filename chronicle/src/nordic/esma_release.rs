@@ -24,6 +24,9 @@
 //! date of its label; a pair whose label has no date is refused.
 //! Each block's price/volume pairs must add up to its stated aggregated volume,
 //! else the release is refused: a misread separator must not become a trade.
+//! A difference of one share is an issuer's typo (a misread separator moves a
+//! number by a factor of 1000): the pairs are published as written, with a
+//! warning.
 //!
 //! Nothing is guessed: a release without the form in its text (the form is a
 //! PDF attachment) is [`MarParseError::FormNotInText`], one in the older Danish
@@ -1468,10 +1471,16 @@ pub fn parse(text: &str, langs: &[Lang]) -> Result<Vec<ParsedMarTransaction>, Ma
             let stated = aggregated_volume(&block.aggregated, vocab);
             let sum: Decimal = found.iter().map(|p| p.volume).sum();
             if !stated.is_empty() && !stated.contains(&sum) {
-                return Err(MarParseError::AggregateMismatch {
-                    stated: stated[0].to_string(),
-                    sum: sum.to_string(),
-                });
+                match stated.iter().find(|s| (sum - **s).abs() <= Decimal::ONE) {
+                    Some(s) => tracing::warn!(stated = %s, sum = %sum,
+                        "price/volume pairs differ from the aggregated volume by one share, published as written"),
+                    None => {
+                        return Err(MarParseError::AggregateMismatch {
+                            stated: stated[0].to_string(),
+                            sum: sum.to_string(),
+                        })
+                    }
+                }
             }
             for pair in found {
                 let index = out.len();

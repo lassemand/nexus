@@ -145,7 +145,7 @@ pub fn is_managers_transaction(item: &NewsItem) -> bool {
 }
 
 /// Counts of one [`build`], for logs and metrics.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct InsiderStats {
     /// Managers' transaction items seen.
     pub items: usize,
@@ -155,6 +155,8 @@ pub struct InsiderStats {
     pub other_language: usize,
     /// Could not be parsed (and have no parsed twin).
     pub parse_errors: usize,
+    /// The publish instant of each release counted in `parse_errors`.
+    pub parse_errors_published_at: Vec<DateTime<Utc>>,
     /// Rejected for a zero price on a BUY or SELL.
     pub suspicious_zero_price: usize,
     /// Finnish copies skipped because the English copy was read.
@@ -165,6 +167,21 @@ pub struct InsiderStats {
     pub form_not_in_text: usize,
     /// In the older short form without a unit price.
     pub unsupported_form: usize,
+}
+
+impl InsiderStats {
+    /// The parse errors of releases published after `cursor`: those a run reads
+    /// for the first time. Without a cursor every parse error counts.
+    pub fn parse_errors_after(&self, cursor: Option<DateTime<Utc>>) -> usize {
+        match cursor {
+            Some(c) => self
+                .parse_errors_published_at
+                .iter()
+                .filter(|t| **t > c)
+                .count(),
+            None => self.parse_errors,
+        }
+    }
 }
 
 /// The messages to publish for a set of items, oldest first.
@@ -300,6 +317,7 @@ pub fn build(company: &Company, items: &[&NewsItem]) -> Batch {
             stats.suspicious_zero_price += 1;
         } else {
             stats.parse_errors += 1;
+            stats.parse_errors_published_at.push(item.published_at);
         }
         warn!(
             ticker = %company.ticker,
@@ -384,7 +402,10 @@ fn build_esma(company: &Company, items: &[&NewsItem]) -> Batch {
                     MarParseError::FormNotInText => stats.form_not_in_text += 1,
                     MarParseError::UnsupportedForm => stats.unsupported_form += 1,
                     MarParseError::SuspiciousZeroPrice { .. } => stats.suspicious_zero_price += 1,
-                    _ => stats.parse_errors += 1,
+                    _ => {
+                        stats.parse_errors += 1;
+                        stats.parse_errors_published_at.push(item.published_at);
+                    }
                 }
                 let quiet = matches!(
                     e,
@@ -1046,5 +1067,32 @@ mod tests {
         sorted.sort();
         assert_eq!(times, sorted);
         assert_eq!(b.messages[0].1.person_name, "Sami Takaluoma");
+    }
+}
+
+#[cfg(test)]
+mod parse_errors_after_tests {
+    use super::*;
+
+    fn at(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn only_releases_after_the_cursor_count() {
+        let stats = InsiderStats {
+            parse_errors: 2,
+            parse_errors_published_at: vec![at("2026-05-21T06:52:29Z"), at("2026-11-28T10:00:00Z")],
+            ..Default::default()
+        };
+        assert_eq!(stats.parse_errors_after(None), 2);
+        assert_eq!(
+            stats.parse_errors_after(Some(at("2026-11-24T15:28:36Z"))),
+            1
+        );
+        assert_eq!(
+            stats.parse_errors_after(Some(at("2026-11-28T10:00:00Z"))),
+            0
+        );
     }
 }

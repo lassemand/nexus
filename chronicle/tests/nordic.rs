@@ -1145,3 +1145,78 @@ async fn a_failing_announcement_send_leaves_the_cursor() {
     assert_eq!(cursor_of(&db, "FFARMS", "XCSE").await, None);
     db.drop_db().await;
 }
+
+/// A Danish managers' transaction whose rows (85,067 + 85,067) are 4 shares
+/// off its stated aggregated volume, so it never parses.
+fn unparsable_torm_release() -> Value {
+    let all: Vec<Value> = serde_json::from_str(include_str!(
+        "fixtures/mfn/danish/managers_transactions.json"
+    ))
+    .unwrap();
+    let mut item = all
+        .into_iter()
+        .find(|i| i["news_id"].as_str().unwrap().starts_with("6fddc9d8"))
+        .unwrap();
+    for field in ["text", "html"] {
+        let body = item["content"][field]
+            .as_str()
+            .unwrap()
+            .replace("170,133", "170,130");
+        item["content"][field] = Value::String(body);
+    }
+    item
+}
+
+async fn ingest_torm(db: &TestDb, server: &MockServer, backfill: bool) -> usize {
+    let insiders = common::VecInsiders::default();
+    let mut feed = MfnClient::new(server.uri(), Duration::ZERO).unwrap();
+    let company = Company {
+        ticker: "TRMD-A".into(),
+        exchange_mic: "XCSE".into(),
+        mfn_slug: Some("torm".into()),
+        name: None,
+        isin: None,
+    };
+    let outcome = chronicle_lib::nordic::ingest::ingest_company(
+        &db.pool,
+        &mut feed,
+        &VecSink::default(),
+        &insiders,
+        &company,
+        "torm",
+        backfill,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.insiders.parse_errors, 1,
+        "the release is read every run"
+    );
+    outcome.new_parse_errors
+}
+
+#[tokio::test]
+async fn a_release_that_does_not_parse_counts_only_in_the_run_that_first_reads_it() {
+    let Some(db) = TestDb::create().await else {
+        return;
+    };
+    db.add_company("TRMD-A", "XCSE", "torm").await;
+    let server = MockServer::start().await;
+    serve_feed(&server, "torm", &[unparsable_torm_release()], 48).await;
+
+    assert_eq!(
+        ingest_torm(&db, &server, false).await,
+        1,
+        "first read, no cursor"
+    );
+    assert_eq!(
+        ingest_torm(&db, &server, false).await,
+        0,
+        "re-read behind the cursor"
+    );
+    assert_eq!(
+        ingest_torm(&db, &server, true).await,
+        1,
+        "a backfill counts everything"
+    );
+}
