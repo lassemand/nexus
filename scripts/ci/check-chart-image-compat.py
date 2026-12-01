@@ -59,8 +59,9 @@ def git(root, *args):
 
 def await_tag(root, tag, wait, poll):
     """Resolves a release tag, fetching tags from origin until it exists or `wait`
-    seconds have passed."""
+    seconds have passed. A failed fetch's error is kept in the message."""
     deadline = time.monotonic() + wait
+    fetch_error = ""
     while True:
         r = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"],
@@ -71,12 +72,19 @@ def await_tag(root, tag, wait, poll):
             return
         if time.monotonic() >= deadline:
             waited = f" after waiting {wait:g} s" if wait else ""
-            raise LookupError(f"tag {tag} does not exist{waited}")
+            detail = f"; last fetch failed: {fetch_error}" if fetch_error else ""
+            raise LookupError(f"tag {tag} does not exist{waited}{detail}")
         time.sleep(poll)
-        subprocess.run(
-            ["git", "-C", str(root), "fetch", "--quiet", "--tags", "origin"],
-            capture_output=True,
-        )
+        try:
+            f = subprocess.run(
+                ["git", "-C", str(root), "fetch", "--quiet", "--tags", "origin"],
+                capture_output=True,
+                text=True,
+                timeout=max(1, deadline - time.monotonic()),
+            )
+            fetch_error = f.stderr.strip() if f.returncode != 0 else ""
+        except subprocess.TimeoutExpired:
+            fetch_error = "git fetch timed out"
 
 
 def logical_lines(text):
@@ -175,6 +183,7 @@ def check(root, tag_wait=0, tag_poll=TAG_POLL_SECONDS):
 
     A missing release tag is waited for up to `tag_wait` seconds."""
     errors = []
+    missing = {}
     for values in sorted(Path(root, "infra/charts").glob("*/*/values.yaml")):
         chart_dir = values.parent
         pin = pinned_image(values)
@@ -185,7 +194,13 @@ def check(root, tag_wait=0, tag_poll=TAG_POLL_SECONDS):
         tag = f"{prefix}{version}"
         name = chart_dir.name
         try:
-            await_tag(root, tag, tag_wait, tag_poll)
+            if tag in missing:
+                raise LookupError(missing[tag])
+            try:
+                await_tag(root, tag, tag_wait, tag_poll)
+            except LookupError as e:
+                missing[tag] = str(e)
+                raise
             files, dirs = provided_paths(root, tag, dockerfile)
         except LookupError as e:
             errors.append(
