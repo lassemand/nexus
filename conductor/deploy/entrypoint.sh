@@ -568,8 +568,11 @@ configure_mcp() {
 #              the chart's root init container (this uid cannot make a
 #              directory the reviewer owns); each checkout in it is made by
 #              conductor-review-switch --checkout
-#   identity/  read-only for the reviewer: app.env, private-key.pem, gitconfig,
-#              mcp.json, settings.json, bot-login, ready (or not-ready)
+#   identity/  read-only for the reviewer: token (a read-only installation
+#              token conductor renews), gitconfig, mcp.json, settings.json,
+#              bot-login, ready (or not-ready). Never the app's private key:
+#              anyone holding it can mint a token with every permission the app
+#              has. It stays under conductor's own home, mode 0600.
 #   home/      the reviewer's HOME, writable by it
 #   cargo/     its own CARGO_HOME; target/ its own CARGO_TARGET_DIR
 #
@@ -605,6 +608,8 @@ configure_review_identity() {
   local dir="$REVIEW_IDENTITY_DIR"
   local rhome="${root}/home"
   local helper="${GITHUB_APP_CREDENTIAL_HELPER:-/usr/local/bin/github-app-credential-helper}"
+  local git_credential="${CONDUCTOR_REVIEW_GIT_CREDENTIAL:-/usr/local/bin/conductor-review-git-credential}"
+  local github_mcp="${CONDUCTOR_REVIEW_GITHUB_MCP:-/usr/local/bin/conductor-review-github-mcp}"
   local settings_src="${CONDUCTOR_REVIEW_SETTINGS_SRC:-/usr/local/share/conductor/reviewer-settings.json}"
   local switch="${CONDUCTOR_REVIEW_SWITCH:-/usr/local/libexec/conductor-review-switch}"
   local agent_src="${CONDUCTOR_AGENT_DIR:-/etc/conductor/agents}/reviewer.md"
@@ -612,7 +617,9 @@ configure_review_identity() {
   mkdir -p "$root" "$dir" "$rhome" "${root}/cargo" "${root}/target"
   chmod 0755 "$root" "$dir"
   chmod 0777 "$rhome" "${root}/cargo" "${root}/target"
-  rm -f "${dir}/ready" "${dir}/bot-login" "${dir}/not-ready"
+  rm -f "${dir}/ready" "${dir}/bot-login" "${dir}/not-ready" \
+        "${dir}/private-key.pem" "${dir}/app.env" "${dir}/token"
+  rm -f "${root}/private-key.pem" "${root}/home/private-key.pem"
 
   if ! review_data_dir_is_safe; then
     review_not_ready "${DATA_DIR} is writable by other users without the sticky bit, so the reviewer could replace the agents' directories (the chart's init container runs chmod 1777 on it)"
@@ -665,8 +672,11 @@ configure_review_identity() {
     return 0
   fi
 
-  local key="${dir}/private-key.pem" tmp
-  tmp="$(mktemp)"
+  local key_dir="${CONDUCTOR_REVIEW_KEY_DIR:-$HOME/.config/review-app}" key tmp
+  key="${key_dir}/private-key.pem"
+  mkdir -p "$key_dir"
+  chmod 0700 "$key_dir"
+  tmp="$(mktemp "${key_dir}/.key.XXXXXX")"
   chmod 0600 "$tmp"
   printf '%s' "$REVIEW_GITHUB_APP_PRIVATE_KEY" > "$tmp"
   if ! openssl pkey -in "$tmp" -noout >/dev/null 2>&1; then
@@ -674,14 +684,9 @@ configure_review_identity() {
     review_not_ready "REVIEW_GITHUB_APP_PRIVATE_KEY is not a usable private key"
     return 0
   fi
-  chmod 0644 "$tmp"
   mv "$tmp" "$key"
+  export CONDUCTOR_REVIEW_APP_KEY_PATH="$key"
 
-  printf 'REVIEW_APP_ID=%s\nREVIEW_INSTALLATION_ID=%s\n' \
-    "$REVIEW_GITHUB_APP_ID" "$REVIEW_GITHUB_APP_INSTALLATION_ID" > "${dir}/app.env"
-  chmod 0644 "${dir}/app.env"
-
-  local cache_dir="${rhome}/.cache/git-review"
   rm -f "${dir}/gitconfig"
   git config --file "${dir}/gitconfig" user.name "Annette (automated reviewer)"
   git config --file "${dir}/gitconfig" user.email "annette-review@nexus.local"
@@ -689,23 +694,19 @@ configure_review_identity() {
   git config --file "${dir}/gitconfig" protocol.https.allow always
   git config --file "${dir}/gitconfig" \
     "credential.https://github.com.helper" \
-    "cache --timeout=${CONDUCTOR_GIT_CREDENTIAL_TTL:-3300} --socket ${cache_dir}/credential-socket"
-  git config --file "${dir}/gitconfig" --add "credential.https://github.com.helper" "$helper"
+    "${git_credential} ${dir}/token"
   git config --file "${dir}/gitconfig" credential.https://github.com.useHttpPath false
   chmod 0644 "${dir}/gitconfig"
 
   tmp="$(mktemp)"
   chmod 0600 "$tmp"
   jq -n \
-    --arg app "$REVIEW_GITHUB_APP_ID" \
-    --arg installation "$REVIEW_GITHUB_APP_INSTALLATION_ID" \
-    --arg key "$key" \
+    --arg mcp "$github_mcp" \
+    --arg token "${dir}/token" \
     --arg linear "$linear_key" \
     '{mcpServers: {
-        github: {type: "stdio", command: "github-mcp-server",
-                 args: ["stdio", "--app-id", $app, "--app-installation-id", $installation,
-                        "--app-private-key-path", $key,
-                        "--toolsets", "context,repos,pull_requests,issues"]},
+        github: {type: "stdio", command: $mcp,
+                 args: [$token, "stdio", "--toolsets", "context,repos,pull_requests,issues"]},
         linear: {type: "http", url: "https://mcp.linear.app/mcp",
                  headers: {Authorization: ("Bearer " + $linear)}}}}' > "$tmp"
   chmod 0644 "$tmp"
@@ -740,14 +741,27 @@ configure_review_identity() {
     mv "$tmp" "${rhome}/.claude.json"
   fi
 
-  if ! printf 'protocol=https\nhost=github.com\n\n' \
-       | GITHUB_APP_ID="$REVIEW_GITHUB_APP_ID" \
-         GITHUB_APP_INSTALLATION_ID="$REVIEW_GITHUB_APP_INSTALLATION_ID" \
-         GITHUB_APP_PRIVATE_KEY_PATH="$key" \
-         "$helper" get >/dev/null 2>&1; then
+  local answer
+  answer="$(GITHUB_APP_ID="$REVIEW_GITHUB_APP_ID" \
+            GITHUB_APP_INSTALLATION_ID="$REVIEW_GITHUB_APP_INSTALLATION_ID" \
+            GITHUB_APP_PRIVATE_KEY_PATH="$key" \
+            GITHUB_APP_PERMISSIONS='{"contents":"read","pull_requests":"write","issues":"read","metadata":"read"}' \
+            "$helper" token 2>/dev/null)" || answer=""
+  if [[ -z "$answer" ]]; then
     review_not_ready "could not mint a token for the reviewer app; check REVIEW_GITHUB_APP_*"
     return 0
   fi
+  if ! jq -e '(.permissions // {}) as $p
+        | ($p.contents // "read") == "read"
+          and ($p | has("administration") | not) and ($p | has("workflows") | not)
+          and ([$p[]] | index("admin") | not)' <<<"$answer" >/dev/null 2>&1; then
+    review_not_ready "GitHub returned a token with more than Contents read for the review session"
+    return 0
+  fi
+  tmp="$(mktemp "${dir}/.token.XXXXXX")"
+  jq -r '.token' <<<"$answer" > "$tmp"
+  chmod 0644 "$tmp"
+  mv "$tmp" "${dir}/token"
 
   local slug
   slug="$(GITHUB_APP_ID="$REVIEW_GITHUB_APP_ID" \

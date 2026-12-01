@@ -21,11 +21,13 @@
 //! Every review-related Linear write goes through [`ReviewLinear`], which in
 //! production writes as the reviewer's own Linear app.
 
+pub mod app;
 pub mod ci_gate;
 pub mod cli;
 mod feedback;
 pub mod pr_checks;
 pub mod store;
+pub mod threads;
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -60,7 +62,7 @@ const ISSUE_KEY_PREFIX: &str = "nex-";
 
 /// How long a review set may sit in `Starting` or `Delivering`, which it
 /// enters only with a review slot, before the review is failed.
-const STUCK_GRACE: Duration = Duration::from_secs(10 * 60);
+pub const STUCK_GRACE: Duration = Duration::from_secs(10 * 60);
 
 /// Longest pause between retries of a Linear write.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -437,6 +439,8 @@ pub struct ReviewDeps {
     /// The client that changes the review flow's labels as the reviewer app;
     /// `None` leaves every label call on `github`.
     pub reviewer_labels: Option<ReviewerLabels>,
+    /// Resolves the threads a verdict accepts; `None` resolves nothing.
+    pub threads: Option<Arc<dyn threads::ThreadsApi>>,
 }
 
 /// Why a review-flow label call must use the author app: `None` when the
@@ -570,6 +574,9 @@ pub struct VerdictPr {
     pub blocking: Option<u32>,
     #[serde(default)]
     pub non_blocking: Option<u32>,
+    /// Node ids (`PRRT_…`) of the review threads the reviewer checked and accepts.
+    #[serde(default)]
+    pub resolved_threads: Vec<String>,
 }
 
 /// Largest verdict file read.
@@ -671,20 +678,45 @@ fn review_links(verdict: &Verdict, prs: &[PrUnderReview]) -> String {
 
 /// The Linear comment for a send-back. Starts with `Review send-back k of N`,
 /// which the author agent matches on.
-pub fn send_back_comment(k: i32, limit: u32, verdict: &Verdict, prs: &[PrUnderReview]) -> String {
+pub fn send_back_comment(
+    k: i32,
+    limit: u32,
+    verdict: &Verdict,
+    prs: &[PrUnderReview],
+    open_threads: &[String],
+) -> String {
     format!(
-        "Review send-back {k} of {limit}\n\n{}\n\n{}",
+        "Review send-back {k} of {limit}\n\n{}\n\n{}{}",
         verdict.summary.trim(),
-        review_links(verdict, prs)
+        review_links(verdict, prs),
+        open_threads_note(open_threads)
+    )
+}
+
+/// The lines naming accepted threads that could not be resolved, for a person
+/// to resolve by hand; empty when there are none.
+fn open_threads_note(open_threads: &[String]) -> String {
+    if open_threads.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = open_threads.iter().map(|t| format!("- {t}")).collect();
+    format!(
+        "\n\nAccepted threads conductor could not resolve (resolve them by hand):\n{}",
+        lines.join("\n")
     )
 }
 
 /// The Linear comment for an approval.
-pub fn approval_comment(verdict: &Verdict, prs: &[PrUnderReview]) -> String {
+pub fn approval_comment(
+    verdict: &Verdict,
+    prs: &[PrUnderReview],
+    open_threads: &[String],
+) -> String {
     format!(
-        "Review approved\n\n{}\n\n{}",
+        "Review approved\n\n{}\n\n{}{}",
         verdict.summary.trim(),
-        review_links(verdict, prs)
+        review_links(verdict, prs),
+        open_threads_note(open_threads)
     )
 }
 
@@ -822,6 +854,7 @@ pub struct Reviews {
     linear: Arc<dyn ReviewLinear>,
     github: Arc<dyn ReviewGithub>,
     reviewer_labels: Option<ReviewerLabels>,
+    threads: Option<Arc<dyn threads::ThreadsApi>>,
     registry: Registry,
     runtime: Arc<dyn SessionRuntime>,
     repo_root: PathBuf,
@@ -856,6 +889,7 @@ impl Reviews {
             linear: deps.linear,
             github: deps.github,
             reviewer_labels: deps.reviewer_labels,
+            threads: deps.threads,
             registry,
             runtime,
             repo_root,
@@ -1126,7 +1160,7 @@ impl Reviews {
             self.post_or_log(&issue.id, NO_PR_COMMENT).await;
             return TriggerOutcome::NoPr;
         }
-        if let Err(reason) = self.identity_ready() {
+        if let Err(reason) = self.identity_ready().and(self.token_ready().await) {
             tracing::error!(issue = %issue.identifier, %reason, "the reviewer identity is not ready; no review");
             metrics::counter!("conductor_review_failures_total", "reason" => "identity_not_ready")
                 .increment(1);
@@ -1258,6 +1292,19 @@ impl Reviews {
         match &self.config.launch {
             Some(launch) => launch.readiness(),
             None => Err("no review identity directory is configured".into()),
+        }
+    }
+
+    /// Whether the read-only token a session would get can be minted and is as
+    /// limited as it must be. Fails closed, and counts a rejected token.
+    async fn token_ready(&self) -> Result<(), String> {
+        match self.config.launch.as_ref().and_then(|l| l.app.as_ref()) {
+            Some(app) => app
+                .session_token()
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            None => Ok(()),
         }
     }
 
@@ -1841,6 +1888,7 @@ impl Reviews {
 
     /// Does a verdict's side effects; returns the verdict label to record.
     async fn apply_verdict(&self, run: &ReviewRun, verdict: &Verdict) -> &'static str {
+        let open_threads = self.resolve_threads(run, verdict).await;
         match verdict.verdict {
             VerdictKind::ChangesRequested => {
                 let send_backs = match store::state(self.registry.pool(), &run.issue_id).await {
@@ -1855,6 +1903,7 @@ impl Reviews {
                     self.config.max_iterations,
                     verdict,
                     &run.prs,
+                    &open_threads,
                 );
                 if self
                     .write_linear("send-back comment", || {
@@ -1908,7 +1957,7 @@ impl Reviews {
             }
             VerdictKind::Approve => {
                 self.send_feedback(run, verdict, None).await;
-                let body = approval_comment(verdict, &run.prs);
+                let body = approval_comment(verdict, &run.prs, &open_threads);
                 if self
                     .write_linear("approval comment", || {
                         self.linear.comment(&run.issue_id, &body)
@@ -1929,6 +1978,22 @@ impl Reviews {
                 "approve"
             }
         }
+    }
+
+    /// Resolves the threads the verdict accepts, with a write token that exists
+    /// only for this call. Returns the threads GitHub left open. Never fails the
+    /// review.
+    async fn resolve_threads(&self, run: &ReviewRun, verdict: &Verdict) -> Vec<String> {
+        let Some(api) = &self.threads else {
+            return Vec::new();
+        };
+        let bot = self
+            .config
+            .launch
+            .as_ref()
+            .and_then(|l| l.bot_login())
+            .or_else(|| self.config.bot_login.clone());
+        threads::resolve_listed(api.as_ref(), verdict, &run.prs, bot.as_deref()).await
     }
 
     /// Closes a review set: the session, the worktree and the registry row
@@ -2064,6 +2129,7 @@ mod tests {
         let labels = ReviewerLabels {
             github: Arc::new(NoGithub),
             launch: crate::dispatcher::ReviewLaunch {
+                app: None,
                 launcher: "unused".into(),
                 identity_dir: dir.path().to_path_buf(),
                 switch: "unused".into(),
@@ -2228,7 +2294,7 @@ mod tests {
         );
         let v = read_verdict(&good, &prs, None).unwrap();
         assert_eq!(v.verdict, VerdictKind::ChangesRequested);
-        let comment = send_back_comment(1, 2, &v, &prs);
+        let comment = send_back_comment(1, 2, &v, &prs, &[]);
         assert!(comment.starts_with("Review send-back 1 of 2\n"));
         assert!(comment.contains("Two bugs."));
         assert!(comment.contains(

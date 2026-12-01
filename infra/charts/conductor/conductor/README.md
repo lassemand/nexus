@@ -313,8 +313,9 @@ off every trading path.
   a branch no set owns (logged, `conductor_review_feedback_total{reason}`). A failed GitHub read or transaction is not retried; it is counted as `reason="error"`.
 - **Labels as Annette.** Removing the `review` label and adding and removing
   `needs-human` are made with the reviewer app's installation token (minted by
-  the credential helper from the identity directory's `app.env` and key, never
-  given to the review session), so GitHub shows her, not the author app. Every
+  the credential helper from the app's key, which only conductor's uid can read,
+  limited to Pull requests write; never given to the review session), so GitHub
+  shows her, not the author app. Every
   other GitHub call stays on the author app. While the identity is not ready
   the label call falls back to the author app with a warning and
   `conductor_review_label_identity_fallback_total`.
@@ -480,19 +481,87 @@ or red by the CI gate's own rule (`ci_gate::classify`, one function).
   `no_owner`, `github_error`, plus `ignored` and `linear_error`); panel "Pull
   request CI results (per hour)" on the Conductor dashboard.
 
+### Tokens and the private key
+
+Anyone holding Annette's private key can mint a token with every permission the
+app has, so the key never reaches the review session:
+
+- `REVIEW_GITHUB_APP_PRIVATE_KEY` is written by the entrypoint to
+  `$HOME/.config/review-app/private-key.pem` (mode 0600, directory 0700), under
+  conductor's own uid. No copy exists under `/data/review`, and the entrypoint
+  deletes the old `identity/private-key.pem` and `app.env` at startup.
+- **The session's token.** Before every review session starts (the checkout
+  fetches with it, and again right before the session) conductor mints an
+  installation token for the app limited to `contents: read`,
+  `pull_requests: write`, `issues: read`, `metadata: read`, and checks GitHub's
+  answer: a response with `contents` above read, or any `administration` or
+  `workflows` permission, fails closed. No session starts, the Linear comment is
+  `Review not started: the reviewer identity is not ready (<reason>)`, and
+  `conductor_review_token_rejected_total` counts it. The token goes to the
+  session through `identity/token` (replaced atomically). It is world-readable
+  because conductor cannot hand a file to uid 1001 without privileges; the
+  directory is writable only by conductor and the token is read-only on the
+  repository. Deviation from "readable by uid 1001 only": a third uid in the pod
+  would read it (Pull requests write, so it could post a review as Annette); the
+  pod has only conductor's uid and 1001 today, and conductor's uid can read her
+  key anyway.
+- **Who reads it.** `github-mcp-server` is started by
+  `conductor-review-github-mcp`, which passes the file's content as
+  `GITHUB_PERSONAL_ACCESS_TOKEN` (the deployed version, 1.12.2, reads it once at
+  start and does not reread it). The git credential helper
+  (`conductor-review-git-credential`) and `conductor-review-gh` read the file on
+  every call. `gh api` stays blocked.
+- **Expiry.** A token lasts one hour. Conductor replaces the file every 30
+  minutes (`conductor_review_token_renewals_total{outcome}`), which covers git
+  and `gh`. The MCP server cannot reread, so its token is the one minted right
+  before the session starts, and the timeout ends the session before it
+  expires: at startup conductor checks that `CONDUCTOR_REVIEW_TIMEOUT` (45 min)
+  plus the session start timeout (60 s) plus the 10 min stuck grace leaves at
+  least 2 min of the hour, and refuses to start otherwise.
+- **Resolving threads.** `.review/verdict.json` may list `resolved_threads`
+  (`PRRT_…` ids) per PR. After the verdict passes its checks, conductor mints a
+  token limited to `contents: write` and `pull_requests: write`, holds it in
+  memory only, and resolves each listed thread with `resolveReviewThread`. A
+  thread is skipped, logged and counted unless it belongs to the PR it was listed
+  under, its first comment was written by Annette's bot, and it is unresolved.
+  Both verdicts resolve. A failed resolve never fails the review; the Linear
+  comment lists the threads still open. Metric
+  `conductor_review_threads_resolved_total{outcome}` (`resolved`, `not_hers`,
+  `wrong_pr`, `already_resolved`, `github_error`).
+
+**Rollout order.** If the app gets Contents write while a key is still in the
+session, the session can push (and a pushed `*-v*` tag builds and deploys an
+image).
+
+1. Merge and deploy with the app still on Contents read-only. Reviews work with
+   read-only tokens; resolve calls fail as "Resource not accessible by
+   integration", are logged, and the verdict comment lists the threads as open.
+2. On the cluster, check that `/data/review` holds no key
+   (`grep -rl 'PRIVATE KEY' /data/review` prints nothing) and that
+   `/data/review/identity/ready` exists.
+3. Only then: Settings → Developer settings → GitHub Apps → `annette-review` →
+   Permissions → **Contents: Read and write**, and accept the new permissions on
+   the installation.
+4. On the next re-review, check that her accepted threads show as resolved by
+   `annette-review[bot]`.
+
 ### The reviewer's GitHub identity (Annette)
 
 The pull requests are authored by the author app (`nexus-mcp[bot]`), and GitHub
 never lets an author approve its own pull request, so the reviewer is a second
-GitHub App. Review sessions run with **only** its credentials, and its Contents
-permission is read-only, so a push from a review session fails at GitHub even
-if one were attempted. One-time setup:
+GitHub App. The app has **Contents: Read and write**, which GitHub requires for
+anyone to resolve a conversation, but a review session never holds anything
+that can use it (see "Tokens and the private key" below). One-time setup:
 
 1. **Create the app** (GitHub → Settings → Developer settings → GitHub Apps →
    New): name it `annette-review` (plain `annette` is taken; any free name
    works, its bot login becomes `<slug>[bot]`), upload Annette's avatar.
-   - Permissions: **Pull requests** read and write, **Contents** read-only,
-     **Issues** read and write (labels and comments), **Metadata** read-only.
+   - Permissions: **Pull requests** read and write, **Contents** read and
+     write, **Issues** read and write (labels and comments), **Metadata**
+     read-only. Contents write is what lets conductor resolve the threads
+     Annette accepts; the review session still cannot push, because it only
+     ever gets a token limited to Contents read and never the key (below).
+     **Do not grant Contents write before the rollout order below is done.**
    - **Webhook: off.** Conductor gets every event through the existing
      repository webhook.
 2. **Generate a private key** (downloads a `.pem`), and note the App ID.
@@ -683,7 +752,7 @@ issue in review. Startup keeps reviews off, with an error, when
 **Not covered.** There is no per-uid network egress control inside one pod, so a
 review session can reach the network, and holds the model credential it needs
 (`ANTHROPIC_API_KEY`, or its copy of the subscription login) and the reviewer
-app's key (Pull requests: write, Contents read-only). Conductor's loopback
+app's read-only token (Contents read, Pull requests write; never the key). Conductor's loopback
 listeners (hook port, webhook port) accept connections from any uid in the pod;
 the hook endpoint is unauthenticated, so a review session could forge a hook
 event for a set. Sandboxing `build.rs` and proc macros beyond the uid is out of

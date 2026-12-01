@@ -230,7 +230,8 @@ COPY conductor/deploy/reviewer-settings.json /usr/local/share/conductor/reviewer
 RUN chmod 0755 /usr/local/bin/conductor-entrypoint /usr/local/bin/github-app-credential-helper \
       /usr/local/bin/conductor-review-session /usr/local/bin/conductor-review-launch \
       /usr/local/bin/conductor-review-git /usr/local/bin/conductor-review-cargo \
-      /usr/local/bin/conductor-review-gh /usr/local/bin/conductor-data-init
+      /usr/local/bin/conductor-review-gh /usr/local/bin/conductor-review-git-credential \
+      /usr/local/bin/conductor-review-github-mcp /usr/local/bin/conductor-data-init
 
 # The uid switch: a C program with file capabilities cap_setuid and cap_setgid
 # that can only become uid/gid 1001 and exec conductor-review-session. Only

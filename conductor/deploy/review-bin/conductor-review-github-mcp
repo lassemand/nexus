@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+#
+# Starts the GitHub MCP server of a review session with the read-only token
+# conductor keeps in a file, as GITHUB_PERSONAL_ACCESS_TOKEN. The server reads
+# its token once, at start, so conductor mints a fresh one right before every
+# session start and ends the session before that token expires.
+#
+# Usage: conductor-review-github-mcp <token file> <github-mcp-server args...>
+#
+# No `set -x`, ever.
+set -euo pipefail
+
+file="${1:-}"
+[[ -n "$file" ]] || { echo "conductor-review-github-mcp: no token file" >&2; exit 1; }
+shift
+[[ -f "$file" && ! -L "$file" ]] || { echo "conductor-review-github-mcp: ${file} is not a regular file" >&2; exit 1; }
+token="$(tr -d '[:space:]' < "$file")"
+[[ -n "$token" ]] || { echo "conductor-review-github-mcp: ${file} holds no token" >&2; exit 1; }
+unset GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_PRIVATE_KEY GITHUB_APP_PRIVATE_KEY_PATH
+export GITHUB_PERSONAL_ACCESS_TOKEN="$token"
+exec "${CONDUCTOR_REVIEW_REAL_MCP:-github-mcp-server}" "$@"

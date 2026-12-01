@@ -663,6 +663,7 @@ esac
         std::fs::create_dir_all(&identity).expect("identity dir");
         std::fs::write(identity.join("ready"), "").expect("ready file");
         let launch = conductor::dispatcher::ReviewLaunch {
+            app: None,
             launcher: "conductor-review-session".into(),
             identity_dir: identity,
             switch,
@@ -832,6 +833,18 @@ esac
         github: Arc<dyn conductor::review::ReviewGithub>,
         reviewer_labels: Option<conductor::review::ReviewerLabels>,
     ) -> (Arc<Dispatcher>, DispatchSink) {
+        self.start_with_threads(linear, github, reviewer_labels, None)
+    }
+
+    /// Like [`Harness::start_with_reviewer_labels`], with the threads a verdict
+    /// accepts resolved through `threads`.
+    pub fn start_with_threads(
+        &self,
+        linear: Arc<dyn conductor::review::ReviewLinear>,
+        github: Arc<dyn conductor::review::ReviewGithub>,
+        reviewer_labels: Option<conductor::review::ReviewerLabels>,
+        threads: Option<Arc<dyn conductor::review::threads::ThreadsApi>>,
+    ) -> (Arc<Dispatcher>, DispatchSink) {
         let (dispatcher, sink, rx) = Dispatcher::new_with_reviews(
             self.registry.clone(),
             self.config.clone(),
@@ -844,6 +857,7 @@ esac
                 linear,
                 github,
                 reviewer_labels,
+                threads,
             }),
         );
         self.fake.attach_hooks(dispatcher.hook_state());

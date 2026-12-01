@@ -7,10 +7,11 @@
 # The session therefore has none of the agent's credentials and cannot read
 # them: the agent's home, its GitHub App key and credential cache, and the
 # environment of conductor are all uid 1000's. What it has is the reviewer
-# identity directory (app.env, private-key.pem, gitconfig, mcp.json,
-# settings.json), and the reviewer app's token is minted by the wrappers per
-# call, not kept in the environment. The reviewer app's Contents permission is
-# read-only, so a push fails at GitHub even if one were attempted.
+# identity directory (token, gitconfig, mcp.json, settings.json). The reviewer
+# app's private key is not in it and not readable by this uid: conductor mints
+# the token, limited to Contents read, and renews its file. The wrappers and
+# the git credential helper read that file on every call. Whatever Contents
+# permission the app has, a push with this token fails at GitHub.
 #
 # No `set -x`, ever.
 set -euo pipefail
@@ -48,18 +49,12 @@ fi
 [[ $# -gt 0 ]] || { echo "review-session: no command given" >&2; exit 1; }
 [[ "$(id -u)" != "0" ]] || { echo "review-session: refusing to run as root" >&2; exit 1; }
 
-# shellcheck source=/dev/null
-. "${dir}/app.env"
-
 unset GITHUB_APP_PRIVATE_KEY GITHUB_TOKEN GH_TOKEN \
   REVIEW_GITHUB_APP_PRIVATE_KEY REVIEW_LINEAR_CLIENT_ID REVIEW_LINEAR_CLIENT_SECRET \
   LINEAR_API_KEY GITHUB_WEBHOOK_SECRET HOOKDECK_API_KEY DATABASE_URL
 
-export GITHUB_APP_ID="$REVIEW_APP_ID"
-export GITHUB_APP_INSTALLATION_ID="$REVIEW_INSTALLATION_ID"
-export GITHUB_APP_PRIVATE_KEY_PATH="${dir}/private-key.pem"
+unset GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_PRIVATE_KEY_PATH
 export GIT_CONFIG_GLOBAL="${dir}/gitconfig"
-unset REVIEW_APP_ID REVIEW_INSTALLATION_ID
 
 mkdir -p "${HOME}/.cache/git-review"
 chmod 0700 "${HOME}/.cache/git-review"

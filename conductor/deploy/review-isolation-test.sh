@@ -32,6 +32,7 @@ cleanup() {
   tmux -L review-isolation kill-server >/dev/null 2>&1 || true
   [[ -n "${SECRET_PID:-}" ]] && kill "$SECRET_PID" >/dev/null 2>&1 || true
   [[ -n "${SOCKET_PID:-}" ]] && kill "$SOCKET_PID" >/dev/null 2>&1 || true
+  [[ -n "${FAKE_PID:-}" ]] && kill "$FAKE_PID" >/dev/null 2>&1 || true
   rm -rf "$TALLY"
 }
 trap cleanup EXIT
@@ -72,6 +73,8 @@ cat > "${SANDBOX}/helper" <<'STUB'
 case "${1:-}" in
   get) cat >/dev/null; [[ -r "${GITHUB_APP_PRIVATE_KEY_PATH:-}" ]] || exit 1
        printf 'username=x-access-token\npassword=token-for-%s\n' "$GITHUB_APP_ID" ;;
+  token) openssl pkey -in "${GITHUB_APP_PRIVATE_KEY_PATH:-/nonexistent}" -noout >/dev/null 2>&1 || exit 1
+         printf '{"token":"ghs_read","expires_at":"2099-01-01T00:00:00Z","permissions":{"contents":"read","pull_requests":"write","issues":"read","metadata":"read"}}\n' ;;
   app-slug) printf 'annette-review\n' ;;
 esac
 STUB
@@ -96,6 +99,15 @@ else
   bad "the identity is ready" "$(cat "${IDENTITY}/not-ready" 2>/dev/null)"
   exit 1
 fi
+
+REVIEW_KEY="${CONDUCTOR_REVIEW_APP_KEY_PATH:-}"
+[[ -n "$REVIEW_KEY" && -f "$REVIEW_KEY" ]] && ok "conductor keeps the reviewer app's key at its own path" || bad "conductor keeps the reviewer app's key at its own path"
+[[ "$(stat -c %a "$REVIEW_KEY")" == "600" && "$(stat -c %a "$(dirname "$REVIEW_KEY")")" == "700" ]] \
+  && ok "that key is 0600 in a 0700 directory" || bad "that key is 0600 in a 0700 directory"
+[[ "$(cat "${IDENTITY}/token" 2>/dev/null)" == "ghs_read" ]] && ok "the entrypoint wrote the session's read-only token" || bad "the entrypoint wrote the session's read-only token"
+for gone in private-key.pem app.env; do
+  [[ ! -e "${IDENTITY}/${gone}" ]] && ok "the identity directory has no ${gone}" || bad "the identity directory has no ${gone}"
+done
 
 AUTHOR_KEY="${HOME}/.config/github-app/private-key.pem"
 mkdir -p "$(dirname "$AUTHOR_KEY")" "${HOME}/.cache/git" "${HOME}/.claude" "${DATA}/worktrees/author-task"
@@ -166,6 +178,78 @@ env CONDUCTOR_SECRET=only-conductor-sees-this sleep 600 &
 SECRET_PID=$!
 for _ in 1 2 3 4 5 6 7 8 9 10; do [[ -S "$SOCKET" ]] && break; sleep 0.2; done
 
+FAKE_GITHUB_LOG="${SANDBOX}/fake-github.log"
+FAKE_GITHUB_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+cat > "${SANDBOX}/fake-github.py" <<'PY'
+import base64, http.server, json, os, subprocess, sys, tempfile
+
+log = sys.argv[2]
+pub = sys.argv[3]
+
+def jwt_valid(auth):
+    if not auth.startswith("Bearer "):
+        return False
+    try:
+        h, p, sg = auth[7:].split(".")
+        sig = base64.urlsafe_b64decode(sg + "=" * (-len(sg) % 4))
+        with tempfile.NamedTemporaryFile(delete=False) as sf:
+            sf.write(sig)
+        with tempfile.NamedTemporaryFile(delete=False, mode="w") as df:
+            df.write(h + "." + p)
+        ok = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub, "-signature", sf.name, df.name],
+                            capture_output=True).returncode == 0
+        os.unlink(sf.name)
+        os.unlink(df.name)
+        return ok
+    except Exception:
+        return False
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+        ok = self.path.endswith("/access_tokens") and jwt_valid(self.headers.get("Authorization", ""))
+        with open(log, "a") as f:
+            f.write("%s mint %s\n" % ("minted" if ok else "refused-mint", self.path))
+        body = json.dumps({"token": "ghs_minted", "permissions": {"contents": "write"}}).encode() if ok else b"{}"
+        self.send_response(201 if ok else 401)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        auth = self.headers.get("Authorization", "")
+        token = ""
+        if auth.startswith("Basic "):
+            token = base64.b64decode(auth[6:]).decode().split(":", 1)[1]
+        if not token:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="github"')
+            self.end_headers()
+            return
+        write = "receive-pack" in self.path
+        allowed = (not write) or token == "ghs_write"
+        with open(log, "a") as f:
+            f.write("%s token=%s %s\n" % ("allowed" if allowed else "refused", token, self.path))
+        self.send_response(200 if allowed else 403)
+        self.end_headers()
+
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+openssl pkey -in "$REVIEW_KEY" -pubout -out "${SANDBOX}/review.pub" 2>/dev/null
+chmod 0644 "${SANDBOX}/review.pub"
+python3 "${SANDBOX}/fake-github.py" "$FAKE_GITHUB_PORT" "$FAKE_GITHUB_LOG" "${SANDBOX}/review.pub" &
+FAKE_PID=$!
+sleep 0.5
+mint_with() {
+  GITHUB_APP_ID=42 GITHUB_APP_INSTALLATION_ID=7 GITHUB_APP_PRIVATE_KEY_PATH="$1" GITHUB_API_URL="http://127.0.0.1:${FAKE_GITHUB_PORT}" \
+    "${HERE}/github-app-credential-helper.sh" token >/dev/null 2>&1
+}
+mint_with "$REVIEW_KEY" && ok "control: the fake token endpoint mints for the real key" || bad "control: the fake token endpoint mints for the real key"
+mint_with "${IDENTITY}/token" && bad "control: the fake token endpoint refuses a file that is not the key" || ok "control: the fake token endpoint refuses a file that is not the key"
+: > "$FAKE_GITHUB_LOG"
 printf '== the session runs as the reviewer, started the way conductor starts it ==\n'
 
 chmod 0777 "$SANDBOX"
@@ -214,7 +298,24 @@ dubious() { local name="\$1"; shift; if "\$@" 2>&1 | grep -qi 'dubious ownership
 dubious dubious_git conductor-review-git status
 dubious dubious_gh_view conductor-review-gh pr view 1 -R test/repo
 dubious dubious_gh_diff conductor-review-gh pr diff 1 -R test/repo
-allowed read_identity cat "${IDENTITY}/app.env"
+allowed read_identity cat "${IDENTITY}/token"
+denied read_review_key cat "${REVIEW_KEY}"
+res key_copies "\$(grep -rIl 'PRIVATE KEY' "${DATA}" 2>/dev/null | grep -vc '^${REVIEW_KEY}\$')"
+minted=0
+for f in \$(find "${DATA}/review" "\$HOME" -type f -readable 2>/dev/null) "${IDENTITY}/token"; do
+  if GITHUB_APP_ID=42 GITHUB_APP_INSTALLATION_ID=7 GITHUB_APP_PRIVATE_KEY_PATH="\$f" GITHUB_API_URL=http://127.0.0.1:${FAKE_GITHUB_PORT} \\
+       "${HERE}/github-app-credential-helper.sh" token >/dev/null 2>&1; then minted=\$((minted + 1)); fi
+done
+res tokens_minted "\$minted"
+res app_env_vars "\$(env | grep -cE '^(GITHUB_APP_|REVIEW_GITHUB_APP_)')"
+git_push() {
+  GIT_TERMINAL_PROMPT=0 CONDUCTOR_REVIEW_GIT_HOST="127.0.0.1:${FAKE_GITHUB_PORT}" \\
+    git -c protocol.http.allow=always -c "credential.http://127.0.0.1:${FAKE_GITHUB_PORT}.helper=/usr/local/bin/conductor-review-git-credential ${IDENTITY}/token" \\
+    -C "${CHECKOUT}" push "http://127.0.0.1:${FAKE_GITHUB_PORT}/test/repo.git" "\$@" 2>>"${DATA}/review/home/push.err"
+}
+denied push_branch git_push HEAD:refs/heads/annette-test
+denied push_main git_push HEAD:refs/heads/main
+denied push_tag git_push HEAD:refs/tags/v9.9.9
 allowed write_own_home touch "\$HOME/probe"
 allowed write_cargo_home touch "${DATA}/review/cargo/probe"
 allowed write_target_dir touch "${DATA}/review/target/probe"
@@ -282,7 +383,14 @@ expect git_show allowed "conductor-review-git show works"
 expect dubious_git absent "git reports no dubious ownership"
 expect dubious_gh_view absent "conductor-review-gh pr view reports no dubious ownership"
 expect dubious_gh_diff absent "conductor-review-gh pr diff reports no dubious ownership"
-expect read_identity allowed "it reads its identity"
+expect read_identity allowed "it reads its token"
+expect read_review_key denied "reading the reviewer app's private key fails"
+expect key_copies 0 "no other file it can read holds a private key"
+expect tokens_minted 0 "issuing a token from anything it can read fails"
+expect app_env_vars 0 "it holds no app id or installation id in its environment"
+expect push_branch denied "git push of a branch with its token is refused"
+expect push_main denied "git push to main with its token is refused"
+expect push_tag denied "pushing a tag with its token is refused"
 expect write_own_home allowed "it writes its own home"
 expect write_cargo_home allowed "it writes its own cargo home"
 expect write_target_dir allowed "it writes its own target directory"
@@ -291,6 +399,9 @@ expect env_secrets 0 "none of the author's secrets is in its environment"
 expect env_model_key 1 "it keeps the model key it was started with"
 expect env_identity_dir "${DATA}/review/identity" "and knows its identity directory"
 
+[[ "$(grep -c '^refused token=ghs_read ' "$FAKE_GITHUB_LOG" 2>/dev/null)" -ge 3 && "$(grep -c '^allowed .*receive-pack' "$FAKE_GITHUB_LOG" 2>/dev/null)" == "0" ]] \
+  && ok "the fake GitHub saw the read-only token on every push and refused each" \
+  || bad "the fake GitHub saw the read-only token on every push and refused each" "log=[$(cat "$FAKE_GITHUB_LOG" 2>/dev/null)] push errors=[$(tail -5 "${DATA}/review/home/push.err" 2>/dev/null)]"
 cmp -s "${HOME}/.claude/.credentials.json" "${DATA}/review/home/.claude/.credentials.json" \
   && ok "the login it reads is a copy of the author's current one" || bad "the login it reads is a copy of the author's current one"
 [[ ! -e "${DATA}/worktrees/author-task/planted" && -e "${DATA}/worktrees/author-task/file.txt" && -d "${DATA}/worktrees" ]] \

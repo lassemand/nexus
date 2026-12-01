@@ -513,6 +513,8 @@ PUB = sys.argv[1]
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length", "0") or 0))
+        asked = json.loads(raw or b"{}").get("permissions", {"contents": "write"})
         auth = self.headers.get("Authorization", "")
         ok = False
         if auth.startswith("Bearer "):
@@ -531,7 +533,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if ok:
             open(os.environ["MINT_LOG"], "a").write("mint\n")
         exp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
-        body = json.dumps({"token": "ghs_STUB_TOKEN", "expires_at": exp}).encode() if ok else b'{"message":"bad jwt"}'
+        body = json.dumps({"token": "ghs_STUB_TOKEN", "expires_at": exp, "permissions": asked}).encode() if ok else b'{"message":"bad jwt"}'
         self.send_response(201 if ok else 401)
         self.send_header("Content-Length", str(len(body))); self.end_headers()
         self.wfile.write(body)
@@ -559,6 +561,23 @@ STUB
   grep -q "^password=ghs_STUB_TOKEN$" <<<"$out" \
     && ok "mints a token with a correctly signed RS256 JWT" \
     || bad "mints a token with a correctly signed RS256 JWT" "$out"
+
+  # `token` mode prints GitHub's whole answer so conductor can check what the
+  # token may do, and GITHUB_APP_PERMISSIONS limits it to that subset.
+  limited="$(GITHUB_APP_ID=12345 GITHUB_APP_INSTALLATION_ID=67890 \
+    GITHUB_APP_PRIVATE_KEY_PATH="$SANDBOX/k.pem" GITHUB_API_URL="http://127.0.0.1:${port}" \
+    GITHUB_APP_PERMISSIONS='{"contents":"read","pull_requests":"write"}' \
+    bash "$HELPER" token 2>&1)"
+  check "token mode prints the token" "$(jq -r .token <<<"$limited" 2>/dev/null)" "ghs_STUB_TOKEN"
+  check "and asks GitHub for the limited permissions" "$(jq -cS .permissions <<<"$limited" 2>/dev/null)" '{"contents":"read","pull_requests":"write"}'
+  full="$(GITHUB_APP_ID=12345 GITHUB_APP_INSTALLATION_ID=67890 \
+    GITHUB_APP_PRIVATE_KEY_PATH="$SANDBOX/k.pem" GITHUB_API_URL="http://127.0.0.1:${port}" \
+    bash "$HELPER" token 2>&1)"
+  check "without a limit it asks for none" "$(jq -c .permissions <<<"$full" 2>/dev/null)" '{"contents":"write"}'
+  bad_perm="$(GITHUB_APP_ID=12345 GITHUB_APP_INSTALLATION_ID=67890 \
+    GITHUB_APP_PRIVATE_KEY_PATH="$SANDBOX/k.pem" GITHUB_API_URL="http://127.0.0.1:${port}" \
+    GITHUB_APP_PERMISSIONS='not json' bash "$HELPER" token 2>&1)"; rc=$?
+  [[ $rc -ne 0 ]] && ok "malformed permissions are refused" || bad "malformed permissions are refused" "$bad_perm"
 
   # Must never answer for a host other than github.com, or a changed remote
   # would be handed a GitHub credential.
@@ -703,6 +722,9 @@ review_stub_helper() {
 case "${1:-}" in
   get) cat >/dev/null; [[ -r "${GITHUB_APP_PRIVATE_KEY_PATH:-}" ]] || exit 1
        printf 'username=x-access-token\npassword=token-for-%s\n' "$GITHUB_APP_ID" ;;
+  token) [[ -r "${GITHUB_APP_PRIVATE_KEY_PATH:-}" ]] || exit 1
+         printf '{"token":"ghs_stub","expires_at":"2099-01-01T00:00:00Z","permissions":%s}\n' \
+           "${STUB_PERMISSIONS:-{\"contents\":\"read\",\"pull_requests\":\"write\",\"issues\":\"read\",\"metadata\":\"read\"\}}" ;;
   app-slug) printf 'annette-review\n' ;;
 esac
 STUB
@@ -767,11 +789,7 @@ not_ready_case() {
   export REVIEW_GITHUB_APP_ID=Iv23liABCDEFGHIJ0123
   configure_review_identity >/dev/null 2>&1
   [[ -f "${REVIEW_DIR}/ready" ]] && ok "a client id as the app id is ready" || bad "a client id as the app id is ready"
-  grep -qx 'REVIEW_APP_ID=Iv23liABCDEFGHIJ0123' "${REVIEW_DIR}/app.env" \
-    && ok "and is passed on to the session" || bad "and is passed on to the session"
-  check "and to the GitHub MCP server's --app-id" \
-    "$(jq -r '.mcpServers.github.args | index("--app-id") as $i | .[$i + 1]' "${REVIEW_DIR}/mcp.json")" \
-    "Iv23liABCDEFGHIJ0123"
+  [[ ! -e "${REVIEW_DIR}/app.env" ]] && ok "and no app id is passed on to the session" || bad "and no app id is passed on to the session"
   rm -rf "$SANDBOX"
 )
 
@@ -850,13 +868,19 @@ not_ready_case() {
   check "the gitconfig does not widen safe.directory" "$(git config --file "${dir}/gitconfig" --get-all safe.directory | wc -l | tr -d ' ')" "0"
   check "the reviewer's home is writable by it" "$(stat -c %a "${SANDBOX}/review/home")" "777"
   check "the agent's home is private" "$(stat -c %a "$HOME")" "700"
-  check "mcp uses the reviewer app" \
-    "$(jq -r '.mcpServers.github.args | join(" ")' "${dir}/mcp.json")" \
-    "stdio --app-id 42 --app-installation-id 7 --app-private-key-path ${dir}/private-key.pem --toolsets context,repos,pull_requests,issues"
+  check "mcp starts through the token wrapper, not with app credentials" \
+    "$(jq -r '.mcpServers.github | [.command] + .args | join(" ")' "${dir}/mcp.json")" \
+    "/usr/local/bin/conductor-review-github-mcp ${dir}/token stdio --toolsets context,repos,pull_requests,issues"
+  [[ ! -e "${dir}/private-key.pem" && ! -e "${dir}/app.env" ]] && ok "the identity holds no private key and no app.env" || bad "the identity holds no private key and no app.env"
+  check "the key is conductor's own, 0600" "$(stat -c %a "$CONDUCTOR_REVIEW_APP_KEY_PATH")" "600"
+  check "in a directory only conductor enters" "$(stat -c %a "$(dirname "$CONDUCTOR_REVIEW_APP_KEY_PATH")")" "700"
+  [[ -z "$(grep -rl 'PRIVATE KEY' "${SANDBOX}/review" 2>/dev/null)" ]] && ok "no file under the review root holds a key" || bad "no file under the review root holds a key"
+  check "the session's token file is written" "$(cat "${dir}/token")" "ghs_stub"
   check "linear in mcp.json prefers the optional read-only key" \
     "$(jq -r '.mcpServers.linear.headers.Authorization' "${dir}/mcp.json")" "Bearer lin-read-key"
-  check "git uses its own credential cache" \
-    "$(git config --file "${dir}/gitconfig" --get-all credential.https://github.com.helper | head -1 | grep -c "${SANDBOX}/review/home/.cache/git-review")" "1"
+  check "git reads the token file" \
+    "$(git config --file "${dir}/gitconfig" --get-all credential.https://github.com.helper)" \
+    "/usr/local/bin/conductor-review-git-credential ${dir}/token"
   jq -e '.permissions.deny | index("Bash(git:*)")' "${dir}/settings.json" >/dev/null \
     && ok "the settings deny raw git" || bad "the settings deny raw git"
   jq -e '.permissions.allow | map(select(startswith("Bash(gh api"))) | length == 0' "${dir}/settings.json" >/dev/null \
@@ -874,11 +898,17 @@ not_ready_case() {
   grep -q '^GITHUB_APP_PRIVATE_KEY=' <<<"$out" && bad "the author key is dropped" || ok "the author key is dropped"
   grep -q '^GITHUB_TOKEN=' <<<"$out" && bad "the author token is dropped" || ok "the author token is dropped"
   grep -q '^LINEAR_API_KEY=' <<<"$out" && bad "the Linear key is dropped" || ok "the Linear key is dropped"
-  grep -q '^GITHUB_APP_ID=42$' <<<"$out" && ok "the reviewer app id is set" || bad "the reviewer app id is set" "$out"
+  grep -qE "^GITHUB_APP_(ID|INSTALLATION_ID|PRIVATE_KEY)" <<<"$out" && bad "no app credential is set for the session"  || ok "no app credential is set for the session"
   grep -q '^GH_TOKEN=' <<<"$out" && bad "no token sits in the session environment" || ok "no token sits in the session environment"
   grep -q "^GIT_CONFIG_GLOBAL=${dir}/gitconfig$" <<<"$out" && ok "git gets the reviewer config" || bad "git gets the reviewer config"
   check "the probe answers with the uid" "$(bash "${HERE}/review-session.sh" --probe)" "$(id -u)"
 
+  mkdir -p "${SANDBOX}/review/identity" && printf 'stale' > "${dir}/private-key.pem" && printf 'x' > "${dir}/app.env"
+  configure_review_identity >/dev/null 2>&1
+  [[ ! -e "${dir}/private-key.pem" && ! -e "${dir}/app.env" ]] && ok "a key and app.env left by an older version are deleted at startup" || bad "a key and app.env left by an older version are deleted at startup"
+  STUB_PERMISSIONS='{"contents":"write","pull_requests":"write"}' configure_review_identity >/dev/null 2>&1
+  [[ ! -e "${dir}/ready" ]] && grep -q "more than Contents read" "${dir}/not-ready" \
+    && ok "a token with contents write is not ready" || bad "a token with contents write is not ready"
   export REVIEW_GITHUB_APP_PRIVATE_KEY="not a key"
   configure_review_identity >/dev/null 2>&1
   [[ ! -e "${dir}/ready" ]] && ok "a broken key is not ready" || bad "a broken key is not ready"

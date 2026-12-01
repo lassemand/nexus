@@ -18,6 +18,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::github::PrCommentKind;
+use crate::review::app::ReviewerApp;
 
 use crate::closing::{close_group, CloseMode, CloseOutcome};
 use crate::hooks::HookState;
@@ -139,6 +140,28 @@ pub struct SessionEnvArgs {
     #[arg(long, env = "CONDUCTOR_REVIEW_UID", default_value_t = 1001)]
     pub review_uid: u32,
 
+    /// The reviewer app's App ID (or client ID). With the installation id and
+    /// the key path, it lets conductor mint the review session's read-only
+    /// token and the write token that resolves threads.
+    #[arg(long, env = "REVIEW_GITHUB_APP_ID")]
+    pub review_app_id: Option<String>,
+
+    /// The reviewer app's installation id.
+    #[arg(long, env = "REVIEW_GITHUB_APP_INSTALLATION_ID")]
+    pub review_app_installation_id: Option<String>,
+
+    /// The reviewer app's private key, readable by conductor's uid only.
+    #[arg(long, env = "CONDUCTOR_REVIEW_APP_KEY_PATH")]
+    pub review_app_key_path: Option<PathBuf>,
+
+    /// The GitHub App credential helper that signs for the reviewer app.
+    #[arg(
+        long,
+        env = "GITHUB_APP_CREDENTIAL_HELPER",
+        default_value = "/usr/local/bin/github-app-credential-helper"
+    )]
+    pub review_app_helper: PathBuf,
+
     /// Pass `--dangerously-skip-permissions` to Claude.
     ///
     /// Governs dispatched runs and `sessions attach` alike. The interactive
@@ -181,7 +204,24 @@ impl SessionEnvArgs {
                                 .unwrap_or(&identity_dir)
                                 .join("checkouts")
                         });
+                    let app = match (
+                        self.review_app_id.filter(|v| !v.is_empty()),
+                        self.review_app_installation_id.filter(|v| !v.is_empty()),
+                        self.review_app_key_path
+                            .filter(|p| !p.as_os_str().is_empty()),
+                    ) {
+                        (Some(app_id), Some(installation_id), Some(key_path)) => {
+                            Some(ReviewerApp {
+                                helper: self.review_app_helper,
+                                app_id,
+                                installation_id,
+                                key_path,
+                            })
+                        }
+                        _ => None,
+                    };
                     ReviewLaunch {
+                        app,
                         launcher: self.review_launcher,
                         identity_dir,
                         switch: self.review_switch,
@@ -1587,11 +1627,16 @@ pub struct StartRefused(pub String);
 /// How a review session is started under the reviewer's own identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewLaunch {
+    /// The reviewer app conductor mints tokens for. `None` issues the session
+    /// no token, which only a test does: the entrypoint marks the identity not
+    /// ready without the app's ids and key.
+    pub app: Option<ReviewerApp>,
     /// The wrapper that hands over to the reviewer uid, which drops every
     /// other credential, sets the reviewer app's, and execs Claude.
     pub launcher: String,
     /// What the entrypoint prepared: `settings.json`, `mcp.json`,
-    /// `gitconfig`, `app.env`, the key, `bot-login` and, last, `ready`.
+    /// `gitconfig`, `token` (the read-only token conductor renews),
+    /// `bot-login` and, last, `ready`. The app's private key is not in it.
     pub identity_dir: PathBuf,
     /// The uid-switch helper, which runs the checkout and removal as the
     /// reviewer uid.
@@ -1760,6 +1805,7 @@ pub async fn launch_session(
             .review_launch
             .as_ref()
             .ok_or_else(|| "no reviewer identity to check out as".to_string())?;
+        issue_session_token(launch).await?;
         ensure_review_checkout(&spec.repo_root, launch, &spec.worktree_root, &slug, commit)
             .await
             .map_err(|e| e.to_string())?
@@ -1806,6 +1852,10 @@ pub async fn launch_session(
         r
     };
 
+    if let (true, Some(launch)) = (key.is_review(), &spec.review_launch) {
+        issue_session_token(launch).await?;
+    }
+
     let argv = session_argv(spec, session_id, resume);
     let target = match (key.is_review(), &spec.review_launch) {
         (true, Some(launch)) => launch.target_dir(),
@@ -1829,6 +1879,20 @@ pub async fn launch_session(
     })
     .await;
     start_outcome(reached, spec.start_timeout)
+}
+
+/// Replaces the review session's read-only token file, failing closed: a token
+/// GitHub made more powerful than a session may hold is never written. Called
+/// before the checkout, which fetches with it, and again right before the
+/// session starts, so the MCP server, which reads its token once, starts with
+/// the freshest one.
+async fn issue_session_token(launch: &ReviewLaunch) -> Result<(), String> {
+    let Some(app) = &launch.app else {
+        return Ok(());
+    };
+    app.write_session_token(&launch.identity_dir)
+        .await
+        .map_err(|e| format!("review identity not ready: {e}"))
 }
 
 /// Runs `refresh` (the agent definitions) on a blocking thread, then starts the session, so the
@@ -2450,6 +2514,7 @@ mod tests {
             review_model: Some("opus".into()),
             cargo_target_dir: None,
             review_launch: Some(ReviewLaunch {
+                app: None,
                 launcher: "conductor-review-session".into(),
                 identity_dir: dir.path().to_path_buf(),
                 switch: "/switch".into(),
@@ -2491,6 +2556,7 @@ mod tests {
             review_model: Some("opus".into()),
             cargo_target_dir: None,
             review_launch: Some(ReviewLaunch {
+                app: None,
                 launcher: "conductor-review-session".into(),
                 identity_dir: dir.path().to_path_buf(),
                 switch: "/switch".into(),
@@ -2560,6 +2626,7 @@ mod tests {
         let launches = [
             None,
             Some(ReviewLaunch {
+                app: None,
                 launcher: "conductor-review-session".into(),
                 identity_dir: unready.path().to_path_buf(),
                 switch: "/switch".into(),
@@ -2567,6 +2634,7 @@ mod tests {
                 reviewer_uid: 1001,
             }),
             Some(ReviewLaunch {
+                app: None,
                 launcher: "conductor-review-session".into(),
                 identity_dir: "/does/not/exist".into(),
                 switch: "/switch".into(),
@@ -2574,6 +2642,7 @@ mod tests {
                 reviewer_uid: 1001,
             }),
             Some(ReviewLaunch {
+                app: None,
                 launcher: "conductor-review-session".into(),
                 identity_dir: ready.path().to_path_buf(),
                 switch: "/switch".into(),
@@ -2855,6 +2924,10 @@ mod config_tests {
                 review_switch: "/switch".into(),
                 review_checkout_root: None,
                 review_uid: 1001,
+                review_app_id: None,
+                review_app_installation_id: None,
+                review_app_key_path: None,
+                review_app_helper: "/helper".into(),
                 skip_permissions: true,
             },
             run_timeout_min: 120,
