@@ -242,7 +242,10 @@ whose `image.repository` is `lmapwns/nexus`, `nexus-conductor` or
 `-o` outputs and `ln`/`cp`/`mv`/`install` targets. Every such path the chart's
 templates mention (comments and `mountPath` lines excluded) must be provided or
 be in the script's `BASE_IMAGE_PATHS`. A pinned tag with no git tag is an
-error, not a pass; the job checks out with `fetch-depth: 0` for that reason. It
+error, not a pass; the job checks out with `fetch-depth: 0` for that reason.
+The automatic release creates the git tag after it pushes the image, and Image
+Updater can commit the chart bump in between, so a missing tag is fetched again
+from origin every 10 s for up to 3 minutes before it is an error (NEX-307). It
 runs in the `moon config checks` job on every pull request (it is quick), not as
 a moon task.
 
