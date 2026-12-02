@@ -57,6 +57,9 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PREP_NAMESPACE` | `analyst` | The namespace the Jobs run in. |
 | `PREP_TIMEOUT` | `30m` | The Job's `activeDeadlineSeconds`: seconds (`1800`) or a duration. |
 | `PREP_UPLOAD_URL` | required with `PREP_IMAGE` | Where the Job uploads its kernel. |
+| `PREP_CPU_REQUEST` | `1` | A Job's CPU request (no CPU limit). |
+| `PREP_MEMORY_REQUEST` | `2Gi` | A Job's memory request. |
+| `PREP_MEMORY_LIMIT` | `4Gi` | A Job's memory limit. |
 | `METRICS_PORT` | `9464` | `/metrics` port. |
 
 ## How the scheduler works
@@ -100,7 +103,9 @@ Every tick, and right after a note is stored, one pass:
   `activeDeadlineSeconds = PREP_TIMEOUT`, `ttlSecondsAfterFinished` one day so the logs can be read;
 * env `PREP_UPLOAD_URL`, `PREP_UPLOAD_TOKEN`, `PREP_INPUT`, and `ANTHROPIC_API_KEY` from the
   secret `analyst-prep-secret` (Vault key `nexus/analyst-prep`); no service account token, no
-  other secret, non-root (uid 1000), no capabilities.
+  other secret, non-root (uid 1000), no capabilities, a read-only root filesystem with `emptyDir`
+  volumes at `/work` and `/tmp` (the only writable paths, as the image expects);
+* requests `PREP_CPU_REQUEST` / `PREP_MEMORY_REQUEST`, a `PREP_MEMORY_LIMIT` memory limit.
 
 `PREP_INPUT` follows `verdict/prep/README.md`: the company (ticker, MIC, name, `mfn_slug`,
 currency) from signal's `companies`, the report from the target, the company's 8 latest

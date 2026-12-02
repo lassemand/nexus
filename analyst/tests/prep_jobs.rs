@@ -26,6 +26,9 @@ fn settings() -> JobSettings {
         upload_url: "http://analyst.analyst.svc.cluster.local:8081/kernels".into(),
         secret_name: PREP_SECRET.into(),
         ttl: JOB_TTL,
+        cpu_request: "1".into(),
+        memory_request: "2Gi".into(),
+        memory_limit: "4Gi".into(),
     }
 }
 

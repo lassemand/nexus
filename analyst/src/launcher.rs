@@ -10,9 +10,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use k8s_openapi::api::batch::v1::{Job, JobSpec};
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, EnvVar, EnvVarSource, PodSecurityContext, PodSpec, PodTemplateSpec,
-    SeccompProfile, SecretKeySelector, SecurityContext,
+    Capabilities, Container, EmptyDirVolumeSource, EnvVar, EnvVarSource, PodSecurityContext,
+    PodSpec, PodTemplateSpec, ResourceRequirements, SeccompProfile, SecretKeySelector,
+    SecurityContext, Volume, VolumeMount,
 };
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{DeleteParams, PostParams};
 use kube::Api;
@@ -68,7 +70,16 @@ pub struct JobSettings {
     pub secret_name: String,
     /// The Job's `ttlSecondsAfterFinished`.
     pub ttl: Duration,
+    /// The container's CPU request (`PREP_CPU_REQUEST`).
+    pub cpu_request: String,
+    /// The container's memory request (`PREP_MEMORY_REQUEST`).
+    pub memory_request: String,
+    /// The container's memory limit (`PREP_MEMORY_LIMIT`).
+    pub memory_limit: String,
 }
+
+/// The writable scratch volumes of a Job, on a read-only root filesystem.
+pub const SCRATCH_MOUNTS: [(&str, &str); 2] = [("work", "/work"), ("tmp", "/tmp")];
 
 /// The token a Job uploads its kernel with. Its `Debug` form never shows it.
 pub struct UploadToken(String);
@@ -327,7 +338,32 @@ pub fn build_job(
             env("PREP_INPUT", input_json),
             api_key,
         ]),
+        resources: Some(ResourceRequirements {
+            requests: Some(BTreeMap::from([
+                ("cpu".to_owned(), Quantity(settings.cpu_request.clone())),
+                (
+                    "memory".to_owned(),
+                    Quantity(settings.memory_request.clone()),
+                ),
+            ])),
+            limits: Some(BTreeMap::from([(
+                "memory".to_owned(),
+                Quantity(settings.memory_limit.clone()),
+            )])),
+            ..ResourceRequirements::default()
+        }),
+        volume_mounts: Some(
+            SCRATCH_MOUNTS
+                .iter()
+                .map(|(name, path)| VolumeMount {
+                    name: (*name).to_owned(),
+                    mount_path: (*path).to_owned(),
+                    ..VolumeMount::default()
+                })
+                .collect(),
+        ),
         security_context: Some(SecurityContext {
+            read_only_root_filesystem: Some(true),
             allow_privilege_escalation: Some(false),
             capabilities: Some(Capabilities {
                 drop: Some(vec!["ALL".to_owned()]),
@@ -373,6 +409,16 @@ pub fn build_job(
                         }),
                         ..PodSecurityContext::default()
                     }),
+                    volumes: Some(
+                        SCRATCH_MOUNTS
+                            .iter()
+                            .map(|(name, _)| Volume {
+                                name: (*name).to_owned(),
+                                empty_dir: Some(EmptyDirVolumeSource::default()),
+                                ..Volume::default()
+                            })
+                            .collect(),
+                    ),
                     containers: vec![container],
                     ..PodSpec::default()
                 }),
@@ -479,8 +525,19 @@ impl PrepLauncher for KubeLauncher {
                 ));
             }
             Err(_) => {
-                if let Err(error) = self.jobs.delete(&name, &DeleteParams::background()).await {
-                    warn!(job_name = %name, error = %token.scrub(&error.to_string()), "cannot delete a Job whose creation timed out");
+                let deleted = tokio::time::timeout(
+                    CREATE_TIMEOUT,
+                    self.jobs.delete(&name, &DeleteParams::background()),
+                )
+                .await;
+                match deleted {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        warn!(job_name = %name, error = %token.scrub(&error.to_string()), "cannot delete a Job whose creation timed out");
+                    }
+                    Err(_) => {
+                        warn!(job_name = %name, "deleting a Job whose creation timed out timed out too");
+                    }
                 }
                 return Err(LaunchError(format!(
                     "creating Job {name} took longer than {CREATE_TIMEOUT:?}"
@@ -569,6 +626,9 @@ mod tests {
             upload_url: "http://analyst.analyst.svc.cluster.local:8081/kernels".into(),
             secret_name: PREP_SECRET.into(),
             ttl: JOB_TTL,
+            cpu_request: "1".into(),
+            memory_request: "2Gi".into(),
+            memory_limit: "4Gi".into(),
         }
     }
 
@@ -674,7 +734,13 @@ mod tests {
         let pod = spec.template.spec.as_ref().expect("pod");
         assert_eq!(pod.restart_policy.as_deref(), Some("Never"));
         assert_eq!(pod.automount_service_account_token, Some(false));
-        assert!(pod.volumes.is_none());
+        let volumes: Vec<_> = pod
+            .volumes
+            .iter()
+            .flatten()
+            .map(|v| (v.name.as_str(), v.empty_dir.is_some(), v.secret.is_some()))
+            .collect();
+        assert_eq!(volumes, [("work", true, false), ("tmp", true, false)]);
         assert!(pod.image_pull_secrets.is_none());
         assert_eq!(pod.containers.len(), 1);
         let container = &pod.containers[0];
@@ -683,7 +749,24 @@ mod tests {
             Some("registry/nexus-analyst-prep:0.1.0")
         );
         assert!(container.env_from.is_none());
-        assert!(container.volume_mounts.is_none());
+        let mounts: Vec<_> = container
+            .volume_mounts
+            .iter()
+            .flatten()
+            .map(|m| (m.name.as_str(), m.mount_path.as_str()))
+            .collect();
+        assert_eq!(mounts, [("work", "/work"), ("tmp", "/tmp")]);
+        let security = container.security_context.as_ref().expect("security");
+        assert_eq!(security.read_only_root_filesystem, Some(true));
+        assert_eq!(security.allow_privilege_escalation, Some(false));
+        let resources = container.resources.as_ref().expect("resources");
+        let requests = resources.requests.as_ref().expect("requests");
+        assert_eq!(requests["cpu"].0, "1");
+        assert_eq!(requests["memory"].0, "2Gi");
+        assert_eq!(
+            resources.limits.as_ref().expect("limits")["memory"].0,
+            "4Gi"
+        );
         let env = container.env.as_ref().expect("env");
         let value = |name: &str| {
             env.iter()

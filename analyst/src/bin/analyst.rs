@@ -124,6 +124,9 @@ async fn main() -> Result<()> {
                 upload_url: upload_url.clone(),
                 secret_name: PREP_SECRET.to_owned(),
                 ttl: JOB_TTL,
+                cpu_request: config.prep_cpu_request.clone(),
+                memory_request: config.prep_memory_request.clone(),
+                memory_limit: config.prep_memory_limit.clone(),
             };
             Some((client, settings))
         }

@@ -107,6 +107,12 @@ pub struct Config {
     pub prep_timeout: Duration,
     /// Where a preparation Job uploads its kernel (`PREP_UPLOAD_URL`); required with `PREP_IMAGE`.
     pub prep_upload_url: Option<String>,
+    /// A preparation Job's CPU request (`PREP_CPU_REQUEST`).
+    pub prep_cpu_request: String,
+    /// A preparation Job's memory request (`PREP_MEMORY_REQUEST`).
+    pub prep_memory_request: String,
+    /// A preparation Job's memory limit (`PREP_MEMORY_LIMIT`).
+    pub prep_memory_limit: String,
 }
 
 /// When, after entry, the bid is observed.
@@ -259,6 +265,9 @@ impl Config {
                 (Some(_), None) => return Err(ConfigError::Missing("PREP_UPLOAD_URL")),
                 (_, url) => url,
             },
+            prep_cpu_request: text("PREP_CPU_REQUEST").unwrap_or_else(|| "1".to_owned()),
+            prep_memory_request: text("PREP_MEMORY_REQUEST").unwrap_or_else(|| "2Gi".to_owned()),
+            prep_memory_limit: text("PREP_MEMORY_LIMIT").unwrap_or_else(|| "4Gi".to_owned()),
         })
     }
 }
@@ -327,6 +336,9 @@ mod tests {
         assert_eq!(config.prep_namespace, "analyst");
         assert_eq!(config.prep_timeout, Duration::from_secs(1800));
         assert_eq!(config.prep_upload_url, None);
+        assert_eq!(config.prep_cpu_request, "1");
+        assert_eq!(config.prep_memory_request, "2Gi");
+        assert_eq!(config.prep_memory_limit, "4Gi");
         assert_eq!(
             config
                 .obs_horizons
