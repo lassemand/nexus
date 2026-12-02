@@ -4,6 +4,8 @@
 import importlib.util
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -104,6 +106,39 @@ class CompatTest(unittest.TestCase):
         errors = compat.check(r.root)
         self.assertEqual(len(errors), 1)
         self.assertIn("conductor-v9.9.9", errors[0])
+
+    def test_a_tag_pushed_while_waiting_is_found(self):
+        origin = Repo()
+        origin.release("conductor-v0.1.22", NEW_DOCKERFILE)
+        r = Repo()
+        sh(r.root, "remote", "add", "origin", str(origin.root))
+        sh(r.root, "fetch", "-q", "origin")
+        sh(r.root, "checkout", "-q", "FETCH_HEAD")
+        r.chart("conductor", "lmapwns/nexus-conductor", "0.2.0")
+        later = threading.Timer(0.5, lambda: sh(origin.root, "tag", "conductor-v0.2.0"))
+        later.start()
+        try:
+            self.assertEqual(compat.check(r.root, tag_wait=10, tag_poll=0.2), [])
+        finally:
+            later.cancel()
+
+    def test_a_tag_that_never_comes_fails_after_the_wait(self):
+        r = Repo()
+        r.release("conductor-v0.1.22", NEW_DOCKERFILE)
+        r.chart("conductor", "lmapwns/nexus-conductor", "0.2.0")
+        start = time.monotonic()
+        errors = compat.check(r.root, tag_wait=0.5, tag_poll=0.1)
+        self.assertGreaterEqual(time.monotonic() - start, 0.5)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("tag conductor-v0.2.0 does not exist after waiting 0.5 s", errors[0])
+
+    def test_present_tags_are_not_waited_for(self):
+        r = Repo()
+        r.release("conductor-v0.1.22", NEW_DOCKERFILE)
+        r.chart("conductor", "lmapwns/nexus-conductor", "0.1.22")
+        start = time.monotonic()
+        self.assertEqual(compat.check(r.root, tag_wait=30, tag_poll=10), [])
+        self.assertLess(time.monotonic() - start, 5)
 
     def test_directory_copy_and_mount_path(self):
         r = Repo()

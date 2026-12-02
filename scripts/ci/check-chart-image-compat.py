@@ -21,6 +21,11 @@ passes to a binary. The two-step rule (docs/guides/ci.md) still applies.
 Only the top-level `image.repository`/`image.tag` of a chart is read; an image pinned
 elsewhere in the values (the analyst chart's `analyst.prepImage`) is not covered.
 
+A pinned tag that is missing is fetched again from origin for up to
+TAG_WAIT_SECONDS before it is an error: the automatic release creates the git
+tag after pushing the image, and Image Updater can commit the chart bump in
+between (NEX-307).
+
 Usage: scripts/ci/check-chart-image-compat.py [repo-root]   (needs git, tags)
 """
 
@@ -28,6 +33,7 @@ import posixpath
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 IMAGES = {
@@ -37,6 +43,8 @@ IMAGES = {
 }
 CHECKED_ROOTS = {"/usr/local/bin", "/usr/local/libexec", "/usr/local/share", "/app"}
 BASE_IMAGE_PATHS = {"/usr/local/bin/python3", "/usr/local/bin/pip"}
+TAG_WAIT_SECONDS = 180
+TAG_POLL_SECONDS = 10
 PATH_RE = re.compile(
     r"(?<![\w./-])(/usr/local/(?:bin|libexec|share)/[\w.@+/-]*[\w@+]|/app/[\w.@+/-]*[\w@+])"
 )
@@ -47,6 +55,36 @@ def git(root, *args):
     if r.returncode != 0:
         raise LookupError(r.stderr.strip())
     return r.stdout
+
+
+def await_tag(root, tag, wait, poll):
+    """Resolves a release tag, fetching tags from origin until it exists or `wait`
+    seconds have passed. A failed fetch's error is kept in the message."""
+    deadline = time.monotonic() + wait
+    fetch_error = ""
+    while True:
+        r = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode == 0:
+            return
+        if time.monotonic() >= deadline:
+            waited = f" after waiting {wait:g} s" if wait else ""
+            detail = f"; last fetch failed: {fetch_error}" if fetch_error else ""
+            raise LookupError(f"tag {tag} does not exist{waited}{detail}")
+        time.sleep(poll)
+        try:
+            f = subprocess.run(
+                ["git", "-C", str(root), "fetch", "--quiet", "--tags", "origin"],
+                capture_output=True,
+                text=True,
+                timeout=max(1, deadline - time.monotonic()),
+            )
+            fetch_error = f.stderr.strip() if f.returncode != 0 else ""
+        except subprocess.TimeoutExpired:
+            fetch_error = "git fetch timed out"
 
 
 def logical_lines(text):
@@ -140,9 +178,12 @@ def pinned_image(values_file):
     return repo.group(1), tag.group(1)
 
 
-def check(root):
-    """Returns the list of error messages for every chart under root/infra/charts."""
+def check(root, tag_wait=0, tag_poll=TAG_POLL_SECONDS):
+    """Returns the list of error messages for every chart under root/infra/charts.
+
+    A missing release tag is waited for up to `tag_wait` seconds."""
     errors = []
+    missing = {}
     for values in sorted(Path(root, "infra/charts").glob("*/*/values.yaml")):
         chart_dir = values.parent
         pin = pinned_image(values)
@@ -153,7 +194,13 @@ def check(root):
         tag = f"{prefix}{version}"
         name = chart_dir.name
         try:
-            git(root, "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
+            if tag in missing:
+                raise LookupError(missing[tag])
+            try:
+                await_tag(root, tag, tag_wait, tag_poll)
+            except LookupError as e:
+                missing[tag] = str(e)
+                raise
             files, dirs = provided_paths(root, tag, dockerfile)
         except LookupError as e:
             errors.append(
@@ -175,7 +222,7 @@ def check(root):
 
 def main():
     root = Path(sys.argv[1] if len(sys.argv) > 1 else ".")
-    errors = check(root)
+    errors = check(root, tag_wait=TAG_WAIT_SECONDS)
     for e in errors:
         print(f"error: {e}", file=sys.stderr)
     if errors:
