@@ -1,12 +1,14 @@
 //! The analyst service: applies its migrations, runs the scheduler that starts
 //! the preparation of a kernel before each upcoming report, consumes report
-//! notes, and decides on each report release with the prepared kernel. The
-//! launcher and the trade scheduler are no-ops until they exist.
+//! notes, and decides on each report release with the prepared kernel. With
+//! `PREP_IMAGE` set, each preparation is a Kubernetes Job and a watcher reports
+//! how it ended; without it the launcher starts nothing.
 
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use analyst::launcher::{JOB_TTL, PREP_SECRET};
 use analyst::metrics::{
     ENTRY_DELAY_BUCKETS, ENTRY_DELAY_SECONDS, LATENESS_BUCKETS, LOAD_BUCKETS, LOAD_SECONDS,
     PUBLISH_BUCKETS, PUBLISH_TO_DECISION_SECONDS, QUOTE_AGE_BUCKETS, QUOTE_AGE_SECONDS,
@@ -14,10 +16,11 @@ use analyst::metrics::{
 };
 use analyst::notes::run_consumer;
 use analyst::{
-    preload, run_quote_stream, run_release_consumer, Config, HttpQuoteSource, KafkaDecisionSink,
-    KafkaTradeSink, KernelRegistry, KernelRuntime, NoopLauncher, NoteHandler, QuoteBook,
-    ReleaseProcessor, RunnerSettings, RuntimeConfig, Scheduler, SchedulerConfig, SessionsCache,
-    SignalSchedule, Store, StreamTimings, SystemClock, TradeRunner, WatchUpdater,
+    preload, run_quote_stream, run_release_consumer, Clock, Config, HttpQuoteSource, JobSettings,
+    KafkaDecisionSink, KafkaTradeSink, KernelRegistry, KernelRuntime, KubeLauncher, NoopLauncher,
+    NoteHandler, PrepLauncher, PrepWatcher, QuoteBook, ReleaseProcessor, RunnerSettings,
+    RuntimeConfig, Scheduler, SchedulerConfig, SessionsCache, SignalSchedule, Store, StreamTimings,
+    SystemClock, TradeRunner, WatchUpdater,
 };
 use anyhow::{Context, Result};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -109,14 +112,58 @@ async fn main() -> Result<()> {
     let calendar_pool = signal_pool.clone();
     let signal = SignalSchedule::new(signal_pool, config.analyst_tickers.clone());
     let targets_changed = Arc::new(Notify::new());
-    let scheduler = Scheduler::new(
-        store.clone(),
-        signal.clone(),
-        SchedulerConfig::from(&config),
-        clock.clone(),
-        Arc::new(NoopLauncher),
-    )
-    .with_pass_notify(targets_changed.clone());
+    let kube = match (&config.prep_image, &config.prep_upload_url) {
+        (Some(image), Some(upload_url)) => {
+            let client = kube::Client::try_default()
+                .await
+                .context("cannot reach the Kubernetes API")?;
+            let settings = JobSettings {
+                image: image.clone(),
+                namespace: config.prep_namespace.clone(),
+                timeout: config.prep_timeout,
+                upload_url: upload_url.clone(),
+                secret_name: PREP_SECRET.to_owned(),
+                ttl: JOB_TTL,
+            };
+            Some((client, settings))
+        }
+        _ => None,
+    };
+    let launcher: Arc<dyn PrepLauncher> = match &kube {
+        Some((client, settings)) => Arc::new(KubeLauncher::new(
+            client.clone(),
+            signal.clone(),
+            clock.clone() as Arc<dyn Clock>,
+            settings.clone(),
+        )),
+        None => Arc::new(NoopLauncher),
+    };
+    let scheduler = Arc::new(
+        Scheduler::new(
+            store.clone(),
+            signal.clone(),
+            SchedulerConfig::from(&config),
+            clock.clone(),
+            launcher,
+        )
+        .with_pass_notify(targets_changed.clone()),
+    );
+    let prep_watcher = match kube {
+        Some((client, settings)) => {
+            let watcher = PrepWatcher::new(
+                client,
+                &settings.namespace,
+                store.clone(),
+                scheduler.clone(),
+                clock.clone(),
+            );
+            if let Err(error) = watcher.reconcile().await {
+                error!(%error, "cannot reconcile the running preparations at startup; the re-list will");
+            }
+            Some(watcher)
+        }
+        None => None,
+    };
     let notes = NoteHandler::new(store.clone(), signal, clock.clone(), wake.clone());
 
     let registry = Arc::new(KernelRegistry::new());
@@ -165,6 +212,9 @@ async fn main() -> Result<()> {
         .with_decisions_topic(config.decisions_topic.clone()),
     );
     info!(
+        prep_image = config.prep_image.as_deref().unwrap_or("none"),
+        prep_namespace = %config.prep_namespace,
+        prep_timeout = ?config.prep_timeout,
         prep_lead = ?config.prep_lead,
         tick = ?config.scheduler_tick,
         allowlist = config.analyst_tickers.len(),
@@ -221,8 +271,14 @@ async fn main() -> Result<()> {
         targets_changed,
         stopped(stop_rx.clone()),
     );
+    let jobs = async {
+        if let Some(watcher) = &prep_watcher {
+            watcher.run(stopped(stop_rx.clone())).await;
+        }
+    };
     tokio::join!(
         scheduler.run(wake, stopped(stop_rx.clone())),
+        jobs,
         consumer,
         release_consumer,
         calendars,

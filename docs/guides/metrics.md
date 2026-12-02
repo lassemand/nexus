@@ -196,6 +196,16 @@ soonest report that has no ready kernel, -1 when there is none). The notes consu
 `analyst_notes_total{outcome}` (`stored`, `duplicate`, `rejected_unregistered`, `rejected_too_large`,
 `rejected_invalid`). Settings and behaviour: `analyst/README.md`.
 
+## analyst preparation Jobs
+
+With `PREP_IMAGE` set, the launcher (`analyst/src/launcher.rs`) counts every Job it created in
+`analyst_prep_jobs_started_total`, and the Job watcher (`analyst/src/prep_watch.rs`) counts each
+Job's end once in `analyst_prep_jobs_finished_total{outcome}`: `succeeded` (completed after its
+upload closed the run), `no_upload` (completed while its run was still running), `failed`,
+`timed_out` (`activeDeadlineSeconds`), `job_missing` (a running run with no Job). After a restart,
+Jobs that ended before it are counted only when the startup reconciliation closes their run. A
+launch that fails before the Job exists is in `analyst_prep_failed_total{reason="launch"}`.
+
 ## Tracing
 
 `telemetry::trace` (`docs/guides/tracing.md`) counts spans it could not queue for export in
