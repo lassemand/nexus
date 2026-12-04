@@ -167,6 +167,7 @@ groups:
         for: 48h
         labels:
           severity: warning
+          schedule: daily
         annotations:
           summary: "Chronicle job {{ $labels.job }} has never reported a success"
           description: >-
@@ -182,6 +183,7 @@ groups:
         for: 78h
         labels:
           severity: warning
+          schedule: weekday
         annotations:
           summary: "Chronicle job {{ $labels.job }} has never reported a success"
           description: >-

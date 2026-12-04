@@ -1375,6 +1375,7 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: warning
+              schedule: daily
               job: chronicle
             exp_annotations:
               summary: "Chronicle job chronicle has never reported a success"
@@ -1403,6 +1404,7 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: warning
+              schedule: weekday
               job: pdmr
             exp_annotations:
               summary: "Chronicle job pdmr has never reported a success"
@@ -1645,6 +1647,7 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: warning
+              job: analyst
             exp_annotations:
               summary: "A report is 1h 30m 0s away and has no accepted kernel"
               description: 'An upcoming report within 2 hours has no accepted kernel. See "Coverage" on the Analyst prep dashboard for the last run''s outcome and reason.'
@@ -1708,6 +1711,7 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: warning
+              job: analyst
             exp_annotations:
               summary: "The kernel code retention sweep has not succeeded for 3h 10m 0s"
               description: "The hourly sweep that clears kernel code after KERNEL_CODE_RETENTION has not succeeded for 3 hours. Check the analyst logs for the sweep's error."
