@@ -59,6 +59,19 @@ grafana:
             timescaledb: false
           editable: false
 
+        - name: Analyst Postgres
+          uid: analyst-postgres
+          type: grafana-postgresql-datasource
+          url: nexus-postgres.nexus.svc.cluster.local:5432
+          user: grafana_analyst
+          secureJsonData:
+            password: ${GF_ANALYST_DATABASE_PASSWORD}
+          jsonData:
+            database: analyst
+            sslmode: require
+            timescaledb: false
+          editable: false
+
         - name: Loki
           uid: nexus-loki
           type: loki

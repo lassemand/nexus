@@ -24,6 +24,13 @@ data:
       "refresh": "1m",
       "links": [
         {
+          "title": "Analyst prep",
+          "type": "link",
+          "url": "/d/nexus-analyst-prep",
+          "icon": "dashboard",
+          "targetBlank": false
+        },
+        {
           "title": "Analyst results",
           "type": "link",
           "url": "/d/nexus-analyst-results",

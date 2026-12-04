@@ -167,6 +167,7 @@ groups:
         for: 48h
         labels:
           severity: warning
+          schedule: daily
         annotations:
           summary: "Chronicle job {{ $labels.job }} has never reported a success"
           description: >-
@@ -182,6 +183,7 @@ groups:
         for: 78h
         labels:
           severity: warning
+          schedule: weekday
         annotations:
           summary: "Chronicle job {{ $labels.job }} has never reported a success"
           description: >-
@@ -820,6 +822,48 @@ groups:
             The soonest report without an accepted kernel is less than an hour away, so
             it will be abstained. Check the preparation runs on the Analyst dashboard and
             the analyst logs.
+
+      # Same gauge as AnalystKernelMissingSoon, at the 2 h horizon of the Analyst prep
+      # dashboard: a report this close with no accepted kernel is about to be abstained.
+      - alert: AnalystPrepCoverageLow
+        expr: >
+          (analyst_next_report_seconds{job="analyst"} >= 0 and analyst_next_report_seconds{job="analyst"} < 7200)
+          and on () (sum(analyst_targets{job="analyst",status=~"waiting|preparing|failed"}) > 0)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A report is {{ $value | humanizeDuration }} away and has no accepted kernel"
+          description: >-
+            An upcoming report within 2 hours has no accepted kernel. See "Coverage" on
+            the Analyst prep dashboard for the last run's outcome and reason.
+
+      # 2100 s is PREP_TIMEOUT (chart analyst.prepTimeout, 1800 s) plus 5 minutes: the
+      # Job's activeDeadlineSeconds should have ended it by then. Keep in step.
+      - alert: AnalystPrepJobStuck
+        expr: >
+          (kube_job_status_active{namespace="analyst",job_name=~"analyst-prep-.*"} > 0)
+          and on (namespace, job_name)
+          ((time() - kube_job_status_start_time{namespace="analyst",job_name=~"analyst-prep-.*"}) > 2100)
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Preparation Job {{ $labels.job_name }} has run longer than PREP_TIMEOUT + 5 minutes"
+          description: >-
+            The Job should have been stopped by its deadline. Check its pod in namespace
+            analyst and the analyst Job watcher logs.
+
+      - alert: AnalystKernelRetentionStale
+        expr: time() - analyst_retention_last_success_timestamp{job="analyst"} > 10800
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The kernel code retention sweep has not succeeded for {{ $value | humanizeDuration }}"
+          description: >-
+            The hourly sweep that clears kernel code after KERNEL_CODE_RETENTION has not
+            succeeded for 3 hours. Check the analyst logs for the sweep's error.
 
       - alert: AnalystPrepFailing
         expr: sum(increase(analyst_prep_failed_total{job="analyst"}[6h])) >= 3
