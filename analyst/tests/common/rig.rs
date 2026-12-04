@@ -225,7 +225,9 @@ pub fn buy_kernel() -> Vec<u8> {
   (data (i32.const 1024) "{escaped}")
   (func (export "verdict_input") (param i32) (result i32) (i32.const 65536))
   (func (export "verdict_run") (param i32 i32) (result i64)
-    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {len}))))"#,
+    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {len})))
+  (func (export "verdict_find") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_decide") (param i32) (result i64) (i64.const 0)))"#,
         len = json.len()
     ))
     .expect("valid WAT")
@@ -241,7 +243,9 @@ pub fn trapping_kernel() -> Vec<u8> {
   (func (export "verdict_input") (param i32) (result i32) (i32.const 65536))
   (func (export "verdict_run") (param i32 i32) (result i64)
     (if (i32.eq (i32.load8_u (i32.const 65536)) (i32.const 85)) (then unreachable))
-    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const 49))))"#
+    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const 49)))
+  (func (export "verdict_find") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_decide") (param i32) (result i64) (i64.const 0)))"#
     ))
     .expect("valid WAT")
 }

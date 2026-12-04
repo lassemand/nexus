@@ -490,13 +490,31 @@ impl Scheduler {
         result: RunResult,
         detail: Option<&str>,
     ) -> Result<(), SchedulerError> {
+        self.finish_with(run_id, result, detail, async { Ok(()) })
+            .await
+    }
+
+    /// Like [`Scheduler::finish_run`], but first awaits `record` while holding
+    /// the lock that every other run change takes, once the run is known to be
+    /// still running. What `record` stores (an uploaded kernel) and the run's
+    /// end therefore cannot interleave with the Job watcher or a pass. When the
+    /// run is not running, `record` is never polled.
+    pub async fn finish_with<T>(
+        &self,
+        run_id: i64,
+        result: RunResult,
+        detail: Option<&str>,
+        record: impl Future<Output = Result<T, SchedulerError>>,
+    ) -> Result<T, SchedulerError> {
         let _guard = self.pass_lock.lock().await;
-        let now = self.clock.now();
         let run = self
             .store
             .run(run_id)
             .await?
+            .filter(|run| run.outcome == "running")
             .ok_or(SchedulerError::NotRunning(run_id))?;
+        let recorded = record.await?;
+        let now = self.clock.now();
         if !self
             .store
             .close_run(run_id, result.outcome(), detail, now)
@@ -516,10 +534,37 @@ impl Scheduler {
                         now,
                     )
                     .await?;
-                Ok(())
             }
-            other => self.fail(&run, other.reason(), now).await,
+            other => self.fail(&run, other.reason(), now).await?,
         }
+        Ok(recorded)
+    }
+
+    /// Closes a run whose agent found that its report was already published:
+    /// the run fails with `detail` and the target is cancelled, not retried.
+    pub async fn cancel_released(&self, run_id: i64, detail: &str) -> Result<(), SchedulerError> {
+        let _guard = self.pass_lock.lock().await;
+        let run = self
+            .store
+            .run(run_id)
+            .await?
+            .filter(|run| run.outcome == "running")
+            .ok_or(SchedulerError::NotRunning(run_id))?;
+        let now = self.clock.now();
+        if !self
+            .store
+            .close_run(run_id, "failed", Some(detail), now)
+            .await?
+        {
+            return Err(SchedulerError::NotRunning(run_id));
+        }
+        if self.store.cancel_target(run.target_id, now).await? {
+            info!(
+                target_id = run.target_id,
+                run_id, "the report was already released: target cancelled"
+            );
+        }
+        Ok(())
     }
 
     async fn fail(

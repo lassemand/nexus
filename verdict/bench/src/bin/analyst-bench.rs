@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 
 use analyst::{KernelRuntime, LoadTimings, RuntimeConfig};
 use anyhow::{bail, Context, Result};
-use verdict_sdk::{run_into, Analyze, Lang};
+use verdict_sdk::{run_into, Decide, Find, Lang};
+
+/// A kernel's two halves, as `verdict_run` calls them.
+type Analyze = (Find, Decide);
 
 struct Release {
     name: String,
@@ -138,7 +141,8 @@ fn native_samples(analyze: Analyze, releases: &[Release], iters: usize) -> Vec<D
         for release in releases {
             let started = Instant::now();
             run_into(
-                analyze,
+                analyze.0,
+                analyze.1,
                 release.text.as_bytes(),
                 release.lang.code(),
                 &mut out,
@@ -175,7 +179,8 @@ fn identical(
     let mut native = Vec::new();
     for release in releases {
         run_into(
-            analyze,
+            analyze.0,
+            analyze.1,
             release.text.as_bytes(),
             release.lang.code(),
             &mut native,
@@ -220,14 +225,18 @@ fn run() -> Result<bool> {
         (
             "anchored",
             "verdict_bench_anchored.wasm",
-            verdict_bench_anchored::analyze,
+            (verdict_bench_anchored::find, verdict_bench_anchored::decide),
         ),
         (
             "memmem",
             "verdict_bench_memmem.wasm",
-            verdict_bench_memmem::analyze,
+            (verdict_bench_memmem::find, verdict_bench_memmem::decide),
         ),
-        ("aho", "verdict_bench_aho.wasm", verdict_bench_aho::analyze),
+        (
+            "aho",
+            "verdict_bench_aho.wasm",
+            (verdict_bench_aho::find, verdict_bench_aho::decide),
+        ),
     ];
     let mut loaded = Vec::new();
     for (index, (name, file, analyze)) in kernels.iter().enumerate() {

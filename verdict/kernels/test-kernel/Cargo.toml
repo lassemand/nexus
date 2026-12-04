@@ -1,0 +1,15 @@
+[package]
+name = "verdict-test-kernel"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "A tiny kernel for the analyst's acceptance tests: reads `key: current (prior)` lines."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+verdict-sdk = { path = "../../sdk" }
+
+[dev-dependencies]
+verdict-sdk = { path = "../../sdk", features = ["harness"] }

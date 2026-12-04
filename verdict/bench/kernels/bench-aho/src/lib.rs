@@ -5,7 +5,7 @@
 use std::sync::LazyLock;
 
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
-use verdict_sdk::{export_kernel, Lang, Report, Verdict};
+use verdict_sdk::{export_kernel, Decided, Lang, Metric, Report};
 
 #[path = "../../bench-common/reading.rs"]
 mod reading;
@@ -36,7 +36,7 @@ static AUTOMATON: LazyLock<Option<AhoCorasick>> = LazyLock::new(|| {
         .ok()
 });
 
-fn find(text: &str, _lang: Lang) -> Ends {
+fn ends(text: &str, _lang: Lang) -> Ends {
     let mut ends: Ends = [None; 3];
     let Some(automaton) = &*AUTOMATON else {
         return ends;
@@ -57,10 +57,14 @@ fn find(text: &str, _lang: Lang) -> Ends {
     ends
 }
 
-/// Reads the headline EBIT figures with one Aho-Corasick pass, and applies the
-/// placeholder decision rule.
-pub fn analyze(report: &Report) -> Verdict {
-    reading::analyze_with(report, find)
+/// Reads the headline EBIT figures with one Aho-Corasick pass.
+pub fn find(report: &Report) -> Vec<Metric> {
+    reading::find_with(report, ends)
 }
 
-export_kernel!(crate::analyze);
+/// The placeholder decision rule shared by the bench kernels.
+pub fn decide(metrics: &[Metric]) -> Decided {
+    reading::decide(metrics)
+}
+
+export_kernel!(crate::find, crate::decide);
