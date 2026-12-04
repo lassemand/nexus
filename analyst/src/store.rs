@@ -125,6 +125,17 @@ pub struct PrepRun {
     pub prepared_for_at: DateTime<Utc>,
 }
 
+/// A preparation run that is still running, with the Job it started.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RunningRun {
+    /// The run's id.
+    pub id: i64,
+    /// The Job's name, once the launcher recorded it.
+    pub job_name: Option<String>,
+    /// When the run started.
+    pub started_at: DateTime<Utc>,
+}
+
 /// The analyst's database.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -349,6 +360,25 @@ impl Store {
     pub async fn run(&self, run_id: i64) -> Result<Option<PrepRun>, sqlx::Error> {
         sqlx::query_as(
             "SELECT id, target_id, outcome, attempt, prepared_for_at FROM prep_runs WHERE id = $1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Every run that is still running, oldest first.
+    pub async fn running_runs(&self) -> Result<Vec<RunningRun>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT id, job_name, started_at FROM prep_runs WHERE outcome = 'running' ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// The run `run_id` if it is still running.
+    pub async fn running_run(&self, run_id: i64) -> Result<Option<RunningRun>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT id, job_name, started_at FROM prep_runs WHERE id = $1 AND outcome = 'running'",
         )
         .bind(run_id)
         .fetch_optional(&self.pool)

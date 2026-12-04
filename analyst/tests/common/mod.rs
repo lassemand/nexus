@@ -83,6 +83,10 @@ impl PrepLauncher for FakeLauncher {
     }
 }
 
+/// Builds a launcher from signal's read-only schedule and the clock.
+pub type MakeLauncher<'a> =
+    Box<dyn FnOnce(SignalSchedule, Arc<ManualClock>) -> Arc<dyn PrepLauncher> + 'a>;
+
 pub struct Settings {
     pub lead: Duration,
     pub min_lead: Duration,
@@ -108,7 +112,7 @@ pub struct World {
     pub signal_writer: PgPool,
     pub clock: Arc<ManualClock>,
     pub launcher: Arc<FakeLauncher>,
-    pub scheduler: Scheduler,
+    pub scheduler: Arc<Scheduler>,
     pub store: Store,
     pub signal: SignalSchedule,
     pub wake: Arc<Notify>,
@@ -121,6 +125,25 @@ impl World {
     }
 
     pub async fn with(pool: PgPool, now: DateTime<Utc>, settings: Settings) -> World {
+        World::build(pool, now, settings, None).await
+    }
+
+    /// A world whose scheduler uses the launcher `make` builds from signal's
+    /// read-only schedule and the clock.
+    pub async fn with_launcher(
+        pool: PgPool,
+        now: DateTime<Utc>,
+        make: impl FnOnce(SignalSchedule, Arc<ManualClock>) -> Arc<dyn PrepLauncher>,
+    ) -> World {
+        World::build(pool, now, Settings::default(), Some(Box::new(make))).await
+    }
+
+    async fn build(
+        pool: PgPool,
+        now: DateTime<Utc>,
+        settings: Settings,
+        make: Option<MakeLauncher<'_>>,
+    ) -> World {
         sqlx::query("CREATE SCHEMA signal")
             .execute(&pool)
             .await
@@ -157,13 +180,17 @@ impl World {
             prep_max_attempts: settings.max_attempts,
             tick: Duration::from_secs(60),
         };
-        let scheduler = Scheduler::new(
+        let chosen: Arc<dyn PrepLauncher> = match make {
+            Some(make) => make(signal.clone(), clock.clone()),
+            None => launcher.clone(),
+        };
+        let scheduler = Arc::new(Scheduler::new(
             store.clone(),
             signal.clone(),
             config,
             clock.clone(),
-            launcher.clone(),
-        );
+            chosen,
+        ));
         let wake = Arc::new(Notify::new());
         let notes = NoteHandler::new(store.clone(), signal.clone(), clock.clone(), wake.clone());
         World {
@@ -325,5 +352,6 @@ pub fn note_payload(ticker: &str, mic: &str, period: &str, text: &str, id: &str)
     .encode_to_vec()
 }
 
+pub mod kube;
 pub mod rig;
 pub mod trading;

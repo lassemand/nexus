@@ -52,6 +52,12 @@ pub const PREP_FAILED_TOTAL: &str = "analyst_prep_failed_total";
 /// Gauge: seconds until the soonest report that has no ready kernel; -1 when there is none.
 pub const NEXT_REPORT_SECONDS: &str = "analyst_next_report_seconds";
 
+/// Counter: preparation Jobs created on Kubernetes.
+pub const PREP_JOBS_STARTED_TOTAL: &str = "analyst_prep_jobs_started_total";
+/// Counter: preparation Jobs seen ending, labelled `outcome` (`succeeded`, `no_upload`,
+/// `failed`, `timed_out`, `job_missing`).
+pub const PREP_JOBS_FINISHED_TOTAL: &str = "analyst_prep_jobs_finished_total";
+
 /// Counter: notes consumed, labelled `outcome` (`stored`, `duplicate`, `rejected_unregistered`,
 /// `rejected_too_large`, `rejected_invalid`).
 pub const NOTES_TOTAL: &str = "analyst_notes_total";
@@ -69,10 +75,26 @@ pub fn describe() {
         "Seconds until the soonest report with no ready kernel (-1 when none)"
     );
     metrics::describe_counter!(NOTES_TOTAL, "Report notes consumed, by outcome");
+    metrics::describe_counter!(
+        PREP_JOBS_STARTED_TOTAL,
+        "Preparation Jobs created on Kubernetes"
+    );
+    metrics::describe_counter!(
+        PREP_JOBS_FINISHED_TOTAL,
+        "Preparation Jobs seen ending, by outcome"
+    );
 }
 
 pub(crate) fn targets(status: &'static str, count: i64) {
     metrics::gauge!(TARGETS, "status" => status).set(count as f64);
+}
+
+pub(crate) fn prep_job_started() {
+    metrics::counter!(PREP_JOBS_STARTED_TOTAL).increment(1);
+}
+
+pub(crate) fn prep_job_finished(outcome: &'static str) {
+    metrics::counter!(PREP_JOBS_FINISHED_TOTAL, "outcome" => outcome).increment(1);
 }
 
 pub(crate) fn prep_started() {

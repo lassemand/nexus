@@ -19,11 +19,13 @@ pub mod config;
 pub mod decision;
 mod error;
 pub mod handoff;
+pub mod launcher;
 pub mod matching;
 pub mod metrics;
 pub mod notes;
 pub mod offsets;
 pub mod pnl;
+pub mod prep_watch;
 pub mod quote_book;
 pub mod quote_stream;
 pub mod quotes;
@@ -52,9 +54,11 @@ pub use handoff::{
     decision_channel, ChannelHandOff, DecisionHandle, DecisionSlot, NoopHandOff, Persisted,
     TradeHandOff, TradeSignal,
 };
+pub use launcher::{JobSettings, KubeLauncher, PrepInput, UploadToken};
 pub use matching::{pick_target, MatchKind, Matched, Release};
 pub use notes::{NoteHandler, NoteOutcome};
 pub use pnl::{compute as compute_pnl, Pnl, PnlProblem};
+pub use prep_watch::{job_state, run_id_of, JobState, PrepWatcher, ReconcileReport, WatchError};
 pub use quote_book::{Held, Origin, Pair, Pin, QuoteBook};
 pub use quote_stream::{run_quote_stream, StreamTimings};
 pub use quotes::{HttpQuoteSource, Quote, QuoteError, QuoteSource};
@@ -70,14 +74,14 @@ pub use runtime::{
     KERNEL_DEADLINE, MAX_INPUT_BYTES, MAX_MODULE_BYTES, MAX_OUTPUT_BYTES, MEMORY_LIMIT_BYTES,
     WARM_SAMPLE,
 };
-pub use schedule::SignalSchedule;
+pub use schedule::{Company, PastReport, SignalSchedule};
 pub use scheduler::{
     LaunchError, LaunchInfo, NoopLauncher, PassReport, PrepLauncher, PrepRequest, RunResult,
     Scheduler, SchedulerConfig, SchedulerError,
 };
 pub use sink::{trace_headers, DecisionSink, KafkaDecisionSink, KafkaTradeSink, TradeSink};
 pub use spans::trace_id_of;
-pub use store::{AcceptedKernel, NewNote, Note, PrepRun, Store, Target};
+pub use store::{AcceptedKernel, NewNote, Note, PrepRun, RunningRun, Store, Target};
 pub use trades::{
     to_proto as trade_to_proto, Entry, Exit, NewObservation, NewTrade, ObservationStatus,
     QuoteInfo, StoredObservation, StoredTrade, TradeStatus, TradeStore,

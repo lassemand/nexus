@@ -46,6 +46,36 @@ const WINNING_ROWS: &str = "\
       AND se.event_type IN ('quarterly_report', 'annual_report') \
       AND se.expected_date IS NOT NULL";
 
+/// A registered company, as the preparation needs it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Company {
+    /// The ticker.
+    pub ticker: String,
+    /// The exchange.
+    pub exchange_mic: String,
+    /// The company's name, when registered with one.
+    pub name: Option<String>,
+    /// The company's MFN slug, when it has one.
+    pub mfn_slug: Option<String>,
+    /// The trading currency.
+    pub currency: String,
+}
+
+/// A report release a company published.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PastReport {
+    /// MFN's news id.
+    pub news_id: String,
+    /// The language of the stored copy.
+    pub lang: String,
+    /// The title.
+    pub title: String,
+    /// When it was published.
+    pub published_at: DateTime<Utc>,
+    /// The release's MFN URL.
+    pub url: String,
+}
+
 /// Reads signal's database. The pool must be read-only.
 #[derive(Debug, Clone)]
 pub struct SignalSchedule {
@@ -132,6 +162,54 @@ impl SignalSchedule {
             .fetch_optional(&self.pool)
             .await?;
         Ok(found.is_some())
+    }
+
+    /// A registered company's name, MFN slug and currency.
+    pub async fn company(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<Option<Company>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT ticker, exchange_mic, name, mfn_slug, currency FROM companies
+             WHERE ticker = $1 AND exchange_mic = $2",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// The company's `limit` latest quarterly and annual report releases (no
+    /// corrections) published before `before`, newest first.
+    pub async fn previous_reports(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        before: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<PastReport>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT source_id AS news_id, COALESCE(lang, '') AS lang,
+                    COALESCE(description, '') AS title, occurred_at AS published_at,
+                    COALESCE(url, '') AS url
+             FROM special_events
+             WHERE ticker = $1 AND exchange_mic = $2
+               AND status = 'occurred'
+               AND event_type IN ('quarterly_report', 'annual_report')
+               AND NOT is_correction
+               AND source = 'mfn'
+               AND source_id IS NOT NULL
+               AND occurred_at < $3
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT $4",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
     }
 }
 

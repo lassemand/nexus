@@ -15,10 +15,11 @@ This crate holds:
 * the **scheduler** (`Scheduler`): decides, per upcoming report, when to start
   preparing a kernel;
 * the **notes consumer** (`NoteHandler`): stores the notes users add through
-  `nexus expect` and wakes the scheduler.
+  `nexus expect` and wakes the scheduler;
+* the **launcher** (`KubeLauncher`) and the **Job watcher** (`PrepWatcher`): start each
+  preparation as a Kubernetes Job and tell the scheduler how it ended (below).
 
-Not here yet: the launcher that starts the real preparation Job and accepts kernels
-(the service uses `NoopLauncher`), releases and trades.
+Not here yet: accepting the kernel a Job uploads.
 
 ## Configuration
 
@@ -52,6 +53,13 @@ crate: `12h`, `1h30m`, `50ms`.
 | `QUOTE_CONCURRENCY` | `8` | The most quote requests in flight at once. |
 | `SAXO_QUOTES_URL` | `http://saxo-quotes.chronicle.svc.cluster.local:8080` | `saxo-stream`'s internal quote endpoint; only `GET /quote` is ever called, as the fallback when the stream is not healthy. |
 | `TRADES_TOPIC` | `analyst.trades` | Where simulated trades are produced. |
+| `PREP_IMAGE` | unset | The preparation Job image (`infra/Dockerfile.analyst-prep`). Set: preparations are Kubernetes Jobs (`KubeLauncher`); unset: `NoopLauncher`, nothing starts. |
+| `PREP_NAMESPACE` | `analyst` | The namespace the Jobs run in. |
+| `PREP_TIMEOUT` | `30m` | The Job's `activeDeadlineSeconds`: seconds (`1800`) or a duration. |
+| `PREP_UPLOAD_URL` | required with `PREP_IMAGE` | Where the Job uploads its kernel. |
+| `PREP_CPU_REQUEST` | `1` | A Job's CPU request (no CPU limit). |
+| `PREP_MEMORY_REQUEST` | `2Gi` | A Job's memory request. |
+| `PREP_MEMORY_LIMIT` | `4Gi` | A Job's memory limit. |
 | `METRICS_PORT` | `9464` | `/metrics` port. |
 
 ## How the scheduler works
@@ -81,8 +89,46 @@ Every tick, and right after a note is stored, one pass:
    arrives.
 5. **Starts what is due.** A `waiting` target is due when `now ≥ prep_due_at` and
    `expected_at − now ≥ PREP_MIN_LEAD`; at most `PREP_MAX_CONCURRENT` run at once, the
-   soonest report first. A `PrepLauncher` starts each, with the notes that apply to the report; the service uses
-   `NoopLauncher`, which starts nothing.
+   soonest report first. A `PrepLauncher` starts each, with the notes that apply to the report:
+   `KubeLauncher` when `PREP_IMAGE` is set, else `NoopLauncher`, which starts nothing.
+
+## The launcher and the Job watcher
+
+`KubeLauncher` (`src/launcher.rs`) creates one Job per run in `PREP_NAMESPACE`, named
+`analyst-prep-<run id>-<random>`:
+
+* labels `app.kubernetes.io/name: analyst-prep` (on the Job and its pod; the NetworkPolicy
+  `analyst-prep` selects it) and `analyst-prep/run-id: <run id>`;
+* `backoffLimit: 0` (a failure is retried by the scheduler, never by Kubernetes),
+  `activeDeadlineSeconds = PREP_TIMEOUT`, `ttlSecondsAfterFinished` one day so the logs can be read;
+* env `PREP_UPLOAD_URL`, `PREP_UPLOAD_TOKEN`, `PREP_INPUT`, and `ANTHROPIC_API_KEY` from the
+  secret `analyst-prep-secret` (Vault key `nexus/analyst-prep`); no service account token, no
+  other secret, non-root (uid 1000), no capabilities, a read-only root filesystem with `emptyDir`
+  volumes at `/work` and `/tmp` (the only writable paths, as the image expects);
+* requests `PREP_CPU_REQUEST` / `PREP_MEMORY_REQUEST`, a `PREP_MEMORY_LIMIT` memory limit.
+
+`PREP_INPUT` follows `verdict/prep/README.md`: the company (ticker, MIC, name, `mfn_slug`,
+currency) from signal's `companies`, the report from the target, the company's 8 latest
+quarterly and annual report releases before the preparation started (signal's `special_events`,
+`status = 'occurred'`, no corrections), the notes the scheduler found (`Store::notes_for`) and
+the languages of the company's country (`model::nordic`). A company without an `mfn_slug` is a
+launch error and no Job is created. Each run gets a fresh token of 32 random bytes (hex); only
+its SHA-256 (hex, of the token as sent) is stored, in `prep_runs.upload_token_hash`, with the
+Job's name. The token is never logged: the Job is logged with it replaced, and a failed create's
+error is scrubbed of it.
+
+`PrepWatcher` (`src/prep_watch.rs`) watches the Jobs with the label and re-lists them every
+60 s as the fallback. For a finished Job whose run is still `running`:
+
+* failed: the run fails with Kubernetes' reason and message;
+* past its deadline (`DeadlineExceeded`): the run times out;
+* succeeded: no upload was accepted (an accepted upload closes the run first), so the run fails
+  with `no_upload`.
+
+A run already closed is left alone. The scheduler then retries or gives up as for any failed
+run. At startup, before the scheduler's first pass, every `running` run is reconciled: no Job
+→ `failed` (`job_missing`), a finished Job → as above, a running Job → watched. The re-list also
+closes a running run with no Job as `job_missing` once it is 2 minutes old.
 
 ## Notes
 
@@ -104,13 +150,15 @@ plain `sqlx::query` / `query_as`.
 ## Tests
 
 `cargo test -p analyst` needs a Postgres reachable through `DATABASE_URL` (as `#[sqlx::test]`
-does elsewhere in the workspace). The scheduler and notes tests run signal's real migrations in a second
+does elsewhere in the workspace). The launcher and watcher tests (`tests/prep_jobs.rs`) run
+against a fake Kubernetes API (`tests/common/kube.rs`), no cluster needed. The scheduler and notes tests run signal's real migrations in a second
 schema of the test database, so they read the real `special_events` and `exchanges` tables.
 Never point `DATABASE_URL` at a shared database: each test creates and drops its own.
 
 ## Metrics
 
-See `docs/guides/metrics.md` ("analyst kernel runtime", "analyst scheduler and notes").
+See `docs/guides/metrics.md` ("analyst kernel runtime", "analyst scheduler and notes",
+"analyst preparation Jobs").
 
 ## Decisions (releases)
 

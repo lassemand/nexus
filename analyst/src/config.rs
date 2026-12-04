@@ -99,6 +99,20 @@ pub struct Config {
     pub quote_max_age: Duration,
     /// Instruments with a report due within this long are watched (`WATCH_LEAD`).
     pub watch_lead: Duration,
+    /// The preparation Job image; unset means no Job is started (`PREP_IMAGE`).
+    pub prep_image: Option<String>,
+    /// The namespace the preparation Jobs run in (`PREP_NAMESPACE`).
+    pub prep_namespace: String,
+    /// How long a preparation Job may run (`PREP_TIMEOUT`, seconds or a duration).
+    pub prep_timeout: Duration,
+    /// Where a preparation Job uploads its kernel (`PREP_UPLOAD_URL`); required with `PREP_IMAGE`.
+    pub prep_upload_url: Option<String>,
+    /// A preparation Job's CPU request (`PREP_CPU_REQUEST`).
+    pub prep_cpu_request: String,
+    /// A preparation Job's memory request (`PREP_MEMORY_REQUEST`).
+    pub prep_memory_request: String,
+    /// A preparation Job's memory limit (`PREP_MEMORY_LIMIT`).
+    pub prep_memory_limit: String,
 }
 
 /// When, after entry, the bid is observed.
@@ -232,6 +246,28 @@ impl Config {
             )?,
             quote_max_age: positive("QUOTE_MAX_AGE", duration("QUOTE_MAX_AGE", "1h")?)?,
             watch_lead: positive("WATCH_LEAD", duration("WATCH_LEAD", "12h")?)?,
+            prep_image: text("PREP_IMAGE"),
+            prep_namespace: text("PREP_NAMESPACE").unwrap_or_else(|| "analyst".to_owned()),
+            prep_timeout: {
+                let value = text("PREP_TIMEOUT").unwrap_or_else(|| "30m".to_owned());
+                let timeout = match value.parse::<u64>() {
+                    Ok(secs) => Duration::from_secs(secs),
+                    Err(_) => humantime::parse_duration(&value).map_err(|source| {
+                        ConfigError::Duration {
+                            name: "PREP_TIMEOUT",
+                            source,
+                        }
+                    })?,
+                };
+                positive("PREP_TIMEOUT", timeout)?
+            },
+            prep_upload_url: match (text("PREP_IMAGE"), text("PREP_UPLOAD_URL")) {
+                (Some(_), None) => return Err(ConfigError::Missing("PREP_UPLOAD_URL")),
+                (_, url) => url,
+            },
+            prep_cpu_request: text("PREP_CPU_REQUEST").unwrap_or_else(|| "1".to_owned()),
+            prep_memory_request: text("PREP_MEMORY_REQUEST").unwrap_or_else(|| "2Gi".to_owned()),
+            prep_memory_limit: text("PREP_MEMORY_LIMIT").unwrap_or_else(|| "4Gi".to_owned()),
         })
     }
 }
@@ -296,6 +332,13 @@ mod tests {
         );
         assert_eq!(config.quote_max_age, Duration::from_secs(3600));
         assert_eq!(config.watch_lead, Duration::from_secs(12 * 3600));
+        assert_eq!(config.prep_image, None);
+        assert_eq!(config.prep_namespace, "analyst");
+        assert_eq!(config.prep_timeout, Duration::from_secs(1800));
+        assert_eq!(config.prep_upload_url, None);
+        assert_eq!(config.prep_cpu_request, "1");
+        assert_eq!(config.prep_memory_request, "2Gi");
+        assert_eq!(config.prep_memory_limit, "4Gi");
         assert_eq!(
             config
                 .obs_horizons
@@ -389,6 +432,43 @@ mod tests {
         assert_eq!(
             Config::from_lookup(lookup(&pairs)),
             Err(ConfigError::Ticker("AAA".into()))
+        );
+    }
+
+    #[test]
+    fn the_prep_job_settings() {
+        let with = |extra: &'static [(&'static str, &'static str)]| {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.extend_from_slice(extra);
+            Config::from_lookup(lookup(&pairs))
+        };
+        assert_eq!(
+            with(&[("PREP_IMAGE", "img:1")]),
+            Err(ConfigError::Missing("PREP_UPLOAD_URL"))
+        );
+        assert_eq!(
+            with(&[("PREP_TIMEOUT", "0")]),
+            Err(ConfigError::Positive("PREP_TIMEOUT"))
+        );
+        let config = with(&[
+            ("PREP_IMAGE", "img:1"),
+            ("PREP_UPLOAD_URL", "http://analyst:8081/kernels"),
+            ("PREP_NAMESPACE", "prep"),
+            ("PREP_TIMEOUT", "1200"),
+        ])
+        .expect("valid");
+        assert_eq!(config.prep_image.as_deref(), Some("img:1"));
+        assert_eq!(
+            config.prep_upload_url.as_deref(),
+            Some("http://analyst:8081/kernels")
+        );
+        assert_eq!(config.prep_namespace, "prep");
+        assert_eq!(config.prep_timeout, Duration::from_secs(1200));
+        assert_eq!(
+            with(&[("PREP_TIMEOUT", "45m")])
+                .expect("valid")
+                .prep_timeout,
+            Duration::from_secs(2700)
         );
     }
 
