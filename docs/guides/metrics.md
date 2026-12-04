@@ -208,6 +208,18 @@ launch that fails before the Job exists is in `analyst_prep_failed_total{reason=
 
 The "Analyst prep" dashboard and its alerts (`AnalystPrepCoverageLow` on `analyst_next_report_seconds`, `AnalystPrepFailing` on `analyst_prep_failed_total`, `AnalystPrepJobStuck` on kube-state-metrics' `kube_job_status_active` and `kube_job_status_start_time` for Jobs `analyst-prep-*` in namespace `analyst`, `AnalystKernelRetentionStale` on `analyst_retention_last_success_timestamp`) are described in `docs/guides/analyst.md`. Its Prometheus panels also read the pods' `container_cpu_usage_seconds_total` and `container_memory_working_set_bytes` (`pod=~"analyst-prep-.*"`) and, per image, the histograms `analyst_prep_cpu_seconds`, `analyst_prep_wall_seconds` and `analyst_prep_memory_peak_bytes` that NEX-308 adds.
 
+## analyst kernel uploads
+
+The API (`analyst/src/api.rs`) counts every `POST /kernels` in
+`analyst_kernel_uploads_total{outcome}` (`accepted`, `rejected`, `aborted`, `unauthorized`,
+`conflict`; a 400 or 413 is not counted), every failed check of a rejected kernel once in
+`analyst_kernel_rejections_total{check}` (`load`, `declared`, `find`, `undeclared_key`,
+`foreign`, `decide`, `consistency`), and records `analyst_kernel_accept_seconds` (histogram,
+buckets 10 ms to 10 s, registered with `telemetry::serve_with_buckets`): from an upload's
+arrival to its accepted kernel being in the `KernelRegistry`, loaded and warmed. The target is
+under 1 s. `find` and `decide` calls of the validator are not in `analyst_kernel_run_seconds`,
+which stays the release path's `verdict_run`.
+
 ## Tracing
 
 `telemetry::trace` (`docs/guides/tracing.md`) counts spans it could not queue for export in

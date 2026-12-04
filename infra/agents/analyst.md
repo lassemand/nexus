@@ -36,13 +36,13 @@ rungs of the ladder below.
 
 ## What you may use
 
-* `verdict-sdk` (`Report`, `Lang`, `Metric`, `Decision`, `Verdict`,
-  `export_kernel!`, `Decimal`; the harness in tests).
+* `verdict-sdk` (`Report`, `Lang`, `Metric`, `Decision`, `Decided`,
+  `Expected`, `export_kernel!`, `Decimal`; the harness in tests).
 * Only if your lookup needs them: `memchr`, `aho-corasick`, `regex` (all
   vendored; no approval needed).
 * No other dependencies, no build scripts, no proc-macro crates.
 * Keep the template's `crate-type = ["cdylib", "rlib"]`, its release profile and
-  the `export_kernel!(crate::analyze)` line.
+  the `export_kernel!(crate::find, crate::decide)` line.
 
 Build and test:
 
@@ -55,18 +55,32 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## The contract
 
+A kernel has two halves, and the analyst tests each on its own:
+
 ```rust
-pub fn analyze(report: &Report) -> Verdict
+pub fn find(report: &Report) -> Vec<Metric>
+pub fn decide(metrics: &[Metric]) -> Decided
 ```
 
-* `report.text` is the release: the title, a blank line, then MFN's
-  `content.text`. `report.lang` is its `Lang`, as the feed tags it.
-* Return a `Verdict { decision, reason, metrics }`. `reason` is one short
-  sentence. `metrics` lists every metric you found, as a `Metric { key, current,
-  prior, expected, unit }`, with values as exact decimal strings
-  (`value.to_string()`).
-* `export_kernel!` exports the WASM ABI (`verdict_input`, `verdict_run`,
-  `memory`; no imports). Don't write your own exports.
+* **`find` reads.** `report.text` is the release: the title, a blank line,
+  then MFN's `content.text`. `report.lang` is its `Lang`, as the feed tags it.
+  Return every metric you found and verified, as a `Metric { key, current,
+  prior, expected, unit }` with values as exact decimal strings
+  (`value.to_string()`); leave `expected` empty. Leave out a metric you could
+  not verify, and set `prior` to `None` when the report has none. `find`
+  decides nothing.
+* **`decide` decides from the metrics alone.** It gets the metrics `find`
+  returned and nothing else: **never** the release text, and no other state.
+  Apply your written decision rule and return `Decided { decision, reason,
+  expected }`: `reason` is one short sentence, and `expected` lists, per key,
+  the value the rule compared against (`Expected { key, value }`). A metric the
+  rule needs that is missing, or has no figure, means `Decision::Abstain` with
+  the reason.
+* `export_kernel!(crate::find, crate::decide)` exports the WASM ABI (`memory`,
+  `verdict_input`, `verdict_run`, `verdict_find`, `verdict_decide`; no
+  imports). The release path calls only `verdict_run`, which runs `find` and
+  then `decide` inside the module and copies each `expected` into its metric.
+  Don't write your own exports.
 
 ## The lookup ladder
 
@@ -184,16 +198,47 @@ Keep these in mind whenever your lookup is broader than a fixed line:
 * Save the company's previous releases in `tests/fixtures/` as
   `<lang>__<slug>__<id>.txt` (title, blank line, `content.text`) and add a case
   per fixture in `tests/kernel.rs`. Use `harness::check_fixtures` (or
-  `assert_fixtures`) on **the company's last two reports in each language it
-  publishes in**; it asserts
-  every metric's current and prior value and the decision, and prints an exact
-  per-value diff.
-* `harness::assert_abstains` on **another company's report**: it must give
-  `abstain`, not nonsense.
+  `assert_fixtures`) on `find` for **the company's last two reports in each
+  language it publishes in**; it asserts every metric's current and prior
+  value (as decimals) and that no other metric is returned, and prints an
+  exact per-value diff.
+* `harness::assert_abstains(find, &KEYS, text, lang)` on **another company's
+  report**: `find` must return no `current` value for any of your keys.
+* `harness::assert_decisions` (or `check_decisions`) on `decide` with
+  **invented metrics**: at least one case that gives `buy`, one `no_buy`, and
+  one `abstain` because a metric is missing. These are the `decision_cases` of
+  `kernel.json`. They test that the code does what your rule says, not that
+  the rule makes money.
 * **The WASM output must equal the native output byte for byte.** The host runs
   the WASM build; native tests only prove it if both agree.
 * Run `cargo clippy --all-targets -- -D warnings` and build the WASM release
   before you finish, and fill in `kernel.json`.
+
+## What gets a kernel rejected
+
+The analyst runs exactly these checks on the uploaded WASM, with your
+`kernel.json` and the uploaded fixtures; any failure rejects the kernel, and
+the scheduler gives you another attempt with the failures listed:
+
+1. **load**: the module validates (no imports; `memory`, `verdict_input`,
+   `verdict_run`, `verdict_find`, `verdict_decide` with their signatures),
+   compiles, instantiates and warms. Every call must finish within the 50 ms
+   deadline: a trap (a panic) or a timeout in any call rejects the kernel.
+2. **declared**: `kernel.json` declares at least one metric, at least one
+   own-company fixture (`foreign: false`) with at least one expected value, and
+   at least 3 `decision_cases` with at least one `buy`, one `no_buy` and one
+   `abstain`. Every fixture it declares must be among the uploaded ones.
+3. **find**: on each own-company fixture, `verdict_find` reports every expected
+   `key`, and its `current` and `prior` equal the expected ones as decimals
+   (`1234.50` equals `1234.5`). An expected `null` means the field must be absent.
+4. **undeclared_key**: `find` reports no key that is not in `kernel.json`'s
+   `metrics`.
+5. **foreign**: on the other company's fixture (`foreign: true`), `find`
+   returns no `current` value for any declared key.
+6. **decide**: for each `decision_cases` entry, `verdict_decide(metrics)`
+   returns `expected_decision`. The reason is not compared.
+7. **consistency**: `verdict_run` on each own-company fixture returns the same
+   metrics as `verdict_find`.
 
 ## Corpus
 

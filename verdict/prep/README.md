@@ -75,7 +75,27 @@ claude -p "$(cat PROMPT.md)" --agent analyst --model opus --output-format json \
 }
 ```
 
-or `{"abort": "already_released"}`. The analyst accepts or rejects it (acceptance, in a later PR).
+or `{"abort": "<reason>"}`.
+
+The kernel exports `memory`, `verdict_input`, `verdict_run`, `verdict_find` and
+`verdict_decide` (`export_kernel!(crate::find, crate::decide)` in `verdict-sdk`). `kernel.json`
+declares its `metrics`, the values it read by hand from each fixture, and `decision_cases`
+(invented metrics and the decision the rule gives, at least one `buy`, `no_buy` and `abstain`).
+
+The analyst (`analyst/src/api.rs`, validator `analyst/src/acceptance.rs`) answers:
+
+| Status | When |
+|---|---|
+| 201 `{"status":"accepted","kernel_id","version"}` | Every check passed; the kernel is stored, loaded and the run succeeded. |
+| 422 `{"status":"rejected","kernel_id","version","failures":[...]}` | A check failed (`load`, `declared`, `find`, `undeclared_key`, `foreign`, `decide`, `consistency`); the kernel is kept as `rejected` and the scheduler retries. Each failure has `check`, `subject` (fixture `lang:news_id` or `case N`), `key`, `expected`, `got`, `detail`. |
+| 200 `{"status":"aborted"}` | An abort: the run fails with the reason and is retried; `already_released` cancels the target instead. |
+| 401 | No bearer token, or one that belongs to no run. |
+| 409 | The run is no longer running (timed out, already uploaded): one upload per run. |
+| 413 | The body is over 16 MiB. |
+| 400 | Not JSON, not an upload, or `wasm` is not base64. |
+
+The checks are listed in `infra/agents/analyst.md` ("What gets a kernel rejected") and
+`PROMPT.md`. The entrypoint exits non-zero on anything but 2xx.
 
 ## Checks
 

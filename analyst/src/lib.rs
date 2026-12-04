@@ -12,6 +12,9 @@
 //! for each upcoming report ([`Scheduler`]) and the consumer of report notes
 //! ([`NoteHandler`]). See the crate README.
 
+pub mod acceptance;
+pub mod api;
+mod b64;
 pub mod calendar;
 pub mod claims;
 pub mod clock;
@@ -81,12 +84,15 @@ pub use scheduler::{
 };
 pub use sink::{trace_headers, DecisionSink, KafkaDecisionSink, KafkaTradeSink, TradeSink};
 pub use spans::trace_id_of;
-pub use store::{AcceptedKernel, NewNote, Note, PrepRun, RunningRun, Store, Target};
+pub use store::{
+    AcceptedKernel, KernelRow, NewKernel, NewNote, Note, PrepRun, RunningRun, Store, Target,
+    UploadRun,
+};
 pub use trades::{
     to_proto as trade_to_proto, Entry, Exit, NewObservation, NewTrade, ObservationStatus,
     QuoteInfo, StoredObservation, StoredTrade, TradeStatus, TradeStore,
 };
 pub use trading::{exit_target, observation_slots, plan_entry, session_cutoff, EntryPlan, Slot};
 pub use types::{ReportKind, ScheduledReport, TargetStatus};
-pub use verdict::{KernelMetric, KernelVerdict};
+pub use verdict::{KernelDecided, KernelExpected, KernelFound, KernelMetric, KernelVerdict};
 pub use watch::{scheduled_pairs, TargetSource, WatchUpdater};

@@ -5,3 +5,5 @@ tasks:
     inputs:
       # tests/common/mod.rs applies signal's migrations.
       - '/signal/migrations/**/*'
+      # tests/kernel_uploads.rs builds the test kernel for wasm32.
+      - '/verdict/kernels/test-kernel/**/*'

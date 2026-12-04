@@ -1,45 +1,93 @@
-use crate::{Analyze, Lang, Report, Verdict};
+use serde::Serialize;
 
-const FALLBACK: &[u8] =
+use crate::{Decide, Decided, Find, Lang, Metric, Report, Verdict};
+
+const RUN_FALLBACK: &[u8] =
     br#"{"decision":"abstain","reason":"verdict could not be serialized","metrics":[]}"#;
+const FIND_FALLBACK: &[u8] = br#"{"metrics":[]}"#;
+const DECIDE_FALLBACK: &[u8] =
+    br#"{"decision":"abstain","reason":"decision could not be serialized","expected":[]}"#;
 
-/// Runs `analyze` on `input` and writes the verdict as JSON into `out`.
-///
-/// `out` is cleared first and its capacity reused. `lang` is a [`Lang::code`].
-/// Input that is not UTF-8 gives an abstain verdict, `"input is not UTF-8"`.
-pub fn run_into(analyze: Analyze, input: &[u8], lang: u32, out: &mut Vec<u8>) {
+#[derive(Serialize)]
+struct Found<'a> {
+    metrics: &'a [Metric],
+}
+
+fn write_json(value: &impl Serialize, fallback: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    let verdict = match std::str::from_utf8(input) {
-        Ok(text) => analyze(&Report {
-            text,
-            lang: Lang::from_code(lang),
-        }),
-        Err(_) => Verdict::abstain("input is not UTF-8"),
-    };
-    if serde_json::to_writer(&mut *out, &verdict).is_err() {
+    if serde_json::to_writer(&mut *out, value).is_err() {
         out.clear();
-        out.extend_from_slice(FALLBACK);
+        out.extend_from_slice(fallback);
     }
 }
 
-/// Exports a kernel's `analyze` function over the WASM ABI.
+/// Runs `find`, then `decide` on its metrics, and writes the [`Verdict`] as
+/// JSON into `out`: the metrics with `expected` filled from what `decide`
+/// compared against.
+///
+/// `out` is cleared first and its capacity reused. `lang` is a [`Lang::code`].
+/// Input that is not UTF-8 gives an abstain verdict, `"input is not UTF-8"`.
+pub fn run_into(find: Find, decide: Decide, input: &[u8], lang: u32, out: &mut Vec<u8>) {
+    let verdict = match std::str::from_utf8(input) {
+        Ok(text) => {
+            let metrics = find(&Report {
+                text,
+                lang: Lang::from_code(lang),
+            });
+            let decided = decide(&metrics);
+            Verdict::of(metrics, decided)
+        }
+        Err(_) => Verdict::abstain("input is not UTF-8"),
+    };
+    write_json(&verdict, RUN_FALLBACK, out);
+}
+
+/// Runs `find` and writes `{"metrics": [...]}` into `out`. Input that is not
+/// UTF-8 gives no metrics.
+pub fn find_into(find: Find, input: &[u8], lang: u32, out: &mut Vec<u8>) {
+    let metrics = match std::str::from_utf8(input) {
+        Ok(text) => find(&Report {
+            text,
+            lang: Lang::from_code(lang),
+        }),
+        Err(_) => Vec::new(),
+    };
+    write_json(&Found { metrics: &metrics }, FIND_FALLBACK, out);
+}
+
+/// Reads a JSON array of metrics from `input`, runs `decide` on it and writes
+/// the [`Decided`] as JSON into `out`. Input that is not a valid metrics array
+/// gives an abstain with the reason, never a trap.
+pub fn decide_into(decide: Decide, input: &[u8], out: &mut Vec<u8>) {
+    let decided = match serde_json::from_slice::<Vec<Metric>>(input) {
+        Ok(metrics) => decide(&metrics),
+        Err(error) => Decided::abstain(format!("metrics are not valid JSON: {error}")),
+    };
+    write_json(&decided, DECIDE_FALLBACK, out);
+}
+
+/// Exports a kernel's `find` and `decide` functions over the WASM ABI.
 ///
 /// Expands to nothing unless the target is `wasm32`. There it exports:
 ///
 /// * `verdict_input(len: u32) -> *mut u8`: resizes a reusable input buffer to
-///   `len` bytes and returns where the host writes the release text;
-/// * `verdict_run(len: u32, lang: u32) -> u64`: runs the kernel on the first
-///   `len` bytes of that buffer and returns `(ptr << 32) | len` of the JSON
-///   verdict, which stays valid until the next call.
+///   `len` bytes and returns where the host writes the input;
+/// * `verdict_run(len: u32, lang: u32) -> u64`: `find` then `decide` on the
+///   release text in that buffer, the [`Verdict`] JSON;
+/// * `verdict_find(len: u32, lang: u32) -> u64`: `find` only, `{"metrics": [...]}`;
+/// * `verdict_decide(len: u32) -> u64`: `decide` on the JSON metrics array in
+///   that buffer, the [`Decided`] JSON.
 ///
-/// The module exports `memory` and imports nothing.
+/// Each returns `(ptr << 32) | len` of its output, which stays valid until the
+/// next call; the output buffer is reused. The module exports `memory` and
+/// imports nothing.
 ///
 /// ```ignore
-/// verdict_sdk::export_kernel!(crate::analyze);
+/// verdict_sdk::export_kernel!(crate::find, crate::decide);
 /// ```
 #[macro_export]
 macro_rules! export_kernel {
-    ($analyze:path) => {
+    ($find:path, $decide:path) => {
         #[cfg(target_arch = "wasm32")]
         const _: () = {
             ::std::thread_local! {
@@ -47,6 +95,19 @@ macro_rules! export_kernel {
                     const { ::core::cell::RefCell::new(::std::vec::Vec::new()) };
                 static VERDICT_OUTPUT: ::core::cell::RefCell<::std::vec::Vec<u8>> =
                     const { ::core::cell::RefCell::new(::std::vec::Vec::new()) };
+            }
+
+            fn with_buffers(len: u32, write: impl FnOnce(&[u8], &mut ::std::vec::Vec<u8>)) -> u64 {
+                VERDICT_INPUT.with(|input| {
+                    VERDICT_OUTPUT.with(|output| {
+                        let input = input.borrow();
+                        let mut output = output.borrow_mut();
+                        let len = (len as usize).min(input.len());
+                        let bytes = input.get(..len).unwrap_or(&[]);
+                        write(bytes, &mut output);
+                        ((output.as_ptr() as usize as u64) << 32) | output.len() as u64
+                    })
+                })
             }
 
             #[no_mangle]
@@ -60,15 +121,22 @@ macro_rules! export_kernel {
 
             #[no_mangle]
             extern "C" fn verdict_run(len: u32, lang: u32) -> u64 {
-                VERDICT_INPUT.with(|input| {
-                    VERDICT_OUTPUT.with(|output| {
-                        let input = input.borrow();
-                        let mut output = output.borrow_mut();
-                        let len = (len as usize).min(input.len());
-                        let bytes = input.get(..len).unwrap_or(&[]);
-                        $crate::run_into($analyze, bytes, lang, &mut output);
-                        ((output.as_ptr() as usize as u64) << 32) | output.len() as u64
-                    })
+                with_buffers(len, |bytes, output| {
+                    $crate::run_into($find, $decide, bytes, lang, output)
+                })
+            }
+
+            #[no_mangle]
+            extern "C" fn verdict_find(len: u32, lang: u32) -> u64 {
+                with_buffers(len, |bytes, output| {
+                    $crate::find_into($find, bytes, lang, output)
+                })
+            }
+
+            #[no_mangle]
+            extern "C" fn verdict_decide(len: u32) -> u64 {
+                with_buffers(len, |bytes, output| {
+                    $crate::decide_into($decide, bytes, output)
                 })
             }
         };
@@ -78,38 +146,124 @@ macro_rules! export_kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Decision, Metric};
+    use crate::{Decision, Expected};
 
-    fn sample(report: &Report) -> Verdict {
+    fn find(report: &Report) -> Vec<Metric> {
         let mut metric = Metric::new("len");
         metric.current = Some(report.text.len().to_string());
-        Verdict {
-            decision: Decision::Buy,
-            reason: format!("lang {}", report.lang.code()),
-            metrics: vec![metric],
+        metric.unit = Some(format!("lang {}", report.lang.code()));
+        vec![metric]
+    }
+
+    fn decide(metrics: &[Metric]) -> Decided {
+        match metrics.iter().find(|m| m.key == "len") {
+            Some(metric) if metric.current.as_deref() == Some("5") => Decided {
+                decision: Decision::Buy,
+                reason: "five".into(),
+                expected: vec![Expected {
+                    key: "len".into(),
+                    value: "4".into(),
+                }],
+            },
+            Some(_) => Decided {
+                decision: Decision::NoBuy,
+                reason: "not five".into(),
+                expected: Vec::new(),
+            },
+            None => Decided::abstain("len missing"),
         }
     }
 
+    fn text(out: &[u8]) -> &str {
+        std::str::from_utf8(out).expect("json is UTF-8")
+    }
+
     #[test]
-    fn writes_json_and_reuses_buffer() {
+    fn run_writes_the_verdict_and_reuses_the_buffer() {
         let mut out = Vec::with_capacity(1024);
         let capacity = out.capacity();
-        run_into(sample, b"hello", 2, &mut out);
+        run_into(find, decide, b"hello", 2, &mut out);
         assert_eq!(
-            std::str::from_utf8(&out).expect("json is UTF-8"),
-            r#"{"decision":"buy","reason":"lang 2","metrics":[{"key":"len","current":"5","prior":null,"expected":null,"unit":null}]}"#
+            text(&out),
+            r#"{"decision":"buy","reason":"five","metrics":[{"key":"len","current":"5","prior":null,"expected":"4","unit":"lang 2"}]}"#
         );
-        run_into(sample, b"hi", 1, &mut out);
-        assert!(out.starts_with(br#"{"decision":"buy","reason":"lang 1""#));
+        run_into(find, decide, b"hi", 1, &mut out);
+        assert!(out.starts_with(br#"{"decision":"no_buy","reason":"not five""#));
         assert_eq!(out.capacity(), capacity);
+    }
+
+    #[test]
+    fn find_writes_only_the_metrics() {
+        let mut out = Vec::new();
+        find_into(find, b"hello", 1, &mut out);
+        assert_eq!(
+            text(&out),
+            r#"{"metrics":[{"key":"len","current":"5","prior":null,"expected":null,"unit":"lang 1"}]}"#
+        );
+        find_into(find, &[0xff], 1, &mut out);
+        assert_eq!(text(&out), r#"{"metrics":[]}"#);
+    }
+
+    #[test]
+    fn decide_reads_a_metrics_array() {
+        let mut out = Vec::new();
+        decide_into(decide, br#"[{"key":"len","current":"5"}]"#, &mut out);
+        assert_eq!(
+            text(&out),
+            r#"{"decision":"buy","reason":"five","expected":[{"key":"len","value":"4"}]}"#
+        );
+        decide_into(decide, b"[]", &mut out);
+        assert_eq!(
+            text(&out),
+            r#"{"decision":"abstain","reason":"len missing","expected":[]}"#
+        );
+    }
+
+    #[test]
+    fn invalid_json_to_decide_abstains_with_the_reason() {
+        let mut out = Vec::new();
+        decide_into(decide, b"{not json", &mut out);
+        let decided: Decided = serde_json::from_slice(&out).expect("valid JSON");
+        assert_eq!(decided.decision, Decision::Abstain);
+        assert!(
+            decided.reason.starts_with("metrics are not valid JSON"),
+            "{}",
+            decided.reason
+        );
+    }
+
+    #[test]
+    fn run_equals_find_then_decide() {
+        for input in [&b"hello"[..], b"hi", b""] {
+            let mut run = Vec::new();
+            run_into(find, decide, input, 1, &mut run);
+            let mut found = Vec::new();
+            find_into(find, input, 1, &mut found);
+            #[derive(serde::Deserialize)]
+            struct Found {
+                metrics: Vec<Metric>,
+            }
+            let metrics = serde_json::from_slice::<Found>(&found)
+                .expect("find JSON")
+                .metrics;
+            let mut decided = Vec::new();
+            decide_into(
+                decide,
+                &serde_json::to_vec(&metrics).expect("metrics JSON"),
+                &mut decided,
+            );
+            let decided: Decided = serde_json::from_slice(&decided).expect("decide JSON");
+            let expected = serde_json::to_vec(&Verdict::of(metrics, decided)).expect("json");
+            assert_eq!(run, expected);
+        }
     }
 
     #[test]
     fn invalid_utf8_abstains() {
         let mut out = Vec::new();
-        run_into(sample, &[0xff, 0xfe], 1, &mut out);
+        run_into(find, decide, &[0xff, 0xfe], 1, &mut out);
         assert_eq!(
-            std::str::from_utf8(&out).expect("json is UTF-8"),
+            text(&out),
             r#"{"decision":"abstain","reason":"input is not UTF-8","metrics":[]}"#
         );
     }

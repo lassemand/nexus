@@ -10,7 +10,7 @@ use wasmtime::{
     StoreLimits, StoreLimitsBuilder, Trap, TypedFunc, ValType,
 };
 
-use crate::verdict::KernelVerdict;
+use crate::verdict::{KernelDecided, KernelFound, KernelMetric, KernelVerdict};
 use crate::{metrics, KernelError, LoadError};
 
 /// The default time a kernel may run before it is interrupted.
@@ -138,6 +138,19 @@ struct Live {
     memory: Memory,
     input: TypedFunc<i32, i32>,
     run: TypedFunc<(i32, i32), i64>,
+    find: TypedFunc<(i32, i32), i64>,
+    decide: TypedFunc<i32, i64>,
+}
+
+/// Which export a call goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// `verdict_run`: find, then decide, on a release text.
+    Run(Lang),
+    /// `verdict_find`: the metrics of a release text.
+    Find(Lang),
+    /// `verdict_decide`: the decision on a JSON metrics array.
+    Decide,
 }
 
 /// One shared `wasmtime` engine and the epoch thread that enforces deadlines.
@@ -293,13 +306,16 @@ fn check_module(module: &Module) -> Result<(), LoadError> {
             "`verdict_input` is missing or is not (i32) -> i32".to_owned(),
         ));
     }
-    if !is_func(
-        module.get_export("verdict_run"),
-        &[is_i32, is_i32],
-        &[is_i64],
-    ) {
+    for name in ["verdict_run", "verdict_find"] {
+        if !is_func(module.get_export(name), &[is_i32, is_i32], &[is_i64]) {
+            return Err(LoadError::Exports(format!(
+                "`{name}` is missing or is not (i32, i32) -> i64"
+            )));
+        }
+    }
+    if !is_func(module.get_export("verdict_decide"), &[is_i32], &[is_i64]) {
         return Err(LoadError::Exports(
-            "`verdict_run` is missing or is not (i32, i32) -> i64".to_owned(),
+            "`verdict_decide` is missing or is not (i32) -> i64".to_owned(),
         ));
     }
     Ok(())
@@ -357,6 +373,14 @@ impl LoadedKernel {
         self.id
     }
 
+    /// The same kernel under another id: an uploaded kernel is validated
+    /// before it has a `kernels.id`, and the release path records `id()` as
+    /// `decisions.kernel_id`.
+    pub fn with_id(mut self, id: KernelId) -> LoadedKernel {
+        self.id = id;
+        self
+    }
+
     /// The SHA-256 of the module's bytes, in lowercase hex.
     pub fn sha256(&self) -> &str {
         &self.sha256
@@ -407,17 +431,27 @@ impl LoadedKernel {
         let run = instance
             .get_typed_func::<(i32, i32), i64>(&mut store, "verdict_run")
             .map_err(|error| format!("{error:#}"))?;
+        let find = instance
+            .get_typed_func::<(i32, i32), i64>(&mut store, "verdict_find")
+            .map_err(|error| format!("{error:#}"))?;
+        let decide = instance
+            .get_typed_func::<i32, i64>(&mut store, "verdict_decide")
+            .map_err(|error| format!("{error:#}"))?;
         Ok(Live {
             store,
             memory,
             input,
             run,
+            find,
+            decide,
         })
     }
 
     fn warm(&self, live: &mut Live) -> Result<(), KernelError> {
-        self.call(live, b"", Lang::Other, |_| Ok(()))?;
-        self.call(live, WARM_SAMPLE.as_bytes(), Lang::En, |_| Ok(()))
+        self.call(live, Entry::Run(Lang::Other), b"", |_| Ok(()))?;
+        self.call(live, Entry::Run(Lang::En), WARM_SAMPLE.as_bytes(), |_| {
+            Ok(())
+        })
     }
 
     fn fresh(&self) -> Result<Live, KernelError> {
@@ -429,8 +463,8 @@ impl LoadedKernel {
     fn call<R>(
         &self,
         live: &mut Live,
+        entry: Entry,
         text: &[u8],
-        lang: Lang,
         read: impl FnOnce(&[u8]) -> Result<R, KernelError>,
     ) -> Result<R, KernelError> {
         live.store.set_epoch_deadline(self.config.deadline_ticks());
@@ -439,11 +473,13 @@ impl LoadedKernel {
         live.memory
             .write(&mut live.store, pointer as u32 as usize, text)
             .map_err(|_| KernelError::BadOutput("input buffer lies outside memory".to_owned()))?;
-        let lang_code = i32::try_from(lang.code()).unwrap_or(0);
-        let packed = live
-            .run
-            .call(&mut live.store, (len, lang_code))
-            .map_err(classify)? as u64;
+        let lang_code = |lang: Lang| i32::try_from(lang.code()).unwrap_or(0);
+        let packed = match entry {
+            Entry::Run(lang) => live.run.call(&mut live.store, (len, lang_code(lang))),
+            Entry::Find(lang) => live.find.call(&mut live.store, (len, lang_code(lang))),
+            Entry::Decide => live.decide.call(&mut live.store, len),
+        }
+        .map_err(classify)? as u64;
         let (pointer, length) = ((packed >> 32) as usize, (packed & 0xffff_ffff) as usize);
         if length > MAX_OUTPUT_BYTES {
             return Err(KernelError::TooLarge);
@@ -466,9 +502,21 @@ impl LoadedKernel {
         lang: Lang,
         read: impl FnOnce(&[u8]) -> Result<R, KernelError>,
     ) -> Result<(R, Duration), KernelError> {
+        self.call_with(Entry::Run(lang), text, read)
+    }
+
+    fn call_with<R>(
+        &self,
+        entry: Entry,
+        text: &[u8],
+        read: impl FnOnce(&[u8]) -> Result<R, KernelError>,
+    ) -> Result<(R, Duration), KernelError> {
+        let measured = matches!(entry, Entry::Run(_));
         if text.len() > self.config.max_input_bytes {
             let error = KernelError::InputTooLarge;
-            metrics::run(Duration::ZERO, &Err(&error));
+            if measured {
+                metrics::run(Duration::ZERO, &Err(&error));
+            }
             self.log_error(&error);
             return Err(error);
         }
@@ -476,7 +524,7 @@ impl LoadedKernel {
         let mut guard = self.lock();
         let result = match guard.take() {
             Some(mut live) => {
-                let result = self.call(&mut live, text, lang, read);
+                let result = self.call(&mut live, entry, text, read);
                 if result.is_ok() {
                     *guard = Some(live);
                 }
@@ -484,7 +532,7 @@ impl LoadedKernel {
             }
             None => match self.fresh() {
                 Ok(mut live) => {
-                    let result = self.call(&mut live, text, lang, read);
+                    let result = self.call(&mut live, entry, text, read);
                     if result.is_ok() {
                         *guard = Some(live);
                     }
@@ -500,15 +548,43 @@ impl LoadedKernel {
         let elapsed = started.elapsed();
         match result {
             Ok(value) => {
-                metrics::run(elapsed, &Ok(()));
+                if measured {
+                    metrics::run(elapsed, &Ok(()));
+                }
                 Ok((value, elapsed))
             }
             Err(error) => {
-                metrics::run(elapsed, &Err(&error));
+                if measured {
+                    metrics::run(elapsed, &Err(&error));
+                }
                 self.log_error(&error);
                 Err(error)
             }
         }
+    }
+
+    /// Runs only the kernel's `find` (`verdict_find`) on `text` and parses the
+    /// metrics it read. Same deadline, memory cap and rebuild-after-error as
+    /// [`LoadedKernel::run`]; not counted in the release-path run metrics.
+    pub fn find(
+        &self,
+        text: &[u8],
+        lang: Lang,
+    ) -> Result<(Vec<KernelMetric>, Duration), KernelError> {
+        self.call_with(Entry::Find(lang), text, |bytes| {
+            serde_json::from_slice::<KernelFound>(bytes)
+                .map(|found| found.metrics)
+                .map_err(|error| KernelError::BadOutput(error.to_string()))
+        })
+    }
+
+    /// Runs only the kernel's `decide` (`verdict_decide`) on a JSON array of
+    /// metrics and parses its decision. Same limits as [`LoadedKernel::run`].
+    pub fn decide(&self, metrics_json: &[u8]) -> Result<(KernelDecided, Duration), KernelError> {
+        self.call_with(Entry::Decide, metrics_json, |bytes| {
+            serde_json::from_slice::<KernelDecided>(bytes)
+                .map_err(|error| KernelError::BadOutput(error.to_string()))
+        })
     }
 
     /// Runs the kernel on `text` and parses its JSON output into a verdict.

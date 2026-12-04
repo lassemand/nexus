@@ -32,6 +32,8 @@ import sys
 NARROWED = {
     # Runs `cargo build -p verdict-sample` from the workspace root.
     ("verdict/sdk/tests/wasm_abi.rs", ""): "verdict/kernels/sample",
+    # Runs `cargo build -p verdict-test-kernel` from the workspace root.
+    ("analyst/tests/kernel_uploads.rs", ""): "verdict/kernels/test-kernel",
 }
 
 INCLUDE = re.compile(r'\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"', re.S)

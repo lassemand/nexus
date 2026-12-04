@@ -8,7 +8,7 @@
 use std::sync::LazyLock;
 
 use memchr::memmem::Finder;
-use verdict_sdk::{export_kernel, Lang, Report, Verdict};
+use verdict_sdk::{export_kernel, Decided, Lang, Metric, Report};
 
 #[path = "../../bench-common/reading.rs"]
 mod reading;
@@ -133,9 +133,14 @@ fn readings<'a>(text: &'a str, lang: Lang) -> [Option<Reading<'a>>; 3] {
 }
 
 /// Reads the headline EBIT figures at their known paragraphs, falling back to
-/// one `memmem` window, and applies the placeholder decision rule.
-pub fn analyze(report: &Report) -> Verdict {
-    reading::verdict(&readings(report.text, report.lang))
+/// one `memmem` window.
+pub fn find(report: &Report) -> Vec<Metric> {
+    reading::metrics(&readings(report.text, report.lang))
 }
 
-export_kernel!(crate::analyze);
+/// The placeholder decision rule shared by the bench kernels.
+pub fn decide(metrics: &[Metric]) -> Decided {
+    reading::decide(metrics)
+}
+
+export_kernel!(crate::find, crate::decide);

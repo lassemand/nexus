@@ -57,6 +57,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "chrono",
  "chrono-tz",
  "futures-util",
@@ -5270,6 +5271,13 @@ dependencies = [
  "rust_decimal",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "verdict-test-kernel"
+version = "0.0.0"
+dependencies = [
+ "verdict-sdk",
 ]
 
 [[package]]

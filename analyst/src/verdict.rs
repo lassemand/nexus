@@ -27,3 +27,31 @@ pub struct KernelVerdict {
     /// Every metric the kernel found.
     pub metrics: Vec<KernelMetric>,
 }
+
+/// What `verdict_find` returns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelFound {
+    /// Every metric `find` read.
+    pub metrics: Vec<KernelMetric>,
+}
+
+/// The value `decide` compared one metric against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelExpected {
+    /// The metric's key.
+    pub key: String,
+    /// The expected value.
+    pub value: String,
+}
+
+/// What `verdict_decide` returns. Same shape as `verdict_sdk::Decided`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelDecided {
+    /// The decision.
+    pub decision: Decision,
+    /// Why, in one short sentence.
+    pub reason: String,
+    /// The expected value per key the rule compared against.
+    #[serde(default)]
+    pub expected: Vec<KernelExpected>,
+}

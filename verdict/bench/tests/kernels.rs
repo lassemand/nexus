@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use analyst::{KernelRuntime, RunOutcome, RuntimeConfig};
-use verdict_sdk::{run_into, Analyze, Decision, Lang};
+use verdict_sdk::{run_into, Decide, Decision, Find, Lang};
 
 #[path = "../kernels/bench-common/fixtures.rs"]
 mod fixtures;
@@ -48,13 +48,13 @@ fn runtime() -> KernelRuntime {
     KernelRuntime::new(RuntimeConfig::default()).expect("the engine starts")
 }
 
-fn native_json(analyze: Analyze, text: &str, lang: Lang) -> Vec<u8> {
+fn native_json(find: Find, decide: Decide, text: &str, lang: Lang) -> Vec<u8> {
     let mut out = Vec::new();
-    run_into(analyze, text.as_bytes(), lang.code(), &mut out);
+    run_into(find, decide, text.as_bytes(), lang.code(), &mut out);
     out
 }
 
-fn assert_byte_identical(package: &str, analyze: Analyze) {
+fn assert_byte_identical(package: &str, find: Find, decide: Decide) {
     let kernel = runtime().load(1, &wasm(package)).expect("the kernel loads");
     for fixture in fixtures::fixtures() {
         let (wasm_json, _) = kernel
@@ -62,7 +62,7 @@ fn assert_byte_identical(package: &str, analyze: Analyze) {
                 Ok(bytes.to_vec())
             })
             .expect("the kernel runs");
-        let native = native_json(analyze, fixture.text, fixture.lang);
+        let native = native_json(find, decide, fixture.text, fixture.lang);
         assert_eq!(
             String::from_utf8_lossy(&wasm_json),
             String::from_utf8_lossy(&native),
@@ -74,17 +74,29 @@ fn assert_byte_identical(package: &str, analyze: Analyze) {
 
 #[test]
 fn bench_anchored_wasm_equals_native_in_both_languages() {
-    assert_byte_identical("verdict-bench-anchored", verdict_bench_anchored::analyze);
+    assert_byte_identical(
+        "verdict-bench-anchored",
+        verdict_bench_anchored::find,
+        verdict_bench_anchored::decide,
+    );
 }
 
 #[test]
 fn bench_memmem_wasm_equals_native_in_both_languages() {
-    assert_byte_identical("verdict-bench-memmem", verdict_bench_memmem::analyze);
+    assert_byte_identical(
+        "verdict-bench-memmem",
+        verdict_bench_memmem::find,
+        verdict_bench_memmem::decide,
+    );
 }
 
 #[test]
 fn bench_aho_wasm_equals_native_in_both_languages() {
-    assert_byte_identical("verdict-bench-aho", verdict_bench_aho::analyze);
+    assert_byte_identical(
+        "verdict-bench-aho",
+        verdict_bench_aho::find,
+        verdict_bench_aho::decide,
+    );
 }
 
 #[test]
@@ -92,13 +104,11 @@ fn wasm_verdicts_are_the_expected_decisions() {
     let kernel = runtime()
         .load(2, &wasm("verdict-bench-anchored"))
         .expect("the kernel loads");
-    for fixture in fixtures::fixtures() {
+    for (fixture, decision) in fixtures::cases() {
         match kernel.run(fixture.text.as_bytes(), fixture.lang) {
-            RunOutcome::Ok { verdict, .. } => assert_eq!(
-                verdict.decision, fixture.expected_decision,
-                "{}",
-                fixture.name
-            ),
+            RunOutcome::Ok { verdict, .. } => {
+                assert_eq!(verdict.decision, decision, "{}", fixture.name)
+            }
             RunOutcome::Err(error) => panic!("{}: {error}", fixture.name),
         }
     }

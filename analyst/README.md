@@ -8,8 +8,9 @@ simulates a trade (nothing is traded for real).
 This crate holds:
 
 * the **kernel runtime** (`KernelRuntime`, `LoadedKernel`): loads a WASM kernel
-  with no imports, a 64 MiB memory cap and a 50 ms deadline, and runs it. Results and
-  how it was measured: `BENCHMARK.md`;
+  with no imports, a 64 MiB memory cap and a 50 ms deadline, and runs it (`run`, the
+  release path's one call, and `find` / `decide`, the kernel's two halves, for the
+  validator). Results and how it was measured: `BENCHMARK.md`;
 * the **database** (`migrations/`, `Store`): report targets, kernels, preparation
   runs and notes, applied by the service at startup;
 * the **scheduler** (`Scheduler`): decides, per upcoming report, when to start
@@ -17,9 +18,10 @@ This crate holds:
 * the **notes consumer** (`NoteHandler`): stores the notes users add through
   `nexus expect` and wakes the scheduler;
 * the **launcher** (`KubeLauncher`) and the **Job watcher** (`PrepWatcher`): start each
-  preparation as a Kubernetes Job and tell the scheduler how it ended (below).
-
-Not here yet: accepting the kernel a Job uploads.
+  preparation as a Kubernetes Job and tell the scheduler how it ended (below);
+* the **API** (`api`, on `API_PORT`): `/healthz`, `/readyz` and `POST /kernels`, where a
+  Job uploads its kernel, and the **validator** (`acceptance`) that accepts or rejects it
+  (below).
 
 ## Configuration
 
@@ -60,6 +62,7 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PREP_CPU_REQUEST` | `1` | A Job's CPU request (no CPU limit). |
 | `PREP_MEMORY_REQUEST` | `2Gi` | A Job's memory request. |
 | `PREP_MEMORY_LIMIT` | `4Gi` | A Job's memory limit. |
+| `API_PORT` | `8081` | The HTTP API: `/healthz`, `/readyz`, `POST /kernels`. |
 | `METRICS_PORT` | `9464` | `/metrics` port. |
 
 ## How the scheduler works
@@ -130,6 +133,53 @@ run. At startup, before the scheduler's first pass, every `running` run is recon
 → `failed` (`job_missing`), a finished Job → as above, a running Job → watched. The re-list also
 closes a running run with no Job as `job_missing` once it is 2 minutes old.
 
+## The API and kernel acceptance
+
+`src/api.rs` serves on `API_PORT`, apart from `/metrics`:
+
+* `GET /healthz`: 200 while the process runs. The server starts before the accepted
+  kernels are preloaded.
+* `GET /readyz`: 503 until `preload` has loaded the accepted kernels, then 200.
+* `POST /kernels`: a preparation Job's upload (`verdict/prep/README.md`, "The upload").
+  The SHA-256 (hex) of the bearer token must equal a run's `upload_token_hash`
+  (compared in constant time), else 401 with no detail. A run that is no longer
+  `running` gives 409, so a run gets one accepted or rejected upload. The body limit is
+  16 MiB (413); a body that is not JSON, not an upload, or whose `wasm` is not base64
+  gives 400 and leaves the run running.
+  * `{"abort": "<reason>"}`: the run fails with the reason and the scheduler retries;
+    `already_released` closes the run and cancels the target instead. 200.
+  * A kernel: loaded and validated on the blocking pool, then, while holding the lock
+    every run change takes (`Scheduler::finish_upload`, so the Job watcher cannot
+    interleave), stored in `kernels` with the target's next version and `metadata` =
+    `{kernel: kernel.json, tests, fixtures: [{news_id, lang, foreign}]}`, in the same
+    transaction that closes the run (nothing is stored when the run is no longer
+    running, 409).
+    * **Accepted**: status `accepted`, the target's previous accepted kernel becomes
+      `superseded` in the same transaction, the run succeeds (target `ready`), and after
+      the commit the kernel goes into the `KernelRegistry` (loaded and warmed) under its
+      `kernels.id`, which the release path records as `decisions.kernel_id`. 201.
+    * **Rejected**: status `rejected` with `rejection_reason` (one line per failed
+      check); the run is `rejected` with the same summary, and the scheduler's retry
+      gives the agent another attempt. 422 with the failed checks as JSON.
+
+The validator (`src/acceptance.rs`, `acceptance::validate`) is a pure function of the
+kernel's calls, `kernel.json` and the uploaded fixtures. It checks the agent's own
+claims and never knows a metric name:
+
+| Check | Fails when |
+|---|---|
+| `load` | The module does not load (`KernelRuntime` validation, including `verdict_find` and `verdict_decide`), or any call traps, times out (`KERNEL_DEADLINE`) or returns bad output. |
+| `declared` | `kernel.json` has no metric, no own-company fixture with an expected value, fewer than 3 `decision_cases`, or none expecting `buy`, `no_buy` or `abstain`; or it declares a fixture that was not uploaded. |
+| `find` | On an own-company fixture, `verdict_find` misses an expected key, or its `current` / `prior` differ as decimals (`rust_decimal`, never `f64`; `1234.50` equals `1234.5`); an expected `null` must be absent. Expected values must be decimal strings: a JSON number is a `declared` failure, since it has already gone through `f64`. |
+| `undeclared_key` | `find` reports a key not in `kernel.json`'s `metrics`. |
+| `foreign` | On another company's fixture, `find` reports a `current` value for a declared key. |
+| `decide` | `verdict_decide(metrics)` of a decision case gives another decision than `expected_decision` (the reason is not compared). |
+| `consistency` | `verdict_run` on an own-company fixture returns other metrics than `verdict_find`. |
+
+It judges no strategy and uses no historical outcome: decision cases are invented
+metrics, so there is no look-ahead. An accepted kernel is in the registry within a
+second of the upload (`analyst_kernel_accept_seconds`).
+
 ## Notes
 
 `nexus expect` produces a `ReportNote` event (`model/proto/report_note.proto`) on
@@ -151,14 +201,16 @@ plain `sqlx::query` / `query_as`.
 
 `cargo test -p analyst` needs a Postgres reachable through `DATABASE_URL` (as `#[sqlx::test]`
 does elsewhere in the workspace). The launcher and watcher tests (`tests/prep_jobs.rs`) run
-against a fake Kubernetes API (`tests/common/kube.rs`), no cluster needed. The scheduler and notes tests run signal's real migrations in a second
+against a fake Kubernetes API (`tests/common/kube.rs`), no cluster needed. The upload
+tests (`tests/kernel_uploads.rs`) build `verdict/kernels/test-kernel` for wasm32 and run a
+real server on a free port. The scheduler and notes tests run signal's real migrations in a second
 schema of the test database, so they read the real `special_events` and `exchanges` tables.
 Never point `DATABASE_URL` at a shared database: each test creates and drops its own.
 
 ## Metrics
 
 See `docs/guides/metrics.md` ("analyst kernel runtime", "analyst scheduler and notes",
-"analyst preparation Jobs").
+"analyst preparation Jobs", "analyst kernel uploads").
 
 ## Decisions (releases)
 

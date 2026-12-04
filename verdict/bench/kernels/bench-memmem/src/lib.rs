@@ -5,7 +5,7 @@
 use std::sync::LazyLock;
 
 use memchr::memmem::Finder;
-use verdict_sdk::{export_kernel, Lang, Report, Verdict};
+use verdict_sdk::{export_kernel, Decided, Lang, Metric, Report};
 
 #[path = "../../bench-common/reading.rs"]
 mod reading;
@@ -55,7 +55,7 @@ fn build(labels: &[&[&str]; 3]) -> Finders {
 static FINDERS_EN: LazyLock<Finders> = LazyLock::new(|| build(&LABELS_EN));
 static FINDERS_NO: LazyLock<Finders> = LazyLock::new(|| build(&LABELS_NO));
 
-fn find(text: &str, lang: Lang) -> Ends {
+fn ends(text: &str, lang: Lang) -> Ends {
     let finders = if lang == Lang::No {
         &*FINDERS_NO
     } else {
@@ -77,9 +77,14 @@ fn find(text: &str, lang: Lang) -> Ends {
 }
 
 /// Reads the headline EBIT figures with one `memmem` per label in the first
-/// 6 KB, and applies the placeholder decision rule.
-pub fn analyze(report: &Report) -> Verdict {
-    reading::analyze_with(report, find)
+/// 6 KB.
+pub fn find(report: &Report) -> Vec<Metric> {
+    reading::find_with(report, ends)
 }
 
-export_kernel!(crate::analyze);
+/// The placeholder decision rule shared by the bench kernels.
+pub fn decide(metrics: &[Metric]) -> Decided {
+    reading::decide(metrics)
+}
+
+export_kernel!(crate::find, crate::decide);
