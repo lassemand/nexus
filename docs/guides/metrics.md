@@ -206,6 +206,8 @@ upload closed the run), `no_upload` (completed while its run was still running),
 Jobs that ended before it are counted only when the startup reconciliation closes their run. A
 launch that fails before the Job exists is in `analyst_prep_failed_total{reason="launch"}`.
 
+The "Analyst prep" dashboard and its alerts (`AnalystPrepCoverageLow` on `analyst_next_report_seconds`, `AnalystPrepFailing` on `analyst_prep_failed_total`, `AnalystPrepJobStuck` on kube-state-metrics' `kube_job_status_active` and `kube_job_status_start_time` for Jobs `analyst-prep-*` in namespace `analyst`, `AnalystKernelRetentionStale` on `analyst_retention_last_success_timestamp`) are described in `docs/guides/analyst.md`. Its Prometheus panels also read the pods' `container_cpu_usage_seconds_total` and `container_memory_working_set_bytes` (`pod=~"analyst-prep-.*"`) and, per image, the histograms `analyst_prep_cpu_seconds`, `analyst_prep_wall_seconds` and `analyst_prep_memory_peak_bytes` that NEX-308 adds.
+
 ## Tracing
 
 `telemetry::trace` (`docs/guides/tracing.md`) counts spans it could not queue for export in

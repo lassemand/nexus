@@ -1633,6 +1633,85 @@ tests:
         alertname: AnalystKernelMissingSoon
         exp_alerts: []
 
+  - name: AnalystPrepCoverageLow fires 90 minutes before a report without a kernel
+    input_series:
+      - series: 'analyst_next_report_seconds{job="analyst"}'
+        values: '5400+0x20'
+      - series: 'analyst_targets{job="analyst",status="waiting"}'
+        values: '1+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AnalystPrepCoverageLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "A report is 1h 30m 0s away and has no accepted kernel"
+              description: 'An upcoming report within 2 hours has no accepted kernel. See "Coverage" on the Analyst prep dashboard for the last run''s outcome and reason.'
+
+  - name: AnalystPrepCoverageLow is silent beyond 2 hours and at the -1 sentinel
+    input_series:
+      - series: 'analyst_next_report_seconds{job="analyst"}'
+        values: '9000+0x10 -1+0x10'
+      - series: 'analyst_targets{job="analyst",status="waiting"}'
+        values: '1+0x20'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: AnalystPrepCoverageLow
+        exp_alerts: []
+      - eval_time: 19m
+        alertname: AnalystPrepCoverageLow
+        exp_alerts: []
+
+  - name: AnalystPrepJobStuck fires for a Job active past 35 minutes
+    input_series:
+      - series: 'kube_job_status_active{namespace="analyst",job_name="analyst-prep-7-abc123"}'
+        values: '1+0x60'
+      - series: 'kube_job_status_start_time{namespace="analyst",job_name="analyst-prep-7-abc123"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: AnalystPrepJobStuck
+        exp_alerts: []
+      - eval_time: 38m
+        alertname: AnalystPrepJobStuck
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: analyst
+              job_name: analyst-prep-7-abc123
+            exp_annotations:
+              summary: "Preparation Job analyst-prep-7-abc123 has run longer than PREP_TIMEOUT + 5 minutes"
+              description: "The Job should have been stopped by its deadline. Check its pod in namespace analyst and the analyst Job watcher logs."
+
+  - name: AnalystPrepJobStuck is silent for a finished Job
+    input_series:
+      - series: 'kube_job_status_active{namespace="analyst",job_name="analyst-prep-7-abc123"}'
+        values: '0+0x60'
+      - series: 'kube_job_status_start_time{namespace="analyst",job_name="analyst-prep-7-abc123"}'
+        values: '0+0x60'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: AnalystPrepJobStuck
+        exp_alerts: []
+
+  - name: AnalystKernelRetentionStale fires after 3 hours without a success
+    input_series:
+      - series: 'analyst_retention_last_success_timestamp{job="analyst"}'
+        values: '0+0x240'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: AnalystKernelRetentionStale
+        exp_alerts: []
+      - eval_time: 3h10m
+        alertname: AnalystKernelRetentionStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The kernel code retention sweep has not succeeded for 3h 10m 0s"
+              description: "The hourly sweep that clears kernel code after KERNEL_CODE_RETENTION has not succeeded for 3 hours. Check the analyst logs for the sweep's error."
+
   - name: AnalystPrepFailing fires at 3 failures in 6h
     input_series:
       - series: 'analyst_prep_failed_total{job="analyst",reason="failed"}'

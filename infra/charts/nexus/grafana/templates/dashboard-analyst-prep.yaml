@@ -1,0 +1,1851 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dashboard-analyst-prep
+  namespace: nexus
+  annotations:
+    grafana_folder: Nexus
+  labels:
+    grafana_dashboard: "1"
+data:
+  analyst-prep.json: |
+    {
+      "uid": "nexus-analyst-prep",
+      "title": "Analyst prep",
+      "description": "How well kernel preparation performs: coverage, outcomes, resources, output, live extraction and simulated P&L per kernel and per prep image. Reads the analyst database and Prometheus. P&L is simulated, per share, no fees.",
+      "tags": [
+        "nexus",
+        "analyst"
+      ],
+      "timezone": "browser",
+      "time": {
+        "from": "now-30d",
+        "to": "now"
+      },
+      "refresh": "1m",
+      "schemaVersion": 39,
+      "links": [
+        {
+          "title": "Analyst",
+          "type": "link",
+          "url": "/d/nexus-analyst",
+          "icon": "dashboard"
+        },
+        {
+          "title": "Analyst results",
+          "type": "link",
+          "url": "/d/nexus-analyst-results",
+          "icon": "dashboard"
+        }
+      ],
+      "templating": {
+        "list": [
+          {
+            "name": "image",
+            "label": "Prep image",
+            "type": "query",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "analyst-postgres"
+            },
+            "query": "SELECT image FROM (SELECT DISTINCT image FROM prep_runs WHERE image IS NOT NULL UNION ALL SELECT '(none)') x ORDER BY 1",
+            "definition": "SELECT image FROM (SELECT DISTINCT image FROM prep_runs WHERE image IS NOT NULL UNION ALL SELECT '(none)') x ORDER BY 1",
+            "refresh": 2,
+            "sort": 1,
+            "multi": true,
+            "includeAll": true,
+            "options": [],
+            "current": {
+              "selected": true,
+              "text": [
+                "All"
+              ],
+              "value": [
+                "$__all"
+              ]
+            }
+          },
+          {
+            "name": "company",
+            "label": "Company",
+            "type": "query",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "analyst-postgres"
+            },
+            "query": "SELECT DISTINCT ticker || ':' || exchange_mic FROM report_targets ORDER BY 1",
+            "definition": "SELECT DISTINCT ticker || ':' || exchange_mic FROM report_targets ORDER BY 1",
+            "refresh": 2,
+            "sort": 1,
+            "multi": true,
+            "includeAll": true,
+            "options": [],
+            "current": {
+              "selected": true,
+              "text": [
+                "All"
+              ],
+              "value": [
+                "$__all"
+              ]
+            },
+            "allValue": "'__all__'"
+          }
+        ]
+      },
+      "panels": [
+        {
+          "type": "row",
+          "title": "Coverage",
+          "id": 1,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 0,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "stat",
+          "title": "Reports with a kernel accepted at least 1 h before release",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT coalesce(round(100.0 * count(*) FILTER (WHERE (k.accepted_at IS NOT NULL AND k.accepted_at <= d.published_at - interval '1 hour')) / nullif(count(*), 0), 1), 0) AS coverage_pct FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE d.target_id IS NOT NULL AND d.decision <> 'twin_ignored' AND $__timeFilter(d.published_at) AND coalesce(pr.image, '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
+            }
+          ],
+          "id": 2,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "decimals": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 90
+                  },
+                  {
+                    "color": "green",
+                    "value": 95
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 1,
+            "w": 6,
+            "h": 6
+          },
+          "description": "Share of released reports (decisions matched to a target) whose kernel was accepted at least 1 h before the release. Target: 95 % or more. With an image selected, only reports whose kernel came from that image count.",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "colorMode": "value",
+            "graphMode": "none"
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Upcoming in 24 h without a kernel",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT count(*) AS reports FROM report_targets t WHERE t.expected_at BETWEEN now() AND now() + interval '24 hours' AND t.status NOT IN ('cancelled', 'skipped') AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) AND NOT EXISTS (SELECT 1 FROM kernels k WHERE k.target_id = t.id AND k.status = 'accepted')"
+            }
+          ],
+          "id": 3,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 6,
+            "y": 1,
+            "w": 4,
+            "h": 6
+          },
+          "description": "Reports expected in the next 24 h with no accepted kernel yet. Not limited by the time range.",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "colorMode": "value",
+            "graphMode": "none"
+          }
+        },
+        {
+          "type": "table",
+          "title": "Upcoming reports in 24 h without a kernel",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT t.ticker || ':' || t.exchange_mic AS company, t.fiscal_period AS report, t.expected_at, t.status, lr.outcome AS last_outcome, left(lr.detail, 300) AS reason, lr.image FROM report_targets t LEFT JOIN LATERAL (SELECT outcome, detail, image FROM prep_runs WHERE target_id = t.id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE t.expected_at BETWEEN now() AND now() + interval '24 hours' AND t.status NOT IN ('cancelled', 'skipped') AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) AND NOT EXISTS (SELECT 1 FROM kernels k WHERE k.target_id = t.id AND k.status = 'accepted') ORDER BY t.expected_at"
+            }
+          ],
+          "id": 4,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 10,
+            "y": 1,
+            "w": 14,
+            "h": 6
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "table",
+          "title": "Released reports without a kernel accepted 1 h before",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT d.ticker || ':' || d.exchange_mic AS company, d.fiscal_period AS report, d.published_at AS released, d.decision, lr.outcome AS last_outcome, left(lr.detail, 300) AS reason, lr.image, lr.attempt FROM decisions d JOIN report_targets t ON t.id = d.target_id LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN LATERAL (SELECT outcome, detail, image, attempt FROM prep_runs WHERE target_id = t.id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.decision <> 'twin_ignored' AND NOT (k.accepted_at IS NOT NULL AND k.accepted_at <= d.published_at - interval '1 hour') AND $__timeFilter(d.published_at) AND coalesce(lr.image, '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY d.published_at DESC"
+            }
+          ],
+          "id": 5,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 7,
+            "w": 24,
+            "h": 8
+          },
+          "description": "Reports released in the range that had no accepted kernel an hour before, with the outcome and reason of the target's last preparation run.",
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "row",
+          "title": "Outcomes",
+          "id": 6,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 15,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Runs by outcome",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT $__timeGroupAlias(pr.started_at, '1h'), CASE pr.outcome WHEN 'succeeded' THEN 'accepted' ELSE pr.outcome END AS metric, count(*) AS runs FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1, 2 ORDER BY 1"
+            }
+          ],
+          "id": 7,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "bars",
+                "fillOpacity": 60,
+                "stacking": {
+                  "mode": "normal"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 16,
+            "w": 12,
+            "h": 8
+          },
+          "description": "Preparation runs per hour by outcome: accepted, rejected, failed, timed_out, aborted, no_upload (and running)."
+        },
+        {
+          "type": "barchart",
+          "title": "Rejections by failed check",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT c AS failed_check, count(*) AS runs FROM (SELECT DISTINCT pr.id, f->>'check' AS c FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id, jsonb_array_elements(CASE WHEN jsonb_typeof(pr.checks->'failures') = 'array' THEN pr.checks->'failures' WHEN jsonb_typeof(pr.checks) = 'array' THEN pr.checks ELSE '[]'::jsonb END) f WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))) x WHERE c IS NOT NULL GROUP BY c ORDER BY runs DESC"
+            }
+          ],
+          "id": 8,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 16,
+            "w": 12,
+            "h": 8
+          },
+          "description": "Runs with a failure in each check (load, declared, find, undeclared_key, foreign, decide, consistency). A run that failed several checks counts once in each.",
+          "options": {
+            "legend": {
+              "showLegend": false
+            },
+            "xTickLabelRotation": -30
+          }
+        },
+        {
+          "type": "barchart",
+          "title": "Attempts per report",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT n::text AS attempts, count(*) AS reports FROM (SELECT count(*) AS n FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY pr.target_id) x GROUP BY n ORDER BY n"
+            }
+          ],
+          "id": 9,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 24,
+            "w": 12,
+            "h": 8
+          },
+          "description": "How many reports needed 1, 2, 3 ... preparation runs.",
+          "options": {
+            "legend": {
+              "showLegend": false
+            },
+            "xTickLabelRotation": -30
+          }
+        },
+        {
+          "type": "table",
+          "title": "Time left before release when the kernel was accepted",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT t.ticker || ':' || t.exchange_mic AS company, t.fiscal_period AS report, k.version, pr.image, k.accepted_at, extract(epoch FROM (t.expected_at - k.accepted_at)) AS time_left FROM kernels k JOIN report_targets t ON t.id = k.target_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE k.accepted_at IS NOT NULL AND $__timeFilter(k.accepted_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY k.accepted_at DESC"
+            }
+          ],
+          "id": 10,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "time_left"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 24,
+            "w": 12,
+            "h": 8
+          },
+          "description": "Seconds between a kernel's acceptance and the report's expected time. Negative: accepted after the expected time.",
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "row",
+          "title": "Resources",
+          "id": 11,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 32,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "table",
+          "title": "CPU seconds and peak memory per run, by image",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, count(*) AS runs, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.cpu_seconds) AS cpu_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.cpu_seconds) AS cpu_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.memory_peak_bytes) AS mem_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.memory_peak_bytes) AS mem_p95 FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+            }
+          ],
+          "id": 12,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "cpu_p50"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "cpu_p95"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "mem_p50"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "bytes"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "mem_p95"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "bytes"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 33,
+            "w": 12,
+            "h": 8
+          },
+          "description": "Measured by the Job from its cgroup. Runs that died without an upload have no numbers: see the pod panels below.",
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "table",
+          "title": "Turns and tokens per run, by image",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, count(*) AS runs, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.turns) AS turns_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.turns) AS turns_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.input_tokens) AS input_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.input_tokens) AS input_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.output_tokens) AS output_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.output_tokens) AS output_p95 FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+            }
+          ],
+          "id": 13,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 33,
+            "w": 12,
+            "h": 8
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Wall time per run: fetch, Claude, build",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "time_series",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT $__timeGroupAlias(pr.started_at, '1d'), avg(pr.fetch_seconds) AS fetch, avg(pr.claude_seconds) AS claude, avg(pr.build_seconds) AS build FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+            }
+          ],
+          "id": 14,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": {
+                "drawStyle": "bars",
+                "fillOpacity": 60,
+                "stacking": {
+                  "mode": "normal"
+                }
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 41,
+            "w": 12,
+            "h": 8
+          },
+          "description": "Average seconds per phase, per day."
+        },
+        {
+          "type": "table",
+          "title": "Wall time per run, by image",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.wall_seconds) AS wall_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.wall_seconds) AS wall_p95, avg(pr.fetch_seconds) AS fetch_avg, avg(pr.claude_seconds) AS claude_avg, avg(pr.build_seconds) AS build_avg FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+            }
+          ],
+          "id": 15,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "wall_p50"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "wall_p95"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "fetch_avg"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "claude_avg"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "build_avg"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 41,
+            "w": 12,
+            "h": 8
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Prep pods: CPU (all runs, from Prometheus)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (pod) (rate(container_cpu_usage_seconds_total{namespace=\"analyst\",pod=~\"analyst-prep-.*\",container!=\"\"}[2m]))",
+              "legendFormat": "{{ "{{" }}pod{{ "}}" }}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              }
+            }
+          ],
+          "id": 16,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 49,
+            "w": 12,
+            "h": 8
+          },
+          "description": "Cores used per preparation pod. Includes runs that never uploaded."
+        },
+        {
+          "type": "timeseries",
+          "title": "Prep pods: memory working set (all runs, from Prometheus)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "max by (pod) (container_memory_working_set_bytes{namespace=\"analyst\",pod=~\"analyst-prep-.*\",container!=\"\"})",
+              "legendFormat": "{{ "{{" }}pod{{ "}}" }}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              }
+            }
+          ],
+          "id": 17,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 49,
+            "w": 12,
+            "h": 8
+          },
+          "description": "Working set per preparation pod. Includes runs that never uploaded."
+        },
+        {
+          "type": "timeseries",
+          "title": "CPU seconds per run by image (p50 / p95)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.5, sum by (le, image) (increase(analyst_prep_cpu_seconds_bucket{job=\"analyst\",image=~\"${image:regex}\"}[6h])))",
+              "legendFormat": "p50 {{ "{{" }}image{{ "}}" }}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              }
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum by (le, image) (increase(analyst_prep_cpu_seconds_bucket{job=\"analyst\",image=~\"${image:regex}\"}[6h])))",
+              "legendFormat": "p95 {{ "{{" }}image{{ "}}" }}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              }
+            }
+          ],
+          "id": 18,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 57,
+            "w": 12,
+            "h": 8
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Peak memory per run by image (p50 / p95)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "histogram_quantile(0.5, sum by (le, image) (increase(analyst_prep_memory_peak_bytes_bucket{job=\"analyst\",image=~\"${image:regex}\"}[6h])))",
+              "legendFormat": "p50 {{ "{{" }}image{{ "}}" }}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              }
+            },
+            {
+              "refId": "B",
+              "expr": "histogram_quantile(0.95, sum by (le, image) (increase(analyst_prep_memory_peak_bytes_bucket{job=\"analyst\",image=~\"${image:regex}\"}[6h])))",
+              "legendFormat": "p95 {{ "{{" }}image{{ "}}" }}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              }
+            }
+          ],
+          "id": 19,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 57,
+            "w": 12,
+            "h": 8
+          }
+        },
+        {
+          "type": "row",
+          "title": "Output",
+          "id": 20,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 65,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "histogram",
+          "title": "WASM bytes per run",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT pr.wasm_bytes FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE pr.wasm_bytes IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
+            }
+          ],
+          "id": 21,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 66,
+            "w": 6,
+            "h": 8
+          },
+          "options": {
+            "legend": {
+              "showLegend": false
+            }
+          }
+        },
+        {
+          "type": "histogram",
+          "title": "Source lines per run",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT pr.source_lines FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE pr.source_lines IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
+            }
+          ],
+          "id": 22,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 6,
+            "y": 66,
+            "w": 6,
+            "h": 8
+          },
+          "options": {
+            "legend": {
+              "showLegend": false
+            }
+          }
+        },
+        {
+          "type": "histogram",
+          "title": "Declared metrics per run",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT pr.declared_metrics FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE pr.declared_metrics IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
+            }
+          ],
+          "id": 23,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 66,
+            "w": 6,
+            "h": 8
+          },
+          "options": {
+            "legend": {
+              "showLegend": false
+            }
+          }
+        },
+        {
+          "type": "histogram",
+          "title": "Fixtures per run",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT pr.fixtures FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE pr.fixtures IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
+            }
+          ],
+          "id": 24,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 18,
+            "y": 66,
+            "w": 6,
+            "h": 8
+          },
+          "options": {
+            "legend": {
+              "showLegend": false
+            }
+          }
+        },
+        {
+          "type": "table",
+          "title": "Output size per run, by image",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, count(*) AS runs, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.wasm_bytes) AS wasm_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.wasm_bytes) AS wasm_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.source_lines) AS lines_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.source_lines) AS lines_p95, avg(pr.declared_metrics) AS declared_avg, avg(pr.fixtures) AS fixtures_avg, avg(pr.decision_cases) AS cases_avg FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+            }
+          ],
+          "id": 25,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "wasm_p50"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "bytes"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "wasm_p95"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "bytes"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 74,
+            "w": 14,
+            "h": 8
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "histogram",
+          "title": "Decision cases per run",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT pr.decision_cases FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE pr.decision_cases IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
+            }
+          ],
+          "id": 26,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 14,
+            "y": 74,
+            "w": 5,
+            "h": 8
+          },
+          "options": {
+            "legend": {
+              "showLegend": false
+            }
+          }
+        },
+        {
+          "type": "table",
+          "title": "Kernel run time on live releases, by image",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, count(*) AS releases, percentile_cont(0.5) WITHIN GROUP (ORDER BY d.kernel_micros) AS p50, percentile_cont(0.99) WITHIN GROUP (ORDER BY d.kernel_micros) AS p99 FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE d.kernel_micros IS NOT NULL AND $__timeFilter(d.published_at) AND coalesce(pr.image, '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+            }
+          ],
+          "id": 27,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "p50"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "µs"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "p99"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "µs"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 19,
+            "y": 74,
+            "w": 5,
+            "h": 8
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "row",
+          "title": "Live",
+          "id": 28,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 82,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "stat",
+          "title": "Releases with a declared metric missing",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT coalesce(round(100.0 * count(*) FILTER (WHERE jsonb_array_length(jsonb_path_query_array(d.metrics, '$[*] ? (@.current != null)')) < coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END)) / nullif(count(*), 0), 1), 0) AS missing_pct FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE d.decision IN ('buy', 'no_buy', 'abstain') AND coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END) IS NOT NULL AND $__timeFilter(d.published_at) AND coalesce(pr.image, '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
+            }
+          ],
+          "id": 29,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percent",
+              "decimals": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 10
+                  },
+                  {
+                    "color": "red",
+                    "value": 30
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 83,
+            "w": 5,
+            "h": 6
+          },
+          "description": "Share of decided releases where the kernel found fewer metrics (non-null current) than kernel.json declares.",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "colorMode": "value",
+            "graphMode": "none"
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Kernel errors (decisions)",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT count(*) AS kernel_errors FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE d.decision = 'kernel_error' AND $__timeFilter(d.published_at) AND coalesce(pr.image, '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
+            }
+          ],
+          "id": 30,
+          "fieldConfig": {
+            "defaults": {
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "red",
+                    "value": 1
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 5,
+            "y": 83,
+            "w": 4,
+            "h": 6
+          },
+          "description": "Releases where the kernel failed (trap, timeout, bad output).",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "colorMode": "value",
+            "graphMode": "none"
+          }
+        },
+        {
+          "type": "barchart",
+          "title": "Decisions by type",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT d.decision, count(*) AS releases FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE $__timeFilter(d.published_at) AND coalesce(pr.image, '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 2 DESC"
+            }
+          ],
+          "id": 31,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 9,
+            "y": 83,
+            "w": 7,
+            "h": 6
+          },
+          "options": {
+            "legend": {
+              "showLegend": false
+            },
+            "xTickLabelRotation": -30
+          }
+        },
+        {
+          "type": "timeseries",
+          "title": "Kernel errors and traps by kind (Prometheus)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (kind) (increase(analyst_kernel_errors_total{job=\"analyst\"}[1h]))",
+              "legendFormat": "{{ "{{" }}kind{{ "}}" }}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              }
+            }
+          ],
+          "id": 32,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 16,
+            "y": 83,
+            "w": 8,
+            "h": 6
+          },
+          "description": "Per hour: timeout, trap, bad_output, too_large, input_too_large."
+        },
+        {
+          "type": "table",
+          "title": "Metrics found per kernel on the real release",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT d.ticker || ':' || d.exchange_mic AS company, d.fiscal_period AS report, k.version AS kernel_version, pr.image, d.decision, coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END) AS declared, jsonb_array_length(jsonb_path_query_array(d.metrics, '$[*] ? (@.current != null)')) AS found, coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END) - jsonb_array_length(jsonb_path_query_array(d.metrics, '$[*] ? (@.current != null)')) AS missing, d.published_at AS released FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE d.kernel_id IS NOT NULL AND $__timeFilter(d.published_at) AND coalesce(pr.image, '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY d.published_at DESC LIMIT 200"
+            }
+          ],
+          "id": 33,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 89,
+            "w": 24,
+            "h": 9
+          },
+          "description": "Declared metrics come from the run's declared_metrics (kernel.json); found is the number of entries in the decision's metrics with a non-null current. The latest 200 releases.",
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "row",
+          "title": "P&L",
+          "id": 34,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 98,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "text",
+          "title": "Simulated P&L",
+          "targets": [],
+          "id": 35,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 99,
+            "w": 24,
+            "h": 3
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**Simulated.** P&L is per share, with no fees and no position size, entered at the first tradable ask and exited at the bid after the holding time. Only closed trades count. Shadow decisions (`no_buy`, `abstain`, `skipped_no_kernel`) are simulated too, to show whether not buying avoided a loss. Image is the prep image of the kernel that decided."
+          },
+          "datasource": {
+            "type": "datasource",
+            "uid": "-- Grafana --"
+          }
+        },
+        {
+          "type": "table",
+          "title": "Mean and median P&L by decision type",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT st.decision, count(*) AS trades, round(avg(st.pnl_pct), 3) AS mean_pct, round(percentile_cont(0.5) WITHIN GROUP (ORDER BY st.pnl_pct)::numeric, 3) AS median_pct, round(100.0 * avg((st.pnl_pct > 0)::int), 1) AS hit_pct FROM sim_trades st JOIN decisions d ON d.id = st.decision_id LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE st.status = 'closed' AND st.pnl_pct IS NOT NULL AND $__timeFilter(st.published_at) AND coalesce(pr.image, '(none)') IN ($image) AND (st.ticker || ':' || st.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+            }
+          ],
+          "id": 36,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "mean_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "median_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hit_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 102,
+            "w": 12,
+            "h": 7
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "table",
+          "title": "Mean and median P&L by image and decision type",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, st.decision, count(*) AS trades, round(avg(st.pnl_pct), 3) AS mean_pct, round(percentile_cont(0.5) WITHIN GROUP (ORDER BY st.pnl_pct)::numeric, 3) AS median_pct FROM sim_trades st JOIN decisions d ON d.id = st.decision_id LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE st.status = 'closed' AND st.pnl_pct IS NOT NULL AND $__timeFilter(st.published_at) AND coalesce(pr.image, '(none)') IN ($image) AND (st.ticker || ':' || st.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1, 2 ORDER BY 1, 2"
+            }
+          ],
+          "id": 37,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "mean_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "median_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 102,
+            "w": 12,
+            "h": 7
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "table",
+          "title": "P&L per kernel",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT st.ticker || ':' || st.exchange_mic AS company, d.fiscal_period AS report, pr.image, k.version AS kernel_version, st.decision, st.shadow, st.pnl_pct, st.published_at AS released FROM sim_trades st JOIN decisions d ON d.id = st.decision_id LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE st.status = 'closed' AND st.pnl_pct IS NOT NULL AND $__timeFilter(st.published_at) AND coalesce(pr.image, '(none)') IN ($image) AND (st.ticker || ':' || st.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY st.published_at DESC LIMIT 500"
+            }
+          ],
+          "id": 38,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "pnl_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 109,
+            "w": 24,
+            "h": 10
+          },
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
+          "type": "row",
+          "title": "Runs",
+          "id": 39,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 119,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "table",
+          "title": "Latest 50 runs",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT pr.started_at, t.ticker || ':' || t.exchange_mic AS company, t.fiscal_period AS report, pr.attempt, CASE pr.outcome WHEN 'succeeded' THEN 'accepted' ELSE pr.outcome END AS outcome, pr.image, pr.claude_code_version, pr.model, pr.cpu_seconds, pr.memory_peak_bytes, pr.wall_seconds, pr.fetch_seconds, pr.claude_seconds, pr.build_seconds, pr.turns, pr.input_tokens, pr.output_tokens, pr.wasm_bytes, pr.source_lines, pr.declared_metrics, pr.fixtures, pr.decision_cases, left(pr.detail, 300) AS detail, pr.job_name FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY pr.started_at DESC LIMIT 50"
+            }
+          ],
+          "id": 40,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "cpu_seconds"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "memory_peak_bytes"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "bytes"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "wall_seconds"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "fetch_seconds"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "claude_seconds"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "build_seconds"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "job_name"
+                },
+                "properties": [
+                  {
+                    "id": "links",
+                    "value": [
+                      {
+                        "title": "Logs in Loki",
+                        "url": "/explore?left=%7B%22datasource%22:%22nexus-loki%22,%22queries%22:%5B%7B%22refId%22:%22A%22,%22expr%22:%22%7Bnamespace%3D%5C%22analyst%5C%22,pod%3D~%5C%22${__value.raw}-.*%5C%22%7D%22%7D%5D,%22range%22:%7B%22from%22:%22now-7d%22,%22to%22:%22now%22%7D%7D",
+                        "targetBlank": true
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 120,
+            "w": 24,
+            "h": 12
+          },
+          "description": "Click a Job name to open that Job's pod logs in Loki. Code is never shown.",
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        }
+      ]
+    }
