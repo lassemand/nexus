@@ -510,7 +510,10 @@ impl Scheduler {
     /// Ends a run with its uploaded kernel: the kernel row is stored and the
     /// run closed in one transaction (nothing is stored when the run is no
     /// longer running), then the target moves on as in
-    /// [`Scheduler::finish_run`]. Holds the lock every run change takes.
+    /// [`Scheduler::finish_run`]. Once the transaction has committed the stored
+    /// row is returned even if moving the target on fails (that is logged), so
+    /// the caller serves the kernel that is stored. Holds the lock every run
+    /// change takes.
     pub async fn finish_upload(
         &self,
         run_id: i64,
@@ -531,7 +534,9 @@ impl Scheduler {
             .record_kernel_closing(run_id, result.outcome(), detail, now, kernel)
             .await?
             .ok_or(SchedulerError::NotRunning(run_id))?;
-        self.after_close(&run, result, now).await?;
+        if let Err(error) = self.after_close(&run, result, now).await {
+            warn!(run_id, target_id = run.target_id, kernel_id = stored.id, %error, "the kernel is stored and the run closed, but the target could not be moved on");
+        }
         Ok(stored)
     }
 
