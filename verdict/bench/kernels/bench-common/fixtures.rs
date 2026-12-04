@@ -2,8 +2,13 @@
 //! Norwegian, with the values read by hand from the texts. Shared by the bench
 //! kernels' tests and the analyst's tests through `#[path]`.
 
-use verdict_sdk::harness::Fixture;
-use verdict_sdk::{Decision, Lang};
+#![allow(dead_code)]
+
+use verdict_sdk::harness::{DecisionCase, Fixture};
+use verdict_sdk::{Decision, Lang, Metric};
+
+/// The keys every bench kernel's `find` returns.
+pub const KEYS: [&str; 3] = ["group_ebit", "farming_ebit", "wild_catch_ebit"];
 
 type Expected = Vec<(&'static str, Option<&'static str>, Option<&'static str>)>;
 
@@ -13,8 +18,13 @@ fn expected(rows: [(&'static str, &'static str, Option<&'static str>); 3]) -> Ex
         .collect()
 }
 
-/// One release per language and quarter, newest first.
+/// One release per language and quarter, newest first: what `find` must read.
 pub fn fixtures() -> Vec<Fixture<'static>> {
+    cases().into_iter().map(|(fixture, _)| fixture).collect()
+}
+
+/// Each fixture with the decision `decide` gives on what `find` read from it.
+pub fn cases() -> Vec<(Fixture<'static>, Decision)> {
     let q3 = || {
         expected([
             ("group_ebit", "459", Some("15")),
@@ -43,12 +53,16 @@ pub fn fixtures() -> Vec<Fixture<'static>> {
             ("wild_catch_ebit", "-29", Some("6")),
         ])
     };
-    let row = |name, text, lang, expected, expected_decision| Fixture {
-        name,
-        text,
-        lang,
-        expected,
-        expected_decision,
+    let row = |name, text, lang, expected, decision| {
+        (
+            Fixture {
+                name,
+                text,
+                lang,
+                expected,
+            },
+            decision,
+        )
     };
     vec![
         row(
@@ -110,7 +124,63 @@ pub fn fixtures() -> Vec<Fixture<'static>> {
     ]
 }
 
-/// Another company's interim report; every bench kernel must abstain on it.
+fn metric(key: &'static str, current: Option<&str>, prior: Option<&str>) -> Metric {
+    let mut metric = Metric::new(key);
+    metric.current = current.map(str::to_owned);
+    metric.prior = prior.map(str::to_owned);
+    metric
+}
+
+/// Invented metrics for the placeholder rule: both up, both down, mixed, and
+/// a missing metric.
+pub fn decision_cases() -> Vec<DecisionCase<'static>> {
+    let case = |name, metrics, expected_decision| DecisionCase {
+        name,
+        metrics,
+        expected_decision,
+    };
+    vec![
+        case(
+            "group and farming up",
+            vec![
+                metric("group_ebit", Some("10"), Some("5")),
+                metric("farming_ebit", Some("2.5"), Some("-1")),
+            ],
+            Decision::Buy,
+        ),
+        case(
+            "group and farming down",
+            vec![
+                metric("group_ebit", Some("-10"), Some("5")),
+                metric("farming_ebit", Some("1"), Some("1.5")),
+            ],
+            Decision::NoBuy,
+        ),
+        case(
+            "mixed",
+            vec![
+                metric("group_ebit", Some("10"), Some("5")),
+                metric("farming_ebit", Some("1"), Some("1.5")),
+            ],
+            Decision::Abstain,
+        ),
+        case(
+            "farming missing",
+            vec![metric("group_ebit", Some("10"), Some("5"))],
+            Decision::Abstain,
+        ),
+        case(
+            "no prior",
+            vec![
+                metric("group_ebit", Some("10"), None),
+                metric("farming_ebit", Some("2"), Some("1")),
+            ],
+            Decision::Abstain,
+        ),
+    ]
+}
+
+/// Another company's interim report; no bench kernel may read a figure from it.
 pub const FOREIGN: &str = "Other Company Oyj: Interim report January–September 2026\n\n\
     Revenue increased to EUR 41.2 million (38.0). Operating profit was EUR 3.1 million (2.4).\n\
     Operational activity continued in line with plan.";

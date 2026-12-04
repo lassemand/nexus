@@ -123,3 +123,49 @@ The skeleton kernel looks nothing up, so its p50 of 0.54 µs is the cost of one 
 * **Slow tail:** the max over the corpus is 500–3100 µs across the four runs,
   against a p99 of 183–260 µs. The cause (a large release, or a descheduled
   thread on the busy host) was not investigated.
+
+## After the find / decide split (NEX-306), 2026-12-04
+
+Each kernel is now two functions, `find` (reads the metrics) and `decide` (decides from
+the metrics alone), exported as `verdict_find` and `verdict_decide` for the acceptance
+validator. The release path still makes one call: `verdict_run` runs `find`, then
+`decide` on its metrics, inside the module. In the bench kernels `decide` now parses the
+metrics' decimal strings again instead of reusing the `Decimal`s it read.
+
+Same host and commands as above (load average 21–23 on 10 CPUs), corpus re-fetched (2,398
+releases, 25.1 MB). `main` (before) and this change (after) were built side by side and run
+alternately, two runs each, 15 iterations, so both saw the same load.
+
+### Time per release, WASM (microseconds, p50 / p99)
+
+| run | empty kernel p50 | anchored | memmem window | aho (example) | aho (whole corpus) |
+| -- | -- | -- | -- | -- | -- |
+| before, 1 | 0.54 | 3.62 / 5.96 | 3.92 / 9.46 | 9.96 / 19.21 | 18.42 / 179.96 |
+| after, 1 | 0.54 | 3.88 / 7.54 | 4.21 / 7.50 | 10.29 / 18.75 | 18.38 / 174.13 |
+| before, 2 | 0.54 | 3.62 / 9.62 | 3.83 / 6.00 | 9.92 / 18.08 | 18.50 / 176.13 |
+| after, 2 | 0.54 | 3.83 / 9.08 | 3.96 / 9.29 | 10.04 / 21.21 | 18.46 / 173.79 |
+
+Every kernel stayed byte-identical to native on every release, and every pass criterion
+above still holds.
+
+### Setup costs (once per kernel, run 1)
+
+| kernel | wasm bytes before → after | compile ms before → after |
+| -- | -- | -- |
+| anchored | 95,309 → 211,867 | 44.6 → 86.6 |
+| memmem | 87,771 → 203,139 | 42.2 → 83.1 |
+| aho | 252,284 → 366,696 | 128.4 → 160.5 |
+| skeleton (no lookup) | 27,371 → 140,176 | 12.4 → 55.3 |
+
+### Reading the results
+
+* **The release path did not get slower in a way that matters.** The anchored kernel's
+  p50 is 0.2–0.3 µs higher (3.6 → 3.8–3.9 µs), the extra `Decimal` parse in `decide`; the
+  memmem kernel moved by 0.1–0.3 µs and aho not at all. p99 stays far under 1 ms (under
+  10 µs on the example company, 174 µs over the whole corpus). Run-to-run noise on this
+  host is of the same size as the differences at p99.
+* **Modules are about 115 KB larger and compile 40–50 ms longer.** `verdict_decide` reads
+  a JSON metrics array, so every kernel now carries `serde_json`'s deserializer (and its
+  error messages), even though the release path never calls it. Compiling happens once,
+  at acceptance or startup, well inside the 1 s acceptance target; the 8 MiB module limit
+  is far away.

@@ -113,6 +113,8 @@ pub struct Config {
     pub prep_memory_request: String,
     /// A preparation Job's memory limit (`PREP_MEMORY_LIMIT`).
     pub prep_memory_limit: String,
+    /// The port of the HTTP API: probes and kernel uploads (`API_PORT`).
+    pub api_port: u16,
 }
 
 /// When, after entry, the bid is observed.
@@ -268,6 +270,15 @@ impl Config {
             prep_cpu_request: text("PREP_CPU_REQUEST").unwrap_or_else(|| "1".to_owned()),
             prep_memory_request: text("PREP_MEMORY_REQUEST").unwrap_or_else(|| "2Gi".to_owned()),
             prep_memory_limit: text("PREP_MEMORY_LIMIT").unwrap_or_else(|| "4Gi".to_owned()),
+            api_port: match text("API_PORT") {
+                None => 8081,
+                Some(value) => value.parse::<u16>().ok().filter(|port| *port > 0).ok_or(
+                    ConfigError::Number {
+                        name: "API_PORT",
+                        value,
+                    },
+                )?,
+            },
         })
     }
 }
@@ -339,6 +350,7 @@ mod tests {
         assert_eq!(config.prep_cpu_request, "1");
         assert_eq!(config.prep_memory_request, "2Gi");
         assert_eq!(config.prep_memory_limit, "4Gi");
+        assert_eq!(config.api_port, 8081);
         assert_eq!(
             config
                 .obs_horizons
@@ -424,6 +436,15 @@ mod tests {
             Config::from_lookup(lookup(&pairs)),
             Err(ConfigError::Number {
                 name: "PREP_MAX_ATTEMPTS",
+                ..
+            })
+        ));
+        let mut pairs = REQUIRED.to_vec();
+        pairs.push(("API_PORT", "70000"));
+        assert!(matches!(
+            Config::from_lookup(lookup(&pairs)),
+            Err(ConfigError::Number {
+                name: "API_PORT",
                 ..
             })
         ));

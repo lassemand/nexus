@@ -7,7 +7,9 @@
 
 #![allow(dead_code)]
 
-use verdict_sdk::{Decimal, Decision, Lang, Metric, Report, Verdict};
+use std::str::FromStr;
+
+use verdict_sdk::{Decided, Decimal, Decision, Lang, Metric, Report};
 
 /// Metric keys, in the order of the lookups' label ends.
 pub const KEYS: [&str; 3] = ["group_ebit", "farming_ebit", "wild_catch_ebit"];
@@ -205,53 +207,61 @@ pub fn complete(readings: &[Option<Reading>; 3]) -> bool {
     readings.iter().all(Option::is_some)
 }
 
-fn decide(readings: &[Option<Reading>; 3]) -> (Decision, String) {
-    let abstain = |reason: &str| (Decision::Abstain, reason.to_owned());
+fn figure(metrics: &[Metric], key: &str) -> (Option<Decimal>, Option<Decimal>) {
+    let Some(metric) = metrics.iter().find(|metric| metric.key == key) else {
+        return (None, None);
+    };
+    let parse = |value: &Option<String>| value.as_deref().and_then(|v| Decimal::from_str(v).ok());
+    (parse(&metric.current), parse(&metric.prior))
+}
+
+/// The placeholder decision rule, from the metrics alone: group and farming
+/// EBIT both up is `buy`, both down is `no_buy`, anything else abstains.
+pub fn decide(metrics: &[Metric]) -> Decided {
     let names = ["group EBIT", "farming EBIT"];
     let mut moves = [Decimal::ZERO; 2];
-    for (slot, (reading, name)) in moves.iter_mut().zip(readings.iter().zip(names)) {
-        let Some(reading) = reading else {
-            return abstain(&format!("{name} not found"));
+    for (slot, (key, name)) in moves.iter_mut().zip(KEYS.iter().zip(names)) {
+        let (current, prior) = figure(metrics, key);
+        let Some(current) = current else {
+            return Decided::abstain(format!("{name} not found"));
         };
-        let Some(prior) = reading.prior else {
-            return abstain(&format!("prior {name} not found"));
+        let Some(prior) = prior else {
+            return Decided::abstain(format!("prior {name} not found"));
         };
-        *slot = reading.current - prior;
+        *slot = current - prior;
     }
-    if moves[GROUP] > Decimal::ZERO && moves[FARMING] > Decimal::ZERO {
-        (Decision::Buy, "group and farming EBIT up".to_owned())
+    let (decision, reason) = if moves[GROUP] > Decimal::ZERO && moves[FARMING] > Decimal::ZERO {
+        (Decision::Buy, "group and farming EBIT up")
     } else if moves[GROUP] < Decimal::ZERO && moves[FARMING] < Decimal::ZERO {
-        (Decision::NoBuy, "group and farming EBIT down".to_owned())
+        (Decision::NoBuy, "group and farming EBIT down")
     } else {
-        abstain("mixed result")
+        (Decision::Abstain, "mixed result")
+    };
+    Decided {
+        decision,
+        reason: reason.to_owned(),
+        expected: Vec::new(),
     }
 }
 
-/// Builds the verdict from the readings.
-pub fn verdict(readings: &[Option<Reading>; 3]) -> Verdict {
-    let (decision, reason) = decide(readings);
-    let metrics = KEYS
-        .iter()
+/// The metrics of the readings, in the order of [`KEYS`].
+pub fn metrics(readings: &[Option<Reading>; 3]) -> Vec<Metric> {
+    KEYS.iter()
         .zip(readings)
         .filter_map(|(key, reading)| {
             reading.map(|reading| Metric {
-                key,
+                key: (*key).into(),
                 current: Some(reading.current.to_string()),
                 prior: reading.prior.map(|prior| prior.to_string()),
                 expected: None,
                 unit: Some(reading.unit.to_owned()),
             })
         })
-        .collect();
-    Verdict {
-        decision,
-        reason,
-        metrics,
-    }
+        .collect()
 }
 
-/// The text of a release, for the kernels' `analyze`.
-pub fn analyze_with(report: &Report, find: impl Fn(&str, Lang) -> Ends) -> Verdict {
-    let readings = read_all(report.text, &find(report.text, report.lang), report.lang);
-    verdict(&readings)
+/// The kernels' `find`: the labels' ends from `ends`, then the figures read there.
+pub fn find_with(report: &Report, ends: impl Fn(&str, Lang) -> Ends) -> Vec<Metric> {
+    let readings = read_all(report.text, &ends(report.text, report.lang), report.lang);
+    metrics(&readings)
 }

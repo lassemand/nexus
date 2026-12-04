@@ -206,6 +206,18 @@ upload closed the run), `no_upload` (completed while its run was still running),
 Jobs that ended before it are counted only when the startup reconciliation closes their run. A
 launch that fails before the Job exists is in `analyst_prep_failed_total{reason="launch"}`.
 
+## analyst kernel uploads
+
+The API (`analyst/src/api.rs`) counts every `POST /kernels` in
+`analyst_kernel_uploads_total{outcome}` (`accepted`, `rejected`, `aborted`, `unauthorized`,
+`conflict`; a 400 or 413 is not counted), every failed check of a rejected kernel once in
+`analyst_kernel_rejections_total{check}` (`load`, `declared`, `find`, `undeclared_key`,
+`foreign`, `decide`, `consistency`), and records `analyst_kernel_accept_seconds` (histogram,
+buckets 10 ms to 10 s, registered with `telemetry::serve_with_buckets`): from an upload's
+arrival to its accepted kernel being in the `KernelRegistry`, loaded and warmed. The target is
+under 1 s. `find` and `decide` calls of the validator are not in `analyst_kernel_run_seconds`,
+which stays the release path's `verdict_run`.
+
 ## Tracing
 
 `telemetry::trace` (`docs/guides/tracing.md`) counts spans it could not queue for export in

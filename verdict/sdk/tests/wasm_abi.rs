@@ -1,5 +1,6 @@
 //! Builds the sample kernel for `wasm32-unknown-unknown` and checks its ABI:
-//! it exports `memory`, `verdict_input` and `verdict_run`, and imports nothing.
+//! it exports `memory`, `verdict_input`, `verdict_run`, `verdict_find` and
+//! `verdict_decide`, and imports nothing.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -81,5 +82,14 @@ fn sample_kernel_exports_the_abi_and_imports_nothing() {
     let (imports, mut exports) = imports_and_exports(&bytes);
     exports.sort();
     assert_eq!(imports, 0, "a kernel must import nothing");
-    assert_eq!(exports, ["memory", "verdict_input", "verdict_run"]);
+    assert_eq!(
+        exports,
+        [
+            "memory",
+            "verdict_decide",
+            "verdict_find",
+            "verdict_input",
+            "verdict_run"
+        ]
+    );
 }

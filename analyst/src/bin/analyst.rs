@@ -1,18 +1,23 @@
 //! The analyst service: applies its migrations, runs the scheduler that starts
 //! the preparation of a kernel before each upcoming report, consumes report
-//! notes, and decides on each report release with the prepared kernel. With
+//! notes, accepts or rejects the kernels preparation Jobs upload (`API_PORT`,
+//! with `/healthz` and `/readyz`), and decides on each report release with the
+//! prepared kernel. With
 //! `PREP_IMAGE` set, each preparation is a Kubernetes Job and a watcher reports
 //! how it ended; without it the launcher starts nothing.
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use analyst::api::ApiState;
 use analyst::launcher::{JOB_TTL, PREP_SECRET};
 use analyst::metrics::{
-    ENTRY_DELAY_BUCKETS, ENTRY_DELAY_SECONDS, LATENESS_BUCKETS, LOAD_BUCKETS, LOAD_SECONDS,
-    PUBLISH_BUCKETS, PUBLISH_TO_DECISION_SECONDS, QUOTE_AGE_BUCKETS, QUOTE_AGE_SECONDS,
-    QUOTE_LATENESS_SECONDS, RELEASE_BUCKETS, RELEASE_TO_DECISION_SECONDS, RUN_BUCKETS, RUN_SECONDS,
+    ACCEPT_BUCKETS, ENTRY_DELAY_BUCKETS, ENTRY_DELAY_SECONDS, KERNEL_ACCEPT_SECONDS,
+    LATENESS_BUCKETS, LOAD_BUCKETS, LOAD_SECONDS, PUBLISH_BUCKETS, PUBLISH_TO_DECISION_SECONDS,
+    QUOTE_AGE_BUCKETS, QUOTE_AGE_SECONDS, QUOTE_LATENESS_SECONDS, RELEASE_BUCKETS,
+    RELEASE_TO_DECISION_SECONDS, RUN_BUCKETS, RUN_SECONDS,
 };
 use analyst::notes::run_consumer;
 use analyst::{
@@ -76,6 +81,7 @@ async fn main() -> Result<()> {
             (ENTRY_DELAY_SECONDS, ENTRY_DELAY_BUCKETS),
             (QUOTE_LATENESS_SECONDS, LATENESS_BUCKETS),
             (QUOTE_AGE_SECONDS, QUOTE_AGE_BUCKETS),
+            (KERNEL_ACCEPT_SECONDS, ACCEPT_BUCKETS),
         ],
     )
     .await?;
@@ -169,10 +175,35 @@ async fn main() -> Result<()> {
     };
     let notes = NoteHandler::new(store.clone(), signal, clock.clone(), wake.clone());
 
+    let (stop_tx, stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_signal().await;
+        let _ = stop_tx.send(true);
+    });
+
     let registry = Arc::new(KernelRegistry::new());
+    let ready = Arc::new(AtomicBool::new(false));
+    let api_state = ApiState {
+        store: store.clone(),
+        scheduler: scheduler.clone(),
+        runtime: Arc::clone(&runtime),
+        registry: Arc::clone(&registry),
+        clock: clock.clone(),
+        ready: Arc::clone(&ready),
+    };
+    let api_listener = tokio::net::TcpListener::bind(("0.0.0.0", config.api_port))
+        .await
+        .with_context(|| format!("cannot listen on API_PORT {}", config.api_port))?;
+    let api_shutdown = stopped(stop_rx.clone());
+    let api = tokio::spawn(async move {
+        if let Err(error) = analyst::api::serve(api_listener, api_state, api_shutdown).await {
+            error!(%error, "the API stopped");
+        }
+    });
     preload(&store, &runtime, &registry)
         .await
         .context("cannot load the accepted kernels")?;
+    ready.store(true, Ordering::Release);
     let sink = KafkaDecisionSink::new(&config.kafka_brokers, &config.decisions_topic)
         .context("cannot create the decisions producer")?;
     let sessions = SessionsCache::default();
@@ -226,6 +257,7 @@ async fn main() -> Result<()> {
         decisions_topic = %config.decisions_topic,
         trades_topic = %config.trades_topic,
         quote_stream_url = %config.quote_stream_url,
+        api_port = config.api_port,
         quote_max_age = ?config.quote_max_age,
         watch_lead = ?config.watch_lead,
         hold = ?config.hold,
@@ -233,11 +265,6 @@ async fn main() -> Result<()> {
         "analyst starting"
     );
 
-    let (stop_tx, stop_rx) = watch::channel(false);
-    tokio::spawn(async move {
-        wait_for_signal().await;
-        let _ = stop_tx.send(true);
-    });
     let consumer = async {
         if let Err(error) = run_consumer(
             &config.kafka_brokers,
@@ -288,6 +315,7 @@ async fn main() -> Result<()> {
         quote_stream,
         watch_list
     );
+    let _ = api.await;
     info!("analyst stopped");
     Ok(())
 }

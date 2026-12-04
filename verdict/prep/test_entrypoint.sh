@@ -85,7 +85,7 @@ case "${FAKE_MODE:-ok}" in
   ok) cat > "$WORK/kernel.json" <<'JSON'
 {"lookup":"skeleton","fallback":"none","why_not_faster":null,"rung":1,"native_p50_us":1.0,"native_p99_us":2.0,
  "fallback_p50_us":1.0,"fallback_p99_us":2.0,"metrics":[],"decision_rule":"abstain","languages":["en","sv"],
- "fixtures":[],"notes_used":[],"model":"fake","generated_at":"2026-11-13T00:00:00Z"}
+ "fixtures":[],"decision_cases":[],"notes_used":[],"model":"fake","generated_at":"2026-11-13T00:00:00Z"}
 JSON
   ;;
 esac

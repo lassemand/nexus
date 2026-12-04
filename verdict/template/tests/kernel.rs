@@ -1,28 +1,57 @@
-//! Asserts the kernel on the company's previous releases in `tests/fixtures/`.
+//! Asserts the kernel the way the analyst checks it before accepting it.
 //!
-//! Save each release as `tests/fixtures/<lang>__<slug>__<id>.txt` (title, blank
-//! line, `content.text`) and add a [`Case`] to [`CASES`] with every metric's
-//! current and prior value: the last two reports in each language the company
-//! publishes in. Keep [`FOREIGN`] a release from another company.
+//! * `find` on the company's previous releases in `tests/fixtures/`: add a
+//!   [`Case`] to [`CASES`] per fixture with every metric's current and prior
+//!   value, for the last two reports in each language the company publishes in.
+//! * `find` on another company's release ([`FOREIGN`]): no current value for
+//!   any key in [`KEYS`].
+//! * `decide` on invented metrics ([`decision_cases`]): at least one `buy`, one
+//!   `no_buy` and one `abstain` for a missing metric, the same cases as
+//!   `decision_cases` in `kernel.json`.
 
-use verdict_kernel::analyze;
-use verdict_sdk::harness::{assert_abstains, assert_fixtures, time_per_release, Fixture};
-use verdict_sdk::{Decision, Lang};
+use verdict_kernel::{decide, find, KEYS};
+use verdict_sdk::harness::{
+    assert_abstains, assert_decisions, assert_fixtures, time_per_release, DecisionCase, Fixture,
+};
+use verdict_sdk::{Decision, Lang, Metric};
 
-/// One fixture and what the kernel must read from it.
+/// One fixture and what `find` must read from it.
 struct Case {
     fixture: &'static str,
     lang: Lang,
     metrics: &'static [(&'static str, Option<&'static str>, Option<&'static str>)],
-    decision: Decision,
 }
 
 /// Every fixture with its expected metrics `(key, current, prior)`.
 const CASES: &[Case] = &[];
 
-/// A release from another company; the kernel must abstain on it.
+/// A release from another company; `find` must read nothing from it.
 const FOREIGN: &str = "Other Company Oyj: Interim report January–September 2026\n\n\
     Revenue increased to EUR 41.2 million (38.0). Operating profit was EUR 3.1 million (2.4).";
+
+fn metric(key: &'static str, current: Option<&str>, prior: Option<&str>) -> Metric {
+    let mut metric = Metric::new(key);
+    metric.current = current.map(str::to_owned);
+    metric.prior = prior.map(str::to_owned);
+    metric
+}
+
+/// Invented metrics and the decision the rule gives for them. Replace these
+/// with cases for your rule.
+fn decision_cases() -> Vec<DecisionCase<'static>> {
+    vec![
+        DecisionCase {
+            name: "every metric missing",
+            metrics: Vec::new(),
+            expected_decision: Decision::Abstain,
+        },
+        DecisionCase {
+            name: "a metric without a figure",
+            metrics: vec![metric("net_sales", None, Some("100"))],
+            expected_decision: Decision::Abstain,
+        },
+    ]
+}
 
 fn read_fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -42,7 +71,6 @@ fn with_fixtures(check: impl FnOnce(&[Fixture])) {
             text,
             lang: case.lang,
             expected: case.metrics.to_vec(),
-            expected_decision: case.decision,
         })
         .collect();
     check(&fixtures);
@@ -50,19 +78,24 @@ fn with_fixtures(check: impl FnOnce(&[Fixture])) {
 
 #[test]
 fn fixtures_give_expected_metrics() {
-    with_fixtures(|fixtures| assert_fixtures(analyze, fixtures));
+    with_fixtures(|fixtures| assert_fixtures(find, fixtures));
 }
 
 #[test]
-fn foreign_release_abstains() {
-    assert_abstains(analyze, FOREIGN, Lang::En);
+fn foreign_release_gives_no_values() {
+    assert_abstains(find, &KEYS, FOREIGN, Lang::En);
+}
+
+#[test]
+fn decide_follows_the_rule() {
+    assert_decisions(decide, &decision_cases());
 }
 
 #[test]
 #[ignore = "run with --ignored --nocapture and record p50/p99 in kernel.json"]
 fn timing() {
     with_fixtures(|fixtures| {
-        let (p50, p99) = time_per_release(analyze, fixtures, 1000);
+        let (p50, p99) = time_per_release(find, decide, fixtures, 1000);
         println!("p50 {p50:?} p99 {p99:?}");
     });
 }

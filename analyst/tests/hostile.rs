@@ -12,22 +12,43 @@ use analyst::{
 use verdict_sdk::{Decision, Lang};
 
 const OK_JSON: &str = r#"{"decision":"abstain","reason":"ok","metrics":[]}"#;
+const FOUND_JSON: &str =
+    r#"{"metrics":[{"key":"k","current":"1","prior":null,"expected":null,"unit":null}]}"#;
+const DECIDED_JSON: &str = r#"{"decision":"no_buy","reason":"ok","expected":[]}"#;
 const INPUT_AT: u32 = 65536;
 
+fn escaped(json: &str) -> String {
+    json.replace('"', "\\\"")
+}
+
 fn behaving(extra_runs: &str) -> String {
-    let len = OK_JSON.len();
+    let body = |at: usize, len: usize| {
+        format!(
+            "(local $first i32)
+    (local.set $first (i32.load8_u (i32.const {INPUT_AT})))
+    {extra_runs}
+    (i64.or (i64.shl (i64.const {at}) (i64.const 32)) (i64.const {len}))"
+        )
+    };
     format!(
         r#"(module
   (memory (export "memory") 17)
-  (data (i32.const 1024) "{json}")
-  (func (export "verdict_input") (param i32) (result i32) (i32.const {input}))
+  (data (i32.const 1024) "{ok}")
+  (data (i32.const 4096) "{found}")
+  (data (i32.const 8192) "{decided}")
+  (func (export "verdict_input") (param i32) (result i32) (i32.const {INPUT_AT}))
   (func (export "verdict_run") (param i32 i32) (result i64)
-    (local $first i32)
-    (local.set $first (i32.load8_u (i32.const {input})))
-    {extra_runs}
-    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const {len}))))"#,
-        json = OK_JSON.replace('"', "\\\""),
-        input = INPUT_AT,
+    {run})
+  (func (export "verdict_find") (param i32 i32) (result i64)
+    {find})
+  (func (export "verdict_decide") (param i32) (result i64)
+    {decide}))"#,
+        ok = escaped(OK_JSON),
+        found = escaped(FOUND_JSON),
+        decided = escaped(DECIDED_JSON),
+        run = body(1024, OK_JSON.len()),
+        find = body(4096, FOUND_JSON.len()),
+        decide = body(8192, DECIDED_JSON.len()),
     )
 }
 
@@ -173,7 +194,9 @@ fn a_module_with_imports_is_refused() {
   (import "env" "anything" (func))
   (memory (export "memory") 1)
   (func (export "verdict_input") (param i32) (result i32) (i32.const 0))
-  (func (export "verdict_run") (param i32 i32) (result i64) (i64.const 0)))"#,
+  (func (export "verdict_run") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_find") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_decide") (param i32) (result i64) (i64.const 0)))"#,
     )
     .expect("valid WAT");
     match runtime().load(10, &wasm) {
@@ -202,7 +225,9 @@ fn wrong_export_signatures_are_refused() {
         r#"(module
   (memory (export "memory") 1)
   (func (export "verdict_input") (param i32) (result i32) (i32.const 0))
-  (func (export "verdict_run") (param i32) (result i64) (i64.const 0)))"#,
+  (func (export "verdict_run") (param i32) (result i64) (i64.const 0))
+  (func (export "verdict_find") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_decide") (param i32) (result i64) (i64.const 0)))"#,
     )
     .expect("valid WAT");
     assert!(matches!(
@@ -213,7 +238,9 @@ fn wrong_export_signatures_are_refused() {
         r#"(module
   (memory (export "memory") 1)
   (func (export "verdict_input") (param i64) (result i32) (i32.const 0))
-  (func (export "verdict_run") (param i32 i32) (result i64) (i64.const 0)))"#,
+  (func (export "verdict_run") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_find") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_decide") (param i32) (result i64) (i64.const 0)))"#,
     )
     .expect("valid WAT");
     assert!(matches!(
@@ -224,7 +251,9 @@ fn wrong_export_signatures_are_refused() {
         r#"(module
   (memory 1)
   (func (export "verdict_input") (param i32) (result i32) (i32.const 0))
-  (func (export "verdict_run") (param i32 i32) (result i64) (i64.const 0)))"#,
+  (func (export "verdict_run") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_find") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_decide") (param i32) (result i64) (i64.const 0)))"#,
     )
     .expect("valid WAT");
     assert!(matches!(
@@ -242,7 +271,9 @@ fn extra_exports_are_ignored() {
   (func (export "extra") (result i32) (i32.const 1))
   (func (export "verdict_input") (param i32) (result i32) (i32.const 65536))
   (func (export "verdict_run") (param i32 i32) (result i64)
-    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const 49))))"#,
+    (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const 49)))
+  (func (export "verdict_find") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_decide") (param i32) (result i64) (i64.const 0)))"#,
     )
     .expect("valid WAT");
     assert!(runtime().load(15, &wasm).is_ok());
@@ -268,7 +299,9 @@ fn a_module_that_needs_more_than_the_memory_limit_is_refused() {
         r#"(module
   (memory (export "memory") 2000)
   (func (export "verdict_input") (param i32) (result i32) (i32.const 0))
-  (func (export "verdict_run") (param i32 i32) (result i64) (i64.const 0)))"#,
+  (func (export "verdict_run") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_find") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_decide") (param i32) (result i64) (i64.const 0)))"#,
     )
     .expect("valid WAT");
     assert!(matches!(
@@ -283,7 +316,9 @@ fn a_kernel_that_traps_on_warm_up_is_refused() {
         r#"(module
   (memory (export "memory") 1)
   (func (export "verdict_input") (param i32) (result i32) (i32.const 0))
-  (func (export "verdict_run") (param i32 i32) (result i64) unreachable))"#,
+  (func (export "verdict_run") (param i32 i32) (result i64) unreachable)
+  (func (export "verdict_find") (param i32 i32) (result i64) (i64.const 0))
+  (func (export "verdict_decide") (param i32) (result i64) (i64.const 0)))"#,
     )
     .expect("valid WAT");
     assert!(matches!(runtime().load(19, &wasm), Err(LoadError::Warm(_))));
@@ -355,4 +390,64 @@ async fn run_blocking_returns_the_verdict() {
     let kernel = Arc::new(runtime().load(23, &hostile()).expect("loads"));
     let outcome = analyst::run_blocking(kernel, b"hello".to_vec(), Lang::Sv).await;
     assert!(matches!(outcome, RunOutcome::Ok { .. }));
+}
+
+#[test]
+fn find_and_decide_return_their_own_json() {
+    let kernel = runtime().load(24, &hostile()).expect("loads");
+    let (metrics, _) = kernel.find(b"hello", Lang::En).expect("find runs");
+    assert_eq!(metrics.len(), 1);
+    assert_eq!(metrics[0].key, "k");
+    assert_eq!(metrics[0].current.as_deref(), Some("1"));
+    let (decided, _) = kernel.decide(b"[]").expect("decide runs");
+    assert_eq!(decided.decision, Decision::NoBuy);
+    assert_eq!(decided.reason, "ok");
+    assert_recovers(&kernel);
+}
+
+#[test]
+fn find_and_decide_hit_the_deadline_and_the_kernel_recovers() {
+    let kernel = runtime().load(25, &hostile()).expect("loads");
+    let started = Instant::now();
+    assert_eq!(
+        kernel.find(b"Xspin", Lang::En).expect_err("spins"),
+        KernelError::Timeout
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        kernel.decide(b"Xspin").expect_err("spins"),
+        KernelError::Timeout
+    );
+    assert!(matches!(
+        kernel.find(b"Unreachable", Lang::En),
+        Err(KernelError::Trap(_))
+    ));
+    assert!(kernel.find(b"hello", Lang::En).is_ok());
+    assert!(kernel.decide(b"[]").is_ok());
+    assert_recovers(&kernel);
+}
+
+fn exports_error(wat: &str) -> String {
+    let wasm = wat::parse_str(wat).expect("valid WAT");
+    match runtime().load(26, &wasm) {
+        Err(LoadError::Exports(message)) => message,
+        other => panic!("expected Exports, got {:?}", other.map(|_| ())),
+    }
+}
+
+#[test]
+fn a_missing_or_wrongly_typed_find_or_decide_is_refused() {
+    let head = r#"(module
+  (memory (export "memory") 1)
+  (func (export "verdict_input") (param i32) (result i32) (i32.const 0))
+  (func (export "verdict_run") (param i32 i32) (result i64) (i64.const 0))"#;
+    let find = r#"(func (export "verdict_find") (param i32 i32) (result i64) (i64.const 0))"#;
+    let decide = r#"(func (export "verdict_decide") (param i32) (result i64) (i64.const 0))"#;
+    assert!(exports_error(&format!("{head}\n{decide})")).contains("`verdict_find`"));
+    assert!(exports_error(&format!("{head}\n{find})")).contains("`verdict_decide`"));
+    let wrong_find = r#"(func (export "verdict_find") (param i32) (result i64) (i64.const 0))"#;
+    assert!(exports_error(&format!("{head}\n{wrong_find}\n{decide})")).contains("`verdict_find`"));
+    let wrong_decide =
+        r#"(func (export "verdict_decide") (param i32 i32) (result i64) (i64.const 0))"#;
+    assert!(exports_error(&format!("{head}\n{find}\n{wrong_decide})")).contains("`verdict_decide`"));
 }

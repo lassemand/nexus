@@ -15,6 +15,7 @@ path = "src/bin/analyst.rs"
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
+axum = "0.8"
 chrono = "0.4"
 chrono-tz = "0.10"
 humantime = "2"

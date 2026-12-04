@@ -58,6 +58,17 @@ pub const PREP_JOBS_STARTED_TOTAL: &str = "analyst_prep_jobs_started_total";
 /// `failed`, `timed_out`, `job_missing`).
 pub const PREP_JOBS_FINISHED_TOTAL: &str = "analyst_prep_jobs_finished_total";
 
+/// Counter: kernel uploads, labelled `outcome` (`accepted`, `rejected`, `aborted`,
+/// `unauthorized`, `conflict`).
+pub const KERNEL_UPLOADS_TOTAL: &str = "analyst_kernel_uploads_total";
+/// Counter: rejected kernels, labelled `check` (`load`, `declared`, `find`,
+/// `undeclared_key`, `foreign`, `decide`, `consistency`); one per failed check.
+pub const KERNEL_REJECTIONS_TOTAL: &str = "analyst_kernel_rejections_total";
+/// Histogram: seconds from an upload's arrival to its kernel being in the registry.
+pub const KERNEL_ACCEPT_SECONDS: &str = "analyst_kernel_accept_seconds";
+/// Bucket bounds (seconds) for [`KERNEL_ACCEPT_SECONDS`]; the target is under 1 s.
+pub const ACCEPT_BUCKETS: &[f64] = &[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
+
 /// Counter: notes consumed, labelled `outcome` (`stored`, `duplicate`, `rejected_unregistered`,
 /// `rejected_too_large`, `rejected_invalid`).
 pub const NOTES_TOTAL: &str = "analyst_notes_total";
@@ -75,6 +86,15 @@ pub fn describe() {
         "Seconds until the soonest report with no ready kernel (-1 when none)"
     );
     metrics::describe_counter!(NOTES_TOTAL, "Report notes consumed, by outcome");
+    metrics::describe_counter!(KERNEL_UPLOADS_TOTAL, "Kernel uploads, by outcome");
+    metrics::describe_counter!(
+        KERNEL_REJECTIONS_TOTAL,
+        "Rejected kernels, one per failed check"
+    );
+    metrics::describe_histogram!(
+        KERNEL_ACCEPT_SECONDS,
+        "Seconds from a kernel upload's arrival to the kernel being in the registry"
+    );
     metrics::describe_counter!(
         PREP_JOBS_STARTED_TOTAL,
         "Preparation Jobs created on Kubernetes"
@@ -87,6 +107,18 @@ pub fn describe() {
 
 pub(crate) fn targets(status: &'static str, count: i64) {
     metrics::gauge!(TARGETS, "status" => status).set(count as f64);
+}
+
+pub(crate) fn kernel_upload(outcome: &'static str) {
+    metrics::counter!(KERNEL_UPLOADS_TOTAL, "outcome" => outcome).increment(1);
+}
+
+pub(crate) fn kernel_rejection(check: &'static str) {
+    metrics::counter!(KERNEL_REJECTIONS_TOTAL, "check" => check).increment(1);
+}
+
+pub(crate) fn kernel_accepted(elapsed: Duration) {
+    metrics::histogram!(KERNEL_ACCEPT_SECONDS).record(elapsed.as_secs_f64());
 }
 
 pub(crate) fn prep_job_started() {
