@@ -27,7 +27,7 @@ use crate::metrics;
 use crate::registry::KernelRegistry;
 use crate::runtime::{KernelRuntime, LoadedKernel};
 use crate::scheduler::{RunResult, Scheduler, SchedulerError};
-use crate::store::{KernelRow, NewKernel, Store};
+use crate::store::{NewKernel, Store};
 
 /// The largest upload body accepted.
 pub const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -256,31 +256,23 @@ async fn accept_or_reject(
         rejection_reason: (!accepted).then(|| summary.clone()),
         created_at: state.clock.now(),
     };
-    let store = state.store.clone();
-    let registry = Arc::clone(&state.registry);
-    let finished: Result<KernelRow, SchedulerError> = if accepted {
-        let kernel = kernel.map(Arc::new);
-        state
-            .scheduler
-            .finish_with(run_id, RunResult::Succeeded, None, async move {
-                let stored = store.record_kernel(&row).await?;
-                if let Some(kernel) = kernel {
-                    registry.insert(target_id, kernel);
-                }
-                Ok(stored)
-            })
-            .await
+    let (result, detail) = if accepted {
+        (RunResult::Succeeded, None)
     } else {
-        let detail = clipped(&summary);
-        state
-            .scheduler
-            .finish_with(run_id, RunResult::Rejected, Some(&detail), async move {
-                Ok(store.record_kernel(&row).await?)
-            })
-            .await
+        (RunResult::Rejected, Some(clipped(&summary)))
     };
+    let finished = state
+        .scheduler
+        .finish_upload(run_id, result, detail.as_deref(), &row)
+        .await;
     match finished {
         Ok(stored) if accepted => {
+            if let Some(kernel) = kernel {
+                let id = u64::try_from(stored.id).unwrap_or(0);
+                state
+                    .registry
+                    .insert(target_id, Arc::new(kernel.with_id(id)));
+            }
             metrics::kernel_accepted(received.elapsed());
             metrics::kernel_upload("accepted");
             info!(

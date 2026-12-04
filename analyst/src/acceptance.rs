@@ -279,6 +279,17 @@ struct Declared {
     decision_cases: Vec<Value>,
 }
 
+/// An expected `current` or `prior`: a decimal string, or `null` for absent.
+/// A JSON number is refused: without `arbitrary_precision` it has already
+/// gone through `f64`.
+fn expected_value(value: &Value) -> Result<Option<String>, ()> {
+    match value {
+        Value::String(text) => Ok(Some(text.clone())),
+        Value::Null => Ok(None),
+        _ => Err(()),
+    }
+}
+
 fn text_of(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => Some(text.clone()),
@@ -486,9 +497,21 @@ fn check_find(
                 ));
                 continue;
             };
+            let (Ok(want_current), Ok(want_prior)) = (
+                expected_value(&expected.current),
+                expected_value(&expected.prior),
+            ) else {
+                result.fail(
+                    Failure::new(
+                        Check::Declared,
+                        &subject,
+                        "expected current and prior must be decimal strings or null",
+                    )
+                    .key(key),
+                );
+                continue;
+            };
             result.count(Check::Find);
-            let want_current = text_of(&expected.current);
-            let want_prior = text_of(&expected.prior);
             let Some(found) = metrics.iter().find(|metric| metric.key == key) else {
                 result.fail(
                     Failure::new(Check::Find, &subject, "find did not report the metric")
@@ -777,8 +800,21 @@ mod tests {
         assert!(!same_decimal(Some("1234.5"), Some("1234.51")));
         assert!(!same_decimal(Some("1"), None));
         assert!(same_decimal(Some("n/a"), Some("n/a")));
-        let numbers = json!([{"key": "sales", "current": 1234.5, "prior": 1100}, {"key": "ebit", "current": "-3.1"}]);
-        assert!(validate(&good(), &kernel_json(numbers), &uploads()).accepted());
+    }
+
+    #[test]
+    fn an_expected_json_number_is_refused_because_it_went_through_f64() {
+        let numbers = json!([
+            {"key": "sales", "current": 12345678901234567.89, "prior": "1100"},
+            {"key": "ebit", "current": "-3.1", "prior": null}
+        ]);
+        let validation = validate(&good(), &kernel_json(numbers), &uploads());
+        assert_eq!(checks(&validation), [Check::Declared]);
+        assert_eq!(validation.failures[0].key.as_deref(), Some("sales"));
+        assert_eq!(
+            validation.failures[0].detail,
+            "expected current and prior must be decimal strings or null"
+        );
     }
 
     #[test]

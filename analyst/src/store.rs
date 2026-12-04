@@ -440,15 +440,38 @@ impl Store {
         .await
     }
 
-    /// Stores an uploaded kernel with the target's next version. An accepted
-    /// one supersedes the target's previous accepted kernel in the same
-    /// transaction.
-    pub async fn record_kernel(&self, kernel: &NewKernel) -> Result<KernelRow, sqlx::Error> {
+    /// Closes the running run `run_id` with `outcome` and stores its uploaded
+    /// kernel with the target's next version, in one transaction. An accepted
+    /// kernel supersedes the target's previous accepted one in the same
+    /// transaction. `None`, and nothing stored, when the run is not running.
+    pub async fn record_kernel_closing(
+        &self,
+        run_id: i64,
+        outcome: &str,
+        detail: Option<&str>,
+        now: DateTime<Utc>,
+        kernel: &NewKernel,
+    ) -> Result<Option<KernelRow>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT id FROM report_targets WHERE id = $1 FOR UPDATE")
             .bind(kernel.target_id)
             .execute(&mut *tx)
             .await?;
+        let closed = sqlx::query(
+            "UPDATE prep_runs SET outcome = $2, detail = $3, finished_at = $4
+             WHERE id = $1 AND outcome = 'running'",
+        )
+        .bind(run_id)
+        .bind(outcome)
+        .bind(detail)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if closed == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         if kernel.accepted {
             sqlx::query(
                 "UPDATE kernels SET status = 'superseded' WHERE target_id = $1 AND status = 'accepted'",
@@ -481,7 +504,7 @@ impl Store {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(row)
+        Ok(Some(row))
     }
 
     /// Closes a running run; false when it was not running.

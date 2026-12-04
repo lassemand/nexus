@@ -256,6 +256,11 @@ async fn an_accepted_kernel_is_stored_loaded_and_supersedes_the_previous_one(poo
     assert_eq!(source, "pub fn find() {}");
 
     let loaded = api.registry.get(api.target_id).expect("in the registry");
+    assert_eq!(
+        loaded.id(),
+        u64::try_from(*id).expect("a positive id"),
+        "the registry holds the kernel under its kernels.id, which the release path records"
+    );
     match loaded.run(OWN_TEXT.as_bytes(), verdict_sdk::Lang::En) {
         analyst::RunOutcome::Ok { verdict, .. } => {
             assert_eq!(verdict.decision, verdict_sdk::Decision::Buy);

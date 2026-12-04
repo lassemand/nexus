@@ -149,12 +149,15 @@ closes a running run with no Job as `job_missing` once it is 2 minutes old.
   * `{"abort": "<reason>"}`: the run fails with the reason and the scheduler retries;
     `already_released` closes the run and cancels the target instead. 200.
   * A kernel: loaded and validated on the blocking pool, then, while holding the lock
-    every run change takes (`Scheduler::finish_with`, so the Job watcher cannot
+    every run change takes (`Scheduler::finish_upload`, so the Job watcher cannot
     interleave), stored in `kernels` with the target's next version and `metadata` =
-    `{kernel: kernel.json, tests, fixtures: [{news_id, lang, foreign}]}`.
+    `{kernel: kernel.json, tests, fixtures: [{news_id, lang, foreign}]}`, in the same
+    transaction that closes the run (nothing is stored when the run is no longer
+    running, 409).
     * **Accepted**: status `accepted`, the target's previous accepted kernel becomes
-      `superseded` in the same transaction, the kernel goes into the `KernelRegistry`
-      (loaded and warmed), and the run succeeds (target `ready`). 201.
+      `superseded` in the same transaction, the run succeeds (target `ready`), and after
+      the commit the kernel goes into the `KernelRegistry` (loaded and warmed) under its
+      `kernels.id`, which the release path records as `decisions.kernel_id`. 201.
     * **Rejected**: status `rejected` with `rejection_reason` (one line per failed
       check); the run is `rejected` with the same summary, and the scheduler's retry
       gives the agent another attempt. 422 with the failed checks as JSON.
@@ -167,7 +170,7 @@ claims and never knows a metric name:
 |---|---|
 | `load` | The module does not load (`KernelRuntime` validation, including `verdict_find` and `verdict_decide`), or any call traps, times out (`KERNEL_DEADLINE`) or returns bad output. |
 | `declared` | `kernel.json` has no metric, no own-company fixture with an expected value, fewer than 3 `decision_cases`, or none expecting `buy`, `no_buy` or `abstain`; or it declares a fixture that was not uploaded. |
-| `find` | On an own-company fixture, `verdict_find` misses an expected key, or its `current` / `prior` differ as decimals (`rust_decimal`, never `f64`; `1234.50` equals `1234.5`); an expected `null` must be absent. |
+| `find` | On an own-company fixture, `verdict_find` misses an expected key, or its `current` / `prior` differ as decimals (`rust_decimal`, never `f64`; `1234.50` equals `1234.5`); an expected `null` must be absent. Expected values must be decimal strings: a JSON number is a `declared` failure, since it has already gone through `f64`. |
 | `undeclared_key` | `find` reports a key not in `kernel.json`'s `metrics`. |
 | `foreign` | On another company's fixture, `find` reports a `current` value for a declared key. |
 | `decide` | `verdict_decide(metrics)` of a decision case gives another decision than `expected_decision` (the reason is not compared). |

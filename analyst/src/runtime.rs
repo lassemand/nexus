@@ -373,6 +373,14 @@ impl LoadedKernel {
         self.id
     }
 
+    /// The same kernel under another id: an uploaded kernel is validated
+    /// before it has a `kernels.id`, and the release path records `id()` as
+    /// `decisions.kernel_id`.
+    pub fn with_id(mut self, id: KernelId) -> LoadedKernel {
+        self.id = id;
+        self
+    }
+
     /// The SHA-256 of the module's bytes, in lowercase hex.
     pub fn sha256(&self) -> &str {
         &self.sha256

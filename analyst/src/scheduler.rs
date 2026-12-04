@@ -12,7 +12,7 @@ use crate::clock::Clock;
 use crate::config::{Config, PREP_RETRY_BACKOFF};
 use crate::metrics;
 use crate::schedule::{match_reports, SignalSchedule};
-use crate::store::{Note, PrepRun, Store, Target};
+use crate::store::{KernelRow, NewKernel, Note, PrepRun, Store, Target};
 use crate::types::{ScheduledReport, TargetStatus};
 
 const LOOK_AHEAD_EXTRA: Duration = Duration::days(7);
@@ -490,31 +490,13 @@ impl Scheduler {
         result: RunResult,
         detail: Option<&str>,
     ) -> Result<(), SchedulerError> {
-        self.finish_with(run_id, result, detail, async { Ok(()) })
-            .await
-    }
-
-    /// Like [`Scheduler::finish_run`], but first awaits `record` while holding
-    /// the lock that every other run change takes, once the run is known to be
-    /// still running. What `record` stores (an uploaded kernel) and the run's
-    /// end therefore cannot interleave with the Job watcher or a pass. When the
-    /// run is not running, `record` is never polled.
-    pub async fn finish_with<T>(
-        &self,
-        run_id: i64,
-        result: RunResult,
-        detail: Option<&str>,
-        record: impl Future<Output = Result<T, SchedulerError>>,
-    ) -> Result<T, SchedulerError> {
         let _guard = self.pass_lock.lock().await;
+        let now = self.clock.now();
         let run = self
             .store
             .run(run_id)
             .await?
-            .filter(|run| run.outcome == "running")
             .ok_or(SchedulerError::NotRunning(run_id))?;
-        let recorded = record.await?;
-        let now = self.clock.now();
         if !self
             .store
             .close_run(run_id, result.outcome(), detail, now)
@@ -522,6 +504,43 @@ impl Scheduler {
         {
             return Err(SchedulerError::NotRunning(run_id));
         }
+        self.after_close(&run, result, now).await
+    }
+
+    /// Ends a run with its uploaded kernel: the kernel row is stored and the
+    /// run closed in one transaction (nothing is stored when the run is no
+    /// longer running), then the target moves on as in
+    /// [`Scheduler::finish_run`]. Holds the lock every run change takes.
+    pub async fn finish_upload(
+        &self,
+        run_id: i64,
+        result: RunResult,
+        detail: Option<&str>,
+        kernel: &NewKernel,
+    ) -> Result<KernelRow, SchedulerError> {
+        let _guard = self.pass_lock.lock().await;
+        let now = self.clock.now();
+        let run = self
+            .store
+            .run(run_id)
+            .await?
+            .filter(|run| run.outcome == "running")
+            .ok_or(SchedulerError::NotRunning(run_id))?;
+        let stored = self
+            .store
+            .record_kernel_closing(run_id, result.outcome(), detail, now, kernel)
+            .await?
+            .ok_or(SchedulerError::NotRunning(run_id))?;
+        self.after_close(&run, result, now).await?;
+        Ok(stored)
+    }
+
+    async fn after_close(
+        &self,
+        run: &PrepRun,
+        result: RunResult,
+        now: DateTime<Utc>,
+    ) -> Result<(), SchedulerError> {
         match result {
             RunResult::Succeeded => {
                 self.store
@@ -534,10 +553,10 @@ impl Scheduler {
                         now,
                     )
                     .await?;
+                Ok(())
             }
-            other => self.fail(&run, other.reason(), now).await?,
+            other => self.fail(run, other.reason(), now).await,
         }
-        Ok(recorded)
     }
 
     /// Closes a run whose agent found that its report was already published:
