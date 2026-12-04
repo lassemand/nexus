@@ -87,11 +87,11 @@ fmt="root:fmt"
 bench="verdict/bench:fmt verdict/bench:lint verdict/bench:lint-wasm verdict/bench:build verdict/bench:build-wasm verdict/bench:test"
 template="verdict/template:fmt verdict/template:lint verdict/template:test verdict/template:build-wasm"
 telemetry_extra="telemetry:test-kafka telemetry:test-collector-down"
-wasm="verdict/kernels/sample:wasm"
+wasm="verdict/kernels/sample:wasm verdict/kernels/test-kernel:wasm"
 deploy="conductor/deploy:shellcheck conductor/deploy:test"
 prep="verdict/prep:syntax verdict/prep:test"
 promtool="infra/charts/nexus/prometheus:rules"
-rust_crates="model alpha chronicle signal insight cli conductor telemetry analyst verdict/sdk verdict/kernels/sample"
+rust_crates="model alpha chronicle signal insight cli conductor telemetry analyst verdict/sdk verdict/kernels/sample verdict/kernels/test-kernel"
 
 # verdict/bench depends on model only through analyst: deep dependents.
 check "model: model and every crate above it" \
@@ -124,8 +124,8 @@ check "conductor/deploy script: deploy tasks, not conductor's Rust tests" \
 check "conductor/deploy file read by conductor's tests" \
   "$fmt $deploy conductor:test" -- conductor/deploy/reviewer-settings.json
 
-check "verdict-sdk: sdk, sample, WASM, bench, template, prep and the crates above it" \
-  "$fmt $(crate verdict/sdk verdict/kernels/sample analyst) $wasm $bench $template verdict/prep:test" -- verdict/sdk/src/lib.rs
+check "verdict-sdk: sdk, sample and test kernels, WASM, bench, template, prep and the crates above it" \
+  "$fmt $(crate verdict/sdk verdict/kernels/sample verdict/kernels/test-kernel analyst) $wasm $bench $template verdict/prep:test" -- verdict/sdk/src/lib.rs
 
 check "verdict template: template and prep" "$fmt $template verdict/prep:test" -- verdict/template/src/lib.rs
 
