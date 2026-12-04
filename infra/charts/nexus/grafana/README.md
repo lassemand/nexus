@@ -18,7 +18,7 @@ GRANT SELECT (id, target_id, version, sha256, metadata, status, rejection_reason
     ON kernels TO grafana_analyst;
 ```
 
-Grant `SELECT` on any new table the dashboard reads in the same way. On `kernels` the grant is per column on purpose: the role never sees `source`, `wasm` or `prep_transcripts`, and the dashboard never selects code. A column added later (for example `code_cleared_at`) needs its own grant.
+Grant `SELECT` on any new table the dashboard reads in the same way. On `kernels` the grant is per column on purpose: the role cannot read `source`, `wasm` or `prep_transcripts`. It can read `metadata`, which holds `kernel.json` and, until the retention sweep clears it after 30 days, the kernel's tests; the dashboard selects only `metadata->'metrics'`, and shows no code. If that is too wide, grant a view that exposes only `metadata->'metrics'` instead. A column added later (for example `code_cleared_at`) needs its own grant.
 
 ```bash
 vault kv patch secret/nexus/grafana GF_ANALYST_DATABASE_PASSWORD='<password>'
