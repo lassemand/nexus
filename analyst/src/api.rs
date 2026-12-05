@@ -75,6 +75,16 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
+fn payload_too_large() -> Response {
+    error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        &format!(
+            "the upload is over {} MiB",
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        ),
+    )
+}
+
 fn unauthorized() -> Response {
     metrics::kernel_upload("unauthorized");
     StatusCode::UNAUTHORIZED.into_response()
@@ -142,10 +152,10 @@ async fn post_kernel(State(state): State<ApiState>, headers: HeaderMap, body: Bo
         .and_then(|v| v.parse::<usize>().ok())
         .is_some_and(|len| len > MAX_UPLOAD_BYTES);
     if too_large {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "the upload is over 32 MiB");
+        return payload_too_large();
     }
     let Ok(bytes) = axum::body::to_bytes(body, MAX_UPLOAD_BYTES).await else {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "the upload is over 32 MiB");
+        return payload_too_large();
     };
     let value: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,

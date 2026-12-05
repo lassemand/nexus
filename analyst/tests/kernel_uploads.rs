@@ -412,10 +412,18 @@ async fn a_closed_run_is_a_conflict(pool: PgPool) {
 #[sqlx::test]
 async fn an_oversized_or_malformed_body_is_refused(pool: PgPool) {
     let api = Api::start(pool).await;
-    let (status, _) = api
+    let (status, body) = api
         .post(Some(TOKEN), vec![b' '; MAX_UPLOAD_BYTES + 1])
         .await;
     assert_eq!(status, 413);
+    assert_eq!(
+        body["error"],
+        format!(
+            "the upload is over {} MiB",
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        ),
+        "the message follows MAX_UPLOAD_BYTES"
+    );
     let (status, _) = api.post(Some(TOKEN), b"{not json".to_vec()).await;
     assert_eq!(status, 400);
     let (status, _) = api.post_json(&json!({"source": "x"})).await;
