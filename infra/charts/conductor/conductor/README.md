@@ -149,17 +149,26 @@ reports a valid date and is not detected by these.
 
 ### Rotating the token
 
-1. `claude setup-token` on the Mac.
-2. Patch, not put: put replaces every other property in the path.
+```bash
+nexus conductor claude-token            # stops if a set or review is busy
+nexus conductor claude-token --wait     # waits (up to --wait-timeout, 30m) for them
+nexus conductor claude-token --dry-run  # checks and lists busy sets, changes nothing
+```
 
-   ```bash
-   vault kv patch secret/nexus/conductor \
-     CLAUDE_CODE_OAUTH_TOKEN=<new token> \
-     CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT=<date the token expires, e.g. 2027-11-14>
-   ```
-
-3. `kubectl -n conductor rollout restart deploy/conductor`. The ExternalSecret
-   refreshes hourly; restart after it has synced.
+It runs `claude setup-token` (you complete the browser login), patches
+`secret/nexus/conductor` (`vault kv patch`, never put) with the token and its
+estimated expiry (`--valid-days`, 365, minus one day; `--expires-at <date>`
+overrides), forces ExternalSecret `conductor-secret` to sync and waits for the
+Secret to hold the token's SHA-256, restarts `deploy/conductor` (the
+entrypoint's smoke check proves the token works) and checks that
+`conductor_claude_credential_expiry_timestamp_seconds{source="oauth_token"}`
+equals the date it wrote. The command never prints, logs, puts in an
+argument list or writes to disk the token (`claude setup-token` itself shows it
+on your terminal, so mind your scrollback); busy sets are checked again right
+before the restart; the expiry is an estimate, because Claude does
+not report it. `--force` restarts although turns are running; `--context`
+picks the kube context (default `orbstack`), `--vault-path` the Vault path. A
+failure says what was already changed and the command that finishes the job.
 
 ## Operating it
 

@@ -299,6 +299,8 @@ scripts/conductor sessions reset <set>         # fresh Claude conversation, keep
 scripts/conductor sessions close <set> [--force] # remove worktree and forget the set; --force detaches clients, kills a running turn, discards queued events and uncommitted changes
 ```
 
+Rotate conductor's Claude token from your own machine with `nexus conductor claude-token` (`--wait` for busy sets, `--force`, `--dry-run`): it runs `claude setup-token`, patches Vault, syncs the ExternalSecret, restarts the pod and registers the estimated expiry (`CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT`); chart README, "Rotating the token".
+
 ## GitHub PR comment handling
 
 GitHub PR comments arrive as channel events (`pr_comment` or `pr_review_comment`) with fields: `repo`, `pr_number`, `comment_id`, `body`, and (for review comments) `file_path`.
