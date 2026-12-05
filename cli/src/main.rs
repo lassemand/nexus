@@ -1,3 +1,4 @@
+mod conductor_token;
 mod lookup;
 mod saxo_auth;
 
@@ -154,6 +155,15 @@ enum Commands {
         action: SaxoAction,
     },
 
+    /// Conductor operator commands.
+    ///
+    /// Example: nexus conductor claude-token --wait
+    #[command(subcommand_required = true)]
+    Conductor {
+        #[command(subcommand)]
+        action: ConductorAction,
+    },
+
     /// Print shell completion scripts.
     ///
     /// Install with:
@@ -162,6 +172,51 @@ enum Commands {
     Completions {
         #[command(subcommand)]
         shell: CompletionsShell,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConductorAction {
+    /// Rotate conductor's Claude token and register its estimated expiry.
+    ///
+    /// Runs `claude setup-token` (complete the browser login), patches
+    /// Vault `secret/nexus/conductor` with the token and its expiry, forces the
+    /// ExternalSecret to sync, restarts deploy/conductor and checks the expiry
+    /// conductor reports. Uses your own `claude`, `vault` and `kubectl` logins.
+    /// The token is never printed, logged or written to disk. The expiry is an
+    /// estimate: setup-token tokens last about a year.
+    ClaudeToken {
+        /// Kube context to use; no other context is touched.
+        #[arg(long, default_value = "orbstack")]
+        context: String,
+
+        /// Restart even if sets or reviews are mid-turn (their turns are killed).
+        #[arg(long, conflicts_with = "wait")]
+        force: bool,
+
+        /// Wait (polling every 30 s) until no set or review is busy.
+        #[arg(long)]
+        wait: bool,
+
+        /// Longest wait for busy sessions, e.g. 30m.
+        #[arg(long, default_value = "30m", value_parser = conductor_token::parse_duration)]
+        wait_timeout: std::time::Duration,
+
+        /// How many days a new token is assumed to last (one day is subtracted).
+        #[arg(long, default_value_t = 365)]
+        valid_days: i64,
+
+        /// Register this expiry (RFC 3339 date) instead of the estimate.
+        #[arg(long)]
+        expires_at: Option<String>,
+
+        /// Vault KV path to patch.
+        #[arg(long, default_value = "secret/nexus/conductor")]
+        vault_path: String,
+
+        /// Run the checks, list busy sessions and print the remaining steps.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -287,6 +342,7 @@ _nexus() {
         'expect:Add a note for the analyst about a company report'
         'calendar:Fetch and store trading holiday data for an exchange'
         'saxo:Saxo Bank OAuth2 operations'
+        'conductor:Conductor operator commands'
         'completions:Print shell completion scripts'
       )
       _describe 'command' commands
@@ -301,6 +357,11 @@ _nexus() {
         saxo)
           local actions
           actions=('auth:Perform the Saxo OAuth2 authorization-code flow')
+          _describe 'action' actions
+          ;;
+        conductor)
+          local actions
+          actions=('claude-token:Rotate conductor Claude token and register its expiry')
           _describe 'action' actions
           ;;
         completions)
@@ -411,6 +472,37 @@ async fn main() -> Result<()> {
                 &register_endpoint,
             )
             .await
+        }
+
+        Commands::Conductor {
+            action:
+                ConductorAction::ClaudeToken {
+                    context,
+                    force,
+                    wait,
+                    wait_timeout,
+                    valid_days,
+                    expires_at,
+                    vault_path,
+                    dry_run,
+                },
+        } => {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let tools = conductor_token::Tools::resolve(&path)?;
+            let opts = conductor_token::Options {
+                context,
+                vault_path,
+                valid_days,
+                expires_at,
+                force,
+                wait,
+                wait_timeout,
+                dry_run,
+                poll_interval: Duration::from_secs(30),
+                sync_timeout: Duration::from_secs(120),
+                verify_timeout: Duration::from_secs(60),
+            };
+            tokio::task::spawn_blocking(move || conductor_token::rotate(&tools, &opts)).await?
         }
 
         Commands::Completions {

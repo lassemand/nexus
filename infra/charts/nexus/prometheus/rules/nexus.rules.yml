@@ -628,13 +628,7 @@ groups:
         annotations:
           summary: "The Claude credential expires in {{ $value | humanizeDuration }}"
           description: >-
-            Every conductor run fails once the credential expires. Run
-            `claude setup-token`, then `vault kv patch secret/nexus/conductor`
-            (patch, not put: put replaces every other property in the path)
-            with the new CLAUDE_CODE_OAUTH_TOKEN and
-            CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT (an RFC 3339 date such as
-            2027-11-14), then `kubectl -n conductor rollout restart
-            deploy/conductor`.
+            Every conductor run fails once the credential expires. Run `nexus conductor claude-token`: it rotates the token, registers its estimated expiry and restarts conductor.
 
       - alert: ConductorClaudeCredentialExpired
         expr: conductor_claude_credential_expiry_timestamp_seconds{job="conductor"} - time() <= 0
@@ -644,11 +638,7 @@ groups:
         annotations:
           summary: "The Claude credential has expired"
           description: >-
-            Every conductor run fails until the credential is replaced. Run
-            `claude setup-token`, then `vault kv patch secret/nexus/conductor`
-            (patch, not put) with the new CLAUDE_CODE_OAUTH_TOKEN and
-            CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT, then `kubectl -n conductor
-            rollout restart deploy/conductor`.
+            Every conductor run fails until the credential is replaced. Run `nexus conductor claude-token` (add --force if turns are running).
 
       # Without this, a missing date would silence the 7-day alert for good.
       # Two cases: the gauge was never set (absent), or it was set and the
@@ -671,12 +661,11 @@ groups:
         annotations:
           summary: "The Claude credential's expiry date is unknown"
           description: >-
-            Conductor is up but exports no expiry. For a static token, write
-            CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT (an RFC 3339 date or date-time)
-            with `vault kv patch secret/nexus/conductor` and restart the pod;
-            for a credentials file, check that it exists and holds
-            claudeAiOauth.refreshTokenExpiresAt. The pod log has the reason
-            ("Claude credential expiry unknown").
+            Conductor is up but exports no expiry. For a static token, run
+            `nexus conductor claude-token`: it rotates the token and registers
+            its estimated expiry, so no date is typed. For a credentials file,
+            check that it exists and holds claudeAiOauth.refreshTokenExpiresAt.
+            The pod log has the reason ("Claude credential expiry unknown").
 
   - name: nexus.nordic-live
     rules:
