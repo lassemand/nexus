@@ -351,7 +351,7 @@ async fn after_a_restart_every_running_run_is_reconciled(pool: PgPool) {
             .expect("a run");
         let name = format!("analyst-prep-{}-000000", run.id);
         w.store
-            .set_run_launch(run.id, Some(&name), Some(&format!("hash-{}", run.id)))
+            .set_run_launch(run.id, Some(&name), Some(&format!("hash-{}", run.id)), None)
             .await
             .expect("launch");
         ids.push((run.id, name));

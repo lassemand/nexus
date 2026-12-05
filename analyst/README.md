@@ -63,6 +63,7 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PREP_MEMORY_REQUEST` | `2Gi` | A Job's memory request. |
 | `PREP_MEMORY_LIMIT` | `4Gi` | A Job's memory limit. |
 | `API_PORT` | `8081` | The HTTP API: `/healthz`, `/readyz`, `POST /kernels`. |
+| `KERNEL_CODE_RETENTION` | `30d` | How long the code of a finished kernel (rejected, superseded, spent) is kept; above zero. See "Code retention". |
 | `METRICS_PORT` | `9464` | `/metrics` port. |
 
 ## How the scheduler works
@@ -144,7 +145,7 @@ closes a running run with no Job as `job_missing` once it is 2 minutes old.
   The SHA-256 (hex) of the bearer token must equal a run's `upload_token_hash`
   (compared in constant time), else 401 with no detail. A run that is no longer
   `running` gives 409, so a run gets one accepted or rejected upload. The body limit is
-  16 MiB (413); a body that is not JSON, not an upload, or whose `wasm` is not base64
+  32 MiB (413); a body that is not JSON, not an upload, or whose `wasm` is not base64
   gives 400 and leaves the run running.
   * `{"abort": "<reason>"}`: the run fails with the reason and the scheduler retries;
     `already_released` closes the run and cancels the target instead. 200.
@@ -180,6 +181,47 @@ It judges no strategy and uses no historical outcome: decision cases are invente
 metrics, so there is no look-ahead. An accepted kernel is in the registry within a
 second of the upload (`analyst_kernel_accept_seconds`).
 
+## Run stats and transcripts
+
+Every run that ends through the API stores what is known about it in `prep_runs`, in the same transaction
+that closes the run (an upload, a rejection and an abort alike; a `409` stores nothing):
+
+* **Identity**: `image`, set by the launcher at launch; `claude_code_version` and `model`, reported by the Job.
+* **Resources**, measured by the Job from its own cgroup: `cpu_seconds`, `memory_peak_bytes` (empty when
+  `memory.peak` is absent), `wall_seconds` and the phases `fetch_seconds`, `claude_seconds`, `build_seconds`.
+  A Job that dies without uploading has them empty; the "Analyst prep" dashboard then uses the pod metrics.
+* **Agent**: `turns`, `input_tokens`, `output_tokens` from Claude Code's final result. No dollar cost.
+* **Output**, measured by the analyst from the upload: `wasm_bytes`, `source_lines`, `source_bytes`,
+  `declared_metrics`, `fixtures`, `decision_cases`, `kernel_id` (accepted or rejected) and `checks` (the
+  validator's result: `failures` and how many comparisons each check ran). An abort has none of these.
+
+`stats` and `transcript` in the upload are read leniently: a field that is missing, negative or of the
+wrong type is left empty, and a transcript that is not base64, not gzip or over 8 MiB is not stored. Neither
+ever makes an upload fail. The transcript (`prep_transcripts`, gzip, `truncated` when the Job cut it) is
+stored with the run.
+
+The histograms `analyst_prep_cpu_seconds`, `analyst_prep_wall_seconds` and
+`analyst_prep_memory_peak_bytes`, labelled `image` and `outcome` (`succeeded`, `rejected`, `failed`), are
+recorded when a run's stats are stored (`docs/guides/metrics.md`).
+
+## Code retention
+
+A kernel is *finished* when it becomes `rejected`, `superseded` or `spent` (`kernels.closed_at`: the close
+of its run for a rejected one, the next acceptance for a superseded one, the decision for a spent one). An
+hourly sweep (`retention.rs`, the first one at startup) clears, for every kernel finished longer than
+`KERNEL_CODE_RETENTION` ago:
+
+* `kernels.source` and `kernels.wasm` (set to `NULL`) and the `tests` in `metadata`; `code_cleared_at` is set;
+* the transcript of the run that made the kernel; the transcript of a run that ended without a kernel (an
+  abort) is deleted once the run is that old.
+
+An `accepted` kernel is **never** cleared, however old: its report may still come. The database enforces it
+(`code_cleared_at` is allowed only on a finished kernel, and `source` and `wasm` may be `NULL` only once
+cleared). Kept for ever: `sha256`, `kernel.json` and the fixture ids in `metadata`, `checks`, every
+`prep_runs` number, the decisions and the simulated trades. Kernels are still never deleted. Metrics:
+`analyst_kernel_code_cleared_total` and `analyst_retention_last_success_timestamp` (alert
+`AnalystKernelRetentionStale`).
+
 ## Notes
 
 `nexus expect` produces a `ReportNote` event (`model/proto/report_note.proto`) on
@@ -200,7 +242,8 @@ plain `sqlx::query` / `query_as`.
 ## Tests
 
 `cargo test -p analyst` needs a Postgres reachable through `DATABASE_URL` (as `#[sqlx::test]`
-does elsewhere in the workspace). The launcher and watcher tests (`tests/prep_jobs.rs`) run
+does elsewhere in the workspace). The retention tests (`tests/retention.rs`) run the migration's constraints and the sweep against the
+database. The launcher and watcher tests (`tests/prep_jobs.rs`) run
 against a fake Kubernetes API (`tests/common/kube.rs`), no cluster needed. The upload
 tests (`tests/kernel_uploads.rs`) build `verdict/kernels/test-kernel` for wasm32 and run a
 real server on a free port. The scheduler and notes tests run signal's real migrations in a second

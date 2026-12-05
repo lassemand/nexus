@@ -115,6 +115,8 @@ pub struct Config {
     pub prep_memory_limit: String,
     /// The port of the HTTP API: probes and kernel uploads (`API_PORT`).
     pub api_port: u16,
+    /// How long the code of a finished kernel is kept (`KERNEL_CODE_RETENTION`).
+    pub kernel_code_retention: Duration,
 }
 
 /// When, after entry, the bid is observed.
@@ -270,6 +272,10 @@ impl Config {
             prep_cpu_request: text("PREP_CPU_REQUEST").unwrap_or_else(|| "1".to_owned()),
             prep_memory_request: text("PREP_MEMORY_REQUEST").unwrap_or_else(|| "2Gi".to_owned()),
             prep_memory_limit: text("PREP_MEMORY_LIMIT").unwrap_or_else(|| "4Gi".to_owned()),
+            kernel_code_retention: positive(
+                "KERNEL_CODE_RETENTION",
+                duration("KERNEL_CODE_RETENTION", "30d")?,
+            )?,
             api_port: match text("API_PORT") {
                 None => 8081,
                 Some(value) => value.parse::<u16>().ok().filter(|port| *port > 0).ok_or(
@@ -351,6 +357,10 @@ mod tests {
         assert_eq!(config.prep_memory_request, "2Gi");
         assert_eq!(config.prep_memory_limit, "4Gi");
         assert_eq!(config.api_port, 8081);
+        assert_eq!(
+            config.kernel_code_retention,
+            Duration::from_secs(30 * 24 * 3600)
+        );
         assert_eq!(
             config
                 .obs_horizons
@@ -454,6 +464,30 @@ mod tests {
             Config::from_lookup(lookup(&pairs)),
             Err(ConfigError::Ticker("AAA".into()))
         );
+    }
+
+    #[test]
+    fn the_code_retention_is_a_positive_duration() {
+        let with = |value: &'static str| {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.push(("KERNEL_CODE_RETENTION", value));
+            Config::from_lookup(lookup(&pairs))
+        };
+        assert_eq!(
+            with("0s"),
+            Err(ConfigError::Positive("KERNEL_CODE_RETENTION"))
+        );
+        assert_eq!(
+            with("7d").expect("valid").kernel_code_retention,
+            Duration::from_secs(7 * 24 * 3600)
+        );
+        assert!(matches!(
+            with("soon"),
+            Err(ConfigError::Duration {
+                name: "KERNEL_CODE_RETENTION",
+                ..
+            })
+        ));
     }
 
     #[test]

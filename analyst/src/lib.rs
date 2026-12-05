@@ -35,6 +35,8 @@ pub mod quotes;
 pub mod registry;
 pub mod release;
 pub mod releases;
+pub mod retention;
+pub mod run_record;
 pub mod runner;
 mod runtime;
 pub mod schedule;
@@ -71,6 +73,7 @@ pub use release::{
     ReleaseInput, ReleaseProcessor, RetryPolicy,
 };
 pub use releases::{consumer_span, prepare, run_release_consumer, Prepared, RELEASES_GROUP};
+pub use retention::{Cleared, KERNEL_CODE_RETENTION};
 pub use runner::{RunnerSettings, TradeRunner, EXIT_RETRY_FOR, LATE_AFTER, RETRY_EVERY};
 pub use runtime::{
     run_blocking, KernelId, KernelRuntime, LoadTimings, LoadedKernel, RunOutcome, RuntimeConfig,
@@ -85,8 +88,8 @@ pub use scheduler::{
 pub use sink::{trace_headers, DecisionSink, KafkaDecisionSink, KafkaTradeSink, TradeSink};
 pub use spans::trace_id_of;
 pub use store::{
-    AcceptedKernel, KernelRow, NewKernel, NewNote, Note, PrepRun, RunningRun, Store, Target,
-    UploadRun,
+    AcceptedKernel, ClosedRun, KernelRow, NewKernel, NewNote, Note, PrepRun, RunRecord, RunStats,
+    RunningRun, Store, Target, Transcript, UploadRun,
 };
 pub use trades::{
     to_proto as trade_to_proto, Entry, Exit, NewObservation, NewTrade, ObservationStatus,

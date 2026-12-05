@@ -39,6 +39,13 @@ ok "wasm32 release build, offline, $(( $(date +%s) - start )) s"
 cargo test --offline 2>&1 | grep -E '^test result' | head -3
 ok "cargo test, offline"
 
+echo "--- the tools the entrypoint packs the transcript with"
+for tool in gzip base64 jq awk; do
+  command -v "$tool" >/dev/null || fail "$tool is not installed"
+done
+echo -n "x" | gzip -9 -c | base64 -w0 | base64 -d | gunzip >/dev/null || fail "gzip and base64 do not round-trip"
+ok "gzip, base64, jq and awk"
+
 echo "--- the crates a kernel may add are vendored"
 cargo add --offline memchr@2.8 aho-corasick@1.1 regex@1.12 >/dev/null
 cargo build --offline --release --target wasm32-unknown-unknown 2>&1 | tail -2

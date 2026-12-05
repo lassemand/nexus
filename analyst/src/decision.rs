@@ -317,9 +317,11 @@ impl Store {
             }
             if let Some(kernel_id) = new.kernel_id {
                 sqlx::query(
-                    "UPDATE kernels SET status = 'spent' WHERE id = $1 AND status = 'accepted'",
+                    "UPDATE kernels SET status = 'spent', closed_at = $2
+                     WHERE id = $1 AND status = 'accepted'",
                 )
                 .bind(kernel_id)
+                .bind(new.decided_at)
                 .execute(&mut *tx)
                 .await?;
             }

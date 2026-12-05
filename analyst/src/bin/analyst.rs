@@ -15,9 +15,10 @@ use analyst::api::ApiState;
 use analyst::launcher::{JOB_TTL, PREP_SECRET};
 use analyst::metrics::{
     ACCEPT_BUCKETS, ENTRY_DELAY_BUCKETS, ENTRY_DELAY_SECONDS, KERNEL_ACCEPT_SECONDS,
-    LATENESS_BUCKETS, LOAD_BUCKETS, LOAD_SECONDS, PUBLISH_BUCKETS, PUBLISH_TO_DECISION_SECONDS,
-    QUOTE_AGE_BUCKETS, QUOTE_AGE_SECONDS, QUOTE_LATENESS_SECONDS, RELEASE_BUCKETS,
-    RELEASE_TO_DECISION_SECONDS, RUN_BUCKETS, RUN_SECONDS,
+    LATENESS_BUCKETS, LOAD_BUCKETS, LOAD_SECONDS, PREP_CPU_SECONDS, PREP_MEMORY_BUCKETS,
+    PREP_MEMORY_PEAK_BYTES, PREP_SECONDS_BUCKETS, PREP_WALL_SECONDS, PUBLISH_BUCKETS,
+    PUBLISH_TO_DECISION_SECONDS, QUOTE_AGE_BUCKETS, QUOTE_AGE_SECONDS, QUOTE_LATENESS_SECONDS,
+    RELEASE_BUCKETS, RELEASE_TO_DECISION_SECONDS, RUN_BUCKETS, RUN_SECONDS,
 };
 use analyst::notes::run_consumer;
 use analyst::{
@@ -82,6 +83,9 @@ async fn main() -> Result<()> {
             (QUOTE_LATENESS_SECONDS, LATENESS_BUCKETS),
             (QUOTE_AGE_SECONDS, QUOTE_AGE_BUCKETS),
             (KERNEL_ACCEPT_SECONDS, ACCEPT_BUCKETS),
+            (PREP_CPU_SECONDS, PREP_SECONDS_BUCKETS),
+            (PREP_WALL_SECONDS, PREP_SECONDS_BUCKETS),
+            (PREP_MEMORY_PEAK_BYTES, PREP_MEMORY_BUCKETS),
         ],
     )
     .await?;
@@ -115,6 +119,8 @@ async fn main() -> Result<()> {
     let clock = Arc::new(SystemClock);
     let wake = Arc::new(Notify::new());
     let store = Store::new(pool);
+    let retention_store = store.clone();
+    let retention_clock = clock.clone();
     let calendar_pool = signal_pool.clone();
     let signal = SignalSchedule::new(signal_pool, config.analyst_tickers.clone());
     let targets_changed = Arc::new(Notify::new());
@@ -301,6 +307,13 @@ async fn main() -> Result<()> {
         targets_changed,
         stopped(stop_rx.clone()),
     );
+    let retention = analyst::retention::run(
+        retention_store,
+        retention_clock,
+        config.kernel_code_retention,
+        analyst::retention::SWEEP_EVERY,
+        stopped(stop_rx.clone()),
+    );
     let jobs = async {
         if let Some(watcher) = &prep_watcher {
             watcher.run(stopped(stop_rx.clone())).await;
@@ -308,6 +321,7 @@ async fn main() -> Result<()> {
     };
     tokio::join!(
         scheduler.run(wake, stopped(stop_rx.clone())),
+        retention,
         jobs,
         consumer,
         release_consumer,

@@ -67,8 +67,9 @@ cat > "$tmp/fake-claude" <<'SH'
 #!/usr/bin/env bash
 # A stand-in for `claude -p`: checks the flags it was started with, and either
 # writes a kernel.json, aborts, or fails, as FAKE_MODE says.
+if [[ "${1:-}" == "--version" ]]; then echo "2.1.285 (Claude Code)"; exit 0; fi
 args=" $* "
-for must in "--agent analyst" "--model opus" "--output-format json" "--max-turns 80" "--permission-mode dontAsk" "--no-session-persistence" "'Bash(cargo *)'"; do
+for must in "--agent analyst" "--model opus" "--output-format stream-json" "--verbose" "--max-turns 80" "--permission-mode dontAsk" "--no-session-persistence" "'Bash(cargo *)'"; do
   want="${must//\'/}"
   [[ "$args" == *"$want"* ]] || { echo "fake claude: missing $must in: $*" >&2; exit 64; }
 done
@@ -82,14 +83,22 @@ case "${FAKE_MODE:-ok}" in
   abort) printf '{"abort":"already_released"}' > "$WORK/abort.json" ;;
   fail) echo "boom" >&2; exit 2 ;;
   nokernel) ;;
-  ok) cat > "$WORK/kernel.json" <<'JSON'
+  ok|big) cat > "$WORK/kernel.json" <<'JSON'
 {"lookup":"skeleton","fallback":"none","why_not_faster":null,"rung":1,"native_p50_us":1.0,"native_p99_us":2.0,
  "fallback_p50_us":1.0,"fallback_p99_us":2.0,"metrics":[],"decision_rule":"abstain","languages":["en","sv"],
  "fixtures":[],"decision_cases":[],"notes_used":[],"model":"fake","generated_at":"2026-11-13T00:00:00Z"}
 JSON
   ;;
 esac
-echo '{"type":"result","is_error":false,"total_cost_usd":0.42,"num_turns":7,"duration_ms":1234,"result":"done"}'
+echo '{"type":"system","subtype":"init","model":"claude-opus-5-5-fake","claude_code_version":"2.1.285","session_id":"s1"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
+echo 'not json, a line the parser must skip'
+if [[ "${FAKE_MODE:-ok}" == big ]]; then
+  for _ in $(seq 1 300); do
+    printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$(head -c 1500 /dev/urandom | base64 -w0)"
+  done
+fi
+echo '{"type":"result","is_error":false,"total_cost_usd":0.42,"num_turns":7,"duration_ms":1234,"result":"done","usage":{"input_tokens":1000,"output_tokens":250,"cache_read_input_tokens":99999}}'
 SH
 chmod +x "$tmp/fake-claude"
 
@@ -100,6 +109,10 @@ input="$(jq -n '{company: {ticker: "ACM", exchange_mic: "XSTO", name: "Acme", mf
    previous_reports: [{news_id: "id-1", lang: "en"}, {news_id: "id-2", lang: "en"}, {news_id: "id-3", lang: "sv"}, {news_id: "gone", lang: "en"}],
    notes: [], prep_started_at: "2026-08-18T19:00:00Z"}')"
 
+mkdir -p "$tmp/cg-full" "$tmp/cg-nomem" "$tmp/cg-none"
+printf 'usage_usec 812500000\nuser_usec 800000000\nsystem_usec 12500000\n' | tee "$tmp/cg-full/cpu.stat" > "$tmp/cg-nomem/cpu.stat"
+echo 2147483648 > "$tmp/cg-full/memory.peak"
+
 run_entrypoint() {
   local mode="$1" work="$tmp/work-$1"
   rm -rf "$tmp/uploads"/*
@@ -108,6 +121,8 @@ run_entrypoint() {
     VERDICT_DIR="$repo/verdict" WORK="$work" AGENT_SRC="$repo/infra/agents/analyst.md" \
     CARGO_CONFIG_SRC="$tmp/none" PREBUILT_TARGET="$tmp/none" \
     MFN_BASE="http://127.0.0.1:$port" CLAUDE_BIN="$tmp/fake-claude" FAKE_MODE="$mode" \
+    CGROUP_DIR="${CGROUP_FOR_TEST:-$tmp/cg-full}" \
+    ${TRANSCRIPT_CAP:+PREP_TRANSCRIPT_MAX_BYTES="$TRANSCRIPT_CAP"} \
     ANTHROPIC_API_KEY=unused PREP_UPLOAD_URL="http://127.0.0.1:$port/upload" PREP_UPLOAD_TOKEN="secret-token" \
     PREP_INPUT="$input" bash "$repo/verdict/prep/entrypoint.sh" > "$tmp/out-$mode.log" 2>&1
 }
@@ -122,6 +137,17 @@ jq -e '.wasm | length > 1000' "$up" >/dev/null || fail "no wasm"
 [[ "$(jq -r .wasm "$up" | base64 -d | head -c4 | od -An -c | tr -d ' ')" == '\0asm' ]] || fail "wasm does not start with the magic number"
 jq -e '.kernel.lookup == "skeleton"' "$up" >/dev/null || fail "kernel.json missing"
 jq -e '.transcript_summary.total_cost_usd == 0.42 and .transcript_summary.num_turns == 7' "$up" >/dev/null || fail "no transcript summary"
+jq -e '.stats | .claude_code_version == "2.1.285" and .model == "claude-opus-5-5-fake"' "$up" >/dev/null || fail "identity missing from the stats: $(jq -c .stats "$up")"
+jq -e '.stats | .cpu_seconds == 812.5 and .memory_peak_bytes == 2147483648' "$up" >/dev/null || fail "the fake cgroup gave wrong resources: $(jq -c .stats "$up")"
+jq -e '.stats | .turns == 7 and .input_tokens == 1000 and .output_tokens == 250' "$up" >/dev/null || fail "turns or tokens wrong: $(jq -c .stats "$up")"
+jq -e '.stats | (.wall_seconds, .fetch_seconds, .claude_seconds, .build_seconds) | type == "number" and . >= 0' "$up" >/dev/null || fail "phases are not numbers: $(jq -c .stats "$up")"
+jq -e '.stats.wall_seconds >= .stats.fetch_seconds and .stats.wall_seconds >= .stats.build_seconds' "$up" >/dev/null || fail "the wall time is shorter than a phase"
+jq -e '.transcript.truncated == false' "$up" >/dev/null || fail "the transcript is marked truncated"
+jq -r '.transcript.gzip_base64' "$up" | base64 -d | gunzip > "$tmp/transcript.txt" || fail "the transcript is not gzip"
+[[ "$(wc -l < "$tmp/transcript.txt")" -eq 4 ]] || fail "the transcript is not the whole stream: $(wc -l < "$tmp/transcript.txt") lines"
+grep -q '^not json' "$tmp/transcript.txt" || fail "the transcript dropped a line"
+jq -e '.type == "system"' <(head -n1 "$tmp/transcript.txt") >/dev/null || fail "the transcript does not start with the init line"
+jq -e 'has("abort") | not' "$up" >/dev/null || fail "an upload has an abort"
 jq -e '.tests | has("kernel.rs")' "$up" >/dev/null || fail "tests not uploaded"
 jq -e '[.fixtures[] | select(.foreign == false) | .news_id + ":" + .lang] | sort == ["id-1:en","id-2:en","id-3:sv"]' "$up" >/dev/null || fail "previous reports not uploaded as fixtures: $(jq -c '[.fixtures[]|{news_id,lang,foreign}]' "$up")"
 jq -e '[.fixtures[] | select(.foreign == true)] | length == 1 and .[0].news_id == "other-9" and .[0].lang == "en"' "$up" >/dev/null || fail "foreign fixture wrong"
@@ -130,7 +156,28 @@ grep -q "previous reports not found in the feed: gone" "$tmp/out-ok.log" || fail
 
 echo "== an abort is uploaded as it is"
 run_entrypoint abort || { cat "$tmp/out-abort.log" >&2; fail "entrypoint failed on abort"; }
-[[ "$(jq -c . "$tmp/uploads/0.json")" == '{"abort":"already_released"}' ]] || fail "abort body wrong: $(cat "$tmp/uploads/0.json")"
+up="$tmp/uploads/0.json"
+jq -e '.abort == "already_released"' "$up" >/dev/null || fail "abort body wrong: $(jq -c 'del(.transcript)' "$up")"
+jq -e '.stats | .cpu_seconds == 812.5 and .memory_peak_bytes == 2147483648 and .turns == 7 and .model == "claude-opus-5-5-fake"' "$up" >/dev/null || fail "the abort has no stats: $(jq -c .stats "$up")"
+jq -e '.stats.build_seconds == null and (.stats.fetch_seconds | type == "number")' "$up" >/dev/null || fail "an abort built nothing, so it has no build time: $(jq -c .stats "$up")"
+jq -e '.transcript.truncated == false and (.transcript.gzip_base64 | length > 10)' "$up" >/dev/null || fail "the abort has no transcript"
+jq -e 'keys | sort == ["abort", "stats", "transcript"]' "$up" >/dev/null || fail "unexpected abort keys: $(jq -c keys "$up")"
+
+echo "== a cgroup without memory.peak (or without any file) gives nulls, not a failure"
+CGROUP_FOR_TEST="$tmp/cg-nomem" run_entrypoint abort || { cat "$tmp/out-abort.log" >&2; fail "entrypoint failed without memory.peak"; }
+jq -e '.stats | .cpu_seconds == 812.5 and .memory_peak_bytes == null' "$tmp/uploads/0.json" >/dev/null || fail "memory.peak absent should be null: $(jq -c .stats "$tmp/uploads/0.json")"
+CGROUP_FOR_TEST="$tmp/cg-none" run_entrypoint abort || { cat "$tmp/out-abort.log" >&2; fail "entrypoint failed without a cgroup"; }
+jq -e '.stats | .cpu_seconds == null and .memory_peak_bytes == null and .turns == 7' "$tmp/uploads/0.json" >/dev/null || fail "no cgroup should give null resources: $(jq -c .stats "$tmp/uploads/0.json")"
+
+echo "== a transcript over the cap is cut at a whole line and marked truncated"
+TRANSCRIPT_CAP=30000 run_entrypoint big || { cat "$tmp/out-big.log" >&2; fail "entrypoint failed with a long stream"; }
+up="$tmp/uploads/0.json"
+jq -e '.transcript.truncated == true' "$up" >/dev/null || fail "a long stream was not marked truncated"
+[[ "$(jq -r '.transcript.gzip_base64' "$up" | base64 -d | wc -c)" -le 30000 ]] || fail "the truncated transcript is over the cap"
+jq -r '.transcript.gzip_base64' "$up" | base64 -d | gunzip > "$tmp/cut.txt" || fail "the truncated transcript is not valid gzip"
+[[ "$(wc -l < "$tmp/cut.txt")" -ge 2 && "$(wc -l < "$tmp/cut.txt")" -lt 300 ]] || fail "the cut is not a prefix of the stream: $(wc -l < "$tmp/cut.txt") lines"
+[[ "$(tail -c1 "$tmp/cut.txt" | od -An -c | tr -d ' ')" == '\n' ]] || fail "the stream was cut inside a line"
+jq -e '.stats.turns == 7' "$up" >/dev/null || fail "the result line must still give the stats when the transcript is cut"
 
 echo "== a failing Claude Code fails the Job and uploads nothing"
 if run_entrypoint fail; then fail "expected a failure"; fi

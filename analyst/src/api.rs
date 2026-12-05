@@ -27,10 +27,11 @@ use crate::metrics;
 use crate::registry::KernelRegistry;
 use crate::runtime::{KernelRuntime, LoadedKernel};
 use crate::scheduler::{RunResult, Scheduler, SchedulerError};
-use crate::store::{NewKernel, Store};
+use crate::store::{ClosedRun, NewKernel, RunRecord, Store};
 
-/// The largest upload body accepted.
-pub const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// The largest upload body accepted: a module and a transcript of up to 8 MiB
+/// each, base64 encoded, and the source, tests and fixtures.
+pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 /// The abort reason that cancels the target instead of retrying.
 pub const ALREADY_RELEASED: &str = "already_released";
 /// The longest abort reason or rejection summary stored with a run.
@@ -72,6 +73,16 @@ async fn readyz(State(state): State<ApiState>) -> Response {
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
+}
+
+fn payload_too_large() -> Response {
+    error(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        &format!(
+            "the upload is over {} MiB",
+            MAX_UPLOAD_BYTES / (1024 * 1024)
+        ),
+    )
 }
 
 fn unauthorized() -> Response {
@@ -141,10 +152,10 @@ async fn post_kernel(State(state): State<ApiState>, headers: HeaderMap, body: Bo
         .and_then(|v| v.parse::<usize>().ok())
         .is_some_and(|len| len > MAX_UPLOAD_BYTES);
     if too_large {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "the upload is over 16 MiB");
+        return payload_too_large();
     }
     let Ok(bytes) = axum::body::to_bytes(body, MAX_UPLOAD_BYTES).await else {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "the upload is over 16 MiB");
+        return payload_too_large();
     };
     let value: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
@@ -154,8 +165,10 @@ async fn post_kernel(State(state): State<ApiState>, headers: HeaderMap, body: Bo
         let Some(reason) = reason.as_str().filter(|r| !r.trim().is_empty()) else {
             return error(StatusCode::BAD_REQUEST, "abort must be a non-empty string");
         };
-        return abort(&state, run.id, reason).await;
+        let record = crate::run_record::from_body(&value);
+        return abort(&state, run.id, reason, &record).await;
     }
+    let record = crate::run_record::from_body(&value);
     let upload: Upload = match serde_json::from_value(value) {
         Ok(upload) => upload,
         Err(err) => return error(StatusCode::BAD_REQUEST, &format!("not an upload: {err}")),
@@ -169,22 +182,35 @@ async fn post_kernel(State(state): State<ApiState>, headers: HeaderMap, body: Bo
     let Some(wasm) = crate::b64::decode(&upload.wasm) else {
         return error(StatusCode::BAD_REQUEST, "wasm is not base64");
     };
-    accept_or_reject(&state, run.id, run.target_id, upload, wasm, received).await
+    accept_or_reject(
+        &state,
+        run.id,
+        run.target_id,
+        upload,
+        wasm,
+        record,
+        received,
+    )
+    .await
 }
 
-async fn abort(state: &ApiState, run_id: i64, reason: &str) -> Response {
+async fn abort(state: &ApiState, run_id: i64, reason: &str, record: &RunRecord) -> Response {
     let reason = clipped(reason.trim());
     let closed = if reason == ALREADY_RELEASED {
-        state.scheduler.cancel_released(run_id, &reason).await
+        state
+            .scheduler
+            .cancel_released(run_id, &reason, record)
+            .await
     } else {
         state
             .scheduler
-            .finish_run(run_id, RunResult::Failed, Some(&reason))
+            .finish_recorded(run_id, RunResult::Failed, Some(&reason), record)
             .await
     };
     match closed {
-        Ok(()) => {
+        Ok(closed) => {
             metrics::kernel_upload("aborted");
+            metrics::prep_run_stats(closed.image.as_deref(), "failed", &record.stats);
             info!(run_id, %reason, "the preparation was aborted");
             (StatusCode::OK, Json(json!({ "status": "aborted" }))).into_response()
         }
@@ -218,6 +244,7 @@ async fn accept_or_reject(
     target_id: i64,
     upload: Upload,
     wasm: Vec<u8>,
+    record: RunRecord,
     received: Instant,
 ) -> Response {
     let runtime = Arc::clone(&state.runtime);
@@ -237,6 +264,14 @@ async fn accept_or_reject(
     };
     let accepted = validation.accepted() && kernel.is_some();
     let summary = validation.summary();
+    let record = crate::run_record::with_output(
+        record,
+        wasm.len(),
+        &upload.source,
+        &upload.kernel,
+        upload.fixtures.len(),
+        serde_json::to_value(&validation).unwrap_or(Value::Null),
+    );
     let metadata = json!({
         "kernel": upload.kernel,
         "tests": upload.tests,
@@ -263,10 +298,49 @@ async fn accept_or_reject(
     };
     let finished = state
         .scheduler
-        .finish_upload(run_id, result, detail.as_deref(), &row)
+        .finish_upload(run_id, result, detail.as_deref(), &row, &record)
         .await;
     match finished {
-        Ok(stored) if accepted => {
+        Ok(closed) => {
+            metrics::prep_run_stats(closed.image.as_deref(), result.outcome(), &record.stats);
+            respond_stored(
+                state,
+                run_id,
+                target_id,
+                accepted,
+                kernel,
+                closed,
+                &validation,
+                received,
+            )
+        }
+        Err(SchedulerError::NotRunning(_)) => conflict(),
+        Err(err) => {
+            warn!(run_id, error = %err, "cannot store an uploaded kernel");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn respond_stored(
+    state: &ApiState,
+    run_id: i64,
+    target_id: i64,
+    accepted: bool,
+    kernel: Option<LoadedKernel>,
+    closed: ClosedRun,
+    validation: &Validation,
+    received: Instant,
+) -> Response {
+    let Some(stored) = closed.kernel else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the kernel was not stored",
+        );
+    };
+    match accepted {
+        true => {
             if let Some(kernel) = kernel {
                 let id = u64::try_from(stored.id).unwrap_or(0);
                 state
@@ -288,7 +362,7 @@ async fn accept_or_reject(
             )
                 .into_response()
         }
-        Ok(stored) => {
+        false => {
             metrics::kernel_upload("rejected");
             for check in validation.failed_checks() {
                 metrics::kernel_rejection(check.as_str());
@@ -310,11 +384,6 @@ async fn accept_or_reject(
                 })),
             )
                 .into_response()
-        }
-        Err(SchedulerError::NotRunning(_)) => conflict(),
-        Err(err) => {
-            warn!(run_id, error = %err, "cannot store an uploaded kernel");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "database error")
         }
     }
 }

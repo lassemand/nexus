@@ -557,6 +557,7 @@ impl PrepLauncher for KubeLauncher {
         Ok(LaunchInfo {
             job_name: Some(name),
             upload_token_hash: Some(token.hash()),
+            image: Some(self.settings.image.clone()),
         })
     }
 }
