@@ -25,13 +25,13 @@ uploads is `analyst` (`analyst/`).
    copies a fixture (a page fetched by `WebFetch` is a summary, not the text).
 4. Runs Claude Code non-interactively (flags below) with the prompt in `PROMPT.md`.
 5. Builds the kernel once more, and POSTs the result to `PREP_UPLOAD_URL`, or POSTs `{"abort": "..."}`
-   when the agent wrote `/work/abort.json`. It exits non-zero when Claude Code failed, wrote no
+   when the agent wrote `/work/abort.json`. Both carry `stats` and `transcript` (below). It exits non-zero when Claude Code failed, wrote no
    `kernel.json`, the kernel does not build or the upload is not answered with 2xx.
 
 ## Claude Code flags (pinned version 2.1.285)
 
 ```
-claude -p "$(cat PROMPT.md)" --agent analyst --model opus --output-format json \
+claude -p "$(cat PROMPT.md)" --agent analyst --model opus --output-format stream-json --verbose \
   --max-turns 80 --max-budget-usd 15 --permission-mode dontAsk \
   --allowedTools Read Write Edit Glob Grep WebSearch WebFetch 'Bash(cargo *)' \
   --add-dir /work --no-session-persistence
@@ -40,6 +40,10 @@ claude -p "$(cat PROMPT.md)" --agent analyst --model opus --output-format json \
 * `--agent analyst` works non-interactively. It reads `~/.claude/agents/analyst.md` and refuses an
   unknown name locally (`--agent 'x' not found. Available agents: ...`), so no `--append-system-prompt`
   fallback is needed. `HOME` is `/work/home` at runtime and the entrypoint installs the guide there.
+* `--output-format stream-json` prints one JSON object per line: a `system` `init` line (the model and
+  `claude_code_version`), the conversation, and a final `result` line (`num_turns`, `usage`,
+  `total_cost_usd`). `-p` with `stream-json` is refused without `--verbose` (checked on 2.1.285). The
+  entrypoint keeps the whole stream as the transcript and reads the summary fields from the `result` line.
 * `--max-turns` is not in `claude --help` for this version but is accepted (the run starts and the
   limit is not rejected). `--max-budget-usd` is documented; it is added as a hard cost limit.
 * `--permission-mode dontAsk` denies every tool that is not in `--allowedTools` instead of waiting for
@@ -71,11 +75,31 @@ claude -p "$(cat PROMPT.md)" --agent analyst --model opus --output-format json \
   "wasm": "base64",
   "kernel": {"...": "the agent's kernel.json, schema in PROMPT.md"},
   "fixtures": [{"news_id": "", "lang": "", "foreign": false, "text": ""}],
-  "transcript_summary": {"...": "Claude Code's final JSON result: cost, turns, duration"}
+  "transcript_summary": {"...": "Claude Code's final `result` line: cost, turns, duration"},
+  "stats": {
+    "claude_code_version": "2.1.285", "model": "claude-opus-5-5",
+    "cpu_seconds": 812.5, "memory_peak_bytes": 2147483648,
+    "wall_seconds": 1500.2, "fetch_seconds": 12.5, "claude_seconds": 1300.0, "build_seconds": 40.7,
+    "turns": 61, "input_tokens": 12345, "output_tokens": 6789
+  },
+  "transcript": {"gzip_base64": "...", "truncated": false}
 }
 ```
 
-or `{"abort": "<reason>"}`.
+or `{"abort": "<reason>", "stats": {...}, "transcript": {...}}`.
+
+`stats` is measured by the Job itself at the end of the run: CPU from its cgroup (v2) `cpu.stat`
+`usage_usec`, peak memory from `memory.peak` (`null` when the file is absent), the wall time of the whole
+Job and of three phases (fetching the reports, Claude Code, the final build; an abort has no build time),
+and the turns and the `usage` input and output tokens of Claude Code's final `result` line (no dollar
+cost). The model and version come from the stream's `init` line. `CGROUP_DIR` (default `/sys/fs/cgroup`)
+points the entrypoint at another directory in tests. A Job that dies without uploading sends nothing, so
+those columns stay empty.
+
+`transcript` is the whole `stream-json` output, gzip-compressed and base64 encoded. It is capped at
+8 MiB of gzip (`PREP_TRANSCRIPT_MAX_BYTES`): a longer stream is cut after the last whole line that
+fits, and `truncated` is `true`. The analyst stores it in `prep_transcripts` and deletes it with the
+kernel's code (`analyst/README.md`, "Code retention").
 
 The kernel exports `memory`, `verdict_input`, `verdict_run`, `verdict_find` and
 `verdict_decide` (`export_kernel!(crate::find, crate::decide)` in `verdict-sdk`). `kernel.json`
@@ -91,7 +115,7 @@ The analyst (`analyst/src/api.rs`, validator `analyst/src/acceptance.rs`) answer
 | 200 `{"status":"aborted"}` | An abort: the run fails with the reason and is retried; `already_released` cancels the target instead. |
 | 401 | No bearer token, or one that belongs to no run. |
 | 409 | The run is no longer running (timed out, already uploaded): one upload per run. |
-| 413 | The body is over 16 MiB. |
+| 413 | The body is over 32 MiB (a 8 MiB module and an 8 MiB transcript, both base64 encoded, fit). |
 | 400 | Not JSON, not an upload, or `wasm` is not base64. |
 
 The checks are listed in `infra/agents/analyst.md` ("What gets a kernel rejected") and

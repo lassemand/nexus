@@ -12,7 +12,7 @@ use crate::clock::Clock;
 use crate::config::{Config, PREP_RETRY_BACKOFF};
 use crate::metrics;
 use crate::schedule::{match_reports, SignalSchedule};
-use crate::store::{KernelRow, NewKernel, Note, PrepRun, Store, Target};
+use crate::store::{ClosedRun, NewKernel, Note, PrepRun, RunRecord, Store, Target};
 use crate::types::{ScheduledReport, TargetStatus};
 
 const LOOK_AHEAD_EXTRA: Duration = Duration::days(7);
@@ -37,6 +37,8 @@ pub struct LaunchInfo {
     pub job_name: Option<String>,
     /// The hash of the token the Job uploads its kernel with.
     pub upload_token_hash: Option<String>,
+    /// The prep image the Job runs.
+    pub image: Option<String>,
 }
 
 /// A preparation could not be started.
@@ -88,7 +90,8 @@ pub enum RunResult {
 }
 
 impl RunResult {
-    fn outcome(self) -> &'static str {
+    /// The outcome as stored in `prep_runs.outcome`.
+    pub fn outcome(self) -> &'static str {
         match self {
             RunResult::Succeeded => "succeeded",
             RunResult::Failed => "failed",
@@ -463,6 +466,7 @@ impl Scheduler {
                             run.id,
                             info.job_name.as_deref(),
                             info.upload_token_hash.as_deref(),
+                            info.image.as_deref(),
                         )
                         .await?;
                     report.started += 1;
@@ -507,20 +511,47 @@ impl Scheduler {
         self.after_close(&run, result, now).await
     }
 
-    /// Ends a run with its uploaded kernel: the kernel row is stored and the
-    /// run closed in one transaction (nothing is stored when the run is no
-    /// longer running), then the target moves on as in
-    /// [`Scheduler::finish_run`]. Once the transaction has committed the stored
-    /// row is returned even if moving the target on fails (that is logged), so
-    /// the caller serves the kernel that is stored. Holds the lock every run
-    /// change takes.
+    /// Ends a run that reported on itself without a kernel (an abort): the run
+    /// closes with `record` stored in one transaction, then the target moves on
+    /// as in [`Scheduler::finish_run`]. Holds the lock every run change takes.
+    pub async fn finish_recorded(
+        &self,
+        run_id: i64,
+        result: RunResult,
+        detail: Option<&str>,
+        record: &RunRecord,
+    ) -> Result<ClosedRun, SchedulerError> {
+        self.finish_with_kernel(run_id, result, detail, record, None)
+            .await
+    }
+
+    /// Ends a run with its uploaded kernel: the kernel row, the run's stats and
+    /// transcript, and the run's close are stored in one transaction (nothing
+    /// is stored when the run is no longer running), then the target moves on
+    /// as in [`Scheduler::finish_run`]. Once the transaction has committed the
+    /// stored row is returned even if moving the target on fails (that is
+    /// logged), so the caller serves the kernel that is stored. Holds the lock
+    /// every run change takes.
     pub async fn finish_upload(
         &self,
         run_id: i64,
         result: RunResult,
         detail: Option<&str>,
         kernel: &NewKernel,
-    ) -> Result<KernelRow, SchedulerError> {
+        record: &RunRecord,
+    ) -> Result<ClosedRun, SchedulerError> {
+        self.finish_with_kernel(run_id, result, detail, record, Some(kernel))
+            .await
+    }
+
+    async fn finish_with_kernel(
+        &self,
+        run_id: i64,
+        result: RunResult,
+        detail: Option<&str>,
+        record: &RunRecord,
+        kernel: Option<&NewKernel>,
+    ) -> Result<ClosedRun, SchedulerError> {
         let _guard = self.pass_lock.lock().await;
         let now = self.clock.now();
         let run = self
@@ -529,15 +560,15 @@ impl Scheduler {
             .await?
             .filter(|run| run.outcome == "running")
             .ok_or(SchedulerError::NotRunning(run_id))?;
-        let stored = self
+        let closed = self
             .store
-            .record_kernel_closing(run_id, result.outcome(), detail, now, kernel)
+            .close_run_recorded(run_id, result.outcome(), detail, now, record, kernel)
             .await?
             .ok_or(SchedulerError::NotRunning(run_id))?;
         if let Err(error) = self.after_close(&run, result, now).await {
-            warn!(run_id, target_id = run.target_id, kernel_id = stored.id, %error, "the kernel is stored and the run closed, but the target could not be moved on");
+            warn!(run_id, target_id = run.target_id, %error, "the run is closed and stored, but the target could not be moved on");
         }
-        Ok(stored)
+        Ok(closed)
     }
 
     async fn after_close(
@@ -565,8 +596,14 @@ impl Scheduler {
     }
 
     /// Closes a run whose agent found that its report was already published:
-    /// the run fails with `detail` and the target is cancelled, not retried.
-    pub async fn cancel_released(&self, run_id: i64, detail: &str) -> Result<(), SchedulerError> {
+    /// the run fails with `detail` (and `record` is stored) and the target is
+    /// cancelled, not retried.
+    pub async fn cancel_released(
+        &self,
+        run_id: i64,
+        detail: &str,
+        record: &RunRecord,
+    ) -> Result<ClosedRun, SchedulerError> {
         let _guard = self.pass_lock.lock().await;
         let run = self
             .store
@@ -575,20 +612,18 @@ impl Scheduler {
             .filter(|run| run.outcome == "running")
             .ok_or(SchedulerError::NotRunning(run_id))?;
         let now = self.clock.now();
-        if !self
+        let closed = self
             .store
-            .close_run(run_id, "failed", Some(detail), now)
+            .close_run_recorded(run_id, "failed", Some(detail), now, record, None)
             .await?
-        {
-            return Err(SchedulerError::NotRunning(run_id));
-        }
+            .ok_or(SchedulerError::NotRunning(run_id))?;
         if self.store.cancel_target(run.target_id, now).await? {
             info!(
                 target_id = run.target_id,
                 run_id, "the report was already released: target cancelled"
             );
         }
-        Ok(())
+        Ok(closed)
     }
 
     async fn fail(

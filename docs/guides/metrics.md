@@ -220,6 +220,22 @@ arrival to its accepted kernel being in the `KernelRegistry`, loaded and warmed.
 under 1 s. `find` and `decide` calls of the validator are not in `analyst_kernel_run_seconds`,
 which stays the release path's `verdict_run`.
 
+## analyst preparation stats and code retention
+
+When a run ends through the API (an upload, a rejection or an abort) the analyst records, from what the Job
+measured in its own cgroup, `analyst_prep_cpu_seconds` (`cpu.stat` `usage_usec`),
+`analyst_prep_wall_seconds` and `analyst_prep_memory_peak_bytes` (`memory.peak`), histograms labelled `image`
+(the prep image the launcher used, `unknown` when none was recorded) and `outcome` (`succeeded`, `rejected`
+or `failed`; an abort is `failed`). A value the Job did not send, such as `memory.peak` on a kernel without
+it, is not recorded; a Job that died without uploading records nothing, and the dashboard reads the pod
+metrics for it. Buckets, registered with `telemetry::serve_with_buckets`: 10 s to 1 h for CPU and wall time,
+256 MiB to 16 GiB for memory.
+
+The hourly retention sweep (`analyst/src/retention.rs`) counts the kernels whose code it cleared in
+`analyst_kernel_code_cleared_total` and sets `analyst_retention_last_success_timestamp` (Unix seconds) after
+every sweep that completed, also when it cleared nothing; the alert `AnalystKernelRetentionStale` fires when
+that is older than 3 h. A sweep that fails is logged and does not move the gauge.
+
 ## Tracing
 
 `telemetry::trace` (`docs/guides/tracing.md`) counts spans it could not queue for export in

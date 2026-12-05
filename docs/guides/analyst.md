@@ -79,8 +79,12 @@ Set `analyst.tickers` to a ticker that does not exist (for example `NONE:XSTO`) 
 ## Where things are kept
 
 Kernels (never deleted; `spent` once their report is decided), preparation runs and notes: the `analyst`
-database. Preparation transcripts: the Job logs while the Job exists (`kubectl -n analyst logs job/<name>`)
-and the run record in `prep_runs`. Decisions and simulated trades: Kafka (`analyst.decisions`, 30 days;
+database. Each run's numbers (image, CPU, memory, phases, turns, tokens, output sizes, the validator's
+`checks`) are in `prep_runs`, and Claude Code's transcript (gzip) in `prep_transcripts`; the Job's own logs
+stay while the Job exists (`kubectl -n analyst logs job/<name>`). **Code is cleared 30 days after a kernel is
+finished** (`KERNEL_CODE_RETENTION`): `kernels.source`, `kernels.wasm`, the tests in `metadata` and the
+transcript. An accepted kernel is never cleared; `kernel.json`, the checks, every number, the decisions and
+the trades are kept for ever (`analyst/README.md`, "Code retention"). Decisions and simulated trades: Kafka (`analyst.decisions`, 30 days;
 `analyst.trades`, 90 days) and signal's `backtest` database.
 
 ## The backtest

@@ -78,6 +78,7 @@ impl PrepLauncher for FakeLauncher {
             None => Ok(LaunchInfo {
                 job_name: Some(format!("fake-prep-{}", request.run_id)),
                 upload_token_hash: None,
+                image: None,
             }),
         }
     }

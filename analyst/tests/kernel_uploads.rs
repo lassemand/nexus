@@ -87,8 +87,25 @@ fn kernel_json(alpha_current: &str) -> Value {
     })
 }
 
+const GZIP: &[u8] = b"\x1f\x8b\x08\x00 a gzip stream of Claude Code's stream-json";
+
+fn job_stats() -> Value {
+    json!({
+        "claude_code_version": "2.1.285", "model": "claude-opus-5-5",
+        "cpu_seconds": 812.5, "memory_peak_bytes": 2147483648u64,
+        "wall_seconds": 1500.25, "fetch_seconds": 12.5, "claude_seconds": 1300.0, "build_seconds": 40.75,
+        "turns": 61, "input_tokens": 12345, "output_tokens": 6789
+    })
+}
+
+fn job_transcript() -> Value {
+    json!({"gzip_base64": base64(GZIP), "truncated": true})
+}
+
 fn upload(kernel: Value) -> Value {
     json!({
+        "stats": job_stats(),
+        "transcript": job_transcript(),
         "source": "pub fn find() {}",
         "tests": {"kernel.rs": "#[test] fn t() {}"},
         "wasm": base64(&test_kernel_wasm()),
@@ -99,6 +116,30 @@ fn upload(kernel: Value) -> Value {
         ],
         "transcript_summary": {"num_turns": 3}
     })
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct RunStatsRow {
+    image: Option<String>,
+    claude_code_version: Option<String>,
+    model: Option<String>,
+    cpu_seconds: Option<f64>,
+    memory_peak_bytes: Option<i64>,
+    wall_seconds: Option<f64>,
+    fetch_seconds: Option<f64>,
+    claude_seconds: Option<f64>,
+    build_seconds: Option<f64>,
+    turns: Option<i32>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    wasm_bytes: Option<i32>,
+    source_lines: Option<i32>,
+    source_bytes: Option<i32>,
+    declared_metrics: Option<i32>,
+    fixtures: Option<i32>,
+    decision_cases: Option<i32>,
+    kernel_id: Option<i64>,
+    checks: Option<Value>,
 }
 
 struct Api {
@@ -127,7 +168,12 @@ impl Api {
         let hash = hex::encode(Sha256::digest(TOKEN.as_bytes()));
         world
             .store
-            .set_run_launch(run_id, Some("analyst-prep-test"), Some(&hash))
+            .set_run_launch(
+                run_id,
+                Some("analyst-prep-test"),
+                Some(&hash),
+                Some("registry/nexus-analyst-prep:0.1.2"),
+            )
             .await
             .expect("launch recorded");
         let target_id = world.target("AAA").await.id;
@@ -204,6 +250,28 @@ impl Api {
         .fetch_all(&self.world.analyst)
         .await
         .expect("kernels")
+    }
+
+    async fn run_stats(&self) -> RunStatsRow {
+        sqlx::query_as(
+            "SELECT image, claude_code_version, model, cpu_seconds, memory_peak_bytes, wall_seconds,
+                    fetch_seconds, claude_seconds, build_seconds, turns, input_tokens, output_tokens,
+                    wasm_bytes, source_lines, source_bytes, declared_metrics, fixtures, decision_cases,
+                    kernel_id, checks
+             FROM prep_runs WHERE id = $1",
+        )
+        .bind(self.run_id)
+        .fetch_one(&self.world.analyst)
+        .await
+        .expect("the run's stats")
+    }
+
+    async fn transcript(&self) -> Option<(Vec<u8>, bool)> {
+        sqlx::query_as("SELECT transcript, truncated FROM prep_transcripts WHERE run_id = $1")
+            .bind(self.run_id)
+            .fetch_optional(&self.world.analyst)
+            .await
+            .expect("transcript")
     }
 
     async fn target_status(&self) -> TargetStatus {
@@ -401,4 +469,143 @@ async fn readyz_turns_ready_after_preload_and_healthz_always_answers(pool: PgPoo
     api.ready.store(true, Ordering::Release);
     assert_eq!(api.get("/readyz").await, 200);
     assert_eq!(api.get("/healthz").await, 200);
+}
+
+const IMAGE: &str = "registry/nexus-analyst-prep:0.1.2";
+
+#[sqlx::test]
+async fn an_accepted_upload_stores_the_runs_stats_and_transcript(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let (status, body) = api.post_json(&upload(kernel_json("12.5"))).await;
+    assert_eq!(status, 201, "{body}");
+
+    let stats = api.run_stats().await;
+    assert_eq!(stats.image.as_deref(), Some(IMAGE));
+    assert_eq!(stats.claude_code_version.as_deref(), Some("2.1.285"));
+    assert_eq!(stats.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(stats.cpu_seconds, Some(812.5));
+    assert_eq!(stats.memory_peak_bytes, Some(2_147_483_648));
+    assert_eq!(stats.wall_seconds, Some(1500.25));
+    assert_eq!(stats.fetch_seconds, Some(12.5));
+    assert_eq!(stats.claude_seconds, Some(1300.0));
+    assert_eq!(stats.build_seconds, Some(40.75));
+    assert_eq!(stats.turns, Some(61));
+    assert_eq!(stats.input_tokens, Some(12345));
+    assert_eq!(stats.output_tokens, Some(6789));
+    assert_eq!(
+        stats.wasm_bytes,
+        Some(i32::try_from(test_kernel_wasm().len()).expect("fits"))
+    );
+    assert_eq!(stats.source_lines, Some(1));
+    assert_eq!(stats.source_bytes, Some("pub fn find() {}".len() as i32));
+    assert_eq!(stats.declared_metrics, Some(2));
+    assert_eq!(stats.fixtures, Some(2));
+    assert_eq!(stats.decision_cases, Some(3));
+    assert_eq!(stats.kernel_id, body["kernel_id"].as_i64());
+    let checks = stats.checks.expect("the validator's result");
+    assert_eq!(checks["failures"], json!([]));
+    assert_eq!(checks["ran"]["find"], 2);
+    assert_eq!(api.transcript().await, Some((GZIP.to_vec(), true)));
+}
+
+#[sqlx::test]
+async fn a_rejected_upload_stores_what_it_has_including_the_failed_checks(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let (status, body) = api.post_json(&upload(kernel_json("12.6"))).await;
+    assert_eq!(status, 422, "{body}");
+    let stats = api.run_stats().await;
+    assert_eq!(stats.cpu_seconds, Some(812.5));
+    assert_eq!(stats.turns, Some(61));
+    assert_eq!(stats.kernel_id, body["kernel_id"].as_i64());
+    assert_eq!(stats.decision_cases, Some(3));
+    let checks = stats.checks.expect("the validator's result");
+    assert_eq!(checks["failures"][0]["check"], "find");
+    assert_eq!(checks["failures"][0]["expected"], "12.6");
+    assert!(api.transcript().await.is_some());
+}
+
+#[sqlx::test]
+async fn an_abort_stores_the_resources_and_the_transcript_but_no_output(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let body = json!({"abort": "no_figures", "stats": job_stats(), "transcript": job_transcript()});
+    let (status, answer) = api.post_json(&body).await;
+    assert_eq!(status, 200, "{answer}");
+    let stats = api.run_stats().await;
+    assert_eq!(stats.image.as_deref(), Some(IMAGE));
+    assert_eq!(stats.cpu_seconds, Some(812.5));
+    assert_eq!(stats.memory_peak_bytes, Some(2_147_483_648));
+    assert_eq!(stats.turns, Some(61));
+    assert_eq!(stats.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(
+        (stats.kernel_id, stats.wasm_bytes, stats.checks),
+        (None, None, None)
+    );
+    assert!(api.transcript().await.is_some());
+}
+
+#[sqlx::test]
+async fn an_already_released_abort_stores_them_too(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let body = json!({"abort": "already_released", "stats": job_stats()});
+    let (status, _) = api.post_json(&body).await;
+    assert_eq!(status, 200);
+    assert_eq!(api.run_stats().await.wall_seconds, Some(1500.25));
+    assert_eq!(api.target_status().await, TargetStatus::Cancelled);
+    assert!(api.transcript().await.is_none());
+}
+
+#[sqlx::test]
+async fn a_job_that_reports_no_stats_leaves_them_empty_and_the_output_filled(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let mut body = upload(kernel_json("12.5"));
+    body.as_object_mut().expect("object").remove("stats");
+    body.as_object_mut().expect("object").remove("transcript");
+    let (status, _) = api.post_json(&body).await;
+    assert_eq!(status, 201);
+    let stats = api.run_stats().await;
+    assert_eq!(stats.image.as_deref(), Some(IMAGE));
+    assert_eq!(
+        (
+            stats.cpu_seconds,
+            stats.memory_peak_bytes,
+            stats.turns,
+            stats.model
+        ),
+        (None, None, None, None)
+    );
+    assert_eq!(stats.declared_metrics, Some(2));
+    assert!(stats.checks.is_some());
+    assert!(api.transcript().await.is_none());
+}
+
+#[sqlx::test]
+async fn malformed_stats_and_transcript_never_fail_an_upload(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let mut body = upload(kernel_json("12.5"));
+    body["stats"] =
+        json!({"cpu_seconds": "fast", "memory_peak_bytes": -1, "turns": 1.5, "model": ""});
+    body["transcript"] = json!({"gzip_base64": "not base64!"});
+    let (status, answer) = api.post_json(&body).await;
+    assert_eq!(status, 201, "{answer}");
+    let stats = api.run_stats().await;
+    assert_eq!(
+        (stats.cpu_seconds, stats.memory_peak_bytes, stats.turns),
+        (None, None, None)
+    );
+    assert_eq!(stats.model, None);
+    assert!(api.transcript().await.is_none());
+}
+
+#[sqlx::test]
+async fn a_body_of_a_big_module_and_a_full_size_transcript_fits(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let mut body = upload(kernel_json("12.5"));
+    let mut gzip = vec![0x1f, 0x8b];
+    gzip.resize(analyst::run_record::MAX_TRANSCRIPT_BYTES, 7);
+    body["transcript"] = json!({"gzip_base64": base64(&gzip), "truncated": true});
+    let size = serde_json::to_vec(&body).expect("json").len();
+    assert!(size < MAX_UPLOAD_BYTES, "{size}");
+    let (status, answer) = api.post_json(&body).await;
+    assert_eq!(status, 201, "{answer}");
+    assert_eq!(api.transcript().await.expect("stored").0.len(), gzip.len());
 }

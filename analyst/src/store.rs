@@ -179,10 +179,133 @@ pub struct KernelRow {
     pub version: i32,
 }
 
+/// What is known of one preparation run's cost and output. Every field is
+/// optional: a Job that dies without uploading reports none of it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunStats {
+    /// The Claude Code version the Job ran.
+    pub claude_code_version: Option<String>,
+    /// The model Claude Code used.
+    pub model: Option<String>,
+    /// CPU seconds from the Job's cgroup (`cpu.stat` `usage_usec`).
+    pub cpu_seconds: Option<f64>,
+    /// Peak memory in bytes from the Job's cgroup (`memory.peak`).
+    pub memory_peak_bytes: Option<i64>,
+    /// Wall seconds of the whole Job.
+    pub wall_seconds: Option<f64>,
+    /// Wall seconds spent fetching the reports.
+    pub fetch_seconds: Option<f64>,
+    /// Wall seconds Claude Code ran.
+    pub claude_seconds: Option<f64>,
+    /// Wall seconds of the final build.
+    pub build_seconds: Option<f64>,
+    /// Claude Code's turns.
+    pub turns: Option<i32>,
+    /// Input tokens of Claude Code's final result.
+    pub input_tokens: Option<i64>,
+    /// Output tokens of Claude Code's final result.
+    pub output_tokens: Option<i64>,
+    /// Size of the uploaded WASM module.
+    pub wasm_bytes: Option<i32>,
+    /// Lines of the uploaded `src/lib.rs`.
+    pub source_lines: Option<i32>,
+    /// Bytes of the uploaded `src/lib.rs`.
+    pub source_bytes: Option<i32>,
+    /// Metrics `kernel.json` declares.
+    pub declared_metrics: Option<i32>,
+    /// Fixtures uploaded.
+    pub fixtures: Option<i32>,
+    /// Decision cases `kernel.json` declares.
+    pub decision_cases: Option<i32>,
+    /// The validator's result, as JSON.
+    pub checks: Option<serde_json::Value>,
+}
+
+/// Claude Code's transcript of a run, gzip-compressed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transcript {
+    /// The gzip bytes of the stream.
+    pub gzip: Vec<u8>,
+    /// Whether the Job cut the stream to fit its cap.
+    pub truncated: bool,
+}
+
+/// Everything stored about a run when it ends.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunRecord {
+    /// The numbers.
+    pub stats: RunStats,
+    /// The transcript, when the Job sent one.
+    pub transcript: Option<Transcript>,
+}
+
+/// A run that was closed, and what closing it stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedRun {
+    /// The prep image the run's Job used, when the launcher recorded it.
+    pub image: Option<String>,
+    /// The kernel stored with the run, if it had one.
+    pub kernel: Option<KernelRow>,
+}
+
 /// The analyst's database.
 #[derive(Debug, Clone)]
 pub struct Store {
     pub(crate) pool: PgPool,
+}
+
+async fn write_record(
+    conn: &mut sqlx::PgConnection,
+    run_id: i64,
+    record: &RunRecord,
+    kernel_id: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let stats = &record.stats;
+    sqlx::query(
+        "UPDATE prep_runs SET
+             claude_code_version = $2, model = $3, cpu_seconds = $4, memory_peak_bytes = $5,
+             wall_seconds = $6, fetch_seconds = $7, claude_seconds = $8, build_seconds = $9,
+             turns = $10, input_tokens = $11, output_tokens = $12, wasm_bytes = $13,
+             source_lines = $14, source_bytes = $15, declared_metrics = $16, fixtures = $17,
+             decision_cases = $18, kernel_id = $19, checks = $20
+         WHERE id = $1",
+    )
+    .bind(run_id)
+    .bind(&stats.claude_code_version)
+    .bind(&stats.model)
+    .bind(stats.cpu_seconds)
+    .bind(stats.memory_peak_bytes)
+    .bind(stats.wall_seconds)
+    .bind(stats.fetch_seconds)
+    .bind(stats.claude_seconds)
+    .bind(stats.build_seconds)
+    .bind(stats.turns)
+    .bind(stats.input_tokens)
+    .bind(stats.output_tokens)
+    .bind(stats.wasm_bytes)
+    .bind(stats.source_lines)
+    .bind(stats.source_bytes)
+    .bind(stats.declared_metrics)
+    .bind(stats.fixtures)
+    .bind(stats.decision_cases)
+    .bind(kernel_id)
+    .bind(&stats.checks)
+    .execute(&mut *conn)
+    .await?;
+    if let Some(transcript) = &record.transcript {
+        sqlx::query(
+            "INSERT INTO prep_transcripts (run_id, transcript, truncated, created_at)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (run_id) DO NOTHING",
+        )
+        .bind(run_id)
+        .bind(&transcript.gzip)
+        .bind(transcript.truncated)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 impl Store {
@@ -383,19 +506,23 @@ impl Store {
         }))
     }
 
-    /// Records the Job and the upload token's hash a launcher started.
+    /// Records the Job, the upload token's hash and the image a launcher started.
     pub async fn set_run_launch(
         &self,
         run_id: i64,
         job_name: Option<&str>,
         upload_token_hash: Option<&str>,
+        image: Option<&str>,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE prep_runs SET job_name = $2, upload_token_hash = $3 WHERE id = $1")
-            .bind(run_id)
-            .bind(job_name)
-            .bind(upload_token_hash)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE prep_runs SET job_name = $2, upload_token_hash = $3, image = $4 WHERE id = $1",
+        )
+        .bind(run_id)
+        .bind(job_name)
+        .bind(upload_token_hash)
+        .bind(image)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -440,71 +567,84 @@ impl Store {
         .await
     }
 
-    /// Closes the running run `run_id` with `outcome` and stores its uploaded
-    /// kernel with the target's next version, in one transaction. An accepted
-    /// kernel supersedes the target's previous accepted one in the same
-    /// transaction. `None`, and nothing stored, when the run is not running.
-    pub async fn record_kernel_closing(
+    /// Closes the running run `run_id` with `outcome`, stores what is known
+    /// of it (`record`) and, when it uploaded one, its kernel with the
+    /// target's next version, in one transaction. An accepted kernel
+    /// supersedes the target's previous accepted one in the same transaction.
+    /// `None`, and nothing stored, when the run is not running.
+    pub async fn close_run_recorded(
         &self,
         run_id: i64,
         outcome: &str,
         detail: Option<&str>,
         now: DateTime<Utc>,
-        kernel: &NewKernel,
-    ) -> Result<Option<KernelRow>, sqlx::Error> {
+        record: &RunRecord,
+        kernel: Option<&NewKernel>,
+    ) -> Result<Option<ClosedRun>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT id FROM report_targets WHERE id = $1 FOR UPDATE")
-            .bind(kernel.target_id)
-            .execute(&mut *tx)
-            .await?;
-        let closed = sqlx::query(
+        if let Some(kernel) = kernel {
+            sqlx::query("SELECT id FROM report_targets WHERE id = $1 FOR UPDATE")
+                .bind(kernel.target_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let closed: Option<(Option<String>,)> = sqlx::query_as(
             "UPDATE prep_runs SET outcome = $2, detail = $3, finished_at = $4
-             WHERE id = $1 AND outcome = 'running'",
+             WHERE id = $1 AND outcome = 'running'
+             RETURNING image",
         )
         .bind(run_id)
         .bind(outcome)
         .bind(detail)
         .bind(now)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if closed == 0 {
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((image,)) = closed else {
             tx.rollback().await?;
             return Ok(None);
-        }
-        if kernel.accepted {
-            sqlx::query(
-                "UPDATE kernels SET status = 'superseded' WHERE target_id = $1 AND status = 'accepted'",
-            )
-            .bind(kernel.target_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let row: KernelRow = sqlx::query_as(
-            "INSERT INTO kernels (target_id, version, source, wasm, sha256, metadata, status,
-                                  rejection_reason, created_at, accepted_at)
-             VALUES ($1,
-                     (SELECT COALESCE(MAX(version), 0) + 1 FROM kernels WHERE target_id = $1),
-                     $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN $8 END)
-             RETURNING id, version",
-        )
-        .bind(kernel.target_id)
-        .bind(&kernel.source)
-        .bind(&kernel.wasm)
-        .bind(&kernel.sha256)
-        .bind(&kernel.metadata)
-        .bind(if kernel.accepted {
-            "accepted"
-        } else {
-            "rejected"
-        })
-        .bind(&kernel.rejection_reason)
-        .bind(kernel.created_at)
-        .bind(kernel.accepted)
-        .fetch_one(&mut *tx)
-        .await?;
+        };
+        let kernel_row = match kernel {
+            Some(kernel) => {
+                if kernel.accepted {
+                    sqlx::query(
+                        "UPDATE kernels SET status = 'superseded', closed_at = $2
+                         WHERE target_id = $1 AND status = 'accepted'",
+                    )
+                    .bind(kernel.target_id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                let row: KernelRow = sqlx::query_as(
+                    "INSERT INTO kernels (target_id, version, source, wasm, sha256, metadata, status,
+                                          rejection_reason, created_at, accepted_at, closed_at)
+                     VALUES ($1,
+                             (SELECT COALESCE(MAX(version), 0) + 1 FROM kernels WHERE target_id = $1),
+                             $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN $8 END,
+                             CASE WHEN $9 THEN NULL ELSE $8 END)
+                     RETURNING id, version",
+                )
+                .bind(kernel.target_id)
+                .bind(&kernel.source)
+                .bind(&kernel.wasm)
+                .bind(&kernel.sha256)
+                .bind(&kernel.metadata)
+                .bind(if kernel.accepted { "accepted" } else { "rejected" })
+                .bind(&kernel.rejection_reason)
+                .bind(kernel.created_at)
+                .bind(kernel.accepted)
+                .fetch_one(&mut *tx)
+                .await?;
+                Some(row)
+            }
+            None => None,
+        };
+        write_record(&mut tx, run_id, record, kernel_row.map(|row| row.id), now).await?;
         tx.commit().await?;
-        Ok(Some(row))
+        Ok(Some(ClosedRun {
+            image,
+            kernel: kernel_row,
+        }))
     }
 
     /// Closes a running run; false when it was not running.

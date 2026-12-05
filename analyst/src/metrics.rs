@@ -69,6 +69,34 @@ pub const KERNEL_ACCEPT_SECONDS: &str = "analyst_kernel_accept_seconds";
 /// Bucket bounds (seconds) for [`KERNEL_ACCEPT_SECONDS`]; the target is under 1 s.
 pub const ACCEPT_BUCKETS: &[f64] = &[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
 
+/// Histogram: CPU seconds of a preparation Job, from its cgroup, labelled `image` and `outcome`.
+pub const PREP_CPU_SECONDS: &str = "analyst_prep_cpu_seconds";
+/// Histogram: wall seconds of a preparation Job, labelled `image` and `outcome`.
+pub const PREP_WALL_SECONDS: &str = "analyst_prep_wall_seconds";
+/// Histogram: peak memory in bytes of a preparation Job, labelled `image` and `outcome`.
+pub const PREP_MEMORY_PEAK_BYTES: &str = "analyst_prep_memory_peak_bytes";
+/// Counter: kernels whose code (source, tests, WASM) was cleared by retention.
+pub const KERNEL_CODE_CLEARED_TOTAL: &str = "analyst_kernel_code_cleared_total";
+/// Gauge: Unix time of the last successful retention sweep.
+pub const RETENTION_LAST_SUCCESS: &str = "analyst_retention_last_success_timestamp";
+
+/// Bucket bounds (seconds) for [`PREP_CPU_SECONDS`] and [`PREP_WALL_SECONDS`]: a preparation
+/// takes minutes and is killed at `PREP_TIMEOUT`.
+pub const PREP_SECONDS_BUCKETS: &[f64] = &[
+    10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1200.0, 1800.0, 3600.0,
+];
+/// Bucket bounds (bytes) for [`PREP_MEMORY_PEAK_BYTES`], 256 MiB to 16 GiB.
+pub const PREP_MEMORY_BUCKETS: &[f64] = &[
+    268_435_456.0,
+    536_870_912.0,
+    1_073_741_824.0,
+    2_147_483_648.0,
+    3_221_225_472.0,
+    4_294_967_296.0,
+    8_589_934_592.0,
+    17_179_869_184.0,
+];
+
 /// Counter: notes consumed, labelled `outcome` (`stored`, `duplicate`, `rejected_unregistered`,
 /// `rejected_too_large`, `rejected_invalid`).
 pub const NOTES_TOTAL: &str = "analyst_notes_total";
@@ -87,6 +115,26 @@ pub fn describe() {
     );
     metrics::describe_counter!(NOTES_TOTAL, "Report notes consumed, by outcome");
     metrics::describe_counter!(KERNEL_UPLOADS_TOTAL, "Kernel uploads, by outcome");
+    metrics::describe_histogram!(
+        PREP_CPU_SECONDS,
+        "CPU seconds of a preparation Job from its cgroup, by image and outcome"
+    );
+    metrics::describe_histogram!(
+        PREP_WALL_SECONDS,
+        "Wall seconds of a preparation Job, by image and outcome"
+    );
+    metrics::describe_histogram!(
+        PREP_MEMORY_PEAK_BYTES,
+        "Peak memory of a preparation Job from its cgroup, by image and outcome"
+    );
+    metrics::describe_counter!(
+        KERNEL_CODE_CLEARED_TOTAL,
+        "Kernels whose code was cleared after the retention period"
+    );
+    metrics::describe_gauge!(
+        RETENTION_LAST_SUCCESS,
+        "Unix time of the last successful kernel code retention sweep"
+    );
     metrics::describe_counter!(
         KERNEL_REJECTIONS_TOTAL,
         "Rejected kernels, one per failed check"
@@ -107,6 +155,34 @@ pub fn describe() {
 
 pub(crate) fn targets(status: &'static str, count: i64) {
     metrics::gauge!(TARGETS, "status" => status).set(count as f64);
+}
+
+pub(crate) fn prep_run_stats(
+    image: Option<&str>,
+    outcome: &'static str,
+    stats: &crate::store::RunStats,
+) {
+    let image = image.unwrap_or("unknown").to_owned();
+    if let Some(cpu) = stats.cpu_seconds {
+        metrics::histogram!(PREP_CPU_SECONDS, "image" => image.clone(), "outcome" => outcome)
+            .record(cpu);
+    }
+    if let Some(wall) = stats.wall_seconds {
+        metrics::histogram!(PREP_WALL_SECONDS, "image" => image.clone(), "outcome" => outcome)
+            .record(wall);
+    }
+    if let Some(peak) = stats.memory_peak_bytes {
+        metrics::histogram!(PREP_MEMORY_PEAK_BYTES, "image" => image, "outcome" => outcome)
+            .record(peak as f64);
+    }
+}
+
+pub(crate) fn kernel_code_cleared(count: u64) {
+    metrics::counter!(KERNEL_CODE_CLEARED_TOTAL).increment(count);
+}
+
+pub(crate) fn retention_succeeded(at: chrono::DateTime<chrono::Utc>) {
+    metrics::gauge!(RETENTION_LAST_SUCCESS).set(at.timestamp() as f64);
 }
 
 pub(crate) fn kernel_upload(outcome: &'static str) {

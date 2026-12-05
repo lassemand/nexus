@@ -8,8 +8,14 @@
 #   PREP_UPLOAD_TOKEN   bearer token for that POST
 #   PREP_INPUT          the JSON document described in verdict/prep/README.md
 # Optional: PREP_MAX_TURNS (80), PREP_MAX_BUDGET_USD (15), PREP_MODEL (opus),
-# MFN_BASE (https://mfn.se), CLAUDE_BIN (claude).
+# MFN_BASE (https://mfn.se), CLAUDE_BIN (claude), CGROUP_DIR (/sys/fs/cgroup),
+# PREP_TRANSCRIPT_MAX_BYTES (8388608).
 set -euo pipefail
+
+# EPOCHREALTIME, with a dot whatever the locale.
+now() { local t="$EPOCHREALTIME"; printf '%s' "${t/,/.}"; }
+elapsed() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.3f", b - a }'; }
+started="$(now)"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=workspace.sh
@@ -21,6 +27,8 @@ PREP_MODEL="${PREP_MODEL:-opus}"
 PREP_MAX_TURNS="${PREP_MAX_TURNS:-80}"
 PREP_MAX_BUDGET_USD="${PREP_MAX_BUDGET_USD:-15}"
 FEED_PAGES="${FEED_PAGES:-6}"
+CGROUP_DIR="${CGROUP_DIR:-/sys/fs/cgroup}"
+TRANSCRIPT_MAX_BYTES="${PREP_TRANSCRIPT_MAX_BYTES:-8388608}"
 
 log() { printf '%s prep: %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -45,6 +53,7 @@ fetch_feed_page() {
   curl -fsS -g --retry 3 --max-time 60 -A 'nexus-analyst-prep' "$1"
 }
 
+fetch_started="$(now)"
 slug="$(jq -r '.company.mfn_slug // empty' "$WORK/input.json")"
 [[ -n "$slug" ]] || die "PREP_INPUT has no company.mfn_slug"
 wanted="$(jq -r '.previous_reports[].news_id' "$WORK/input.json" | sort -u)"
@@ -79,25 +88,123 @@ else
   log "no foreign report found: the abstain fixture is missing"
 fi
 
+fetch_seconds="$(elapsed "$fetch_started" "$(now)")"
+
 log "starting Claude Code (model $PREP_MODEL, max turns $PREP_MAX_TURNS, budget $PREP_MAX_BUDGET_USD USD)"
 cd "$WORK/kernel"
+claude_started="$(now)"
+stream="$WORK/claude-stream.jsonl"
 set +e
 "$CLAUDE_BIN" -p "$(cat "$VERDICT_DIR/prep/PROMPT.md")" \
   --agent analyst \
   --model "$PREP_MODEL" \
-  --output-format json \
+  --output-format stream-json \
+  --verbose \
   --max-turns "$PREP_MAX_TURNS" \
   --max-budget-usd "$PREP_MAX_BUDGET_USD" \
   --permission-mode dontAsk \
   --allowedTools Read Write Edit Glob Grep WebSearch WebFetch 'Bash(cargo *)' \
   --add-dir "$WORK" \
   --no-session-persistence \
-  > "$WORK/claude-result.json" 2> "$WORK/claude-stderr.log"
+  > "$stream" 2> "$WORK/claude-stderr.log"
 claude_status=$?
 set -e
+claude_seconds="$(elapsed "$claude_started" "$(now)")"
+
+# The stream is one JSON object per line. Its last `result` line is Claude
+# Code's final result; its `system` `init` line names the model and version.
+stream_object() {
+  jq -cR 'fromjson? | select(type == "object")' "$stream" 2>/dev/null | jq -c "select($1)" | "${2:-tail}" -n1
+}
+: > "$WORK/claude-result.json"
+stream_object '.type == "result"' tail > "$WORK/claude-result.json" || true
 [[ -s "$WORK/claude-result.json" ]] || echo '{}' > "$WORK/claude-result.json"
-jq -e . "$WORK/claude-result.json" >/dev/null 2>&1 || echo '{}' > "$WORK/claude-result.json"
+stream_object '.type == "system" and .subtype == "init"' head > "$WORK/claude-init.json" || true
+[[ -s "$WORK/claude-init.json" ]] || echo '{}' > "$WORK/claude-init.json"
 log "Claude Code exited with $claude_status; $(jq -r '"cost \(.total_cost_usd // "?") USD, \(.num_turns // "?") turns"' "$WORK/claude-result.json")"
+
+cgroup_cpu_seconds() {
+  [[ -r "$CGROUP_DIR/cpu.stat" ]] || return 0
+  awk '$1 == "usage_usec" { printf "%.3f", $2 / 1000000 }' "$CGROUP_DIR/cpu.stat"
+}
+
+cgroup_memory_peak() {
+  [[ -r "$CGROUP_DIR/memory.peak" ]] || return 0
+  local peak
+  peak="$(head -n1 "$CGROUP_DIR/memory.peak")"
+  [[ "$peak" =~ ^[0-9]+$ ]] && printf '%s' "$peak"
+  return 0
+}
+
+claude_code_version() {
+  local version
+  version="$(jq -r '.claude_code_version // empty' "$WORK/claude-init.json")"
+  if [[ -z "$version" ]]; then
+    version="$("$CLAUDE_BIN" --version 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
+  fi
+  printf '%s' "$version"
+}
+
+# What this Job knows about itself, as JSON: identity, what it used (read from
+# its own cgroup, null where a file is absent), the phases and Claude Code's
+# turns and tokens. $1 is the build time, empty when nothing was built.
+write_stats() {
+  local build_seconds="$1"
+  jq -n \
+    --arg version "$(claude_code_version)" \
+    --arg model "$(jq -r '.model // empty' "$WORK/claude-init.json")" \
+    --arg model_default "$PREP_MODEL" \
+    --arg cpu "$(cgroup_cpu_seconds)" \
+    --arg memory "$(cgroup_memory_peak)" \
+    --arg wall "$(elapsed "$started" "$(now)")" \
+    --arg fetch "$fetch_seconds" \
+    --arg claude "$claude_seconds" \
+    --arg build "$build_seconds" \
+    --slurpfile result "$WORK/claude-result.json" \
+    '
+    def num: if . == "" then null else tonumber end;
+    ($result[0] // {}) as $r
+    | {
+        claude_code_version: (if $version == "" then null else $version end),
+        model: (if $model != "" then $model else $model_default end),
+        cpu_seconds: ($cpu | num),
+        memory_peak_bytes: ($memory | num),
+        wall_seconds: ($wall | num),
+        fetch_seconds: ($fetch | num),
+        claude_seconds: ($claude | num),
+        build_seconds: ($build | num),
+        turns: ($r.num_turns // null),
+        input_tokens: ($r.usage.input_tokens // null),
+        output_tokens: ($r.usage.output_tokens // null)
+      }' > "$WORK/stats.json"
+}
+
+gzip_size() { gzip -9 -c | wc -c; }
+
+# The whole stream, gzip-compressed and base64 encoded, capped at
+# TRANSCRIPT_MAX_BYTES of gzip: a longer stream is cut after the last whole
+# line that fits, and marked truncated. Writes $WORK/transcript.json, which is
+# empty when Claude Code printed nothing.
+write_transcript() {
+  : > "$WORK/transcript.json"
+  [[ -s "$stream" ]] || return 0
+  local truncated=false
+  gzip -9 -c "$stream" > "$WORK/transcript.gz"
+  if [[ "$(wc -c < "$WORK/transcript.gz")" -gt "$TRANSCRIPT_MAX_BYTES" ]]; then
+    truncated=true
+    local lo=0 hi mid
+    hi="$(wc -l < "$stream")"
+    while (( lo < hi )); do
+      mid=$(( (lo + hi + 1) / 2 ))
+      if [[ "$(head -n "$mid" "$stream" | gzip_size)" -le "$TRANSCRIPT_MAX_BYTES" ]]; then lo="$mid"; else hi=$(( mid - 1 )); fi
+    done
+    head -n "$lo" "$stream" | gzip -9 -c > "$WORK/transcript.gz"
+    log "the transcript was cut to its first $lo lines to fit $TRANSCRIPT_MAX_BYTES bytes"
+  fi
+  base64 -w0 "$WORK/transcript.gz" > "$WORK/transcript.b64"
+  jq -n --rawfile data "$WORK/transcript.b64" --argjson truncated "$truncated" \
+    '{gzip_base64: $data, truncated: $truncated}' > "$WORK/transcript.json"
+}
 
 upload() {
   local body="$1" code
@@ -111,7 +218,12 @@ upload() {
 if [[ -f "$WORK/abort.json" ]]; then
   jq -e '.abort | strings' "$WORK/abort.json" >/dev/null || die "abort.json has no abort reason"
   log "the agent aborted: $(jq -r .abort "$WORK/abort.json")"
-  upload "$WORK/abort.json"
+  write_stats ""
+  write_transcript
+  jq -c --slurpfile stats "$WORK/stats.json" --slurpfile transcript "$WORK/transcript.json" \
+    '{abort: .abort, stats: $stats[0]} + (if $transcript[0] then {transcript: $transcript[0]} else {} end)' \
+    "$WORK/abort.json" > "$WORK/abort-upload.json"
+  upload "$WORK/abort-upload.json"
   exit 0
 fi
 
@@ -121,10 +233,12 @@ jq -e . "$WORK/kernel.json" >/dev/null || die "/work/kernel.json is not valid JS
 [[ -f "$WORK/kernel/src/lib.rs" ]] || die "the kernel has no src/lib.rs"
 
 log "building the kernel for wasm32"
+build_started="$(now)"
 (cd "$WORK/kernel" && cargo build --offline --release --target wasm32-unknown-unknown) >&2 || die "the kernel does not build"
 wasm="$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/verdict_kernel.wasm"
 [[ -f "$wasm" ]] || die "no wasm at $wasm"
 base64 -w0 "$wasm" > "$WORK/kernel.wasm.b64"
+build_seconds="$(elapsed "$build_started" "$(now)")"
 
 json_of_files() {
   # json_of_files <dir> <file...>: {"path relative to dir": "contents"} for each file
@@ -156,14 +270,20 @@ for f in "$fixtures"/*.txt; do
 done
 jq -s '.' "$WORK/fixture-items.jsonl" > "$fixture_list"
 
-jq -n \
+write_stats "$build_seconds"
+write_transcript
+
+jq -n -c \
   --rawfile source "$WORK/kernel/src/lib.rs" \
   --rawfile wasm "$WORK/kernel.wasm.b64" \
   --slurpfile tests "$WORK/tests.json" \
   --slurpfile kernel "$WORK/kernel.json" \
   --slurpfile fixtures "$fixture_list" \
   --slurpfile summary "$WORK/claude-result.json" \
-  '{source: $source, tests: $tests[0], wasm: $wasm, kernel: $kernel[0], fixtures: $fixtures[0], transcript_summary: $summary[0]}' \
+  --slurpfile stats "$WORK/stats.json" \
+  --slurpfile transcript "$WORK/transcript.json" \
+  '{source: $source, tests: $tests[0], wasm: $wasm, kernel: $kernel[0], fixtures: $fixtures[0], transcript_summary: $summary[0], stats: $stats[0]}
+   + (if $transcript[0] then {transcript: $transcript[0]} else {} end)' \
   > "$WORK/upload.json"
 
 log "uploading the kernel ($(wc -c < "$WORK/upload.json") bytes)"
