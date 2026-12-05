@@ -1071,7 +1071,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "sum by (reason) (increase(saxo_quote_stream_client_closed_total[15m]))",
-              "legendFormat": "closed: {{ \"{{\" }}reason{{ \"}}\" }}"
+              "legendFormat": "closed: {{ "{{" }}reason{{ "}}" }}"
             }
           ],
           "description": "Saxo connections lost and reopened, and clients gone by reason (client, slow_consumer, send_failed)."
