@@ -133,7 +133,7 @@ data:
           "id": 3,
           "type": "table",
           "title": "Past reports",
-          "description": "Released reports, newest first, with the share-price move on the first trading day the market could react: released before the open or intraday = that day, after the close or on a non-trading day = the next trading day. A status (for example missing_reaction_bar) replaces the number when the price data is not available. Review: moves above 40% are usually a split or share issue in unadjusted prices.",
+          "description": "Released reports, newest first, with the share-price move on the first trading day the market could react: released before the open or intraday = that day, after the close or on a non-trading day = the next trading day. A status (for example missing_reaction_bar) replaces the number when the price data is not available. Review: moves above 40% are usually a split or share issue in unadjusted prices. Caveat: the closes are unadjusted for dividends, so a report released on the company's ex-dividend day shows the dividend drop in its move (for example a Q3 report on the day the half-year dividend goes ex); compare such rows with care.",
           "gridPos": {
             "x": 0,
             "y": 8,
