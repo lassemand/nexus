@@ -63,7 +63,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "sum by (topic, outcome) (rate(signal_messages_total[5m]))",
-              "legendFormat": "{{topic}} {{outcome}}"
+              "legendFormat": "{{ "{{" }}topic{{ "}}" }} {{ "{{" }}outcome{{ "}}" }}"
             }
           ],
           "description": "Handled messages by topic and outcome. db_error_retried counts failed attempts."
@@ -102,7 +102,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "max by (topic) (signal_store_duration_seconds{quantile=\"0.5\"})",
-              "legendFormat": "p50 {{topic}}"
+              "legendFormat": "p50 {{ "{{" }}topic{{ "}}" }}"
             },
             {
               "refId": "B",
@@ -111,7 +111,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "max by (topic) (signal_store_duration_seconds{quantile=\"0.95\"})",
-              "legendFormat": "p95 {{topic}}"
+              "legendFormat": "p95 {{ "{{" }}topic{{ "}}" }}"
             }
           ],
           "description": "Time from receipt to commit per message."
@@ -150,7 +150,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "sum by (topic) (increase(signal_store_retries_total[5m]))",
-              "legendFormat": "retries {{topic}}"
+              "legendFormat": "retries {{ "{{" }}topic{{ "}}" }}"
             },
             {
               "refId": "B",
@@ -198,7 +198,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "sum by (topic) (kafka_consumergroup_lag{consumergroup=\"signal\"})",
-              "legendFormat": "{{topic}}"
+              "legendFormat": "{{ "{{" }}topic{{ "}}" }}"
             }
           ],
           "description": "From the Kafka Exporter."
@@ -237,7 +237,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "time() - max by (topic) (signal_last_processed_timestamp_seconds)",
-              "legendFormat": "{{topic}}"
+              "legendFormat": "{{ "{{" }}topic{{ "}}" }}"
             }
           ],
           "description": "Quiet topics grow without bound; that is normal for sparse topics."
@@ -282,7 +282,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "sum by (event_type, result) (increase(signal_nordic_events_total[1h]))",
-              "legendFormat": "{{event_type}} {{result}}"
+              "legendFormat": "{{ "{{" }}event_type{{ "}}" }} {{ "{{" }}result{{ "}}" }}"
             }
           ],
           "description": "Per hour."
@@ -327,7 +327,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "sum by (data_status) (increase(signal_reactions_computed_total[1h]))",
-              "legendFormat": "{{data_status}}"
+              "legendFormat": "{{ "{{" }}data_status{{ "}}" }}"
             }
           ],
           "description": "Per hour."
@@ -452,7 +452,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "sum by (pod) (rate(container_cpu_usage_seconds_total{namespace=\"signal\",container=\"signal\"}[5m]))",
-              "legendFormat": "{{pod}}"
+              "legendFormat": "{{ "{{" }}pod{{ "}}" }}"
             }
           ]
         },
@@ -490,7 +490,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "sum by (pod) (container_memory_working_set_bytes{namespace=\"signal\",container=\"signal\"})",
-              "legendFormat": "{{pod}}"
+              "legendFormat": "{{ "{{" }}pod{{ "}}" }}"
             }
           ]
         },
@@ -528,7 +528,7 @@ data:
                 "uid": "nexus-prometheus"
               },
               "expr": "sum by (pod) (increase(kube_pod_container_status_restarts_total{namespace=\"signal\"}[1h]))",
-              "legendFormat": "{{pod}}"
+              "legendFormat": "{{ "{{" }}pod{{ "}}" }}"
             }
           ]
         }
