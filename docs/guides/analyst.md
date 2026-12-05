@@ -121,6 +121,27 @@ Only `closed` trades with `-100 < pnl_pct` count toward any gain; every other tr
 
 **Alerts** (`infra/charts/nexus/prometheus/rules/nexus.rules.yml`, within 5 minutes of the condition): `AnalystPrepCoverageLow` (a report within 2 h has no accepted kernel; `analyst_next_report_seconds` below 7200), `AnalystPrepFailing` (3 or more preparation failures in 6 h), `AnalystPrepJobStuck` (a Job in namespace `analyst` active longer than `PREP_TIMEOUT` + 5 min, 2100 s at the chart's 1800 s: change both together) and `AnalystKernelRetentionStale` (`analyst_retention_last_success_timestamp` older than 3 h; the metric arrives with NEX-308, until then the alert is silent).
 
+## Kernel tools in `insight`
+
+With `ANALYST_DATABASE_URL` set, the `insight` MCP server opens a lazy, read-only connection (`default_transaction_read_only = on`) to the `analyst` database and offers three more tools; without it they are not registered and `insight` works as before. `list_analyst_kernels` (`ticker`, `mic`, `since`, `status`, `limit` up to 100) lists kernels with target, version, status, prep image, run outcome, CPU and wall seconds, turns, WASM size, declared metric keys and `code_available`. `get_analyst_kernel` (`kernel_id`, `include_source`, `include_transcript`) returns `kernel.json`, the acceptance `checks` with the failed checks, the run stats and the `sha256`; the Rust source, tests and the gunzipped transcript only on request, each cut at 200 KiB with a note, and "code cleared on <date>" once the retention sweep has cleared them. `get_analyst_kernel_results` (`kernel_id`) returns the decisions the kernel made with the metrics it read, `kernel_micros`, the trace id and each simulated trade. WASM bytes are never returned. The existing `insight_tool_*` metrics cover the new tools by name.
+
+**Owner, once, before the chart wires it in:** create a read-only role and put its URL in Vault.
+
+```sql
+-- as a superuser, connected to database analyst
+CREATE ROLE insight_ro LOGIN PASSWORD '<password>';
+GRANT CONNECT ON DATABASE analyst TO insight_ro;
+GRANT USAGE ON SCHEMA public TO insight_ro;
+GRANT SELECT ON kernels, prep_runs, prep_transcripts, report_targets, decisions, sim_trades TO insight_ro;
+```
+
+```bash
+vault kv patch secret/nexus/insight \
+  ANALYST_DATABASE_URL='postgres://insight_ro:<password>@nexus-postgres.nexus.svc.cluster.local:5432/analyst?sslmode=require'
+```
+
+The chart passes the key through its ExternalSecret in a second pull request, after the `insight` image that reads it is released (the chart only runs against the image it pins).
+
 ## Tracing
 
 Each release is one trace of the `analyst` service, root span `process special.events`, continuing the

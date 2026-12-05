@@ -5,3 +5,5 @@ tasks:
     inputs:
       # src/analyst.rs: #[sqlx::test(migrations = "../signal/migrations")].
       - '/signal/migrations/**/*'
+      # src/kernels.rs: #[sqlx::test(migrations = "../analyst/migrations")].
+      - '/analyst/migrations/**/*'
