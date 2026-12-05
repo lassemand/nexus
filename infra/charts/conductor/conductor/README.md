@@ -162,8 +162,10 @@ overrides), forces ExternalSecret `conductor-secret` to sync and waits for the
 Secret to hold the token's SHA-256, restarts `deploy/conductor` (the
 entrypoint's smoke check proves the token works) and checks that
 `conductor_claude_credential_expiry_timestamp_seconds{source="oauth_token"}`
-equals the date it wrote. The token is never printed, logged, put in an
-argument list or written to disk; the expiry is an estimate, because Claude does
+equals the date it wrote. The command never prints, logs, puts in an
+argument list or writes to disk the token (`claude setup-token` itself shows it
+on your terminal, so mind your scrollback); busy sets are checked again right
+before the restart; the expiry is an estimate, because Claude does
 not report it. `--force` restarts although turns are running; `--context`
 picks the kube context (default `orbstack`), `--vault-path` the Vault path. A
 failure says what was already changed and the command that finishes the job.

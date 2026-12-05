@@ -319,7 +319,7 @@ fn precheck(tools: &Tools, run: &Runner) -> Result<()> {
     Ok(())
 }
 
-fn check_busy(run: &Runner, opts: &Options) -> Result<()> {
+fn check_busy(run: &Runner, opts: &Options, state: &str) -> Result<()> {
     let started = Instant::now();
     loop {
         let busy = run
@@ -344,7 +344,7 @@ fn check_busy(run: &Runner, opts: &Options) -> Result<()> {
         }
         if !opts.wait || started.elapsed() >= opts.wait_timeout {
             bail!(
-                "restarting would kill these running turns: {}. Nothing was changed. \
+                "restarting would kill these running turns: {}. {state}. \
                  Use --wait to wait for them or --force to restart anyway",
                 busy.join(", ")
             );
@@ -477,7 +477,7 @@ pub fn rotate(tools: &Tools, opts: &Options) -> Result<()> {
 
     println!("checking vault and kube context `{}`", opts.context);
     precheck(tools, &run)?;
-    check_busy(&run, opts)?;
+    check_busy(&run, opts, "Nothing was changed")?;
 
     let (expiry, expiry_ts) =
         compute_expiry(Utc::now(), opts.valid_days, opts.expires_at.as_deref())?;
@@ -549,6 +549,11 @@ pub fn rotate(tools: &Tools, opts: &Options) -> Result<()> {
     println!("waiting for the Kubernetes Secret to carry the new token");
     wait_for_secret(&run, opts, &want_hash)
         .map_err(|e| after_vault("the Secret is not synced, the pod was not restarted", e))?;
+
+    let recheck_state = format!(
+        "Vault and the Secret are updated, pod not restarted: run `{restart_cmd}` when they finish"
+    );
+    check_busy(&run, opts, &recheck_state)?;
 
     println!("restarting deploy/conductor");
     run.kubectl_text(&["rollout", "restart", DEPLOYMENT])
@@ -723,7 +728,7 @@ mod tests {
             script(
                 "kubectl",
                 &format!(
-                    "case \"$*\" in\n *'sessions list'*) cat {d}/sessions.json;;\n *'get secret'*) cat {d}/secret;;\n *curl*) cat {d}/metrics;;\n *'rollout status'*) test ! -f {d}/rollout_fails || {{ echo timed out >&2; exit 1; }};;\n *logs*) echo 'pod log line';;\n esac"
+                    "case \"$*\" in\n *'sessions list'*) echo x >> {d}/calls; if [ -f {d}/busy_after_first ] && [ $(wc -l < {d}/calls) -gt 1 ]; then cat {d}/busy_after_first; else cat {d}/sessions.json; fi;;\n *'get secret'*) cat {d}/secret;;\n *curl*) cat {d}/metrics;;\n *'rollout status'*) test ! -f {d}/rollout_fails || {{ echo timed out >&2; exit 1; }};;\n *logs*) echo 'pod log line';;\n esac"
                 ),
             );
             Self { dir }
@@ -822,6 +827,31 @@ mod tests {
         o.force = true;
         rotate(&f.tools(), &o).unwrap();
         assert!(f.log().contains("kv patch"));
+    }
+
+    #[test]
+    fn a_turn_started_during_login_blocks_the_restart() {
+        let f = Fakes::new(IDLE, "1.7987616e+09");
+        std::fs::write(f.dir.join("busy_after_first"), BUSY).unwrap();
+        let err = rotate(&f.tools(), &options()).unwrap_err().to_string();
+        assert!(
+            err.contains("x (busy)")
+                && err.contains("Vault and the Secret are updated, pod not restarted")
+                && err.contains("rollout restart deploy/conductor -n conductor"),
+            "{err}"
+        );
+        let log = f.log();
+        assert!(log.contains("kv patch") && !log.contains("rollout restart"));
+    }
+
+    #[test]
+    fn force_restarts_despite_a_turn_started_during_login() {
+        let f = Fakes::new(IDLE, "1.7987616e+09");
+        std::fs::write(f.dir.join("busy_after_first"), BUSY).unwrap();
+        let mut o = options();
+        o.force = true;
+        rotate(&f.tools(), &o).unwrap();
+        assert!(f.log().contains("rollout restart"));
     }
 
     #[test]
