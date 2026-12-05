@@ -324,7 +324,7 @@ fn check_busy(run: &Runner, opts: &Options, state: &str) -> Result<()> {
     loop {
         let busy = run
             .sessions()
-            .context("could not list conductor's sessions")?;
+            .with_context(|| format!("could not list conductor's sessions. {state}"))?;
         if busy.is_empty() {
             return Ok(());
         }
