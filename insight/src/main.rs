@@ -1,15 +1,30 @@
 mod analyst;
+mod gunzip;
+mod kernels;
 mod metrics;
 
 use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use clap::Parser;
-use rmcp::{model::*, tool, Error as McpError, ServerHandler};
+use rmcp::{
+    handler::server::tool::ToolCallContext, model::*, service::RequestContext, tool,
+    Error as McpError, RoleServer, ServerHandler,
+};
 use serde::{Deserialize, Serialize};
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{
+    postgres::{PgConnectOptions, PgPoolOptions},
+    PgPool,
+};
 
 use crate::metrics::{db_error, observe, timed_db, SessionGuard, ToolOutput};
+
+/// The kernel terms every kernel tool's description explains.
+macro_rules! glossary {
+    () => {
+        "A kernel is a small Rust program, compiled to WASM, that the analyst prepares before each report: `find` reads the report's figures (the declared metrics) from the release text and `decide` turns those figures into buy, no_buy or abstain. A preparation run is the Job in which a Claude agent writes, tests and builds one kernel; the analyst accepts or rejects it after checks (load, declared, find, undeclared_key, foreign, decide, consistency). Shadow decisions (no_buy, abstain, skipped_no_kernel) are simulated like buys to show what would have happened; they are not actions taken. P&L is simulated, per share and fee-free, from the first tradable ask to the bid after the holding time."
+    };
+}
 
 #[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
 struct TradeResult {
@@ -35,6 +50,7 @@ fn parse_since_arg(since: Option<String>) -> Result<Option<DateTime<Utc>>, McpEr
 #[derive(Clone)]
 struct InsightServer {
     pool: PgPool,
+    analyst: Option<PgPool>,
     _session: Arc<SessionGuard>,
 }
 
@@ -116,6 +132,177 @@ impl InsightServer {
         )
         .await
     }
+}
+
+impl InsightServer {
+    #[tool(
+        description = concat!("List the analyst's kernels, newest first: target (ticker, MIC, fiscal period, expected date), version, status (candidate, accepted, rejected, superseded, spent), created and accepted times, the prep image, the preparation run's outcome, cpu_seconds, wall_seconds, turns, wasm_bytes, the declared metric keys and code_available (false once the analyst has cleared the code, 30 days after a kernel is finished). ", glossary!())
+    )]
+    async fn list_analyst_kernels(
+        &self,
+        #[tool(param)]
+        #[schemars(description = "Optional ticker to filter by")]
+        ticker: Option<String>,
+        #[tool(param)]
+        #[schemars(description = "Optional exchange MIC to filter by, e.g. XSTO")]
+        mic: Option<String>,
+        #[tool(param)]
+        #[schemars(
+            description = "Optional lower bound on the kernel's creation time, RFC 3339 or YYYY-MM-DD"
+        )]
+        since: Option<String>,
+        #[tool(param)]
+        #[schemars(
+            description = "Optional status: candidate, accepted, rejected, superseded or spent"
+        )]
+        status: Option<String>,
+        #[tool(param)]
+        #[schemars(description = "Maximum number of kernels (default 50, at most 100)")]
+        limit: Option<i64>,
+    ) -> Result<CallToolResult, McpError> {
+        observe(
+            "list_analyst_kernels",
+            self.list_analyst_kernels_body(ticker, mic, since, status, limit),
+        )
+        .await
+    }
+
+    #[tool(
+        description = concat!("Get one kernel: its kernel.json (declared metrics, lookup, decision rule), the acceptance checks with every failed check (why it was rejected), the preparation run's stats (image, Claude Code version, model, CPU, memory, wall time per phase, turns, tokens, sizes) and the sha256 of its WASM. On request also the Rust source and tests and the run's Claude transcript, each truncated to 200 KiB with a note; once the analyst has cleared the code it says \"code cleared on <date>\" instead. Never returns the WASM bytes. ", glossary!())
+    )]
+    async fn get_analyst_kernel(
+        &self,
+        #[tool(param)]
+        #[schemars(description = "The kernel id, from list_analyst_kernels")]
+        kernel_id: i64,
+        #[tool(param)]
+        #[schemars(description = "Include the Rust source and tests (default false)")]
+        include_source: Option<bool>,
+        #[tool(param)]
+        #[schemars(description = "Include the Claude transcript of the run (default false)")]
+        include_transcript: Option<bool>,
+    ) -> Result<CallToolResult, McpError> {
+        observe(
+            "get_analyst_kernel",
+            self.get_analyst_kernel_body(kernel_id, include_source, include_transcript),
+        )
+        .await
+    }
+
+    #[tool(
+        description = concat!("Get what a kernel did on real releases: each decision (buy, no_buy, abstain, skipped_no_kernel, kernel_error), the reason, the metrics it read from the release (key, current, prior, expected, unit), kernel_micros, the trace id, and the decision's simulated trade (entry, exit, pnl_pct, quote source, status). ", glossary!())
+    )]
+    async fn get_analyst_kernel_results(
+        &self,
+        #[tool(param)]
+        #[schemars(description = "The kernel id, from list_analyst_kernels")]
+        kernel_id: i64,
+    ) -> Result<CallToolResult, McpError> {
+        observe(
+            "get_analyst_kernel_results",
+            self.get_analyst_kernel_results_body(kernel_id),
+        )
+        .await
+    }
+
+    rmcp::tool_box!(InsightServer {
+        list_analyst_kernels,
+        get_analyst_kernel,
+        get_analyst_kernel_results
+    } kernel_tool_box);
+}
+
+impl InsightServer {
+    fn visible_tools(&self) -> Vec<Tool> {
+        let mut tools = Self::tool_box().list();
+        if self.analyst.is_some() {
+            tools.extend(Self::kernel_tool_box().list());
+        }
+        tools
+    }
+
+    fn analyst_pool(&self) -> Result<&PgPool, McpError> {
+        self.analyst
+            .as_ref()
+            .ok_or_else(|| McpError::invalid_params("tool not found", None))
+    }
+
+    async fn list_analyst_kernels_body(
+        &self,
+        ticker: Option<String>,
+        mic: Option<String>,
+        since: Option<String>,
+        status: Option<String>,
+        limit: Option<i64>,
+    ) -> Result<ToolOutput, McpError> {
+        let pool = self.analyst_pool()?;
+        let since = parse_since_arg(since)?;
+        let kernels = timed_db(
+            "list_analyst_kernels",
+            kernels::list_kernels(
+                pool,
+                ticker.as_deref(),
+                mic.as_deref(),
+                since,
+                status.as_deref(),
+                limit,
+            ),
+        )
+        .await
+        .map_err(db_error)?;
+        json_output(&kernels, kernels.len())
+    }
+
+    async fn get_analyst_kernel_body(
+        &self,
+        kernel_id: i64,
+        include_source: Option<bool>,
+        include_transcript: Option<bool>,
+    ) -> Result<ToolOutput, McpError> {
+        let pool = self.analyst_pool()?;
+        let kernel = timed_db(
+            "get_analyst_kernel",
+            kernels::get_kernel(
+                pool,
+                kernel_id,
+                include_source.unwrap_or(false),
+                include_transcript.unwrap_or(false),
+            ),
+        )
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| unknown_kernel(kernel_id))?;
+        json_output(&kernel, 1)
+    }
+
+    async fn get_analyst_kernel_results_body(
+        &self,
+        kernel_id: i64,
+    ) -> Result<ToolOutput, McpError> {
+        let pool = self.analyst_pool()?;
+        let results = timed_db(
+            "get_analyst_kernel_results",
+            kernels::kernel_results(pool, kernel_id),
+        )
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| unknown_kernel(kernel_id))?;
+        let rows = results["decisions"].as_array().map_or(0, Vec::len);
+        json_output(&results, rows)
+    }
+}
+
+fn unknown_kernel(kernel_id: i64) -> McpError {
+    McpError::invalid_params(format!("no kernel with id {kernel_id}"), None)
+}
+
+fn json_output<T: Serialize>(value: &T, rows: usize) -> Result<ToolOutput, McpError> {
+    let json = serde_json::to_string_pretty(value)
+        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    Ok(ToolOutput {
+        result: CallToolResult::success(vec![Content::text(json)]),
+        rows,
+    })
 }
 
 impl InsightServer {
@@ -280,7 +467,6 @@ impl InsightServer {
     }
 }
 
-#[tool(tool_box)]
 impl ServerHandler for InsightServer {
     fn get_info(&self) -> ServerInfo {
         ServerInfo {
@@ -295,6 +481,36 @@ impl ServerHandler for InsightServer {
             ),
         }
     }
+
+    async fn list_tools(
+        &self,
+        _: PaginatedRequestParam,
+        _: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult {
+            next_cursor: None,
+            tools: self.visible_tools(),
+        })
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParam,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let kernel_tool = Self::kernel_tool_box()
+            .map
+            .contains_key(request.name.as_ref());
+        let context = ToolCallContext::new(self, request, context);
+        if kernel_tool {
+            if self.analyst.is_none() {
+                return Err(McpError::invalid_params("tool not found", None));
+            }
+            Self::kernel_tool_box().call(context).await
+        } else {
+            Self::tool_box().call(context).await
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -303,11 +519,25 @@ struct Args {
     #[arg(long, env = "DATABASE_URL")]
     database_url: String,
 
+    /// Read-only connection to the analyst database; without it the kernel tools are not offered.
+    #[arg(long, env = "ANALYST_DATABASE_URL")]
+    analyst_database_url: Option<String>,
+
     #[arg(long, env = "PORT", default_value = "8080")]
     port: u16,
 
     #[arg(long, env = "METRICS_PORT", default_value = "9464")]
     metrics_port: u16,
+}
+
+/// A lazy pool on the analyst database whose sessions are read-only (`default_transaction_read_only`).
+fn analyst_pool(url: &str) -> anyhow::Result<PgPool> {
+    let options = url
+        .parse::<PgConnectOptions>()?
+        .options([("default_transaction_read_only", "on")]);
+    Ok(PgPoolOptions::new()
+        .max_connections(3)
+        .connect_lazy_with(options))
 }
 
 #[tokio::main]
@@ -336,6 +566,13 @@ async fn main() -> anyhow::Result<()> {
         .connect(&args.database_url)
         .await?;
 
+    let analyst = args
+        .analyst_database_url
+        .as_deref()
+        .map(analyst_pool)
+        .transpose()?;
+    tracing::info!(kernel_tools = analyst.is_some(), "analyst database");
+
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], args.port));
     tracing::info!(%addr, "insight MCP server listening");
 
@@ -343,10 +580,96 @@ async fn main() -> anyhow::Result<()> {
         .await?
         .with_service(move || InsightServer {
             pool: pool.clone(),
+            analyst: analyst.clone(),
             _session: SessionGuard::open(),
         })
         .cancelled()
         .await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KERNEL_TOOLS: [&str; 3] = [
+        "list_analyst_kernels",
+        "get_analyst_kernel",
+        "get_analyst_kernel_results",
+    ];
+
+    fn server(analyst: bool) -> InsightServer {
+        let lazy = |url: &str| {
+            PgPoolOptions::new().connect_lazy_with(url.parse::<PgConnectOptions>().expect("url"))
+        };
+        InsightServer {
+            pool: lazy("postgres://u:p@localhost/signal"),
+            analyst: analyst.then(|| lazy("postgres://u:p@localhost/analyst")),
+            _session: SessionGuard::open(),
+        }
+    }
+
+    fn names(server: &InsightServer) -> Vec<String> {
+        server
+            .visible_tools()
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn without_an_analyst_database_the_kernel_tools_are_absent() {
+        let names = names(&server(false));
+        assert!(names.contains(&"fetch_analyst_trades".to_owned()));
+        for tool in KERNEL_TOOLS {
+            assert!(
+                !names.contains(&tool.to_owned()),
+                "{tool} must not be listed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn with_an_analyst_database_the_kernel_tools_are_listed() {
+        let names = names(&server(true));
+        for tool in KERNEL_TOOLS {
+            assert!(names.contains(&tool.to_owned()), "{tool} must be listed");
+        }
+        assert!(names.contains(&"fetch_analyst_trades".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_kernel_tool_called_without_the_database_is_not_found() {
+        let server = server(false);
+        let error = server
+            .get_analyst_kernel_body(1, None, None)
+            .await
+            .err()
+            .expect("an error");
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(error.message, "tool not found");
+    }
+
+    #[tokio::test]
+    async fn kernel_tool_descriptions_explain_the_terms() {
+        for tool in kernel_tools() {
+            let description = tool.description.to_string();
+            assert!(
+                description.contains("A kernel is a small Rust program"),
+                "{}",
+                tool.name
+            );
+            assert!(description.contains("fee-free"), "{}", tool.name);
+        }
+    }
+
+    fn kernel_tools() -> Vec<Tool> {
+        InsightServer::kernel_tool_box().list()
+    }
+
+    #[test]
+    fn the_analyst_pool_is_lazy_and_rejects_a_bad_url() {
+        assert!(analyst_pool("not a url").is_err());
+    }
 }
