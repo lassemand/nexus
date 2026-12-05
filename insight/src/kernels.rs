@@ -224,6 +224,16 @@ fn text_json(text: &str, what: &str) -> Value {
     value
 }
 
+/// The value itself when its JSON text fits [`TEXT_LIMIT`], else its text cut at the limit with a note.
+fn bounded(value: Value, what: &str) -> Value {
+    let text = value.to_string();
+    if text.len() <= TEXT_LIMIT {
+        value
+    } else {
+        text_json(&text, what)
+    }
+}
+
 /// One kernel with its `kernel.json`, checks and run stats; `None` for an unknown id.
 ///
 /// The source, tests and transcript are included only on request, and replaced by a
@@ -333,7 +343,7 @@ pub async fn get_kernel(
         };
         out["tests"] = match parse_json(row.tests) {
             Value::Null => json!({ "note": "no tests stored" }),
-            tests => tests,
+            tests => bounded(tests, "tests"),
         };
     }
     if include_transcript {
@@ -735,6 +745,18 @@ mod tests {
             .expect("get")
             .is_none());
         assert!(kernel_results(&pool, 999).await.expect("results").is_none());
+    }
+
+    #[test]
+    fn large_tests_are_cut_and_small_ones_are_kept_whole() {
+        let small = json!({ "unit": "fn t() {}" });
+        assert_eq!(bounded(small.clone(), "tests"), small);
+        let large = json!({ "unit": "x".repeat(TEXT_LIMIT * 2) });
+        let cut = bounded(large, "tests");
+        assert!(cut["text"].as_str().is_some_and(|t| t.len() <= TEXT_LIMIT));
+        assert!(cut["note"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("tests truncated")));
     }
 
     #[test]
