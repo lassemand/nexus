@@ -1,7 +1,7 @@
 //! The example company's last four reports in two languages, and a foreign release.
 
 use verdict_bench_aho::{decide, find};
-use verdict_sdk::harness::{assert_abstains, assert_decisions, check_fixtures};
+use verdict_sdk::harness::{assert_abstains, assert_decisions, assert_drivers, check_fixtures};
 use verdict_sdk::{Lang, Report};
 
 #[path = "../../bench-common/fixtures.rs"]
@@ -28,6 +28,11 @@ fn find_then_decide_gives_the_expected_decisions() {
 #[test]
 fn decide_follows_the_rule_on_invented_metrics() {
     assert_decisions(decide, &fixtures::decision_cases());
+}
+
+#[test]
+fn decide_names_its_drivers() {
+    assert_drivers(decide, &fixtures::decision_cases());
 }
 
 #[test]

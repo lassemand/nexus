@@ -1,7 +1,7 @@
 //! The example company's last four reports in two languages, and a foreign release.
 
 use verdict_bench_anchored::{decide, find};
-use verdict_sdk::harness::{assert_abstains, assert_decisions, check_fixtures};
+use verdict_sdk::harness::{assert_abstains, assert_decisions, assert_drivers, check_fixtures};
 use verdict_sdk::{Decision, Lang, Report};
 
 #[path = "../../bench-common/fixtures.rs"]
@@ -28,6 +28,11 @@ fn find_then_decide_gives_the_expected_decisions() {
 #[test]
 fn decide_follows_the_rule_on_invented_metrics() {
     assert_decisions(decide, &fixtures::decision_cases());
+}
+
+#[test]
+fn decide_names_its_drivers() {
+    assert_drivers(decide, &fixtures::decision_cases());
 }
 
 #[test]
@@ -70,5 +75,5 @@ fn abstains_when_the_label_is_gone_from_both_lookups() {
     assert!(metrics.iter().all(|metric| metric.key != "farming_ebit"));
     let decided = decide(&metrics);
     assert_eq!(decided.decision, Decision::Abstain);
-    assert_eq!(decided.reason, "farming EBIT not found");
+    assert_eq!(decided.reason, "farming_ebit not found");
 }

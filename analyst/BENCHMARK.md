@@ -169,3 +169,48 @@ above still holds.
   error messages), even though the release path never calls it. Compiling happens once,
   at acceptance or startup, well inside the 1 s acceptance target; the 8 MiB module limit
   is far away.
+
+## After the decision drivers (NEX-312), 2026-12-06
+
+`decide` now returns one `Driver` per metric it used (`{key, expected, found, surprise,
+verdict, effect}`), and `verdict_run` writes them next to the metrics. In the bench kernels
+`decide` builds two drivers with `Driver::compare` (a `Decimal` subtraction, a division and
+a rounding for the surprise, and a few `Decimal` to string conversions) before it decides.
+
+Same host and commands as above (load average 4–6 on 10 CPUs), corpus re-fetched (2,398
+releases, 25.1 MB). `main` (before) and this change (after) were built side by side and run
+alternately, two runs each, 15 iterations.
+
+### Time per release, WASM (microseconds, p50 / p99)
+
+| run | empty kernel p50 | anchored | memmem window | aho (example) | aho (whole corpus) |
+| -- | -- | -- | -- | -- | -- |
+| before, 1 | 0.54 | 4.42 / 12.21 | 4.25 / 9.79 | 11.58 / 19.58 | 18.71 / 178.88 |
+| after, 1 | 0.62 | 4.88 / 12.75 | 4.92 / 8.46 | 11.17 / 21.83 | 19.21 / 183.67 |
+| before, 2 | 0.54 | 3.96 / 6.25 | 4.00 / 10.88 | 10.83 / 20.04 | 19.12 / 184.17 |
+| after, 2 | 0.58 | 4.88 / 9.21 | 4.92 / 8.71 | 10.96 / 19.88 | 18.96 / 180.34 |
+
+Every kernel stayed byte-identical to native on every release, and every pass criterion
+still holds.
+
+### Setup costs (once per kernel, run 1)
+
+| kernel | wasm bytes before → after | compile ms before → after |
+| -- | -- | -- |
+| anchored | 211,831 → 227,201 | 90.4 → 100.3 |
+| memmem | 203,136 → 223,803 | 91.8 → 97.3 |
+| aho | 366,693 → 333,541 | 162.6 → 163.0 |
+| skeleton (no lookup) | 140,176 → 142,668 | 54.8 → 58.8 |
+
+### Reading the results
+
+* **Kernel time p99 stays far under 1 ms.** The worst p99 is 22 µs on the example company
+  and 184 µs over the whole corpus (aho, which scans every release in full), unchanged
+  from before.
+* **The anchored and memmem kernels are about 0.5 to 0.9 µs slower at p50** (about 4.0–4.4
+  → 4.9 µs), the cost of computing and writing the two drivers; aho moved by less than the
+  run-to-run noise. The anchored p50 of 4.88 µs is close to its 5 µs criterion; it still
+  passes, with 0.12 µs to spare, so a further addition to `decide` or the JSON output
+  would break it. The fixed per-call cost of an empty kernel is unchanged (0.54–0.62 µs).
+* **Modules are 2–21 KB larger** (aho is smaller: its code was laid out differently), and
+  compile 4–10 ms longer; compilation happens once, at acceptance or startup.

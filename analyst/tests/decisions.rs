@@ -76,6 +76,7 @@ fn decision(
         decision: kind,
         reason: Some("because".into()),
         metrics: Vec::new(),
+        drivers: Vec::new(),
         kernel_micros: Some(17),
         error: None,
         trace_id: Some("0af7651916cd43dd8448eb211c80319c".into()),

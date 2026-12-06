@@ -65,11 +65,18 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 fn kernel_json(alpha_current: &str) -> Value {
+    kernel_json_dated(alpha_current, "2026-12-01")
+}
+
+fn kernel_json_dated(alpha_current: &str, source_date: &str) -> Value {
     json!({
         "lookup": "the key: value lines",
         "metrics": [
-            {"key": "alpha", "label": "Alpha", "why": "test", "expected": null, "located_by": "line"},
-            {"key": "beta", "label": "Beta", "why": "test", "expected": null, "located_by": "line"}
+            {"key": "alpha", "label": "Alpha", "role": "primary",
+             "why": "Alpha above its expectation lifts the earnings the share is priced on.",
+             "expected": {"value": "10", "unit": "MSEK", "source": "the prior period", "source_date": source_date},
+             "located_by": "line"},
+            {"key": "beta", "label": "Beta", "role": "context", "why": "recorded only", "expected": null, "located_by": "line"}
         ],
         "decision_rule": "alpha up is buy, down is no_buy, missing abstains",
         "fixtures": [
@@ -333,6 +340,9 @@ async fn an_accepted_kernel_is_stored_loaded_and_supersedes_the_previous_one(poo
         analyst::RunOutcome::Ok { verdict, .. } => {
             assert_eq!(verdict.decision, verdict_sdk::Decision::Buy);
             assert_eq!(verdict.metrics[0].expected.as_deref(), Some("10"));
+            assert_eq!(verdict.drivers.len(), 1);
+            assert_eq!(verdict.drivers[0].key, "alpha");
+            assert_eq!(verdict.drivers[0].effect, verdict_sdk::Effect::SupportsBuy);
         }
         analyst::RunOutcome::Err(error) => panic!("{error}"),
     }
@@ -371,6 +381,26 @@ async fn a_rejected_kernel_is_kept_with_its_failures_and_the_target_retries(pool
     assert_eq!(outcome, "rejected");
     assert_eq!(detail.as_deref(), Some(reason.as_str()));
     assert_eq!(api.target_status().await, TargetStatus::Waiting);
+}
+
+#[sqlx::test]
+async fn an_expectation_published_after_the_run_started_is_rejected_as_lookahead(pool: PgPool) {
+    let api = Api::start(pool).await;
+    sqlx::query("UPDATE prep_runs SET started_at = '2026-12-05T06:00:00Z' WHERE id = $1")
+        .bind(api.run_id)
+        .execute(&api.world.analyst)
+        .await
+        .expect("started_at moved");
+    let (status, body) = api
+        .post_json(&upload(kernel_json_dated("12.5", "2026-12-06")))
+        .await;
+    assert_eq!(status, 422, "{body}");
+    let failures = body["failures"].as_array().expect("failures");
+    assert_eq!(failures.len(), 1, "{body}");
+    assert_eq!(failures[0]["check"], "lookahead");
+    assert_eq!(failures[0]["key"], "alpha");
+    assert_eq!(failures[0]["expected"], "on or before 2026-12-05");
+    assert_eq!(failures[0]["got"], "2026-12-06");
 }
 
 #[sqlx::test]

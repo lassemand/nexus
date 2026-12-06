@@ -147,6 +147,9 @@ pub struct UploadRun {
     pub outcome: String,
     /// The SHA-256 (hex) of its upload token.
     pub upload_token_hash: String,
+    /// When the run started: the cutoff its kernel's expectations must
+    /// predate.
+    pub started_at: DateTime<Utc>,
 }
 
 /// An uploaded kernel to store, accepted or rejected.
@@ -559,7 +562,7 @@ impl Store {
     /// its outcome.
     pub async fn run_for_upload(&self, hash: &str) -> Result<Option<UploadRun>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT id, target_id, outcome, upload_token_hash FROM prep_runs
+            "SELECT id, target_id, outcome, upload_token_hash, started_at FROM prep_runs
              WHERE upload_token_hash = $1",
         )
         .bind(hash)

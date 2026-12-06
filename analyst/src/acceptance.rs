@@ -5,29 +5,40 @@
 //!   the values the agent declared, compared as decimals; it must report no
 //!   key the agent did not declare, and no current value for a declared key in
 //!   another company's report.
-//! * `decide` must give the declared decision on each invented case.
+//! * Every declared metric has a `role` (`primary`, `secondary` or `context`),
+//!   and at least one is `primary`. Every `primary` and `secondary` metric has
+//!   a `why` of more than one word (the mechanism: how a deviation from the
+//!   expectation moves the share price) and a dated `expected`
+//!   (`{value, unit, source, source_url?, source_date}`), published no later
+//!   than the run's cutoff, so no expectation can come from after it.
+//! * `decide` must give the declared decision on each invented case, with at
+//!   least one driver, every driver a declared key, no `context` driver that
+//!   changes the decision, and a `reason` that names a driver's key.
 //! * `verdict_run` must return the same metrics as `verdict_find`, so the
 //!   release path runs the code that was checked.
 //!
 //! The validator never knows a metric name and judges no strategy: it uses no
 //! historical outcome. [`validate`] is a pure function over the kernel's calls,
-//! `kernel.json` and the uploaded fixtures.
+//! `kernel.json`, the uploaded fixtures and the cutoff.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::str::FromStr;
 
+use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use verdict_sdk::{Decision, Lang};
+use verdict_sdk::{Decision, Effect, Lang};
 
 use crate::runtime::LoadedKernel;
-use crate::verdict::{KernelDecided, KernelMetric};
+use crate::verdict::{KernelDecided, KernelDriver, KernelMetric};
 use crate::KernelError;
 
 /// The fewest decision cases `kernel.json` must declare.
 pub const MIN_DECISION_CASES: usize = 3;
+/// The fewest words the `why` of a `primary` or `secondary` metric must have.
+pub const MIN_WHY_WORDS: usize = 2;
 
 /// A check that can reject a kernel; the label of `analyst_kernel_rejections_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -37,6 +48,14 @@ pub enum Check {
     Load,
     /// `kernel.json` declares too little.
     Declared,
+    /// A metric has no valid `role`, or no metric is `primary`.
+    Roles,
+    /// A `primary` or `secondary` metric's `why` is empty or one word.
+    Mechanism,
+    /// A `primary` or `secondary` metric has no valid dated `expected`.
+    Expectation,
+    /// An expectation was published after the run's cutoff.
+    Lookahead,
     /// `find` read a wrong or missing value from an own-company fixture.
     Find,
     /// `find` reported a key `kernel.json` does not declare.
@@ -45,19 +64,26 @@ pub enum Check {
     Foreign,
     /// `decide` gave another decision than declared.
     Decide,
+    /// A decision case's result has no drivers, or its reason names none.
+    Drivers,
     /// `verdict_run` returned other metrics than `verdict_find`.
     Consistency,
 }
 
 impl Check {
     /// Every check, in the order they run.
-    pub const ALL: [Check; 7] = [
+    pub const ALL: [Check; 12] = [
         Check::Load,
         Check::Declared,
+        Check::Roles,
+        Check::Mechanism,
+        Check::Expectation,
+        Check::Lookahead,
         Check::Find,
         Check::UndeclaredKey,
         Check::Foreign,
         Check::Decide,
+        Check::Drivers,
         Check::Consistency,
     ];
 
@@ -66,10 +92,15 @@ impl Check {
         match self {
             Check::Load => "load",
             Check::Declared => "declared",
+            Check::Roles => "roles",
+            Check::Mechanism => "mechanism",
+            Check::Expectation => "expectation",
+            Check::Lookahead => "lookahead",
             Check::Find => "find",
             Check::UndeclaredKey => "undeclared_key",
             Check::Foreign => "foreign",
             Check::Decide => "decide",
+            Check::Drivers => "drivers",
             Check::Consistency => "consistency",
         }
     }
@@ -130,7 +161,7 @@ pub struct Validation {
     /// Every failed check; empty means accepted.
     pub failures: Vec<Failure>,
     /// How many comparisons each check made, by check label.
-    pub ran: std::collections::BTreeMap<String, u32>,
+    pub ran: BTreeMap<String, u32>,
 }
 
 impl Validation {
@@ -153,7 +184,7 @@ impl Validation {
     pub fn load_failed(detail: impl Into<String>) -> Validation {
         Validation {
             failures: vec![Failure::new(Check::Load, "", detail)],
-            ran: std::collections::BTreeMap::new(),
+            ran: BTreeMap::new(),
         }
     }
 
@@ -239,6 +270,35 @@ impl KernelCalls for LoadedKernel {
 #[derive(Debug, Default, Deserialize)]
 struct DeclaredMetric {
     key: Option<String>,
+    #[serde(default)]
+    role: Value,
+    #[serde(default)]
+    why: Value,
+    #[serde(default)]
+    expected: Value,
+}
+
+/// What a declared metric does in the decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Primary,
+    Secondary,
+    Context,
+}
+
+impl Role {
+    fn parse(value: &Value) -> Option<Role> {
+        match value.as_str()? {
+            "primary" => Some(Role::Primary),
+            "secondary" => Some(Role::Secondary),
+            "context" => Some(Role::Context),
+            _ => None,
+        }
+    }
+
+    fn decides(self) -> bool {
+        self != Role::Context
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -339,10 +399,16 @@ fn brief(metrics: &[KernelMetric]) -> String {
 
 /// Checks a loaded kernel against `kernel.json` and the uploaded fixtures, and
 /// lists every failure. Nothing here knows a metric name.
+///
+/// `cutoff` is the latest instant an expectation may come from: the
+/// preparation run's start (`prep_runs.started_at`) for a live kernel, the
+/// test run's cutoff for a test run. An `expected.source_date` after its date
+/// (UTC) is look-ahead.
 pub fn validate(
     kernel: &dyn KernelCalls,
     kernel_json: &Value,
     fixtures: &[UploadedFixture],
+    cutoff: DateTime<Utc>,
 ) -> Validation {
     let mut result = Validation::default();
     let declared: Declared = match serde_json::from_value(kernel_json.clone()) {
@@ -363,9 +429,10 @@ pub fn validate(
         .collect();
 
     check_declared(&declared, &keys, &mut result);
+    let roles = check_metrics(&declared, cutoff, &mut result);
     check_find(kernel, &declared, &keys, fixtures, &mut result);
     check_foreign(kernel, &keys, fixtures, &mut result);
-    check_decide(kernel, &declared, &mut result);
+    check_decide(kernel, &declared, &roles, &mut result);
     check_consistency(kernel, fixtures, &mut result);
     result
 }
@@ -422,6 +489,153 @@ fn check_declared(declared: &Declared, keys: &BTreeSet<String>, result: &mut Val
                 format!("no decision case expects {name}"),
             ));
         }
+    }
+}
+
+fn metric_subject(metric: &DeclaredMetric, index: usize) -> String {
+    match &metric.key {
+        Some(_) => String::new(),
+        None => format!("metric {}", index + 1),
+    }
+}
+
+fn with_key(failure: Failure, metric: &DeclaredMetric) -> Failure {
+    match &metric.key {
+        Some(key) => failure.key(key),
+        None => failure,
+    }
+}
+
+/// Checks each metric's role, mechanism and expectation, and returns the role
+/// of every key that has a valid one.
+fn check_metrics(
+    declared: &Declared,
+    cutoff: DateTime<Utc>,
+    result: &mut Validation,
+) -> BTreeMap<String, Role> {
+    let mut roles = BTreeMap::new();
+    result.count(Check::Roles);
+    for (index, metric) in declared.metrics.iter().enumerate() {
+        let subject = metric_subject(metric, index);
+        let Some(role) = Role::parse(&metric.role) else {
+            result.fail(with_key(
+                Failure::new(
+                    Check::Roles,
+                    &subject,
+                    "role must be primary, secondary or context",
+                )
+                .values(
+                    Some("primary|secondary|context"),
+                    Some(&metric.role.to_string()),
+                ),
+                metric,
+            ));
+            continue;
+        };
+        if let Some(key) = &metric.key {
+            roles.insert(key.clone(), role);
+        }
+        if role.decides() {
+            result.count(Check::Mechanism);
+            let words = metric
+                .why
+                .as_str()
+                .map_or(0, |why| why.split_whitespace().count());
+            if words < MIN_WHY_WORDS {
+                result.fail(with_key(
+                    Failure::new(
+                        Check::Mechanism,
+                        &subject,
+                        "why must say, in at least one sentence, how a deviation from the expectation moves the share price",
+                    ),
+                    metric,
+                ));
+            }
+        }
+        if role.decides() || !metric.expected.is_null() {
+            check_expectation(metric, &subject, cutoff, result);
+        }
+    }
+    if !declared.metrics.is_empty() && !roles.values().any(|role| *role == Role::Primary) {
+        result.fail(Failure::new(
+            Check::Roles,
+            "",
+            "kernel.json declares no primary metric",
+        ));
+    }
+    roles
+}
+
+fn non_empty<'a>(object: &'a serde_json::Map<String, Value>, field: &str) -> Option<&'a str> {
+    object
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn check_expectation(
+    metric: &DeclaredMetric,
+    subject: &str,
+    cutoff: DateTime<Utc>,
+    result: &mut Validation,
+) {
+    result.count(Check::Expectation);
+    let fail = |result: &mut Validation, detail: &str| {
+        result.fail(with_key(
+            Failure::new(Check::Expectation, subject, detail),
+            metric,
+        ));
+    };
+    let Some(object) = metric.expected.as_object() else {
+        fail(
+            result,
+            "expected must be {value, unit, source, source_url?, source_date}",
+        );
+        return;
+    };
+    if non_empty(object, "value").is_none_or(|value| Decimal::from_str(value).is_err()) {
+        fail(result, "expected.value must be a decimal string");
+    }
+    if non_empty(object, "unit").is_none() {
+        fail(result, "expected.unit must be a non-empty string");
+    }
+    if non_empty(object, "source").is_none() {
+        fail(
+            result,
+            "expected.source must say where the expectation comes from",
+        );
+    }
+    if object
+        .get("source_url")
+        .is_some_and(|url| !url.is_null() && !url.is_string())
+    {
+        fail(result, "expected.source_url must be a string or absent");
+    }
+    let Some(date) = non_empty(object, "source_date")
+        .and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+    else {
+        fail(
+            result,
+            "expected.source_date must be the date the expectation was published, YYYY-MM-DD",
+        );
+        return;
+    };
+    result.count(Check::Lookahead);
+    let latest = cutoff.date_naive();
+    if date > latest {
+        result.fail(with_key(
+            Failure::new(
+                Check::Lookahead,
+                subject,
+                "the expectation was published after the run's cutoff",
+            )
+            .values(
+                Some(&format!("on or before {latest}")),
+                Some(&date.to_string()),
+            ),
+            metric,
+        ));
     }
 }
 
@@ -565,7 +779,12 @@ fn check_foreign(
     }
 }
 
-fn check_decide(kernel: &dyn KernelCalls, declared: &Declared, result: &mut Validation) {
+fn check_decide(
+    kernel: &dyn KernelCalls,
+    declared: &Declared,
+    roles: &BTreeMap<String, Role>,
+    result: &mut Validation,
+) {
     for (index, case) in declared.decision_cases.iter().enumerate() {
         let subject = format!("case {}", index + 1);
         let case = match serde_json::from_value::<DecisionCase>(case.clone()) {
@@ -603,9 +822,15 @@ fn check_decide(kernel: &dyn KernelCalls, declared: &Declared, result: &mut Vali
             continue;
         };
         result.count(Check::Decide);
-        match kernel.decide(&json) {
-            Ok(decided) if decided.decision == expected => {}
-            Ok(decided) => result.fail(
+        let decided = match kernel.decide(&json) {
+            Ok(decided) => decided,
+            Err(error) => {
+                result.fail(call_failed(&subject, "verdict_decide", &error));
+                continue;
+            }
+        };
+        if decided.decision != expected {
+            result.fail(
                 Failure::new(
                     Check::Decide,
                     &subject,
@@ -618,8 +843,80 @@ fn check_decide(kernel: &dyn KernelCalls, declared: &Declared, result: &mut Vali
                     Some(decision_name(expected)),
                     Some(decision_name(decided.decision)),
                 ),
+            );
+        }
+        check_drivers(&subject, &decided, roles, result);
+    }
+}
+
+fn effect_name(effect: Effect) -> &'static str {
+    match effect {
+        Effect::SupportsBuy => "supports_buy",
+        Effect::SupportsNoBuy => "supports_no_buy",
+        Effect::Veto => "veto",
+        Effect::None => "none",
+    }
+}
+
+fn driver_keys(drivers: &[KernelDriver]) -> String {
+    drivers
+        .iter()
+        .map(|driver| driver.key.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A decision must say which declared metrics drove it, and its reason must
+/// name at least one of them; a `context` metric never changes it.
+fn check_drivers(
+    subject: &str,
+    decided: &KernelDecided,
+    roles: &BTreeMap<String, Role>,
+    result: &mut Validation,
+) {
+    result.count(Check::Drivers);
+    if decided.drivers.is_empty() {
+        result.fail(Failure::new(
+            Check::Drivers,
+            subject,
+            "decide returned no drivers: one per metric it used",
+        ));
+        return;
+    }
+    let named = decided
+        .drivers
+        .iter()
+        .any(|driver| !driver.key.is_empty() && decided.reason.contains(&driver.key));
+    if !named {
+        result.fail(
+            Failure::new(Check::Drivers, subject, "the reason names no driver key")
+                .values(Some(&driver_keys(&decided.drivers)), Some(&decided.reason)),
+        );
+    }
+    let mut reported = BTreeSet::new();
+    for driver in &decided.drivers {
+        if !reported.insert(driver.key.as_str()) {
+            continue;
+        }
+        match roles.get(&driver.key) {
+            None => result.fail(
+                Failure::new(
+                    Check::Drivers,
+                    subject,
+                    "a driver's key is not a metric kernel.json declares with a role",
+                )
+                .key(&driver.key),
             ),
-            Err(error) => result.fail(call_failed(&subject, "verdict_decide", &error)),
+            Some(Role::Context) if driver.effect != Effect::None => result.fail(
+                Failure::new(
+                    Check::Drivers,
+                    subject,
+                    "a context metric must not change the decision",
+                )
+                .key(&driver.key)
+                .values(Some("none"), Some(effect_name(driver.effect))),
+            ),
+            Some(_) => {}
         }
     }
 }
@@ -678,12 +975,40 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
+    use chrono::TimeZone;
+    use verdict_sdk::DriverVerdict;
+
+    fn driver(key: &str, effect: Effect) -> KernelDriver {
+        KernelDriver {
+            key: key.to_owned(),
+            expected: Some("1200".into()),
+            found: Some("1234.5".into()),
+            surprise: Some("2.88".into()),
+            verdict: DriverVerdict::Beat,
+            effect,
+        }
+    }
+
     struct Fake {
         found: HashMap<String, Result<Vec<KernelMetric>, KernelError>>,
         ran: HashMap<String, Vec<KernelMetric>>,
         decisions: Vec<(String, Decision)>,
         decide_error: Option<KernelError>,
+        reason: String,
+        drivers: Vec<KernelDriver>,
+    }
+
+    impl Default for Fake {
+        fn default() -> Fake {
+            Fake {
+                found: HashMap::new(),
+                ran: HashMap::new(),
+                decisions: Vec::new(),
+                decide_error: None,
+                reason: "sales beat".into(),
+                drivers: vec![driver("sales", Effect::SupportsBuy)],
+            }
+        }
     }
 
     impl KernelCalls for Fake {
@@ -706,8 +1031,8 @@ mod tests {
                 .map_or(Decision::Abstain, |(_, decision)| *decision);
             Ok(KernelDecided {
                 decision,
-                reason: "fake".into(),
-                expected: Vec::new(),
+                reason: self.reason.clone(),
+                drivers: self.drivers.clone(),
             })
         }
 
@@ -737,9 +1062,27 @@ mod tests {
         }
     }
 
+    fn sales_expectation() -> Value {
+        json!({
+            "value": "1200",
+            "unit": "MSEK",
+            "source": "company-compiled consensus",
+            "source_url": "https://example.com/consensus",
+            "source_date": "2026-10-20"
+        })
+    }
+
     fn kernel_json(expected: Value) -> Value {
         json!({
-            "metrics": [{"key": "sales"}, {"key": "ebit"}],
+            "metrics": [
+                {
+                    "key": "sales",
+                    "role": "primary",
+                    "why": "A sales beat against consensus lifts the earnings estimates the share is priced on.",
+                    "expected": sales_expectation()
+                },
+                {"key": "ebit", "role": "context", "why": "recorded", "expected": null}
+            ],
             "fixtures": [
                 {"news_id": "n1", "lang": "en", "foreign": false, "expected": expected},
                 {"news_id": "other-1", "lang": "en", "foreign": true, "expected": []}
@@ -783,13 +1126,231 @@ mod tests {
         validation.failures.iter().map(|f| f.check).collect()
     }
 
+    fn prep_started() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 11, 2, 6, 0, 0)
+            .single()
+            .expect("valid instant")
+    }
+
+    fn validate(
+        kernel: &dyn KernelCalls,
+        kernel_json: &Value,
+        fixtures: &[UploadedFixture],
+    ) -> Validation {
+        super::validate(kernel, kernel_json, fixtures, prep_started())
+    }
+
     #[test]
     fn an_exact_match_is_accepted() {
         let validation = validate(&good(), &kernel_json(expected_both()), &uploads());
         assert!(validation.accepted(), "{}", validation.summary());
         assert_eq!(validation.ran["find"], 2);
         assert_eq!(validation.ran["decide"], 3);
+        assert_eq!(validation.ran["drivers"], 3);
+        assert_eq!(validation.ran["expectation"], 1);
+        assert_eq!(validation.ran["lookahead"], 1);
         assert_eq!(validation.ran["consistency"], 1);
+    }
+
+    #[test]
+    fn no_primary_metric_is_rejected() {
+        let mut json = kernel_json(expected_both());
+        json["metrics"][0]["role"] = json!("secondary");
+        let validation = validate(&good(), &json, &uploads());
+        assert_eq!(checks(&validation), [Check::Roles]);
+        assert_eq!(
+            validation.failures[0].detail,
+            "kernel.json declares no primary metric"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_unknown_role_is_rejected() {
+        let mut json = kernel_json(expected_both());
+        json["metrics"][1]["role"] = json!("important");
+        let validation = validate(&good(), &json, &uploads());
+        assert_eq!(checks(&validation), [Check::Roles]);
+        assert_eq!(validation.failures[0].key.as_deref(), Some("ebit"));
+        assert_eq!(validation.failures[0].got.as_deref(), Some("\"important\""));
+
+        let mut json = kernel_json(expected_both());
+        json["metrics"][0]
+            .as_object_mut()
+            .expect("object")
+            .remove("role");
+        let validation = validate(&good(), &json, &uploads());
+        assert!(validation.failed_checks().contains(&Check::Roles));
+    }
+
+    #[test]
+    fn an_empty_or_one_word_why_is_rejected() {
+        for why in [json!(""), json!("revenue"), json!("  sales  "), Value::Null] {
+            let mut json = kernel_json(expected_both());
+            json["metrics"][0]["why"] = why.clone();
+            let validation = validate(&good(), &json, &uploads());
+            assert_eq!(checks(&validation), [Check::Mechanism], "{why}");
+            assert_eq!(validation.failures[0].key.as_deref(), Some("sales"));
+        }
+    }
+
+    #[test]
+    fn a_context_metric_needs_no_mechanism_or_expectation() {
+        let mut json = kernel_json(expected_both());
+        json["metrics"][1]["why"] = json!("");
+        let validation = validate(&good(), &json, &uploads());
+        assert!(validation.accepted(), "{}", validation.summary());
+    }
+
+    #[test]
+    fn a_primary_or_secondary_metric_without_expected_is_rejected() {
+        let mut json = kernel_json(expected_both());
+        json["metrics"][0]["expected"] = Value::Null;
+        let validation = validate(&good(), &json, &uploads());
+        assert_eq!(checks(&validation), [Check::Expectation]);
+
+        let mut json = kernel_json(expected_both());
+        json["metrics"][1]["role"] = json!("secondary");
+        json["metrics"][1]["why"] =
+            json!("A margin miss signals cost pressure the market reprices at once.");
+        let validation = validate(&good(), &json, &uploads());
+        assert_eq!(checks(&validation), [Check::Expectation]);
+        assert_eq!(validation.failures[0].key.as_deref(), Some("ebit"));
+    }
+
+    #[test]
+    fn an_incomplete_expected_is_rejected_field_by_field() {
+        let mut json = kernel_json(expected_both());
+        json["metrics"][0]["expected"] = json!({
+            "value": 1200,
+            "unit": "",
+            "source_url": 5,
+            "source_date": "20 Oct 2026"
+        });
+        let validation = validate(&good(), &json, &uploads());
+        let details: Vec<&str> = validation
+            .failures
+            .iter()
+            .map(|f| f.detail.as_str())
+            .collect();
+        assert_eq!(
+            details,
+            [
+                "expected.value must be a decimal string",
+                "expected.unit must be a non-empty string",
+                "expected.source must say where the expectation comes from",
+                "expected.source_url must be a string or absent",
+                "expected.source_date must be the date the expectation was published, YYYY-MM-DD",
+            ]
+        );
+        assert!(checks(&validation).iter().all(|c| *c == Check::Expectation));
+        let mut json = kernel_json(expected_both());
+        json["metrics"][0]["expected"]
+            .as_object_mut()
+            .expect("object")
+            .remove("source_url");
+        assert!(validate(&good(), &json, &uploads()).accepted());
+    }
+
+    #[test]
+    fn an_expectation_after_the_preparation_start_is_look_ahead() {
+        let mut json = kernel_json(expected_both());
+        json["metrics"][0]["expected"]["source_date"] = json!("2026-11-03");
+        let validation = validate(&good(), &json, &uploads());
+        assert_eq!(checks(&validation), [Check::Lookahead]);
+        let failure = &validation.failures[0];
+        assert_eq!(failure.key.as_deref(), Some("sales"));
+        assert_eq!(failure.expected.as_deref(), Some("on or before 2026-11-02"));
+        assert_eq!(failure.got.as_deref(), Some("2026-11-03"));
+
+        json["metrics"][0]["expected"]["source_date"] = json!("2026-11-02");
+        assert!(
+            validate(&good(), &json, &uploads()).accepted(),
+            "the cutoff's own day"
+        );
+    }
+
+    #[test]
+    fn a_test_run_passes_its_own_cutoff() {
+        let json = kernel_json(expected_both());
+        let early = Utc
+            .with_ymd_and_hms(2026, 10, 19, 23, 59, 59)
+            .single()
+            .expect("instant");
+        let validation = super::validate(&good(), &json, &uploads(), early);
+        assert_eq!(checks(&validation), [Check::Lookahead]);
+        assert_eq!(
+            validation.failures[0].expected.as_deref(),
+            Some("on or before 2026-10-19")
+        );
+        let later = Utc
+            .with_ymd_and_hms(2026, 10, 20, 0, 0, 0)
+            .single()
+            .expect("instant");
+        assert!(super::validate(&good(), &json, &uploads(), later).accepted());
+    }
+
+    #[test]
+    fn a_context_expectation_from_the_future_is_look_ahead_too() {
+        let mut json = kernel_json(expected_both());
+        let mut future = sales_expectation();
+        future["source_date"] = json!("2027-01-01");
+        json["metrics"][1]["expected"] = future;
+        let validation = validate(&good(), &json, &uploads());
+        assert_eq!(checks(&validation), [Check::Lookahead]);
+        assert_eq!(validation.failures[0].key.as_deref(), Some("ebit"));
+    }
+
+    #[test]
+    fn a_decision_without_drivers_is_rejected() {
+        let mut fake = good();
+        fake.drivers = Vec::new();
+        let validation = validate(&fake, &kernel_json(expected_both()), &uploads());
+        assert_eq!(checks(&validation), [Check::Drivers; 3]);
+        assert_eq!(validation.failures[0].subject, "case 1");
+        assert!(validation.failures[0]
+            .detail
+            .starts_with("decide returned no drivers"));
+    }
+
+    #[test]
+    fn a_reason_that_names_no_driver_is_rejected() {
+        let mut fake = good();
+        fake.reason = "looks strong".into();
+        let validation = validate(&fake, &kernel_json(expected_both()), &uploads());
+        assert_eq!(checks(&validation), [Check::Drivers; 3]);
+        let failure = &validation.failures[0];
+        assert_eq!(failure.detail, "the reason names no driver key");
+        assert_eq!(failure.expected.as_deref(), Some("sales"));
+        assert_eq!(failure.got.as_deref(), Some("looks strong"));
+    }
+
+    #[test]
+    fn an_undeclared_driver_or_a_deciding_context_driver_is_rejected() {
+        let mut fake = good();
+        fake.drivers = vec![
+            driver("sales", Effect::SupportsBuy),
+            driver("invented", Effect::None),
+            driver("ebit", Effect::Veto),
+        ];
+        let validation = validate(&fake, &kernel_json(expected_both()), &uploads());
+        assert_eq!(checks(&validation), [Check::Drivers; 6]);
+        assert_eq!(validation.failures[0].key.as_deref(), Some("invented"));
+        assert_eq!(validation.failures[1].key.as_deref(), Some("ebit"));
+        assert_eq!(validation.failures[1].got.as_deref(), Some("veto"));
+
+        fake.drivers = vec![
+            driver("sales", Effect::SupportsBuy),
+            driver("ebit", Effect::None),
+        ];
+        assert!(validate(&fake, &kernel_json(expected_both()), &uploads()).accepted());
+    }
+
+    #[test]
+    fn the_new_checks_have_their_labels() {
+        let labels: Vec<&str> = Check::ALL.iter().map(|c| c.as_str()).collect();
+        for label in ["roles", "mechanism", "expectation", "lookahead", "drivers"] {
+            assert!(labels.contains(&label), "{label}");
+        }
     }
 
     #[test]

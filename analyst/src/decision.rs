@@ -6,7 +6,7 @@ use sqlx::types::Json;
 
 use crate::store::Store;
 use crate::types::TargetStatus;
-use crate::verdict::KernelMetric;
+use crate::verdict::{KernelDriver, KernelMetric};
 
 /// What the analyst decided about one release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,6 +123,8 @@ pub struct NewDecision {
     pub reason: Option<String>,
     /// The kernel's metrics.
     pub metrics: Vec<KernelMetric>,
+    /// The metrics that drove the kernel's decision; not sent on Kafka.
+    pub drivers: Vec<KernelDriver>,
     /// Microseconds the kernel took.
     pub kernel_micros: Option<i64>,
     /// The error kind of a kernel error.
@@ -199,6 +201,8 @@ pub struct StoredDecision {
     pub reason: Option<String>,
     /// The kernel's metrics.
     pub metrics: Json<Vec<KernelMetric>>,
+    /// The metrics that drove the kernel's decision.
+    pub drivers: Json<Vec<KernelDriver>>,
     /// Microseconds the kernel took.
     pub kernel_micros: Option<i64>,
     /// The error kind of a kernel error.
@@ -230,7 +234,7 @@ pub enum Recorded {
 }
 
 const DECISION_COLUMNS: &str = "id, target_id, kernel_id, news_id, ticker, exchange_mic, lang, \
-     fiscal_period, published_at, received_at, decided_at, decision, reason, metrics, \
+     fiscal_period, published_at, received_at, decided_at, decision, reason, metrics, drivers, \
      kernel_micros, error, trace_id";
 
 /// Releases of one company this close in time are language versions of the same
@@ -269,8 +273,9 @@ impl Store {
         }
         let inserted: Option<(i64,)> = sqlx::query_as(
             "INSERT INTO decisions (target_id, kernel_id, news_id, ticker, exchange_mic, lang, fiscal_period,
-                 published_at, received_at, decided_at, decision, reason, metrics, kernel_micros, error, trace_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                 published_at, received_at, decided_at, decision, reason, metrics, kernel_micros, error, trace_id,
+                 drivers)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
              ON CONFLICT (news_id) DO NOTHING
              RETURNING id",
         )
@@ -290,6 +295,7 @@ impl Store {
         .bind(new.kernel_micros)
         .bind(&new.error)
         .bind(&new.trace_id)
+        .bind(Json(&new.drivers))
         .fetch_optional(&mut *tx)
         .await?;
         let Some((id,)) = inserted else {

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use verdict_sdk::Decision;
+use verdict_sdk::{Decision, DriverVerdict, Effect};
 
 /// One metric in a kernel's verdict, as the analyst reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,31 @@ pub struct KernelVerdict {
     pub reason: String,
     /// Every metric the kernel found.
     pub metrics: Vec<KernelMetric>,
+    /// The metrics that drove the decision; empty for a kernel built before
+    /// drivers existed.
+    #[serde(default)]
+    pub drivers: Vec<KernelDriver>,
+}
+
+/// One metric `decide` used and what it did to the decision. Same shape as
+/// `verdict_sdk::Driver`, stored in `decisions.drivers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelDriver {
+    /// The metric's key.
+    pub key: String,
+    /// What was expected, a decimal string.
+    #[serde(default)]
+    pub expected: Option<String>,
+    /// What `find` read, a decimal string.
+    #[serde(default)]
+    pub found: Option<String>,
+    /// `found` against `expected`: percentage points for `%`, else relative %.
+    #[serde(default)]
+    pub surprise: Option<String>,
+    /// Beat, miss, inline or missing.
+    pub verdict: DriverVerdict,
+    /// What it did to the decision.
+    pub effect: Effect,
 }
 
 /// What `verdict_find` returns.
@@ -35,15 +60,6 @@ pub struct KernelFound {
     pub metrics: Vec<KernelMetric>,
 }
 
-/// The value `decide` compared one metric against.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KernelExpected {
-    /// The metric's key.
-    pub key: String,
-    /// The expected value.
-    pub value: String,
-}
-
 /// What `verdict_decide` returns. Same shape as `verdict_sdk::Decided`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelDecided {
@@ -51,7 +67,7 @@ pub struct KernelDecided {
     pub decision: Decision,
     /// Why, in one short sentence.
     pub reason: String,
-    /// The expected value per key the rule compared against.
+    /// The metrics that drove the decision.
     #[serde(default)]
-    pub expected: Vec<KernelExpected>,
+    pub drivers: Vec<KernelDriver>,
 }

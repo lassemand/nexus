@@ -21,7 +21,7 @@ use crate::sink::DecisionSink;
 use crate::spans::{record_failure, trace_id_of};
 use crate::store::{Store, Target};
 use crate::types::{ReportKind, TargetStatus};
-use crate::verdict::KernelMetric;
+use crate::verdict::{KernelDriver, KernelMetric};
 
 /// Releases of one company this close in time are language versions of the
 /// same report, for a release that has no target.
@@ -344,6 +344,7 @@ impl ReleaseProcessor {
         let mut kernel_id = None;
         let mut kernel_micros = None;
         let mut metrics_found: Vec<KernelMetric> = Vec::new();
+        let mut drivers_found: Vec<KernelDriver> = Vec::new();
         let mut error_kind = None;
         let mut used_kernel = None;
         let (kind, reason) = if let Some(reason) = twin {
@@ -387,6 +388,7 @@ impl ReleaseProcessor {
                             run_span.record("analyst.kernel_micros", micros);
                             run_span.record("nexus.decision", decision.as_str());
                             metrics_found = verdict.metrics;
+                            drivers_found = verdict.drivers;
                             (decision, verdict.reason)
                         }
                         RunOutcome::Err(failure) => {
@@ -414,6 +416,7 @@ impl ReleaseProcessor {
             decision: kind,
             reason: Some(reason),
             metrics: metrics_found,
+            drivers: drivers_found,
             kernel_micros,
             error: error_kind,
             trace_id,

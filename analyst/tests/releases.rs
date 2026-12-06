@@ -56,6 +56,15 @@ async fn a_release_with_a_kernel_gives_one_decision_one_event_and_settles_the_re
     );
     assert_eq!(stored.reason.as_deref(), Some("group and farming EBIT up"));
     assert_eq!(stored.metrics.0.len(), 3);
+    let drivers = &stored.drivers.0;
+    assert_eq!(drivers.len(), 2);
+    assert_eq!(drivers[0].key, "group_ebit");
+    assert_eq!(drivers[0].expected.as_deref(), Some("400"));
+    assert_eq!(drivers[0].found.as_deref(), Some("459"));
+    assert_eq!(drivers[0].surprise.as_deref(), Some("14.75"));
+    assert_eq!(drivers[0].verdict, verdict_sdk::DriverVerdict::Beat);
+    assert_eq!(drivers[0].effect, verdict_sdk::Effect::SupportsBuy);
+    assert_eq!(drivers[1].verdict, verdict_sdk::DriverVerdict::Miss);
     assert!(stored.kernel_micros.is_some());
     assert_eq!(stored.published_at, at(7, 0, 0));
 
@@ -217,6 +226,7 @@ async fn a_kernel_that_traps_gives_a_kernel_error_and_the_service_goes_on(pool: 
         .expect("query")
         .expect("stored");
     assert_eq!(stored.error.as_deref(), Some("trap"));
+    assert!(stored.drivers.0.is_empty(), "no verdict, no drivers");
     assert!(
         rig.hand_off.signals().is_empty(),
         "a kernel error is not traded"

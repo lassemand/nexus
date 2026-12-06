@@ -18,10 +18,11 @@ pub fn find(_report: &Report) -> Vec<Metric> {
 
 /// Decides from the metrics alone, never from the text.
 ///
-/// A real kernel applies its written decision rule and abstains when a metric
-/// it needs is missing. This skeleton has no rule, so it abstains.
+/// A real kernel applies its written decision rule, abstains when a metric it
+/// needs is missing, and returns one driver per metric it used. This skeleton
+/// has no rule and no metric, so it abstains with no drivers.
 pub fn decide(_metrics: &[Metric]) -> Decided {
-    Decided::abstain("no lookup defined")
+    Decided::abstain("no lookup defined", Vec::new())
 }
 
 export_kernel!(crate::find, crate::decide);

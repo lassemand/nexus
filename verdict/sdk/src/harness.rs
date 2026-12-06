@@ -3,7 +3,8 @@
 //!
 //! The checks are the ones the analyst runs before it accepts a kernel:
 //! [`check_fixtures`] tests `find` on the company's previous reports,
-//! [`check_decisions`] tests `decide` on invented metrics, and
+//! [`check_decisions`] tests `decide` on invented metrics, [`check_drivers`]
+//! tests that each of those decisions says which metrics drove it, and
 //! [`check_foreign`] tests that `find` reads nothing from another company's
 //! report.
 
@@ -12,7 +13,9 @@ use std::hint::black_box;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use crate::{Decide, Decimal, Decision, Find, Lang, Metric, Report};
+use crate::{
+    Decide, Decided, Decimal, Decision, DriverVerdict, Effect, Find, Lang, Metric, Report,
+};
 
 /// One release and what `find` must read from it.
 #[derive(Debug, Clone)]
@@ -37,6 +40,9 @@ pub struct DecisionCase<'a> {
     pub metrics: Vec<Metric>,
     /// The decision it must return.
     pub expected_decision: Decision,
+    /// Drivers it must return, as `(key, verdict, effect)`; it may return
+    /// more. Empty checks only what [`check_drivers`] always checks.
+    pub expected_drivers: Vec<(&'a str, DriverVerdict, Effect)>,
 }
 
 fn shown(value: Option<&str>) -> String {
@@ -162,6 +168,74 @@ pub fn assert_decisions(decide: Decide, cases: &[DecisionCase]) {
     }
 }
 
+/// The problems with the drivers of one decision, the way the analyst
+/// rejects them: none at all, or a `reason` that names no driver's key.
+pub fn driver_problems(decided: &Decided) -> Vec<String> {
+    if decided.drivers.is_empty() {
+        return vec!["decide returned no drivers".to_owned()];
+    }
+    let named = decided
+        .drivers
+        .iter()
+        .any(|driver| !driver.key.is_empty() && decided.reason.contains(driver.key.as_ref()));
+    if named {
+        Vec::new()
+    } else {
+        vec![format!(
+            "the reason \"{}\" names no driver key",
+            decided.reason
+        )]
+    }
+}
+
+/// Runs `decide` on every case and checks its drivers: at least one, a
+/// `reason` that names a driver's key, and every driver in the case's
+/// `expected_drivers` with that verdict and effect.
+///
+/// # Errors
+///
+/// Returns each case's problems, one per line.
+pub fn check_drivers(decide: Decide, cases: &[DecisionCase]) -> Result<(), String> {
+    let mut diff = String::new();
+    for case in cases {
+        let decided = decide(&case.metrics);
+        for problem in driver_problems(&decided) {
+            let _ = writeln!(diff, "{}: {problem}", case.name);
+        }
+        for (key, verdict, effect) in &case.expected_drivers {
+            match decided.drivers.iter().find(|driver| driver.key == *key) {
+                None => {
+                    let _ = writeln!(diff, "{}: {key}: no driver", case.name);
+                }
+                Some(driver) if driver.verdict != *verdict || driver.effect != *effect => {
+                    let _ = writeln!(
+                        diff,
+                        "{}: {key}: expected {verdict:?}/{effect:?}, got {:?}/{:?}",
+                        case.name, driver.verdict, driver.effect
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if diff.is_empty() {
+        Ok(())
+    } else {
+        Err(diff)
+    }
+}
+
+/// Like [`check_drivers`] but panics with the problems.
+///
+/// # Panics
+///
+/// Panics when any case's drivers are wrong.
+pub fn assert_drivers(decide: Decide, cases: &[DecisionCase]) {
+    if let Err(diff) = check_drivers(decide, cases) {
+        panic!("decision drivers differ:\n{diff}");
+    }
+}
+
 /// Checks that `find` reads no `current` value for any of `keys` from another
 /// company's report: a figure "found" there means the lookup is too loose.
 ///
@@ -247,7 +321,7 @@ pub fn time_per_release(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Decided;
+    use crate::Driver;
 
     fn find(report: &Report) -> Vec<Metric> {
         let mut metric = Metric::new("net_sales");
@@ -256,19 +330,24 @@ mod tests {
         vec![metric]
     }
 
+    fn driver(verdict: DriverVerdict, effect: Effect) -> Driver {
+        let mut driver = Driver::missing("net_sales", None, effect);
+        driver.verdict = verdict;
+        driver
+    }
+
     fn decide(metrics: &[Metric]) -> Decided {
         match metrics.first().and_then(|m| m.current.as_deref()) {
-            Some("up") => Decided {
-                decision: Decision::Buy,
-                reason: "up".into(),
-                expected: Vec::new(),
-            },
-            Some(_) => Decided {
-                decision: Decision::NoBuy,
-                reason: "not up".into(),
-                expected: Vec::new(),
-            },
-            None => Decided::abstain("missing"),
+            Some("up") => Decided::new(
+                Decision::Buy,
+                "net_sales up",
+                vec![driver(DriverVerdict::Beat, Effect::SupportsBuy)],
+            ),
+            Some(_) => Decided::new(Decision::NoBuy, "not up", Vec::new()),
+            None => Decided::abstain(
+                "net_sales missing",
+                vec![driver(DriverVerdict::Missing, Effect::Veto)],
+            ),
         }
     }
 
@@ -315,11 +394,13 @@ mod tests {
                 name: "up",
                 metrics: vec![up.clone()],
                 expected_decision: Decision::Buy,
+                expected_drivers: Vec::new(),
             },
             DecisionCase {
                 name: "missing",
                 metrics: Vec::new(),
                 expected_decision: Decision::Abstain,
+                expected_drivers: Vec::new(),
             },
         ];
         assert_eq!(check_decisions(decide, &cases), Ok(()));
@@ -327,11 +408,84 @@ mod tests {
             name: "wrong",
             metrics: vec![up],
             expected_decision: Decision::NoBuy,
+            expected_drivers: Vec::new(),
         }];
         assert_eq!(
             check_decisions(decide, &wrong),
-            Err("wrong: expected NoBuy, got Buy (up)\n".to_owned())
+            Err("wrong: expected NoBuy, got Buy (net_sales up)\n".to_owned())
         );
+    }
+
+    fn case(
+        current: Option<&str>,
+        drivers: Vec<(&'static str, DriverVerdict, Effect)>,
+    ) -> DecisionCase<'static> {
+        let mut metric = Metric::new("net_sales");
+        metric.current = current.map(str::to_owned);
+        DecisionCase {
+            name: "c",
+            metrics: if current.is_some() {
+                vec![metric]
+            } else {
+                Vec::new()
+            },
+            expected_decision: Decision::Abstain,
+            expected_drivers: drivers,
+        }
+    }
+
+    #[test]
+    fn drivers_must_exist_and_be_named_in_the_reason() {
+        assert_eq!(
+            check_drivers(
+                decide,
+                &[case(Some("up"), Vec::new()), case(None, Vec::new())]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_drivers(decide, &[case(Some("down"), Vec::new())]),
+            Err("c: decide returned no drivers\n".to_owned())
+        );
+        fn unnamed(_: &[Metric]) -> Decided {
+            Decided::new(
+                Decision::Buy,
+                "looks good",
+                vec![Driver::missing("net_sales", None, Effect::None)],
+            )
+        }
+        assert_eq!(
+            check_drivers(unnamed, &[case(None, Vec::new())]),
+            Err("c: the reason \"looks good\" names no driver key\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn expected_drivers_compare_verdict_and_effect() {
+        let right = case(
+            Some("up"),
+            vec![("net_sales", DriverVerdict::Beat, Effect::SupportsBuy)],
+        );
+        assert_drivers(decide, &[right]);
+        let wrong = case(
+            Some("up"),
+            vec![("net_sales", DriverVerdict::Miss, Effect::SupportsBuy)],
+        );
+        assert_eq!(
+            check_drivers(decide, &[wrong]),
+            Err("c: net_sales: expected Miss/SupportsBuy, got Beat/SupportsBuy\n".to_owned())
+        );
+        let absent = case(
+            Some("up"),
+            vec![("ebit", DriverVerdict::Beat, Effect::None)],
+        );
+        assert_eq!(
+            check_drivers(decide, &[absent]),
+            Err("c: ebit: no driver\n".to_owned())
+        );
+        let caught =
+            std::panic::catch_unwind(|| assert_drivers(decide, &[case(Some("down"), Vec::new())]));
+        assert!(caught.is_err());
     }
 
     #[test]

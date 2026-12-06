@@ -164,21 +164,27 @@ closes a running run with no Job as `job_missing` once it is 2 minutes old.
       gives the agent another attempt. 422 with the failed checks as JSON.
 
 The validator (`src/acceptance.rs`, `acceptance::validate`) is a pure function of the
-kernel's calls, `kernel.json` and the uploaded fixtures. It checks the agent's own
-claims and never knows a metric name:
+kernel's calls, `kernel.json`, the uploaded fixtures and a cutoff: the run's
+`prep_runs.started_at` for an upload, the run's own cutoff for a test run (passed in
+by the caller). It checks the agent's own claims and never knows a metric name:
 
 | Check | Fails when |
 |---|---|
 | `load` | The module does not load (`KernelRuntime` validation, including `verdict_find` and `verdict_decide`), or any call traps, times out (`KERNEL_DEADLINE`) or returns bad output. |
 | `declared` | `kernel.json` has no metric, no own-company fixture with an expected value, fewer than 3 `decision_cases`, or none expecting `buy`, `no_buy` or `abstain`; or it declares a fixture that was not uploaded. |
+| `roles` | A metric has no `role` of `primary`, `secondary` or `context`, or no metric is `primary`. |
+| `mechanism` | A `primary` or `secondary` metric's `why` is empty or one word (it must say how a deviation from the expectation moves the share price). |
+| `expectation` | A `primary` or `secondary` metric has no `expected`, or an `expected` (on any metric) lacks a decimal-string `value`, a `unit`, a `source` or a `source_date` (`YYYY-MM-DD`), or has a `source_url` that is not a string. |
+| `lookahead` | An `expected.source_date` is after the cutoff's date (UTC). |
 | `find` | On an own-company fixture, `verdict_find` misses an expected key, or its `current` / `prior` differ as decimals (`rust_decimal`, never `f64`; `1234.50` equals `1234.5`); an expected `null` must be absent. Expected values must be decimal strings: a JSON number is a `declared` failure, since it has already gone through `f64`. |
 | `undeclared_key` | `find` reports a key not in `kernel.json`'s `metrics`. |
 | `foreign` | On another company's fixture, `find` reports a `current` value for a declared key. |
-| `decide` | `verdict_decide(metrics)` of a decision case gives another decision than `expected_decision` (the reason is not compared). |
+| `decide` | `verdict_decide(metrics)` of a decision case gives another decision than `expected_decision`. |
+| `drivers` | That result has no `drivers`, a driver whose key is not a declared metric with a role, a `context` driver whose effect is not `none`, or a `reason` that names no driver's key. |
 | `consistency` | `verdict_run` on an own-company fixture returns other metrics than `verdict_find`. |
 
 It judges no strategy and uses no historical outcome: decision cases are invented
-metrics, so there is no look-ahead. An accepted kernel is in the registry within a
+metrics, and the dated expectations must predate the cutoff, so there is no look-ahead. An accepted kernel is in the registry within a
 second of the upload (`analyst_kernel_accept_seconds`).
 
 ## Run stats and transcripts
@@ -266,6 +272,10 @@ Every report release the analyst acts on ends in one `decisions` row (`migration
 | `stale` | the release was older than `MAX_RELEASE_AGE`; never traded | `skipped` | `spent` |
 | `skipped_no_kernel` | no prepared kernel was ready (or no target at all) | `skipped` | none |
 | `twin_ignored` | another language version of the same report already decided | unchanged | unchanged |
+
+A kernel verdict's metrics are stored in `metrics` and its decision drivers in `drivers` (JSONB, one
+`{key, expected, found, surprise, verdict, effect}` per metric `decide` used; `[]` without a verdict, and for a
+kernel built before drivers existed). `AnalystDecision` on Kafka carries no drivers.
 
 `Store::record_decision` writes the row and applies those effects in one transaction. It is idempotent
 (`ON CONFLICT (news_id) DO NOTHING`: a redelivery returns `Recorded::Duplicate` and changes nothing), and it
