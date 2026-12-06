@@ -72,6 +72,12 @@ The internal quote endpoint (`GET /quote` on `QUOTE_PORT`, NEX-249) adds
 `saxo_quote_instruments` (registered companies with a Uic in the quote map). Our own overhead is
 the difference of the two histograms; the target is p99 under 300 ms in all, under 5 ms of it ours.
 
+The 1-minute bars endpoint (`GET /bars` on `QUOTE_PORT`, NEX-313, test runs only) adds
+`saxo_bars_requests_total{outcome}` (`ok`, `not_found`, `no_token`, `rate_limited`, `saxo_error`,
+`bad_request`, `before_available_history`, `unreadable`, `timeout`) and the histogram `saxo_bars_request_seconds`
+(our total time, every Saxo page included; buckets 50 ms to 10 s; a request over its 5 s deadline answers 503 `timeout`). Its Saxo calls also count in
+`saxo_api_requests_total{endpoint="chart"}`.
+
 The streaming quotes (`GET /quotes/stream` on `QUOTE_PORT`, NEX-270) add:
 
 | Series | Type | Meaning |
