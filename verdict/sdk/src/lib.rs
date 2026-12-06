@@ -19,8 +19,8 @@ pub mod harness;
 pub use abi::{decide_into, find_into, run_into};
 pub use lang::Lang;
 pub use types::{
-    surprise, Decide, Decided, Decision, Driver, DriverVerdict, Effect, Find, Metric, Report,
-    Verdict,
+    names_key, surprise, Decide, Decided, Decision, Driver, DriverVerdict, Effect, Find, Metric,
+    Report, Verdict,
 };
 
 pub use rust_decimal::Decimal;

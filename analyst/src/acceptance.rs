@@ -29,7 +29,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use verdict_sdk::{Decision, Effect, Lang};
+use verdict_sdk::{names_key, Decision, Effect, Lang};
 
 use crate::runtime::LoadedKernel;
 use crate::verdict::{KernelDecided, KernelDriver, KernelMetric};
@@ -403,7 +403,10 @@ fn brief(metrics: &[KernelMetric]) -> String {
 /// `cutoff` is the latest instant an expectation may come from: the
 /// preparation run's start (`prep_runs.started_at`) for a live kernel, the
 /// test run's cutoff for a test run. An `expected.source_date` after its date
-/// (UTC) is look-ahead.
+/// (UTC) is look-ahead; a source dated on the cutoff's own day passes by
+/// design, because `source_date` has no time of day. A caller whose cutoff is
+/// just before a release should pass the end of the day before it, so that a
+/// source dated the release day is refused.
 pub fn validate(
     kernel: &dyn KernelCalls,
     kernel_json: &Value,
@@ -886,7 +889,7 @@ fn check_drivers(
     let named = decided
         .drivers
         .iter()
-        .any(|driver| !driver.key.is_empty() && decided.reason.contains(&driver.key));
+        .any(|driver| names_key(&decided.reason, &driver.key));
     if !named {
         result.fail(
             Failure::new(Check::Drivers, subject, "the reason names no driver key")
@@ -1310,6 +1313,16 @@ mod tests {
         assert!(validation.failures[0]
             .detail
             .starts_with("decide returned no drivers"));
+    }
+
+    #[test]
+    fn a_reason_that_names_a_longer_key_does_not_name_the_driver() {
+        let mut fake = good();
+        fake.reason = "sales_total beat".into();
+        let validation = validate(&fake, &kernel_json(expected_both()), &uploads());
+        assert_eq!(checks(&validation), [Check::Drivers; 3]);
+        fake.reason = "sales_total and sales beat".into();
+        assert!(validate(&fake, &kernel_json(expected_both()), &uploads()).accepted());
     }
 
     #[test]

@@ -14,7 +14,8 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use crate::{
-    Decide, Decided, Decimal, Decision, DriverVerdict, Effect, Find, Lang, Metric, Report,
+    names_key, Decide, Decided, Decimal, Decision, DriverVerdict, Effect, Find, Lang, Metric,
+    Report,
 };
 
 /// One release and what `find` must read from it.
@@ -177,7 +178,7 @@ pub fn driver_problems(decided: &Decided) -> Vec<String> {
     let named = decided
         .drivers
         .iter()
-        .any(|driver| !driver.key.is_empty() && decided.reason.contains(driver.key.as_ref()));
+        .any(|driver| names_key(&decided.reason, driver.key.as_ref()));
     if named {
         Vec::new()
     } else {
@@ -447,6 +448,14 @@ mod tests {
             check_drivers(decide, &[case(Some("down"), Vec::new())]),
             Err("c: decide returned no drivers\n".to_owned())
         );
+        fn partial(_: &[Metric]) -> Decided {
+            Decided::new(
+                Decision::Buy,
+                "net_sales_total up",
+                vec![Driver::missing("net_sales", None, Effect::None)],
+            )
+        }
+        assert!(check_drivers(partial, &[case(None, Vec::new())]).is_err());
         fn unnamed(_: &[Metric]) -> Decided {
             Decided::new(
                 Decision::Buy,

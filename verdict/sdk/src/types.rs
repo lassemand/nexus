@@ -212,6 +212,24 @@ pub fn surprise(expected: Decimal, found: Decimal, unit: &str) -> Option<Decimal
     )
 }
 
+/// True when `reason` names `key` as a whole word: the characters next to a
+/// match are not letters, digits or `_`, so `ebit` is not named by
+/// `group_ebit fell`. The harness and the analyst's acceptance check both use
+/// it.
+pub fn names_key(reason: &str, key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    reason.match_indices(key).any(|(at, _)| {
+        let before = reason.get(..at).and_then(|text| text.chars().next_back());
+        let after = reason
+            .get(at + key.len()..)
+            .and_then(|text| text.chars().next());
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
+}
+
 /// What `decide` returns: the decision, why, and the metrics that drove it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decided {
@@ -384,6 +402,18 @@ mod tests {
         let zero = Driver::compare("k", Some(dec("0")), Some(dec("1")), "MEUR", band, true);
         assert_eq!(zero.verdict, DriverVerdict::Missing);
         assert_eq!(zero.found.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_key_is_named_only_as_a_whole_word() {
+        assert!(names_key("ebit fell", "ebit"));
+        assert!(names_key("group_ebit fell, ebit too", "ebit"));
+        assert!(names_key("missed on ebit.", "ebit"));
+        assert!(names_key("(eps) beat", "eps"));
+        assert!(!names_key("group_ebit fell", "ebit"));
+        assert!(!names_key("steps rose", "eps"));
+        assert!(!names_key("ebit2 fell", "ebit"));
+        assert!(!names_key("anything", ""));
     }
 
     #[test]
