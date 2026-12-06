@@ -281,5 +281,6 @@ has none. A range starting before the oldest bar is a 422 `before_available_hist
 **How far back Saxo serves 1-minute bars: not verified.** `/chart/v1` is 404 on SIM (finding 7)
 and the implementation was written without live credentials, so neither SIM nor live depth could
 be measured. The endpoint reports the depth per instrument at run time (`earliest_available`,
-and in the 422). Verify on live by requesting a range from long ago and reading that field; record
-the result here. Saxo's documentation only states the 1200-sample cap per request.
+and in the 422). Verify on live by requesting a range that straddles the expected start: move `from`
+back until the answer carries a non-null `earliest_available` (a range wholly before the history
+is a 422 with `earliest_available` null, which shows nothing); record the result here. Saxo's documentation only states the 1200-sample cap per request.
