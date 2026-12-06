@@ -2,6 +2,7 @@
 //! the same point-in-time rule as stored facts.
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use rust_decimal::Decimal;
 use serde::Serialize;
 use sqlx::PgPool;
 
@@ -37,6 +38,10 @@ pub struct UpcomingEvent {
     pub known_at: DateTime<Utc>,
 }
 
+fn decimal_string<S: serde::Serializer>(value: &Decimal, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
 /// An insider transaction signal stored.
 #[derive(Debug, Clone, PartialEq, Serialize, sqlx::FromRow)]
 pub struct InsiderTransaction {
@@ -50,8 +55,9 @@ pub struct InsiderTransaction {
     pub filing_date: NaiveDate,
     /// Shares, signed by the transaction code's convention.
     pub shares: f64,
-    /// Price per share.
-    pub price_per_share: f64,
+    /// Price per share, as a decimal (serialised as a decimal string).
+    #[serde(serialize_with = "decimal_string")]
+    pub price_per_share: Decimal,
     /// The transaction code.
     pub transaction_code: String,
     /// Written from an amendment.
@@ -71,6 +77,9 @@ pub struct Derived {
 /// day, as signal knew them at `t`: a calendar row counts once its fetch (or
 /// publish) instant is at or before `t`, and a row superseded by the other
 /// calendar source still counts while the winning row was not yet known at `t`.
+/// Signal turns a scheduled row into an `occurred` one in place when the report
+/// is released, keeping its expected fields, so an `occurred` row with an
+/// expected day counts too while its release (`occurred_at`) is after `t`.
 pub async fn upcoming_events(
     signal: &PgPool,
     ticker: &str,
@@ -85,10 +94,14 @@ pub async fn upcoming_events(
          FROM special_events se
          LEFT JOIN special_events w ON w.id = se.superseded_by
          WHERE se.ticker = $1 AND se.exchange_mic = $2
-           AND se.status = 'scheduled'
+           AND se.event_type IN ('quarterly_report', 'annual_report')
            AND se.expected_date BETWEEN $3 AND $4
            AND COALESCE(se.calendar_fetched_at, se.created_at) <= $5
-           AND (w.id IS NULL OR COALESCE(w.calendar_fetched_at, w.created_at) > $5)
+           AND (
+                 (se.status = 'scheduled'
+                  AND (w.id IS NULL OR COALESCE(w.calendar_fetched_at, w.created_at) > $5))
+              OR (se.status = 'occurred' AND se.occurred_at > $5)
+           )
          ORDER BY se.expected_date, se.expected_time NULLS LAST, se.id
          LIMIT $6",
     )
@@ -113,7 +126,7 @@ pub async fn insider_transactions(
     let today = t.date_naive();
     sqlx::query_as(
         "SELECT p.filer_name AS person, f.filer_role AS role, f.transaction_date, f.filing_date,
-                f.shares, f.price_per_share, f.transaction_code, f.is_amendment
+                f.shares, f.price_per_share::numeric AS price_per_share, f.transaction_code, f.is_amendment
          FROM insider_filings f
          JOIN persons p ON p.id = f.person_id
          WHERE f.ticker = $1 AND f.filing_date < $2 AND f.filing_date >= $3

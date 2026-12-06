@@ -266,8 +266,9 @@ a test run that emulates an old report may only see what was known then.
 * **Reads** (`Profiles`): `profile(ticker, mic, as_of)` returns, per `section/key`, the current version,
   or at `as_of` the highest-ranking version that is timeless or has `known_from <= as_of`; dated facts
   after it are never returned. `changes(ticker, mic, since)` lists facts added or superseded after
-  `since`. The derived sections use the same instant: `upcoming_events` are signal's scheduled calendar
-  rows with an expected day from that day on whose `calendar_fetched_at` (else `created_at`) is at or
+  `since`. The derived sections use the same instant: `upcoming_events` are signal's calendar rows
+  (`scheduled`, or `occurred` with an expected day and released after the instant, since signal turns a
+  scheduled row into an occurred one in place) with an expected day from that day on whose `calendar_fetched_at` (else `created_at`) is at or
   before it, a row superseded by the other calendar source counting until the winner was known;
   `insider_transactions` are signal's `insider_filings` of the ticker filed in the year before it (a
   filing day, like a fact's day, is known from its end). One company at one instant reads within 50 ms

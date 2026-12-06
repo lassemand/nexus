@@ -396,6 +396,13 @@ async fn derived_sections_respect_as_of(pool: PgPool) {
         .await
         .expect("superseded");
     calendar_row(&world, "2026-04-20", utc(2026, 1, 5, 5, 30), "mfn").await;
+    let released = calendar_row(&world, "2026-04-25", utc(2026, 1, 5, 5, 30), "mfn").await;
+    sqlx::query("UPDATE special_events SET status = 'occurred', occurred_at = $2 WHERE id = $1")
+        .bind(released)
+        .bind(utc(2026, 4, 25, 6, 0))
+        .execute(&world.signal_writer)
+        .await
+        .expect("released in place, as signal does");
     insider_filing(&world, "Person A", "2026-02-10").await;
     insider_filing(&world, "Person B", "2026-04-02").await;
     let reader = profiles(&world).await;
@@ -412,8 +419,8 @@ async fn derived_sections_respect_as_of(pool: PgPool) {
         .collect();
     assert_eq!(
         days,
-        vec!["2026-04-20", "2026-07-15"],
-        "the page row wins until the release is known"
+        vec!["2026-04-20", "2026-04-25", "2026-07-15"],
+        "the page row wins until the release is known, and a report released since is still upcoming"
     );
     let people: Vec<&str> = march
         .derived
@@ -446,7 +453,7 @@ async fn derived_sections_respect_as_of(pool: PgPool) {
     assert_eq!(
         days,
         vec!["2026-07-17"],
-        "a past report and the superseded row are gone"
+        "reports whose day has passed, released or not, and the superseded row are gone"
     );
     assert_eq!(may.derived.insider_transactions.len(), 2);
 
@@ -761,4 +768,32 @@ async fn a_point_in_time_read_stays_within_fifty_milliseconds(pool: PgPool) {
         median < std::time::Duration::from_millis(50),
         "median {median:?}"
     );
+}
+
+#[sqlx::test]
+async fn a_backfilled_fact_is_added_before_it_is_superseded(pool: PgPool) {
+    let world = World::new(pool, utc(2026, 6, 1, 12, 0)).await;
+    let store = &world.store;
+    upload(
+        store,
+        ProfileKind::Dynamic,
+        utc(2026, 3, 1, 12, 0),
+        board(&["A"], "2026-02-20"),
+    )
+    .await;
+    upload(
+        store,
+        ProfileKind::Dynamic,
+        utc(2026, 4, 1, 12, 0),
+        board(&["Z"], "2025-06-01"),
+    )
+    .await;
+    let changes = profiles(&world)
+        .await
+        .changes(TICKER, MIC, utc(2026, 3, 15, 0, 0))
+        .await
+        .expect("changes");
+    let kinds: Vec<ChangeKind> = changes.iter().map(|c| c.kind).collect();
+    assert_eq!(kinds, vec![ChangeKind::Added, ChangeKind::Superseded]);
+    assert_eq!(changes[0].fact.id, changes[1].fact.id);
 }

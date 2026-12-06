@@ -207,12 +207,12 @@ impl Store {
                 });
             }
         }
-        changes.sort_by(|a, b| {
-            (a.at, a.kind == ChangeKind::Added, a.fact.id).cmp(&(
-                b.at,
-                b.kind == ChangeKind::Added,
-                b.fact.id,
-            ))
+        changes.sort_by_key(|change| {
+            (
+                change.at,
+                change.fact.id,
+                change.kind == ChangeKind::Superseded,
+            )
         });
         Ok(changes)
     }
