@@ -58,6 +58,8 @@ pub enum BarsError {
     Url(#[from] url::ParseError),
     #[error("undecodable chart response: {0}")]
     Decode(#[from] serde_json::Error),
+    #[error("the range could not be read completely: {0}")]
+    Incomplete(&'static str),
 }
 
 impl BarsError {
@@ -67,7 +69,7 @@ impl BarsError {
             BarsError::Http(e) => super::is_transient_reqwest(e),
             BarsError::Status { status, .. } => super::is_transient_status(*status),
             BarsError::RateLimited { .. } => true,
-            BarsError::Url(_) | BarsError::Decode(_) => false,
+            BarsError::Url(_) | BarsError::Decode(_) | BarsError::Incomplete(_) => false,
         }
     }
 }
@@ -297,18 +299,29 @@ impl BarsClient {
         let mut all: Vec<MinuteBar> = Vec::new();
         let mut exhausted = false;
         let mut cursor = to;
+        let mut covered = false;
         for _ in 0..MAX_PAGES {
             let (bars, sent) = self.page(uic, cursor, access_token, decimals).await?;
             let oldest = bars.iter().map(|b| b.time).min();
             all.extend(bars);
             if sent < MAX_COUNT as usize {
                 exhausted = true;
+                covered = true;
                 break;
             }
             match oldest {
                 Some(t) if t > from => cursor = t - ChronoDuration::microseconds(1),
-                _ => break,
+                Some(_) => {
+                    covered = true;
+                    break;
+                }
+                None => return Err(BarsError::Incomplete("a full page had no readable sample")),
             }
+        }
+        if !covered {
+            return Err(BarsError::Incomplete(
+                "the page limit was reached before `from`",
+            ));
         }
         all.sort_by_key(|b| b.time);
         all.dedup_by_key(|b| b.time);
@@ -420,6 +433,41 @@ mod tests {
             Some(oldest_first - ChronoDuration::minutes(2))
         );
         assert_eq!(r.kind, PriceKind::Trade);
+    }
+
+    #[tokio::test]
+    async fn a_full_unreadable_page_and_the_page_cap_are_incomplete() {
+        let server = MockServer::start().await;
+        let junk: Vec<&str> = (0..MAX_COUNT).map(|_| r#"{"Time":"x"}"#).collect();
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!(r#"{{"Data":[{}]}}"#, junk.join(","))),
+            )
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .fetch_range(1, t(8, 0), t(10, 0), "tok", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BarsError::Incomplete(_)));
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"{{"Data":[{}]}}"#,
+                (0..MAX_COUNT as i64)
+                    .map(|i| trade_sample(t(18, 0) - ChronoDuration::minutes(i)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )))
+            .mount(&server)
+            .await;
+        let from = t(18, 0) - ChronoDuration::days(6);
+        let err = client(&server)
+            .fetch_range(1, from, t(18, 0), "tok", None)
+            .await;
+        assert!(matches!(err, Err(BarsError::Incomplete(_))));
     }
 
     #[tokio::test]

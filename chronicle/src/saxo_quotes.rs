@@ -160,7 +160,7 @@ pub fn router(state: Arc<QuoteState>) -> Router {
 }
 
 /// Every `outcome` label value of `saxo_bars_requests_total`.
-pub const BARS_OUTCOMES: [&str; 8] = [
+pub const BARS_OUTCOMES: [&str; 9] = [
     "ok",
     "not_found",
     "no_token",
@@ -169,7 +169,12 @@ pub const BARS_OUTCOMES: [&str; 8] = [
     "bad_request",
     "before_available_history",
     "unreadable",
+    "timeout",
 ];
+
+/// Deadline of the whole Saxo work of one bars request (decimals plus every
+/// chart page); a request over it answers 503.
+pub const BARS_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Buckets (seconds) of `saxo_bars_request_seconds`.
 pub const BARS_BUCKETS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
@@ -290,6 +295,16 @@ fn parse_instant(value: Option<&String>) -> Option<DateTime<Utc>> {
 }
 
 async fn answer_bars(state: &QuoteState, params: BarsParams) -> (&'static str, Response) {
+    match tokio::time::timeout(BARS_DEADLINE, answer_bars_inner(state, params)).await {
+        Ok(r) => r,
+        Err(_) => {
+            warn!("bars request exceeded its deadline");
+            ("timeout", retry("timeout", NO_TOKEN_RETRY_AFTER))
+        }
+    }
+}
+
+async fn answer_bars_inner(state: &QuoteState, params: BarsParams) -> (&'static str, Response) {
     let (ticker, mic) = match (&params.ticker, &params.mic) {
         (Some(t), Some(m)) if !t.trim().is_empty() && !m.trim().is_empty() => key(t, m),
         _ => return bad_bars_request("ticker and mic are required"),
@@ -350,7 +365,7 @@ async fn answer_bars(state: &QuoteState, params: BarsParams) -> (&'static str, R
         .await
     {
         Ok(r) => {
-            if r.exhausted && r.earliest_available.is_some_and(|e| e > from) {
+            if r.exhausted && r.earliest_available.is_none_or(|e| e > from) {
                 return (
                     "before_available_history",
                     error(
@@ -392,7 +407,7 @@ async fn answer_bars(state: &QuoteState, params: BarsParams) -> (&'static str, R
             );
             ("rate_limited", retry("rate_limited", retry_after))
         }
-        Err(e @ BarsError::Decode(_)) => {
+        Err(e @ (BarsError::Decode(_) | BarsError::Incomplete(_))) => {
             warn!(ticker, mic, error = %e, "unreadable Saxo chart response");
             (
                 "unreadable",
@@ -729,6 +744,31 @@ mod tests {
         assert_eq!(status, 422);
         assert_eq!(body["reason"], "before_available_history");
         assert_eq!(body["earliest_available"], "2026-11-10T09:05:00Z");
+    }
+
+    #[tokio::test]
+    async fn an_empty_first_page_means_the_range_is_before_the_history() {
+        let saxo =
+            saxo_with_chart(ResponseTemplate::new(200).set_body_string(r#"{"Data":[]}"#)).await;
+        let h = start(&saxo, Some(valid_token())).await;
+        let (status, body) = h.bars(RANGE).await;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["reason"], "before_available_history");
+        assert!(body["earliest_available"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_slow_saxo_ends_in_503_at_the_deadline() {
+        let saxo = saxo_with_chart(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"Data":[]}"#)
+                .set_delay(BARS_DEADLINE + Duration::from_secs(1)),
+        )
+        .await;
+        let h = start(&saxo, Some(valid_token())).await;
+        let (status, body) = h.bars(RANGE).await;
+        assert_eq!(status, 503);
+        assert_eq!(body["error"], "timeout");
     }
 
     #[tokio::test]

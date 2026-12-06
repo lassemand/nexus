@@ -1169,7 +1169,15 @@ async fn main() -> anyhow::Result<()> {
         },
     );
     let quote_router = saxo_quotes::router(Arc::new(QuoteState {
-        bars: alpha::saxo::BarsClient::new(quote_http.clone(), &args.saxo_api_base),
+        bars: alpha::saxo::BarsClient::new(
+            reqwest::Client::builder()
+                .user_agent("nexus lasse.alm@gsfleet.io")
+                .timeout(saxo_quotes::BARS_DEADLINE)
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .context("failed to build bars HTTP client")?,
+            &args.saxo_api_base,
+        ),
         client: QuoteClient::new(quote_http, &args.saxo_api_base),
         token: quote_token.clone(),
         uics: quote_uics.clone(),
