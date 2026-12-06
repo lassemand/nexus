@@ -266,3 +266,20 @@ per-subscription limit degrades rather than breaks. To verify on SIM: run `saxo_
 check the logs (`subscribing Saxo info prices`, `Saxo subscription active`) and the quotes. Raise the
 batch size until Saxo refuses it to find the limit. Record the results here.
 
+## Historical 1-minute bars (NEX-313)
+
+`saxo-stream` serves `GET /bars?ticker=&mic=&from=&to=` (RFC 3339, at most 7 days) on `QUOTE_PORT`
+for the analyst's test runs, which price a simulated trade from the minute bars around a report
+(entry at the bar's high, exit at its low, a pessimistic stand-in for ask and bid) because Saxo
+keeps no history of quotes. It calls `/chart/v1/charts` with `Horizon=1`, `Mode=UpTo`, `Count=1200`
+and pages backwards until a page reaches `from` or Saxo returns fewer than 1200 samples (then
+there is nothing older and the oldest sample is `earliest_available`). Bid/ask bars
+(`OpenBid`, `OpenAsk`, ...) are used when every sample has them (`price_kind` `bid_ask`), else
+trade bars (`trade`). Decimals come from one info-price call per request, since the chart answer
+has none. A range starting before the oldest bar is a 422 `before_available_history`.
+
+**How far back Saxo serves 1-minute bars: not verified.** `/chart/v1` is 404 on SIM (finding 7)
+and the implementation was written without live credentials, so neither SIM nor live depth could
+be measured. The endpoint reports the depth per instrument at run time (`earliest_available`,
+and in the 422). Verify on live by requesting a range from long ago and reading that field; record
+the result here. Saxo's documentation only states the 1200-sample cap per request.

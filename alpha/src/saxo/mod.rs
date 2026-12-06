@@ -7,6 +7,7 @@
 /// [`chart::ChartClient`].
 pub mod api_metrics;
 pub mod auth;
+pub mod bars;
 pub mod chart;
 pub mod quote;
 pub mod stream;
@@ -48,6 +49,7 @@ pub fn error_chain(err: &dyn std::error::Error) -> String {
 }
 
 pub use auth::{AuthError, RotatedToken, SaxoAuth, SaxoToken, SharedToken, TokenStore};
+pub use bars::{BarsClient, BarsError, MinuteBar, MinuteBars, Ohlc, PriceKind};
 pub use chart::{ChartClient, ChartError, DailyBarRow};
 pub use quote::{FetchedQuote, QuoteClient, QuoteError, SaxoQuote};
 pub use stream::{InfoPriceStreamClient, StreamError, StreamQuote};
