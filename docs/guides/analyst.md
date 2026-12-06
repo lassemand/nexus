@@ -85,7 +85,10 @@ stay while the Job exists (`kubectl -n analyst logs job/<name>`). **Code is clea
 finished** (`KERNEL_CODE_RETENTION`): `kernels.source`, `kernels.wasm`, the tests in `metadata` and the
 transcript. An accepted kernel is never cleared; `kernel.json`, the checks, every number, the decisions and
 the trades are kept for ever (`analyst/README.md`, "Code retention"). Decisions and simulated trades: Kafka (`analyst.decisions`, 30 days;
-`analyst.trades`, 90 days) and signal's `backtest` database.
+`analyst.trades`, 90 days) and signal's `backtest` database. Company profiles: `profile_facts`
+(append-only, never deleted; a newer version supersedes, so a read at an old instant sees only what was known
+then) and `profile_runs` in the `analyst` database, the profile run transcripts in `profile_transcripts`
+for 30 days after the run (`analyst/README.md`, "Company profiles").
 
 ## The backtest
 

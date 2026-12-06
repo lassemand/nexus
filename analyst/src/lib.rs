@@ -10,7 +10,8 @@
 //! Around the runtime sit the analyst's database ([`Store`]) and its settings
 //! ([`Config`]) and the scheduler that decides when to start preparing a kernel
 //! for each upcoming report ([`Scheduler`]) and the consumer of report notes
-//! ([`NoteHandler`]). See the crate README.
+//! ([`NoteHandler`]), and the versioned company profiles ([`Profiles`]). See
+//! the crate README.
 
 pub mod acceptance;
 pub mod api;
@@ -29,6 +30,7 @@ pub mod notes;
 pub mod offsets;
 pub mod pnl;
 pub mod prep_watch;
+pub mod profile;
 pub mod quote_book;
 pub mod quote_stream;
 pub mod quotes;
@@ -64,6 +66,7 @@ pub use matching::{pick_target, MatchKind, Matched, Release};
 pub use notes::{NoteHandler, NoteOutcome};
 pub use pnl::{compute as compute_pnl, Pnl, PnlProblem};
 pub use prep_watch::{job_state, run_id_of, JobState, PrepWatcher, ReconcileReport, WatchError};
+pub use profile::{Profile, ProfileSchema, Profiles};
 pub use quote_book::{Held, Origin, Pair, Pin, QuoteBook};
 pub use quote_stream::{run_quote_stream, StreamTimings};
 pub use quotes::{HttpQuoteSource, Quote, QuoteError, QuoteSource};

@@ -61,6 +61,9 @@ pub const PREP_JOBS_FINISHED_TOTAL: &str = "analyst_prep_jobs_finished_total";
 /// Counter: kernel uploads, labelled `outcome` (`accepted`, `rejected`, `aborted`,
 /// `unauthorized`, `conflict`).
 pub const KERNEL_UPLOADS_TOTAL: &str = "analyst_kernel_uploads_total";
+/// Counter: profile fact uploads, labelled `outcome` (`stored`, `rejected`,
+/// `aborted`, `unauthorized`, `conflict`).
+pub const PROFILE_UPLOADS_TOTAL: &str = "analyst_profile_uploads_total";
 /// Counter: rejected kernels, labelled `check` (`load`, `declared`, `find`,
 /// `undeclared_key`, `foreign`, `decide`, `consistency`); one per failed check.
 pub const KERNEL_REJECTIONS_TOTAL: &str = "analyst_kernel_rejections_total";
@@ -115,6 +118,7 @@ pub fn describe() {
     );
     metrics::describe_counter!(NOTES_TOTAL, "Report notes consumed, by outcome");
     metrics::describe_counter!(KERNEL_UPLOADS_TOTAL, "Kernel uploads, by outcome");
+    metrics::describe_counter!(PROFILE_UPLOADS_TOTAL, "Profile fact uploads, by outcome");
     metrics::describe_histogram!(
         PREP_CPU_SECONDS,
         "CPU seconds of a preparation Job from its cgroup, by image and outcome"
@@ -187,6 +191,10 @@ pub(crate) fn retention_succeeded(at: chrono::DateTime<chrono::Utc>) {
 
 pub(crate) fn kernel_upload(outcome: &'static str) {
     metrics::counter!(KERNEL_UPLOADS_TOTAL, "outcome" => outcome).increment(1);
+}
+
+pub(crate) fn profile_upload(outcome: &'static str) {
+    metrics::counter!(PROFILE_UPLOADS_TOTAL, "outcome" => outcome).increment(1);
 }
 
 pub(crate) fn kernel_rejection(check: &'static str) {
