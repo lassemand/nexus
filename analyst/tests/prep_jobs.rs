@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use analyst::launcher::{JOB_TTL, PREP_SECRET};
 use analyst::{
-    JobSettings, KubeLauncher, NewNote, PrepInput, PrepLauncher, PrepWatcher, ReconcileReport,
-    TargetStatus,
+    Clock, JobSettings, KubeLauncher, NewNote, PrepInput, PrepLauncher, PrepWatcher,
+    ReconcileReport, TargetStatus,
 };
 use chrono::{DateTime, Utc};
 use common::kube::{End, FakeKube, NAMESPACE};
