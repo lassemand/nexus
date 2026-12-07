@@ -874,8 +874,11 @@ fn scan(text: &str) -> Result<Doc, MarParseError> {
                         .and_then(|b| b.amounts.last_mut())
                         .and_then(|a| a.1.as_mut())
                     {
-                        price.push(' ');
-                        price.push_str(&value);
+                        let has_digit = |t: &str| t.chars().any(|c| c.is_ascii_digit());
+                        if !has_digit(&value) || !has_digit(price) {
+                            price.push(' ');
+                            price.push_str(&value);
+                        }
                     }
                 }
             }
@@ -1519,6 +1522,12 @@ fn parse_price(raw: &str) -> Result<(Option<Decimal>, String), MarParseError> {
             .chars()
             .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
         {
+            if tok.contains(['.', ',']) && number.contains(['.', ',']) {
+                return Err(MarParseError::InvalidNumber {
+                    label: "Unit price",
+                    value: raw.clone(),
+                });
+            }
             number.push_str(tok);
         } else if !tok.eq_ignore_ascii_case("nan") {
             if !unit.is_empty() {
@@ -1846,6 +1855,26 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_following_fill_row_is_not_glued_to_the_price() {
+        let table = "Person subject to the notification requirement\n\
+            Name: Doe, Jane\nPosition: CFO\nIssuer: Acme Oyj\nLEI: 123\n\
+            Notification type: INITIAL NOTIFICATION\nReference number: R1\n\
+            | Transaction date: | 2026-01-02 |\n| Nature of the transaction: | ACQUISITION |\n\
+            | Instrument type: | SHARE |\n\
+            | Transaction details: | Volume: 900 | Unit price: 8,225 EUR |\n\
+            | | Volume: 699 | Unit price: 8,22 EUR |\n";
+        let tx = parse(table, "en");
+        assert!(
+            tx.as_ref().map_or(true, |t| t
+                .iter()
+                .all(|x| x.unit_price.is_some_and(|p| p < Decimal::from(100)))),
+            "{tx:?}"
+        );
+        assert!(parse_price("8,225 EUR Volume: 699 Unit price: 8,22 EUR").is_err());
+        assert!(parse_price("8,225 8,22 EUR").is_err());
     }
 
     #[test]
