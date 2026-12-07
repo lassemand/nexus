@@ -837,6 +837,7 @@ struct Doc {
     manager_position: Option<String>,
     saw_manager_block: bool,
     saw_associate_block: bool,
+    stray_fill: bool,
     issuer_name: String,
     lei: String,
     reference: Option<String>,
@@ -868,6 +869,13 @@ fn scan(text: &str) -> Result<Doc, MarParseError> {
                 if last == Last::Amendment {
                     push_text(&mut doc.amendment_text, &value);
                 } else if last == Last::Price {
+                    let lower = value.to_lowercase();
+                    if ["volume", "volyymi", "unit price", "yksikköhinta"]
+                        .iter()
+                        .any(|k| lower.contains(k))
+                    {
+                        doc.stray_fill = true;
+                    }
                     if let Some(price) = doc
                         .blocks
                         .last_mut()
@@ -1383,6 +1391,12 @@ impl Doc {
         if self.blocks.is_empty() {
             return Err(MarParseError::MissingTransactionDate);
         }
+        if self.stray_fill {
+            return Err(MarParseError::InvalidNumber {
+                label: "Unit price",
+                value: "a further fill row after a price".to_string(),
+            });
+        }
 
         let subject_pos_lower = norm_label(&subject_position);
         let associate = subject_pos_lower.starts_with("closely associated")
@@ -1883,6 +1897,10 @@ mod tests {
         assert_eq!(
             parse_price("1 234 EUR").unwrap().0.unwrap().to_string(),
             "1234"
+        );
+        assert!(
+            parse(table, "en").is_err(),
+            "a fill row we cannot place refuses the release"
         );
         let blank = table.replace("Unit price: 8,225 EUR", "Unit price: EUR");
         let blank = blank.replace("Unit price: 8,22 EUR", "Unit price: 4,87 EUR");
