@@ -7,7 +7,7 @@
 //!   "run_id"}` when one is queued or running; 404 for a company that is not
 //!   registered; 403 for one outside `ANALYST_TICKERS`.
 //! * `POST /profiles/<ticker>/<mic>/dynamic`: the same for a dynamic profile
-//!   run (always queued; the dynamic sections are not limited to one run).
+//!   run: 202 `queued`, or 200 `already_active` while one is queued or running.
 //! * `GET /profiles/<ticker>/<mic>?as_of=<RFC 3339 or YYYY-MM-DD>`: the
 //!   profile as known now or at `as_of` ([`Profiles::profile`]).
 //! * `GET /profile-runs/<id>`: a run's status, for the CLI to follow.
