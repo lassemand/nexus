@@ -1,5 +1,5 @@
 //! Company profiles: versioned facts, point-in-time reads, the derived
-//! sections from signal, schema validation through `POST /profile-facts`,
+//! sections from signal, schema validation through `POST /profiles`,
 //! the append-only table and the transcript retention.
 
 mod common;
@@ -507,7 +507,7 @@ impl Api {
     async fn post(&self, token: &str, body: &Value) -> (u16, Value) {
         let response = self
             .client
-            .post(format!("{}/profile-facts", self.base))
+            .post(format!("{}/profiles", self.base))
             .bearer_auth(token)
             .json(body)
             .send()
@@ -796,4 +796,58 @@ async fn a_backfilled_fact_is_added_before_it_is_superseded(pool: PgPool) {
     let kinds: Vec<ChangeKind> = changes.iter().map(|c| c.kind).collect();
     assert_eq!(kinds, vec![ChangeKind::Added, ChangeKind::Superseded]);
     assert_eq!(changes[0].fact.id, changes[1].fact.id);
+}
+
+#[sqlx::test]
+async fn a_rejected_upload_can_be_corrected_and_accepted_on_the_same_run(pool: PgPool) {
+    let (api, run_id) = Api::start(pool, ProfileKind::Static).await;
+    let bad = json!({"facts": [
+        {"section": "competitors", "key": "competitors", "source_name": "site",
+         "value": [{"name": "C"}]},
+        {"section": "board", "key": "members", "source_name": "site", "as_of": "2026-05-01", "value": []}
+    ]});
+    let (status, response) = api.post(TOKEN, &bad).await;
+    assert_eq!(status, 422);
+    let found = problems(&response);
+    let paths: Vec<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, vec!["facts[0].value[0].why", "facts[1].section"]);
+    assert!(found[1]
+        .1
+        .contains("static run cannot upload section board"));
+    let run = api
+        .world
+        .store
+        .profile_run(run_id)
+        .await
+        .expect("run")
+        .expect("exists");
+    assert_eq!(
+        run.status, "running",
+        "the Job may send the corrected facts"
+    );
+
+    let good = json!({"facts": [
+        {"section": "competitors", "key": "competitors", "source_name": "site", "as_of": "2026-05-01",
+         "value": [{"name": "C", "why": "same market"}]}
+    ]});
+    let (status, response) = api.post(TOKEN, &good).await;
+    assert_eq!(status, 201, "{response}");
+    let run = api
+        .world
+        .store
+        .profile_run(run_id)
+        .await
+        .expect("run")
+        .expect("exists");
+    assert_eq!(
+        (run.status.as_str(), run.facts_stored),
+        ("succeeded", Some(1))
+    );
+    let stored: (i64,) = sqlx::query_as("SELECT count(*) FROM profile_facts")
+        .fetch_one(&api.world.analyst)
+        .await
+        .expect("count");
+    assert_eq!(stored.0, 1, "the rejected upload stored nothing");
+    let (status, _) = api.post(TOKEN, &good).await;
+    assert_eq!(status, 409, "one accepted upload per run");
 }

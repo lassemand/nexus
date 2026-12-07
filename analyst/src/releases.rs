@@ -14,7 +14,9 @@ use tracing::{debug, info, info_span, warn, Instrument, Span};
 
 use crate::metrics;
 use crate::offsets::OffsetTracker;
+use crate::profile::triggers::ProfileTriggers;
 use crate::release::{classify, Classified, Receipt, ReleaseInput, ReleaseProcessor};
+use crate::types::ReportKind;
 
 /// The Kafka consumer group of the release path.
 pub const RELEASES_GROUP: &str = "analyst-releases";
@@ -30,11 +32,14 @@ const ERROR_PAUSE: Duration = Duration::from_secs(1);
 /// trades. Every release that passes the filter is processed in its own task, so
 /// one company's slow write never holds another's; offsets are committed only
 /// when everything before them is done ([`OffsetTracker`]). Events that do not
-/// pass the filter are counted and their offsets are done at once.
+/// pass the filter are counted and their offsets are done at once. With
+/// `profiles`, a released annual report queues a static profile refresh after
+/// its decision is made, so the profile never delays the decision.
 pub async fn run_release_consumer(
     brokers: &str,
     topic: &str,
     processor: Arc<ReleaseProcessor>,
+    profiles: Option<ProfileTriggers>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), KafkaError> {
     let consumer: Arc<StreamConsumer> = Arc::new(
@@ -77,9 +82,18 @@ pub async fn run_release_consumer(
                 let tracker = Arc::clone(&tracker);
                 let topic = topic.to_owned();
                 let task_span = span.clone();
+                let profiles = profiles
+                    .clone()
+                    .filter(|_| input.kind == ReportKind::Annual);
                 tasks.spawn(
                     async move {
+                        let release = profiles.as_ref().map(|_| (*input).clone());
                         processor.process(*input, receipt).await;
+                        if let (Some(profiles), Some(release)) = (profiles, release) {
+                            if let Err(error) = profiles.on_annual_report(&release).await {
+                                warn!(%error, ticker = %release.ticker, "cannot queue the annual report profile refresh");
+                            }
+                        }
                         let commit = info_span!("analyst.commit_offset", otel.kind = "internal");
                         commit.in_scope(|| finish(&consumer, &tracker, &topic, partition, offset));
                     }

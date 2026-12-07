@@ -11,10 +11,16 @@
 //! read live from signal ([`derived`]). See `analyst/README.md`, "Company
 //! profiles".
 
+pub mod admin;
 pub mod derived;
+pub mod job;
+pub mod queue;
 pub mod runs;
+pub mod scheduler;
 pub mod schema;
+pub mod triggers;
 pub(crate) mod upload;
+pub mod watch;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

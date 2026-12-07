@@ -62,7 +62,18 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PREP_CPU_REQUEST` | `1` | A Job's CPU request (no CPU limit). |
 | `PREP_MEMORY_REQUEST` | `2Gi` | A Job's memory request. |
 | `PREP_MEMORY_LIMIT` | `4Gi` | A Job's memory limit. |
-| `API_PORT` | `8081` | The HTTP API: `/healthz`, `/readyz`, `POST /kernels`. |
+| `API_PORT` | `8081` | The HTTP API: `/healthz`, `/readyz`, `POST /kernels`, `POST /profiles`. |
+| `PROFILE_ENABLED` | `false` | Queue and start static profile Jobs ("Static profile runs"). Off until the preparation image holds `PROFILE_MODE` ("Enabling profiles"). |
+| `PROFILE_MAX_CONCURRENT` | `2` | Most profile Jobs at once, apart from the preparation slots. |
+| `PROFILE_STATIC_MAX_AGE` | `365d` | A static profile older than this is rebuilt when its company is registered again. |
+| `PROFILE_STATIC_MODEL` | `opus` | The model of a static profile Job. |
+| `PROFILE_STATIC_BUDGET_USD` | `10` | The Claude Code budget of a static profile Job (per Claude Code run; a corrected upload runs it a second time). |
+| `PROFILE_STATIC_MAX_TURNS` | `80` | The turn limit of a static profile Job. |
+| `PROFILE_STATIC_TIMEOUT` | `45m` | The Job's `activeDeadlineSeconds` for a static profile. |
+| `PROFILE_UPLOAD_URL` | `PREP_UPLOAD_URL` with `/kernels` replaced by `/profiles` | Where a profile Job uploads its facts. |
+| `PROFILE_TICK` | `10s` | How often the profile scheduler looks for a free slot, besides when a run is queued. |
+| `TICKERS_TOPIC` | `company.tickers` | Kafka topic of company registrations (consumer group `analyst-profiles`, starting from the latest offset). |
+| `ADMIN_PORT` | `8082` | The admin API, bound to `127.0.0.1` only (with `PROFILE_ENABLED`). |
 | `KERNEL_CODE_RETENTION` | `30d` | How long the code of a finished kernel (rejected, superseded, spent) is kept; above zero. See "Code retention". |
 | `METRICS_PORT` | `9464` | `/metrics` port. |
 
@@ -259,7 +270,7 @@ a test run that emulates an old report may only see what was known then.
   then by when it was stored. A new fact that outranks the current one supersedes it, unless the value is
   the same, when nothing is stored (`facts_unchanged`); an older one (a backfill) is stored as history,
   already superseded.
-* **The upload.** `POST /profile-facts` with the run's bearer token (SHA-256 in
+* **The upload.** `POST /profiles` with the run's bearer token (SHA-256 in
   `profile_runs.upload_token_hash`, constant-time compare): `{"facts": [{"section", "key", "value",
   "source_name", "source_url"?, "as_of"?}], "stats"?, "transcript"?}` (`stats` and `transcript` as for
   `POST /kernels`). Unknown sections or keys, a derived section, a section outside the run's kind, a wrong
@@ -282,6 +293,88 @@ a test run that emulates an old report may only see what was known then.
 * **Limitations.** Signal deletes calendar rows a newer snapshot drops and replaces a Danish insider
   notification by its amendment, so a derived read at an old instant cannot see those rows as they were.
   `insider_filings` has no exchange, so the same ticker on two exchanges shares its transactions.
+
+### Static profile runs
+
+A company's **static profile** (`identity`, `classification`, `business`, `competitors`,
+`dependencies`, `watched_kpis`) is built before its first kernel is prepared, by a Kubernetes Job
+running Claude Code in the preparation image with `PROFILE_MODE=static`. Everything below runs only
+with `PROFILE_ENABLED=true` and `PREP_IMAGE` set.
+
+* **The queue** is `profile_runs`: a trigger inserts a run as `queued`, the scheduler claims the oldest
+  (`running`), the Job ends it. Statuses: `queued`, `running`, `succeeded`, `failed`, `timed_out`,
+  `cancelled` (never launched). The database allows one queued or running **static** run per company,
+  and an `annual_report` run once per `(company, fiscal year)` (`trigger_key`).
+* **Triggers** (`profile/triggers.rs`), all of which only queue:
+  * a registration on `company.tickers` (group `analyst-profiles`; uppercase ticker, `XNAS` without a
+    MIC) of a company with no successful static run, or one older than `PROFILE_STATIC_MAX_AGE`:
+    trigger `registered`. A fresh profile queues nothing. An unregistration cancels the company's
+    queued runs; a Job that runs finishes, and a run whose company signal no longer has is cancelled
+    when its turn comes. History is kept;
+  * the **backfill** at startup: every registered company without a successful static run, trigger
+    `backfill`, so the first deploy profiles everyone, `PROFILE_MAX_CONCURRENT` at a time. A second
+    start queues nothing new;
+  * a released **annual report** (the release consumer, after the decision was made, so it never
+    delays it): trigger `annual_report`, once per fiscal year (the year of the report's fiscal period,
+    else the year before its publication, so language copies that disagree on carrying the period
+    still agree), however many language copies arrive. A report that arrives while a static run is
+    queued or running is not queued separately (one active static run per company): a run launched
+    before signal stored the report does not have it in `PROFILE_INPUT.reports`, and it reaches the
+    profile with the next refresh, a manual request or a re-registration;
+  * the **admin API** on `127.0.0.1:ADMIN_PORT` (reached with `kubectl exec` or a port-forward, never
+    over the network): `POST /profiles/<ticker>/<mic>/static` queues a `manual` run whatever the age
+    of the profile: 202 `{"status": "queued", "run_id"}`, 200 `already_active`, 404 for a company
+    that is not registered, 403 outside `ANALYST_TICKERS`.
+  `ANALYST_TICKERS` restricts every trigger like it restricts the preparations.
+* **The scheduler** (`profile/scheduler.rs`) starts a pass when a run is queued (so a Job starts
+  within seconds of the registration event; the only latency is the Job's own start) and every
+  `PROFILE_TICK`. A pass claims the oldest queued run while fewer than `PROFILE_MAX_CONCURRENT` are
+  running, reads the company and its newest annual and interim releases from signal and the current
+  profile from the store, builds `PROFILE_INPUT` and creates the Job. The profile slots are separate
+  from the preparation slots: a profile never delays a kernel preparation (test
+  `profile_runs_never_take_a_preparation_slot`). A company signal has not stored yet (the
+  registration is consumed by both) is waited for up to 5 minutes, then the run is cancelled. A Job
+  that cannot be created fails the run; nothing retries it (a new registration, the next start's
+  backfill or a manual request does).
+* **The Job** (`profile/job.rs`) is the preparation Job's spec (one shared builder, the same
+  sandbox, secret and `analyst-prep` NetworkPolicy) with the labels `analyst-prep/kind=profile` and
+  `analyst-prep/profile-run-id`, and without the preparation's run id label, so the preparation
+  watcher never sees it. Its name is `analyst-profile-<run id>-<random>`. Its environment:
+  `PROFILE_MODE`, `PROFILE_INPUT`, `PROFILE_MODEL`, `PROFILE_MAX_BUDGET_USD`, `PROFILE_MAX_TURNS`,
+  and `PREP_UPLOAD_URL` (the `/profiles` URL) and `PREP_UPLOAD_TOKEN` as for a preparation.
+  `PROFILE_INPUT`: `mode`, `company` (`ticker`, `exchange_mic`, `name`, `isin`, `mfn_slug`,
+  `currency`, `news_url`), `languages`, `reports` (the newest annual and the newest interim release,
+  every language copy of its day, `kind`, `news_id`, `lang`, `title`, `published_at`, `url`),
+  `current_profile` (`{section: {key: {value, source_name, source_url, as_of}}}` or `null`) and
+  `started_at`. The entrypoint downloads the report texts from MFN (a company without a slug is
+  profiled from the web alone), runs Claude Code with the agent `infra/agents/profiler.md` and the
+  prompt `verdict/prep/PROFILE.md`, and uploads `facts.json`; a 422 gets one more run of the agent
+  with the problems fed back, a second 422 fails the Job (`verdict/prep/README.md`).
+* **The watcher** (`profile/watch.rs`) shares the preparation watcher's watch-and-re-list loop and
+  closes a running run whose Job failed (`failed`), ran past its deadline (`timed_out`), completed
+  without an accepted upload (`failed`, `no_upload`) or is gone (`job_missing`, `launch_lost` when it
+  never got a Job). A run whose upload was accepted is already `succeeded`.
+* **Metrics**: `analyst_profile_runs_total{kind,trigger,outcome}` (`succeeded`, `failed`,
+  `timed_out`, `cancelled`, `launch_failed`, `no_upload`, `job_missing`),
+  `analyst_profile_run_seconds{kind}` (launch to end), `analyst_profile_queue_depth`,
+  `analyst_profile_jobs_started_total`, and the upload counter above. Logs carry `ticker`,
+  `exchange_mic` and `run_id`.
+
+### Enabling profiles
+
+Profile Jobs run the **preparation image**, whose entrypoint only knows `PROFILE_MODE` from the release
+that ships this change. The chart pins both images, and a chart only runs against the image it pins now
+(`docs/guides/ci.md`), so profiles go live in two steps:
+
+1. Merge this change and let `nexus` and `nexus-analyst-prep` be released (`docs/guides/releases.md`).
+2. In a second pull request, bump the chart's analyst and `PREP_IMAGE` tags to those releases and set
+   `PROFILE_ENABLED=true` (and, if wanted, the other `PROFILE_*` settings). With `PROFILE_ENABLED` unset
+   nothing here runs: no consumer, no backfill, no admin listener, no Job. The upload route
+   `POST /profiles` is always served.
+
+On the first start with profiles enabled the backfill queues every registered company without a static
+profile; `ANALYST_TICKERS` limits it for a trial, and `PROFILE_MAX_CONCURRENT` paces it. The cost of a
+run is bounded by `PROFILE_STATIC_BUDGET_USD` per Claude Code run (two runs at most).
 
 ## Notes
 

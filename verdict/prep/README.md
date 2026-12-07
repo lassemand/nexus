@@ -7,8 +7,11 @@ uploads is `analyst` (`analyst/`).
 
 | File | What it is |
 |---|---|
-| `entrypoint.sh` | The Job's entrypoint: sets up `/work`, downloads the reports, runs Claude Code, builds, uploads. |
+| `entrypoint.sh` | The Job's entrypoint: sets up `/work`, downloads the reports, runs Claude Code, builds, uploads. With `PROFILE_MODE` set it runs `profile.sh` instead. |
+| `common.sh` | What both flows share: timing, logging, Claude Code's result, the Job's own numbers, the transcript, the upload. |
+| `profile.sh` | The profile flow (`PROFILE_MODE=static`), see "The profile flow". |
 | `workspace.sh` | The workspace and cargo setup, shared with `smoke.sh`. |
+| `PROFILE.md` | The task of a profile run. Its system prompt is the profiler agent guide (`infra/agents/profiler.md`, installed as agent `profiler`). |
 | `PROMPT.md` | The task Claude Code is given. Its system prompt is the analyst agent guide (`infra/agents/analyst.md`, installed as agent `analyst`). |
 | `smoke.sh` | Checks the image from the inside, no API key needed. |
 | `test_entrypoint.sh` | Tests `entrypoint.sh` with a fake `claude` and a local MFN/upload server. Runs in CI. |
@@ -121,7 +124,57 @@ The analyst (`analyst/src/api.rs`, validator `analyst/src/acceptance.rs`) answer
 The checks are listed in `infra/agents/analyst.md` ("What gets a kernel rejected") and
 `PROMPT.md`. The entrypoint exits non-zero on anything but 2xx.
 
+## The profile flow
+
+The same image builds a company's **static profile** when `PROFILE_MODE=static` is set (the analyst's
+profile launcher sets it; `analyst/README.md`, "Static profile runs"). The kernel crate, the SDK, cargo and
+the pre-built target are not used: `/work/profile` is the working directory and `HOME` is `/work/home`.
+
+1. `PROFILE_INPUT` is written to `/work/profile/input.json`, and the profile schema
+   (`analyst/profile/schema.json`, installed at `/verdict/profile/schema.json`) to `schema.json`.
+2. The newest annual and interim releases named in `reports` are downloaded from MFN's feed into
+   `reports/<kind>__<lang>__<news_id>.txt`, as for a preparation (a company without a slug has none).
+3. Claude Code runs with the prompt `PROFILE.md` and `--agent profiler`:
+
+```
+claude -p "$(cat PROFILE.md)" --agent profiler --model "$PROFILE_MODEL" --output-format stream-json --verbose \
+  --max-turns "$PROFILE_MAX_TURNS" --max-budget-usd "$PROFILE_MAX_BUDGET_USD" --permission-mode dontAsk \
+  --allowedTools Read Write Edit Glob Grep WebSearch WebFetch --add-dir /work --no-session-persistence
+```
+
+   There is no shell and no `cargo`. The agent writes `facts.json` (`{"facts": [...]}`) or `abort.json`
+   (`{"abort": "<reason>"}`).
+4. `POST $PREP_UPLOAD_URL` (the analyst's `/profiles`) with `{"facts", "stats", "transcript"}` (the
+   `stats` and `transcript` as for a kernel, without a build time), or `{"abort", "stats", "transcript"}`.
+   The analyst validates the facts against the schema. On **422** (`{"status": "rejected", "problems":
+   [{"path", "problem"}]}`) the agent runs once more with the problems in its prompt, the stats add both
+   runs up (turns, tokens, Claude Code seconds) and the transcript holds both, and the corrected facts
+   are uploaded; a second rejection, or any other status but 2xx, fails the Job.
+
+Settings: `PROFILE_MODEL` (`opus`), `PROFILE_MAX_TURNS` (80), `PROFILE_MAX_BUDGET_USD` (10, per Claude
+Code run). `PROFILE_INPUT`:
+
+```json
+{
+  "mode": "static",
+  "company": {"ticker": "", "exchange_mic": "", "name": "", "isin": null, "mfn_slug": null, "currency": "", "news_url": null},
+  "languages": ["en", "sv"],
+  "reports": [{"kind": "annual|interim", "news_id": "", "lang": "", "title": "", "published_at": "RFC 3339", "url": ""}],
+  "current_profile": {"<section>": {"<key>": {"value": null, "source_name": "", "source_url": null, "as_of": null}}},
+  "started_at": "RFC 3339"
+}
+```
+
+`current_profile` is `null` for a company without facts; with one, the agent refreshes it.
+
+| Status of `POST /profiles` | When |
+|---|---|
+| 201 `{"status":"stored","stored","unchanged"}` | The facts match the schema; they are stored and the run succeeded. |
+| 422 `{"status":"rejected","problems":[...]}` | Unknown section or key, a section the run may not upload (derived, or not static), a wrong shape, a missing `as_of` on a dated key, an `as_of` in the future. Nothing is stored and the run stays running. |
+| 200 `{"status":"aborted"}` | An abort: the run fails with the reason. |
+| 401, 409, 413, 400 | As for `POST /kernels`. |
+
 ## Checks
 
-* `bash verdict/prep/test_entrypoint.sh` (needs bash, curl, jq, python3, cargo with the wasm32 target).
+* `bash verdict/prep/test_entrypoint.sh` (needs bash, curl, jq, python3, cargo with the wasm32 target); it covers both the kernel flow and `PROFILE_MODE=static`.
 * `verdict/prep/smoke.sh` inside the image, as the release workflow does (see the header of the script).

@@ -1,14 +1,15 @@
 $schema: '../../.moon/cache/schemas/project.json'
 
 # The preparation Job's scripts. test_entrypoint.sh copies verdict/sdk,
-# verdict/template and infra/agents/analyst.md, and builds the kernel.
+# verdict/template and infra/agents/analyst.md, and builds the kernel; its
+# profile case copies infra/agents/profiler.md and analyst/profile/schema.json.
 taskOptions:
   cache: false
 
 tasks:
   syntax:
     description: 'bash -n on the prep scripts'
-    script: 'for script in entrypoint workspace smoke test_entrypoint; do bash -n "$script.sh"; done'
+    script: 'for script in common entrypoint profile workspace smoke test_entrypoint; do bash -n "$script.sh"; done'
     inputs:
       - '*.sh'
   test:
@@ -22,4 +23,6 @@ tasks:
       - '/verdict/sdk/**/*'
       - '/verdict/template/**/*'
       - '/infra/agents/analyst.md'
+      - '/infra/agents/profiler.md'
+      - '/analyst/profile/schema.json'
       - 'group://globals'
