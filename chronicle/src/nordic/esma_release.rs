@@ -1470,16 +1470,15 @@ pub fn parse(text: &str, langs: &[Lang]) -> Result<Vec<ParsedMarTransaction>, Ma
             }
             let stated = aggregated_volume(&block.aggregated, vocab);
             let sum: Decimal = found.iter().map(|p| p.volume).sum();
-            if !stated.is_empty() && !stated.contains(&sum) {
-                match stated.iter().find(|s| (sum - **s).abs() <= Decimal::ONE) {
-                    Some(s) => tracing::warn!(stated = %s, sum = %sum,
-                        "price/volume pairs differ from the aggregated volume by one share, published as written"),
-                    None => {
-                        return Err(MarParseError::AggregateMismatch {
-                            stated: stated[0].to_string(),
-                            sum: sum.to_string(),
-                        })
-                    }
+            match tally(&stated, sum) {
+                Tally::Exact => {}
+                Tally::OneOff => tracing::warn!(sum = %sum,
+                    "price/volume pairs differ from the aggregated volume by one share, published as written"),
+                Tally::Mismatch => {
+                    return Err(MarParseError::AggregateMismatch {
+                        stated: stated[0].to_string(),
+                        sum: sum.to_string(),
+                    })
                 }
             }
             for pair in found {
@@ -1535,29 +1534,52 @@ pub fn parse(text: &str, langs: &[Lang]) -> Result<Vec<ParsedMarTransaction>, Ma
     Ok(out)
 }
 
-/// Refuses a release whose non-zero prices of one currency span more than a
-/// factor of 100: a thousands separator read as a decimal one (or the other way
-/// round) moves a price by 1000.
-fn check_prices(out: &[ParsedMarTransaction]) -> Result<(), MarParseError> {
+/// The first non-zero price that is more than a factor of 100 above another
+/// non-zero price of the same currency, if any: a thousands separator read as a
+/// decimal one (or the other way round) moves a price by 1000.
+pub(crate) fn price_outlier<'a>(
+    prices: impl Iterator<Item = (&'a str, Option<Decimal>)> + Clone,
+) -> Option<Decimal> {
     let hundred = Decimal::from(100);
-    for t in out {
-        let Some(p) = t.unit_price.filter(|p| !p.is_zero()) else {
-            continue;
-        };
-        let off = out.iter().any(|o| {
-            o.currency == t.currency
-                && o.unit_price
-                    .filter(|q| !q.is_zero())
-                    .is_some_and(|q| p > q * hundred)
-        });
-        if off {
-            return Err(MarParseError::InvalidNumber {
-                label: "Price(s)",
-                value: p.to_string(),
-            });
-        }
+    let nonzero = prices.filter_map(|(c, p)| p.filter(|p| !p.is_zero()).map(|p| (c, p)));
+    nonzero
+        .clone()
+        .find(|(c, p)| nonzero.clone().any(|(oc, q)| oc == *c && *p > q * hundred))
+        .map(|(_, p)| p)
+}
+
+/// How a block's price/volume pairs relate to its stated aggregated volumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tally {
+    /// The sum equals a stated volume, or none is stated.
+    Exact,
+    /// The sum differs from a stated volume by at most one share (NEX-303).
+    OneOff,
+    /// The sum matches no stated volume.
+    Mismatch,
+}
+
+/// Compare the sum of a block's volumes with its stated aggregated volumes.
+pub(crate) fn tally(stated: &[Decimal], sum: Decimal) -> Tally {
+    if stated.is_empty() || stated.contains(&sum) {
+        Tally::Exact
+    } else if stated.iter().any(|s| (sum - *s).abs() <= Decimal::ONE) {
+        Tally::OneOff
+    } else {
+        Tally::Mismatch
     }
-    Ok(())
+}
+
+/// Refuses a release whose non-zero prices of one currency span more than a
+/// factor of 100.
+fn check_prices(out: &[ParsedMarTransaction]) -> Result<(), MarParseError> {
+    match price_outlier(out.iter().map(|t| (t.currency.as_str(), t.unit_price))) {
+        Some(p) => Err(MarParseError::InvalidNumber {
+            label: "Price(s)",
+            value: p.to_string(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// The language whose labels matched most; the first language on a tie.

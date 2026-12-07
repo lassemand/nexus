@@ -1,0 +1,42 @@
+**
+
+Nokian Renkaat Oyj Johtohenkilöiden liiketoimet 22.3.2018 klo 11.00
+
+Ilmoitusvelvollinen
+
+Nimi: Heinonen, Maria (Luonnollinen henkilö)
+Asema: Lähipiiriin kuuluva henkilö
+Liikkeeseenlaskijassa
+johtotehtävissä toimiva
+henkilö
+Nimi: Heinonen, Tommi
+Asema: Muu ylin johto
+Liikkeeseenlaskija
+Nimi: Nokian Renkaat Oyj
+LEI: 743700YQIO8Y4L4WKR40
+Ensimmäinen ilmoitus
+Viitenumero: 743700YQIO8Y4L4WKR40_20180322083137_4
+Liiketoimien
+yksityiskohtaiset tiedot 
+Liiketoimen päivämäärä:  2018-03-21 
+Kauppapaikka:  OFF-EXCHANGE LIIKETOIMET (XOFF) 
+Liiketoimen luonne: Luovutus
+Instrumentti:  Rahoitusinstrumentti, joka liittyy osakkeeseen
+tai vieraan pääoman ehtoiseen instrumenttiin 
+Lisätiedot: Nokian Renkaat optio 2013B
+ISIN:  FI4000104963
+Volyymi:  40
+Yksikköhinta:  11,40000 Euro 
+Liiketoimien yhdistetyt
+tiedot
+Volyymi:  40
+Keskihinta: 11,40000 Euro
+
+Nokian Renkaat Oyj
+
+Antti-Jussi Tähtinen
+Markkinointi- ja viestintäjohtaja
+
+Lisätietoja: talousjohtaja, IR Anne Leskelä, puh. 010 401 7481
+
+Jakelu: Nasdaq Helsinki Oy, media ja www.nokiantyres.com

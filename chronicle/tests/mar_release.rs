@@ -193,3 +193,237 @@ fn pipe_table_layout_of_older_cision_releases() {
     assert!(t.unit_price.unwrap().is_zero());
     assert_eq!(t.currency, "EUR");
 }
+
+fn trades(name: &str, lang: &str) -> Vec<(String, String, T, String, Option<String>, String)> {
+    parse(&fixture(name), lang)
+        .unwrap_or_else(|e| panic!("{name}: {e}"))
+        .into_iter()
+        .map(|t| {
+            (
+                t.person_name,
+                t.transaction_date.to_string(),
+                t.transaction_type,
+                t.volume.to_string(),
+                t.unit_price.map(|p| p.to_string()),
+                t.currency,
+            )
+        })
+        .collect()
+}
+
+fn row(
+    name: &str,
+    date: &str,
+    kind: T,
+    volume: &str,
+    price: Option<&str>,
+    currency: &str,
+) -> (String, String, T, String, Option<String>, String) {
+    (
+        name.to_string(),
+        date.to_string(),
+        kind,
+        volume.to_string(),
+        price.map(str::to_string),
+        currency.to_string(),
+    )
+}
+
+#[test]
+fn release_flattened_onto_one_line() {
+    assert_eq!(
+        trades("konecranes_flat_fi.txt", "fi"),
+        [row(
+            "Mikko Uhari",
+            "2017-11-08",
+            T::Buy,
+            "30",
+            Some("40.0548"),
+            "EUR"
+        )]
+    );
+}
+
+#[test]
+fn ascii_tables_with_starred_labels() {
+    let want = [row(
+        "Per Vegard Nerseth",
+        "2018-05-03",
+        T::Grant,
+        "258",
+        Some("0.00"),
+        "EUR",
+    )];
+    assert_eq!(trades("konecranes_ascii_en.txt", "en"), want);
+    let fi = trades("konecranes_ascii_fi.txt", "fi");
+    assert_eq!(
+        fi,
+        [row(
+            "Anders Nielsen",
+            "2018-05-03",
+            T::Grant,
+            "258",
+            Some("0.00"),
+            "EUR"
+        )]
+    );
+}
+
+#[test]
+fn a_price_that_is_not_stated_is_none_and_never_a_buy() {
+    for (name, volume, currency) in [
+        ("valmet_currency_only_fi.txt", "1348", "EUR"),
+        ("valmet_nan_price_fi.txt", "1058", "EUR"),
+        ("valmet_empty_price_fi.txt", "2246", ""),
+    ] {
+        let tx = parse(&fixture(name), "fi").unwrap();
+        assert_eq!(tx.len(), 1, "{name}");
+        assert_eq!(tx[0].transaction_type, T::Grant);
+        assert_eq!(tx[0].volume.to_string(), volume, "{name}");
+        assert_eq!(tx[0].unit_price, None, "{name}");
+        assert_eq!(tx[0].currency, currency, "{name}");
+    }
+}
+
+#[test]
+fn zero_price_without_a_currency_is_accepted_for_a_grant() {
+    let tx = parse(&fixture("orion_zero_price_en.txt"), "en").unwrap();
+    assert_eq!(tx.len(), 1);
+    assert_eq!(tx[0].volume.to_string(), "697");
+    assert!(tx[0].unit_price.unwrap().is_zero());
+    assert_eq!(tx[0].currency, "");
+}
+
+#[test]
+fn nokian_wrapped_labels_and_the_date_inside_the_label() {
+    assert_eq!(
+        trades("nokian_wrapped_fi.txt", "fi"),
+        [
+            row(
+                "Pontus Stenberg",
+                "2016-11-21",
+                T::Sell,
+                "876",
+                Some("6.50000"),
+                "EUR"
+            ),
+            row(
+                "Pontus Stenberg",
+                "2016-11-22",
+                T::Sell,
+                "1624",
+                Some("6.50000"),
+                "EUR"
+            ),
+            row(
+                "Pontus Stenberg",
+                "2016-11-22",
+                T::Sell,
+                "2334",
+                Some("6.50000"),
+                "EUR"
+            ),
+            row(
+                "Pontus Stenberg",
+                "2016-11-22",
+                T::Sell,
+                "166",
+                Some("6.55000"),
+                "EUR"
+            ),
+        ]
+    );
+    let en = trades("nokian_wrapped_en.txt", "en");
+    assert_eq!(en.len(), 3);
+    assert_eq!(
+        en[0],
+        row(
+            "Esa Eronen",
+            "2016-11-09",
+            T::Sell,
+            "5000",
+            Some("5.40000"),
+            "EUR"
+        )
+    );
+    let refs = parse(&fixture("nokian_wrapped_en.txt"), "en").unwrap();
+    assert_eq!(
+        refs[0].reference_number,
+        "743700YQIO8Y4L4WKR40_20161111091119_2"
+    );
+}
+
+#[test]
+fn alternative_person_block_headings() {
+    let tx = parse(&fixture("nokian_person_block_fi.txt"), "fi").unwrap();
+    assert_eq!(tx.len(), 1);
+    assert_eq!(tx[0].person_name, "Tommi Heinonen");
+    assert!(tx[0].is_close_associate);
+    assert_eq!(tx[0].volume.to_string(), "40");
+    assert_eq!(tx[0].unit_price.unwrap().to_string(), "11.40000");
+    let orion = parse(&fixture("orion_pipe_person_fi.txt"), "fi").unwrap();
+    assert_eq!(orion.len(), 1);
+    assert!(orion[0].is_close_associate);
+    assert_eq!(orion[0].volume.to_string(), "568");
+    assert_eq!(orion[0].transaction_type, T::Buy);
+}
+
+#[test]
+fn metsa_tables_with_wrapped_labels() {
+    let assoc = parse(&fixture("metsa_associate_table_en.txt"), "en").unwrap();
+    assert_eq!(assoc.len(), 1);
+    assert_eq!(assoc[0].person_name, "Kari Jordan");
+    assert_eq!(assoc[0].person_role, "Chairman of the Board");
+    assert!(assoc[0].is_close_associate);
+    assert_eq!(assoc[0].volume.to_string(), "8989");
+    assert_eq!(assoc[0].transaction_type, T::Other);
+    assert_eq!(assoc[0].isin, "FI0009000665");
+    let manager = parse(&fixture("metsa_manager_table_en.txt"), "en").unwrap();
+    assert_eq!(manager.len(), 1);
+    assert_eq!(manager[0].person_name, "Juha Niemelä");
+    assert!(!manager[0].is_close_associate);
+    assert_eq!(manager[0].nature, "RECEIPT OF A SHARE-BASED INCENTIVE");
+    assert_eq!(manager[0].volume.to_string(), "3737");
+    assert_eq!(manager[0].unit_price.unwrap().to_string(), "0.00");
+}
+
+#[test]
+fn a_label_glued_to_the_value_is_split() {
+    let tx = parse(&fixture("qt_glued_label_en.txt"), "en").unwrap();
+    assert_eq!(tx.len(), 1);
+    assert_eq!(tx[0].volume.to_string(), "4000");
+    assert_eq!(tx[0].unit_price.unwrap().to_string(), "4.84");
+    assert_eq!(tx[0].currency, "EUR");
+}
+
+#[test]
+fn comma_thousands_in_english_volumes_are_not_decimals() {
+    let tx = parse(&fixture("metsa_comma_volumes_en.txt"), "en").unwrap();
+    assert_eq!(tx.len(), 35);
+    assert!(
+        tx.iter().all(|t| t.volume == t.volume.trunc()),
+        "no fractional volume"
+    );
+    let volumes: Vec<String> = tx.iter().map(|t| t.volume.to_string()).collect();
+    for want in ["1008", "1013", "3843", "10000", "236"] {
+        assert!(volumes.iter().any(|v| v == want), "{want} in {volumes:?}");
+    }
+}
+
+#[test]
+fn pairs_that_miss_the_stated_aggregate_are_refused() {
+    let err = parse(&fixture("qt_aggregate_mismatch_fi.txt"), "fi").unwrap_err();
+    assert!(
+        matches!(err, MarParseError::AggregateMismatch { .. }),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn prices_without_a_stated_currency_column_are_refused() {
+    let err = parse(&fixture("metsa_unpriced_table_en.txt"), "en").unwrap_err();
+    assert!(
+        matches!(err, MarParseError::InvalidNumber { .. }),
+        "{err:?}"
+    );
+}

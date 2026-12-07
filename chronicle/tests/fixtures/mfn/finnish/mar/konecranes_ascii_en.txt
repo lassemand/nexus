@@ -1,0 +1,48 @@
+**
+
++--------------------------------+----------------------------------------+--+
+| *Person subject to the         |
+| notification requirement*      |
+| *Name:*                        | Nerseth, Per Vegard                    |  |
+| *Position:*                    | Member of the Board/Deputy             |
+|                                | member                                 |
+|                                |                                        |  |
+| *Initial Notification*         |                                        |
+| *Reference number:*            | 549300EF0CDEQZBMA096_20180504130516_88 |
+|                                |                                        |  |
+| *Issuer*                       |
+| *Name:*                        | Konecranes Plc                         |
+| *LEI:*                         | 549300EF0CDEQZBMA096                   |
+|                                |                                        |  |
+| *Transaction details*          |
+| *Transaction date:*            | 2018-05-03+03:00                       |
+| *Venue:*                       | NASDAQ HELSINKI LTD (XHEL)             |
+| *Nature of the transaction:*   | Receipt of a Share-Based Incentive or  |
+|                                | Remuneration                           |
+|                                |
+| *Instrument:*                  | Share                                  |
+| *ISIN:*                        | FI0009005870                           |
+|                                |
+| *Volume:*                      |                                    258 |
+| *Unit price:*                  | 0.00 Euro                              |
+|                                |
+| *Aggregated transactions*      |
+| *Volume:*                      |                                    258 |
+| *Volume weighted average       | 0.00 Euro                              |
+| price:*                        |                                        |
++--------------------------------+----------------------------------------+--+
+
+KONECRANES PLC
+
+Eero Tuulos
+Vice President, Investor Relations
+
+FURTHER INFORMATION
+Mr. Eero Tuulos, Vice President, Investor Relations, tel. +358 (0) 20 427 2050
+
+Konecranes is a world-leading group of Lifting Businesses™, serving a broad range of customers, including manufacturing and process industries, shipyards, ports and terminals. Konecranes provides productivity enhancing lifting solutions as well as services for lifting equipment of all makes. In 2017, Group sales totaled EUR 3,136 million. The Group has 16,200 employees at 600 locations in 50 countries. Konecranes shares are listed on the Nasdaq Helsinki (symbol: KCR).
+
+DISTRIBUTION
+Nasdaq Helsinki
+Major media
+www.konecranes.com ( https://www.globenewswire.com/Tracker?data=EDGLH1XgzPCT5viavlYPjkjI-JAtjL_tw895Mt0cn_FER9sV9qS6fOK6JpKNeIPuzuy3hw0lgHHam97kBok4BL4jJEK81IUj_WNI6z7TDNI= )

@@ -1,0 +1,71 @@
+Qt Group Oyj, Pörssitiedote, 26.10.2016 klo. 15:00
+
+─────────────────────────────────────────────────────────────
+Ilmoitusvelvollinen                                          
+───────────────────────┬─────────────────────────────────────
+Nimi:                  │Mika Harjuaho                        
+───────────────────────┼─────────────────────────────────────
+Asema:                 │Talousjohtaja                        
+───────────────────────┴─────────────────────────────────────
+Ensimmäinen ilmoitus                                         
+───────────────────────┬─────────────────────────────────────
+Viitenumero:           │743700GO2XU2ZYYDKW67                 
+───────────────────────┴─────────────────────────────────────
+Liikkeeseenlaskija                                           
+───────────────────────┬─────────────────────────────────────
+Nimi:                  │Qt Group Oyj                         
+───────────────────────┼─────────────────────────────────────
+LEI:                   │743700GO2XU2ZYYDKW67_20160811153431_2
+───────────────────────┴─────────────────────────────────────
+Liiketoimien yksityiskohtaiset tiedot                        
+───────────────────────┬─────────────────────────────────────
+Liiketoimen päivämäärä:│2016-10-26                           
+───────────────────────┼─────────────────────────────────────
+Kauppapaikka:          │XHEL                                 
+───────────────────────┼─────────────────────────────────────
+Liiketoimen luonne:    │Hankinta                             
+───────────────────────┼─────────────────────────────────────
+Instrumentti:          │Osake                                
+───────────────────────┼─────────────────────────────────────
+ISIN:                  │FI4000198031                         
+───────────────────────┼─────────────────────────────────────
+Volyymi:               │1411                                 
+───────────────────────┼─────────────────────────────────────
+Yksikköhinta:          │5,2000 Euro                          
+───────────────────────┼─────────────────────────────────────
+Volyymi:               │500                                  
+───────────────────────┼─────────────────────────────────────
+Yksikköhinta:          │5,2000 Euro                          
+───────────────────────┼─────────────────────────────────────
+Volyymi:               │39                                   
+───────────────────────┼─────────────────────────────────────
+Yksikköhinta:          │5,2000 Euro                          
+───────────────────────┴─────────────────────────────────────
+Liiketoimien yhdistetyt tiedot                               
+───────────────────────┬─────────────────────────────────────
+Volyymi:               │2000                                 
+───────────────────────┼─────────────────────────────────────
+Keskihinta:            │5,2000 Euro                          
+───────────────────────┴─────────────────────────────────────
+
+JAKELU
+
+Nasdaq Helsinki
+Keskeiset tiedotusvälineet
+
+Qt Group Oyj
+
+Qt Group Oyj kehittää, tuotteistaa ja lisensoi Qt-teknologiaan pohjautuvia
+ohjelmistokehitystyökaluja sekä kaupallisin että avoimen lähdekoodin lisenssein.
+Qt:n teknologiaa käyttää yli miljoona ohjelmistokehittäjää maailmanlaajuisesti.
+Qt:n avulla kehitetään monialustaisia sovelluksia ja graafisia käyttöliittymiä
+pöytäkoneisiin, sulautettuihin järjestelmiin ja mobiililaitteisiin. Qt:n
+teknologia on käytössä yli 70 toimialalla, ja miljoonissa laitteissa ja
+sovelluksissa esimerkiksi kulutuselektroniikan, autoteollisuuden,
+lentokoneteollisuuden ja teollisuusautomaation aloilla. Qt toimii Suomessa,
+Norjassa, Saksassa, USA:ssa, Venäjällä, Kiinassa, Japanissa ja Koreassa. Yhtiön
+liikevaihto vuonna 2015 oli noin 27 miljoonaa euroa ja sen palveluksessa on yli
+200 henkilöä. Yhtiön pääkonttori on Espoossa ja se on listattuna Nasdaq
+Helsingin pörssissä. http://qt.io
+
+
