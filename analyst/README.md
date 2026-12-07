@@ -326,7 +326,11 @@ with `PROFILE_ENABLED=true` and `PREP_IMAGE` set.
   * the **admin API** on `127.0.0.1:ADMIN_PORT` (reached with `kubectl exec` or a port-forward, never
     over the network): `POST /profiles/<ticker>/<mic>/static` queues a `manual` run whatever the age
     of the profile: 202 `{"status": "queued", "run_id"}`, 200 `already_active`, 404 for a company
-    that is not registered, 403 outside `ANALYST_TICKERS`.
+    that is not registered, 403 outside `ANALYST_TICKERS`. `POST /profiles/<ticker>/<mic>/dynamic`
+    queues a `dynamic` run the same way (the Job gets `PROFILE_MODE=dynamic`; it needs a prep image that
+    supports that mode). `GET /profiles/<ticker>/<mic>?as_of=` returns the profile as known now or then
+    (`Profiles::profile`) and `GET /profile-runs/<id>` a run's status; the `nexus analyst profile` commands
+    use all four (NEX-321).
   `ANALYST_TICKERS` restricts every trigger like it restricts the preparations.
 * **The scheduler** (`profile/scheduler.rs`) starts a pass when a run is queued (so a Job starts
   within seconds of the registration event; the only latency is the Job's own start) and every

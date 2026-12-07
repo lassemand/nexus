@@ -285,6 +285,40 @@ impl ProfileTriggers {
         ))
     }
 
+    /// Queues a dynamic run on request.
+    pub async fn request_dynamic(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<ManualOutcome, sqlx::Error> {
+        if !self.signal.allows(ticker, exchange_mic) {
+            return Ok(ManualOutcome::NotAllowed);
+        }
+        if !self.signal.is_registered(ticker, exchange_mic).await? {
+            return Ok(ManualOutcome::NotRegistered);
+        }
+        let queued = self
+            .store
+            .enqueue_profile_run(
+                ticker,
+                exchange_mic,
+                &ProfileKind::Dynamic,
+                Trigger::Manual,
+                None,
+                self.clock.now(),
+            )
+            .await?;
+        Ok(match queued {
+            Enqueued::Queued(id) => {
+                info!(run_id = id, %ticker, %exchange_mic, "dynamic profile run queued");
+                self.wake.notify_one();
+                ManualOutcome::Queued(id)
+            }
+            Enqueued::AlreadyActive(id) => ManualOutcome::AlreadyActive(id),
+            Enqueued::AlreadyFired => ManualOutcome::NotAllowed,
+        })
+    }
+
     /// Queues a static run on request, whatever the age of the profile.
     pub async fn request_static(
         &self,

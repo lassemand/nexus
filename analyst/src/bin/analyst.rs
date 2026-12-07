@@ -258,7 +258,7 @@ async fn main() -> Result<()> {
         }
         _ => None,
     };
-    let notes = NoteHandler::new(store.clone(), signal, clock.clone(), wake.clone());
+    let notes = NoteHandler::new(store.clone(), signal.clone(), clock.clone(), wake.clone());
 
     let (stop_tx, stop_rx) = watch::channel(false);
     tokio::spawn(async move {
@@ -290,7 +290,12 @@ async fn main() -> Result<()> {
         .with_context(|| format!("cannot listen on ADMIN_PORT {}", config.admin_port))?;
     let mut admin_router = analyst::testrun::admin::router(Arc::clone(&test_runs));
     if let Some(triggers) = &profile_triggers {
-        admin_router = admin_router.merge(profile_admin::router(triggers.clone()));
+        admin_router = admin_router
+            .merge(profile_admin::router(triggers.clone()))
+            .merge(profile_admin::read_router(
+                Profiles::new(store.clone(), signal.pool().clone(), clock.clone()),
+                store.clone(),
+            ));
     }
     let admin_shutdown = stopped(stop_rx.clone());
     let admin = tokio::spawn(async move {
