@@ -43,6 +43,8 @@ pub struct KernelSummary {
     turns: Option<i32>,
     wasm_bytes: Option<i32>,
     declared_metrics: Value,
+    metrics: Value,
+    test_run_id: Option<i64>,
     code_available: bool,
 }
 
@@ -64,6 +66,8 @@ struct KernelSummaryRow {
     turns: Option<i32>,
     wasm_bytes: Option<i32>,
     declared_metrics: Option<String>,
+    metrics: Option<String>,
+    test_run_id: Option<i64>,
     code_available: bool,
 }
 
@@ -86,6 +90,8 @@ impl From<KernelSummaryRow> for KernelSummary {
             turns: row.turns,
             wasm_bytes: row.wasm_bytes,
             declared_metrics: parse_json(row.declared_metrics),
+            metrics: metric_roles(&parse_json(row.metrics)),
+            test_run_id: row.test_run_id,
             code_available: row.code_available,
         }
     }
@@ -96,7 +102,27 @@ fn parse_json(text: Option<String>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The kernels matching the filters, newest first.
+/// Each declared metric reduced to its key, role and `why` (the mechanism: how a
+/// deviation from the expectation moves the share price), from `kernel.json`'s
+/// `metrics` array.
+fn metric_roles(metrics: &Value) -> Value {
+    let rows: Vec<Value> = metrics
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|m| {
+            json!({
+                "key": m.get("key"),
+                "role": m.get("role"),
+                "why": m.get("why"),
+            })
+        })
+        .collect();
+    Value::Array(rows)
+}
+
+/// The kernels matching the filters, newest first. Test kernels (those of an
+/// emulated test run) are left out unless `include_tests`.
 pub async fn list_kernels(
     pool: &PgPool,
     ticker: Option<&str>,
@@ -104,21 +130,30 @@ pub async fn list_kernels(
     since: Option<DateTime<Utc>>,
     status: Option<&str>,
     limit: Option<i64>,
+    include_tests: bool,
 ) -> sqlx::Result<Vec<KernelSummary>> {
     let rows: Vec<KernelSummaryRow> = sqlx::query_as(
         r#"
-        SELECT k.id, t.ticker, t.exchange_mic, t.fiscal_period, t.expected_date, k.version, k.status,
+        SELECT k.id, COALESCE(t.ticker, tr.ticker) AS ticker,
+               COALESCE(t.exchange_mic, tr.exchange_mic) AS exchange_mic,
+               COALESCE(t.fiscal_period, tr.fiscal_period) AS fiscal_period,
+               COALESCE(t.expected_date, (tr.published_at AT TIME ZONE 'UTC')::date) AS expected_date,
+               k.version, k.status,
                k.created_at, k.accepted_at, pr.image, pr.outcome AS run_outcome, pr.cpu_seconds,
                pr.wall_seconds, pr.turns, pr.wasm_bytes,
                jsonb_path_query_array(k.metadata, '$.kernel.metrics[*].key')::text AS declared_metrics,
+               (k.metadata->'kernel'->'metrics')::text AS metrics,
+               k.test_run_id,
                (k.code_cleared_at IS NULL) AS code_available
         FROM kernels k
-        JOIN report_targets t ON t.id = k.target_id
+        LEFT JOIN report_targets t ON t.id = k.target_id
+        LEFT JOIN test_runs tr ON tr.id = k.test_run_id
         LEFT JOIN prep_runs pr ON pr.kernel_id = k.id
-        WHERE ($1::text IS NULL OR t.ticker = $1)
-          AND ($2::text IS NULL OR t.exchange_mic = $2)
+        WHERE ($1::text IS NULL OR COALESCE(t.ticker, tr.ticker) = $1)
+          AND ($2::text IS NULL OR COALESCE(t.exchange_mic, tr.exchange_mic) = $2)
           AND ($3::timestamptz IS NULL OR k.created_at >= $3)
           AND ($4::text IS NULL OR k.status = $4)
+          AND ($6 OR k.test_run_id IS NULL)
         ORDER BY k.created_at DESC, k.id DESC
         LIMIT $5
         "#,
@@ -128,6 +163,7 @@ pub async fn list_kernels(
     .bind(since)
     .bind(status)
     .bind(limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT))
+    .bind(include_tests)
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(KernelSummary::from).collect())
@@ -148,6 +184,7 @@ struct KernelDetailRow {
     exchange_mic: String,
     fiscal_period: Option<String>,
     expected_date: NaiveDate,
+    test_run_id: Option<i64>,
     kernel_json: Option<String>,
     fixtures: Option<String>,
     tests: Option<String>,
@@ -243,11 +280,16 @@ pub async fn get_kernel(
     kernel_id: i64,
     include_source: bool,
     include_transcript: bool,
+    include_tests: bool,
 ) -> sqlx::Result<Option<Value>> {
     let row: Option<KernelDetailRow> = sqlx::query_as(
         r#"
         SELECT k.id, k.version, k.status, k.rejection_reason, k.sha256, k.created_at, k.accepted_at,
-               k.closed_at, k.code_cleared_at, t.ticker, t.exchange_mic, t.fiscal_period, t.expected_date,
+               k.closed_at, k.code_cleared_at, COALESCE(t.ticker, tr.ticker) AS ticker,
+               COALESCE(t.exchange_mic, tr.exchange_mic) AS exchange_mic,
+               COALESCE(t.fiscal_period, tr.fiscal_period) AS fiscal_period,
+               COALESCE(t.expected_date, (tr.published_at AT TIME ZONE 'UTC')::date) AS expected_date,
+               k.test_run_id,
                (k.metadata->'kernel')::text AS kernel_json,
                (k.metadata->'fixtures')::text AS fixtures,
                (k.metadata->'tests')::text AS tests,
@@ -258,13 +300,15 @@ pub async fn get_kernel(
                pr.input_tokens, pr.output_tokens, pr.wasm_bytes, pr.source_lines, pr.source_bytes,
                pr.declared_metrics, pr.fixtures AS fixture_count, pr.decision_cases, pr.checks::text AS checks
         FROM kernels k
-        JOIN report_targets t ON t.id = k.target_id
+        LEFT JOIN report_targets t ON t.id = k.target_id
+        LEFT JOIN test_runs tr ON tr.id = k.test_run_id
         LEFT JOIN prep_runs pr ON pr.kernel_id = k.id
-        WHERE k.id = $1
+        WHERE k.id = $1 AND ($3 OR k.test_run_id IS NULL)
         "#,
     )
     .bind(kernel_id)
     .bind(include_source)
+    .bind(include_tests)
     .fetch_optional(pool)
     .await?;
     let Some(row) = row else {
@@ -272,9 +316,12 @@ pub async fn get_kernel(
     };
 
     let checks = parse_json(row.checks);
+    let kernel_json = parse_json(row.kernel_json);
     let mut out = json!({
         "kernel": {
             "id": row.id,
+            "test_run_id": row.test_run_id,
+            "emulated": row.test_run_id.is_some().then_some("kernel of an emulated test run, not a live kernel; see get_analyst_test"),
             "version": row.version,
             "status": row.status,
             "rejection_reason": row.rejection_reason,
@@ -290,7 +337,8 @@ pub async fn get_kernel(
             "fiscal_period": row.fiscal_period,
             "expected_date": row.expected_date,
         },
-        "kernel_json": parse_json(row.kernel_json),
+        "metrics": metric_roles(kernel_json.get("metrics").unwrap_or(&Value::Null)),
+        "kernel_json": kernel_json,
         "fixtures": parse_json(row.fixtures),
         "checks": checks,
         "failed_checks": failed_checks(&checks),
@@ -395,6 +443,7 @@ struct ResultRow {
     decision: String,
     reason: Option<String>,
     metrics: String,
+    drivers: String,
     kernel_micros: Option<i64>,
     error: Option<String>,
     trace_id: Option<String>,
@@ -412,20 +461,38 @@ struct ResultRow {
     currency: Option<String>,
 }
 
-/// The decisions a kernel made with the metrics it read and each simulated trade;
-/// `None` for an unknown kernel id.
-pub async fn kernel_results(pool: &PgPool, kernel_id: i64) -> sqlx::Result<Option<Value>> {
-    let exists: Option<(i64,)> = sqlx::query_as("SELECT id FROM kernels WHERE id = $1")
-        .bind(kernel_id)
-        .fetch_optional(pool)
-        .await?;
-    if exists.is_none() {
+/// The decisions a kernel made with the metrics it read, the drivers behind each
+/// decision (which metric beat or missed its expectation and what that did) and
+/// each simulated trade; `None` for an unknown kernel id, or a test kernel when
+/// not `include_tests`. A test kernel has no live decisions: its emulated result
+/// is `get_analyst_test`.
+pub async fn kernel_results(
+    pool: &PgPool,
+    kernel_id: i64,
+    include_tests: bool,
+) -> sqlx::Result<Option<Value>> {
+    let exists: Option<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, test_run_id FROM kernels WHERE id = $1 AND ($2 OR test_run_id IS NULL)",
+    )
+    .bind(kernel_id)
+    .bind(include_tests)
+    .fetch_optional(pool)
+    .await?;
+    let Some((_, test_run_id)) = exists else {
         return Ok(None);
+    };
+    if let Some(test_run_id) = test_run_id {
+        return Ok(Some(json!({
+            "kernel_id": kernel_id,
+            "test_run_id": test_run_id,
+            "decisions": [],
+            "note": "this kernel belongs to an emulated test run and made no live decisions; its emulated result is get_analyst_test",
+        })));
     }
     let rows: Vec<ResultRow> = sqlx::query_as(
         r#"
         SELECT d.id AS decision_id, d.news_id, d.lang, d.fiscal_period, d.published_at, d.decided_at,
-               d.decision, d.reason, d.metrics::text AS metrics, d.kernel_micros, d.error, d.trace_id,
+               d.decision, d.reason, d.metrics::text AS metrics, d.drivers::text AS drivers, d.kernel_micros, d.error, d.trace_id,
                st.status AS trade_status, st.shadow, st.hold_minutes::text AS hold_minutes, st.entry_at,
                st.entry_ask::text AS entry_ask, st.entry_quote_source, st.exit_at,
                st.exit_bid::text AS exit_bid, st.exit_quote_source,
@@ -470,6 +537,7 @@ pub async fn kernel_results(pool: &PgPool, kernel_id: i64) -> sqlx::Result<Optio
                 "decision": r.decision,
                 "reason": r.reason,
                 "metrics": serde_json::from_str::<Value>(&r.metrics).unwrap_or(Value::Null),
+                "drivers": serde_json::from_str::<Value>(&r.drivers).unwrap_or(Value::Null),
                 "kernel_micros": r.kernel_micros,
                 "error": r.error,
                 "trace_id": r.trace_id,
@@ -583,7 +651,7 @@ mod tests {
         kernel(&pool, b, 1, "accepted", "2026-04-30T11:00:00Z").await;
         run(&pool, a, k2, "succeeded", "{}").await;
 
-        let all = list_kernels(&pool, None, None, None, None, None)
+        let all = list_kernels(&pool, None, None, None, None, None, false)
             .await
             .expect("list");
         assert_eq!(all.len(), 3);
@@ -593,24 +661,32 @@ mod tests {
         assert_eq!(all[0].declared_metrics, json!(["net_sales", "ebit"]));
         assert!(all[0].code_available);
 
-        let rejected = list_kernels(&pool, Some("AAA"), None, None, Some("rejected"), None)
-            .await
-            .expect("list");
+        let rejected = list_kernels(
+            &pool,
+            Some("AAA"),
+            None,
+            None,
+            Some("rejected"),
+            None,
+            false,
+        )
+        .await
+        .expect("list");
         assert_eq!(rejected.iter().map(|k| k.id).collect::<Vec<_>>(), [k1]);
-        let helsinki = list_kernels(&pool, None, Some("XHEL"), None, None, None)
+        let helsinki = list_kernels(&pool, None, Some("XHEL"), None, None, None, false)
             .await
             .expect("list");
         assert_eq!(helsinki.len(), 1);
         let since = crate::analyst::parse_since("2026-04-30T11:30:00Z").expect("since");
-        let recent = list_kernels(&pool, None, None, Some(since), None, None)
+        let recent = list_kernels(&pool, None, None, Some(since), None, None, false)
             .await
             .expect("list");
         assert_eq!(recent.len(), 1);
-        let one = list_kernels(&pool, None, None, None, None, Some(1))
+        let one = list_kernels(&pool, None, None, None, None, Some(1), false)
             .await
             .expect("list");
         assert_eq!(one.len(), 1);
-        let clamped = list_kernels(&pool, None, None, None, None, Some(10_000))
+        let clamped = list_kernels(&pool, None, None, None, None, Some(10_000), false)
             .await
             .expect("list");
         assert_eq!(clamped.len(), 3);
@@ -629,7 +705,7 @@ mod tests {
                 {"check":"find","subject":"en:n2"},{"check":"decide","subject":"case 1"}],"ran":{"find":2}}"#,
         )
         .await;
-        let detail = get_kernel(&pool, k, false, false)
+        let detail = get_kernel(&pool, k, false, false, false)
             .await
             .expect("get")
             .expect("found");
@@ -657,7 +733,7 @@ mod tests {
             .execute(&pool)
             .await
             .expect("transcript");
-        let detail = get_kernel(&pool, k, true, true)
+        let detail = get_kernel(&pool, k, true, true, false)
             .await
             .expect("get")
             .expect("found");
@@ -682,7 +758,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("clear");
-        let detail = get_kernel(&pool, k, true, true)
+        let detail = get_kernel(&pool, k, true, true, false)
             .await
             .expect("get")
             .expect("found");
@@ -690,7 +766,7 @@ mod tests {
         assert_eq!(detail["source"]["note"], "code cleared on 2026-04-02");
         assert_eq!(detail["transcript"]["note"], "code cleared on 2026-04-02");
         assert_eq!(detail["kernel_json"]["metrics"][1]["key"], "ebit");
-        let listed = list_kernels(&pool, None, None, None, None, None)
+        let listed = list_kernels(&pool, None, None, None, None, None, false)
             .await
             .expect("list");
         assert!(!listed[0].code_available);
@@ -704,7 +780,7 @@ mod tests {
         trade(&pool, d, "1.5000").await;
         decision(&pool, k, a, "news-2", "abstain").await;
 
-        let results = kernel_results(&pool, k)
+        let results = kernel_results(&pool, k, false)
             .await
             .expect("results")
             .expect("found");
@@ -731,20 +807,137 @@ mod tests {
     async fn a_kernel_without_decisions_has_an_empty_list(pool: PgPool) {
         let a = target(&pool, "AAA", "XSTO", 1).await;
         let k = kernel(&pool, a, 1, "accepted", "2026-04-30T10:00:00Z").await;
-        let results = kernel_results(&pool, k)
+        let results = kernel_results(&pool, k, false)
             .await
             .expect("results")
             .expect("found");
         assert_eq!(results["decisions"], json!([]));
     }
 
+    async fn test_kernel(pool: &PgPool) -> (i64, i64) {
+        let test_run: i64 = sqlx::query_scalar(
+            "INSERT INTO test_runs (ticker, exchange_mic, status, news_id, lang, report_kind, fiscal_period,
+                                    published_at, cutoff, created_at)
+             VALUES ('TTT', 'XSTO', 'done', 'n-t', 'en', 'interim', '2026-Q2', now(), now(), now())
+             RETURNING id",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("test run");
+        let kernel: i64 = sqlx::query_scalar(
+            "INSERT INTO kernels (test_run_id, version, source, wasm, sha256, metadata, status, created_at)
+             VALUES ($1, 1, 'fn find() {}', '\\x0061736d', 'def456',
+                '{\"kernel\":{\"metrics\":[{\"key\":\"orders\",\"role\":\"primary\",\"why\":\"orders lead revenue\"}]}}',
+                'spent', now())
+             RETURNING id",
+        )
+        .bind(test_run)
+        .fetch_one(pool)
+        .await
+        .expect("test kernel");
+        (test_run, kernel)
+    }
+
     #[sqlx::test(migrations = "../analyst/migrations")]
-    async fn an_unknown_kernel_id_is_none(pool: PgPool) {
-        assert!(get_kernel(&pool, 999, true, true)
+    async fn live_views_exclude_test_kernels_unless_asked(pool: PgPool) {
+        let t = target(&pool, "AAA", "XSTO", 1).await;
+        let live = kernel(&pool, t, 1, "accepted", "2026-04-01T10:00:00Z").await;
+        let (test_run, test) = test_kernel(&pool).await;
+
+        let listed = list_kernels(&pool, None, None, None, None, None, false)
+            .await
+            .expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, live);
+        assert!(listed[0].test_run_id.is_none());
+
+        let all = list_kernels(&pool, None, None, None, None, None, true)
+            .await
+            .expect("list");
+        assert_eq!(all.len(), 2);
+        let emulated = all.iter().find(|k| k.id == test).expect("test kernel");
+        assert_eq!(emulated.test_run_id, Some(test_run));
+        assert_eq!(emulated.ticker, "TTT");
+        assert_eq!(emulated.metrics[0]["role"], "primary");
+        assert_eq!(emulated.metrics[0]["why"], "orders lead revenue");
+
+        assert!(get_kernel(&pool, test, false, false, false)
             .await
             .expect("get")
             .is_none());
-        assert!(kernel_results(&pool, 999).await.expect("results").is_none());
+        let detail = get_kernel(&pool, test, false, false, true)
+            .await
+            .expect("get")
+            .expect("test kernel when asked");
+        assert_eq!(detail["kernel"]["test_run_id"], test_run);
+        assert!(detail["kernel"]["emulated"].is_string());
+        assert_eq!(detail["metrics"][0]["why"], "orders lead revenue");
+
+        assert!(kernel_results(&pool, test, false)
+            .await
+            .expect("results")
+            .is_none());
+        let results = kernel_results(&pool, test, true)
+            .await
+            .expect("results")
+            .expect("test kernel when asked");
+        assert_eq!(results["test_run_id"], test_run);
+        assert!(results["decisions"].as_array().expect("array").is_empty());
+    }
+
+    #[sqlx::test(migrations = "../analyst/migrations")]
+    async fn a_live_kernel_shows_roles_why_and_decision_drivers(pool: PgPool) {
+        let t = target(&pool, "AAA", "XSTO", 1).await;
+        let k: i64 = sqlx::query_scalar(
+            "INSERT INTO kernels (target_id, version, source, wasm, sha256, metadata, status, created_at)
+             VALUES ($1, 1, 'fn find() {}', '\\x0061736d', 'abc123',
+                '{\"kernel\":{\"decision_rule\":\"rule\",\"metrics\":[{\"key\":\"net_sales\",\"role\":\"primary\",\"why\":\"sales drive the price\"}]}}',
+                'accepted', now())
+             RETURNING id",
+        )
+        .bind(t)
+        .fetch_one(&pool)
+        .await
+        .expect("kernel");
+        let d = decision(&pool, k, t, "n1", "buy").await;
+        sqlx::query("UPDATE decisions SET drivers = $2::jsonb WHERE id = $1")
+            .bind(d)
+            .bind(r#"[{"key":"net_sales","expected":"10","found":"10.5","surprise":"5","verdict":"beat","effect":"supports_buy"}]"#)
+            .execute(&pool)
+            .await
+            .expect("drivers");
+
+        let listed = list_kernels(&pool, None, None, None, None, None, false)
+            .await
+            .expect("list");
+        assert_eq!(listed[0].metrics[0]["role"], "primary");
+        assert_eq!(listed[0].metrics[0]["why"], "sales drive the price");
+        let detail = get_kernel(&pool, k, false, false, false)
+            .await
+            .expect("get")
+            .expect("kernel");
+        assert_eq!(detail["metrics"][0]["key"], "net_sales");
+        let results = kernel_results(&pool, k, false)
+            .await
+            .expect("results")
+            .expect("kernel");
+        assert_eq!(
+            results["decisions"][0]["drivers"][0]["effect"],
+            "supports_buy"
+        );
+        assert_eq!(results["decisions"][0]["drivers"][0]["verdict"], "beat");
+    }
+
+    #[sqlx::test(migrations = "../analyst/migrations")]
+    async fn an_unknown_kernel_id_is_none(pool: PgPool) {
+        assert!(get_kernel(&pool, 999, true, true, false)
+            .await
+            .expect("get")
+            .is_none());
+        assert!(kernel_results(&pool, 999, false)
+            .await
+            .expect("results")
+            .is_none());
     }
 
     #[test]

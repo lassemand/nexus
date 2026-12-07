@@ -1,0 +1,826 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dashboard-analyst-tests
+  namespace: nexus
+  annotations:
+    grafana_folder: Nexus
+  labels:
+    grafana_dashboard: "1"
+data:
+  analyst-tests.json: |
+    {
+      "uid": "nexus-analyst-tests",
+      "title": "Analyst tests",
+      "description": "Emulated test runs of the analyst: a company's latest report replayed with only information from before it. Not live results; web access may leak look-ahead. Reads the analyst database. P&L is simulated from 1-minute bars, per share, no fees.",
+      "tags": [
+        "nexus",
+        "analyst",
+        "test"
+      ],
+      "timezone": "browser",
+      "time": {
+        "from": "now-90d",
+        "to": "now"
+      },
+      "refresh": "1m",
+      "schemaVersion": 39,
+      "links": [
+        {
+          "title": "Analyst",
+          "type": "link",
+          "url": "/d/nexus-analyst",
+          "icon": "dashboard"
+        },
+        {
+          "title": "Analyst prep",
+          "type": "link",
+          "url": "/d/nexus-analyst-prep",
+          "icon": "dashboard"
+        },
+        {
+          "title": "Analyst results",
+          "type": "link",
+          "url": "/d/nexus-analyst-results",
+          "icon": "dashboard"
+        }
+      ],
+      "templating": {
+        "list": [
+          {
+            "name": "company",
+            "label": "Company",
+            "type": "query",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "analyst-postgres"
+            },
+            "query": "SELECT DISTINCT ticker || ':' || exchange_mic FROM test_runs ORDER BY 1",
+            "definition": "SELECT DISTINCT ticker || ':' || exchange_mic FROM test_runs ORDER BY 1",
+            "refresh": 2,
+            "sort": 1,
+            "multi": true,
+            "includeAll": true,
+            "options": [],
+            "current": {
+              "selected": true,
+              "text": [
+                "All"
+              ],
+              "value": [
+                "$__all"
+              ]
+            },
+            "allValue": "'__all__'"
+          },
+          {
+            "name": "test_id",
+            "label": "Test run",
+            "type": "query",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "analyst-postgres"
+            },
+            "query": "SELECT id::text FROM test_runs ORDER BY id DESC LIMIT 200",
+            "definition": "SELECT id::text FROM test_runs ORDER BY id DESC LIMIT 200",
+            "refresh": 2,
+            "sort": 4,
+            "multi": false,
+            "includeAll": false,
+            "options": []
+          }
+        ]
+      },
+      "panels": [
+        {
+          "type": "text",
+          "title": "Emulated, not live",
+          "targets": [],
+          "id": 1,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 0,
+            "w": 24,
+            "h": 3
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**Test runs emulate past reports with information from before them. Not live results; web access may leak look-ahead.**\n\nA test run replays a registered company's latest released report as if it were about to come out: the kernel is prepared at the cutoff (publish time minus the prep lead), run on the real release, and the trade is simulated from historical 1-minute bars (entry at the bar high, exit at the bar low, so not real quotes; per share, no fees). Shadow decisions (`no_buy`, `abstain`) are simulated too. Start a run with `nexus analyst test <TICKER>`. Live results are on the Analyst, Analyst prep and Analyst results dashboards."
+          },
+          "datasource": {
+            "type": "datasource",
+            "uid": "-- Grafana --"
+          }
+        },
+        {
+          "type": "row",
+          "title": "Runs",
+          "id": 2,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 3,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "table",
+          "title": "Test runs",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT r.id AS test_id, r.created_at AS started, r.ticker || ':' || r.exchange_mic AS company, coalesce(r.title, r.report_kind || ' report') || coalesce(' (' || r.fiscal_period || ')', '') AS report, r.cutoff, r.status, d.decision, CASE WHEN d.decision IS NULL THEN NULL WHEN d.decision = 'buy' THEN 'no' ELSE 'shadow' END AS kind, t.pnl_pct, jsonb_array_length(r.lookahead_flags) AS flagged_urls, extract(epoch FROM (coalesce(r.finished_at, now()) - r.created_at)) AS duration, left(r.error, 200) AS error FROM test_runs r LEFT JOIN test_decisions d ON d.test_run_id = r.id LEFT JOIN test_trades t ON t.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY r.created_at DESC LIMIT 200"
+            }
+          ],
+          "id": 3,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "test_id"
+                },
+                "properties": [
+                  {
+                    "id": "links",
+                    "value": [
+                      {
+                        "title": "Open run ${__value.raw}",
+                        "url": "/d/nexus-analyst-tests?var-test_id=${__value.raw}&${__url_time_range}&${company:queryparam}"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "pnl_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "duration"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "error"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 4,
+            "w": 24,
+            "h": 10
+          },
+          "description": "Newest first. Click a test_id to open the run below. 'kind' is shadow for any decision but buy; pnl_pct is the simulated trade from 1-minute bar high/low, per share, no fees. flagged_urls counts web pages visibly dated after the cutoff; duration is queued to finished (or to now while running)."
+        },
+        {
+          "type": "row",
+          "title": "Run detail (variable test_id)",
+          "id": 4,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 14,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "table",
+          "title": "Decision rule (the agent's words)",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT k.metadata->'kernel'->>'decision_rule' AS decision_rule FROM kernels k WHERE k.test_run_id = nullif(${test_id:sqlstring}, '')::bigint"
+            }
+          ],
+          "id": 5,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "decision_rule"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 15,
+            "w": 24,
+            "h": 3
+          },
+          "description": "The kernel's decision_rule from kernel.json for the selected test_id."
+        },
+        {
+          "type": "table",
+          "title": "What mattered and why",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "WITH r AS (SELECT tr.id, k.metadata->'kernel'->'metrics' AS declared, d.metrics AS found, d.drivers AS drivers FROM test_runs tr LEFT JOIN kernels k ON k.test_run_id = tr.id LEFT JOIN test_decisions d ON d.test_run_id = tr.id WHERE tr.id = nullif(${test_id:sqlstring}, '')::bigint), keys AS (SELECT m->>'key' AS key FROM r, jsonb_array_elements(CASE WHEN jsonb_typeof(r.declared) = 'array' THEN r.declared ELSE '[]'::jsonb END) m UNION SELECT x->>'key' FROM r, jsonb_array_elements(CASE WHEN jsonb_typeof(r.drivers) = 'array' THEN r.drivers ELSE '[]'::jsonb END) x) SELECT coalesce(dm->>'role', '-') AS role, keys.key AS metric, dm->>'why' AS why, coalesce(nullif(concat_ws(' ', coalesce(dr->>'expected', dm->'expected'->>'value'), coalesce(dm->'expected'->>'unit', fm->>'unit')), ''), '-') || coalesce(' (' || concat_ws(', ', dm->'expected'->>'source', dm->'expected'->>'source_date') || ')', '') AS expected, coalesce(dr->>'found', fm->>'current', 'missing') AS found, dr->>'surprise' AS surprise, CASE WHEN coalesce(dm->'expected'->>'unit', fm->>'unit') = '%' THEN 'pp' ELSE '% rel' END AS surprise_unit, dr->>'verdict' AS verdict, coalesce(dr->>'effect', 'not used') AS effect FROM r CROSS JOIN keys LEFT JOIN LATERAL (SELECT m AS dm FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.declared) = 'array' THEN r.declared ELSE '[]'::jsonb END) m WHERE m->>'key' = keys.key LIMIT 1) a ON true LEFT JOIN LATERAL (SELECT x AS dr FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.drivers) = 'array' THEN r.drivers ELSE '[]'::jsonb END) x WHERE x->>'key' = keys.key LIMIT 1) b ON true LEFT JOIN LATERAL (SELECT f AS fm FROM jsonb_array_elements(CASE WHEN jsonb_typeof(r.found) = 'array' THEN r.found ELSE '[]'::jsonb END) f WHERE f->>'key' = keys.key LIMIT 1) c ON true ORDER BY CASE dm->>'role' WHEN 'primary' THEN 0 WHEN 'secondary' THEN 1 WHEN 'context' THEN 2 ELSE 3 END, keys.key"
+            }
+          ],
+          "id": 6,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "why"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "expected"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "role"
+                },
+                "properties": [
+                  {
+                    "id": "custom.width",
+                    "value": 90
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "why"
+                },
+                "properties": [
+                  {
+                    "id": "custom.width",
+                    "value": 420
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 18,
+            "w": 24,
+            "h": 9
+          },
+          "description": "One row per metric, primary first: role and why (the mechanism: how a deviation from the expectation moves the share price) from kernel.json, the expectation with its source and date, what the kernel found on the real release, the surprise (percentage points for a % unit, else relative %) and the effect on the decision. 'not used' means the decision rule did not look at it."
+        },
+        {
+          "type": "table",
+          "title": "Decision and reason",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT d.decision, CASE WHEN d.decision = 'buy' THEN 'no' ELSE 'shadow' END AS shadow, d.reason, d.error, d.kernel_micros, d.decided_at FROM test_decisions d WHERE d.test_run_id = nullif(${test_id:sqlstring}, '')::bigint"
+            }
+          ],
+          "id": 7,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "reason"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "kernel_micros"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "µs"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 27,
+            "w": 12,
+            "h": 5
+          },
+          "description": "A decision other than buy is a shadow decision: no position is taken live; it is simulated to show what a buy would have done."
+        },
+        {
+          "type": "table",
+          "title": "What the share did: trade",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT t.status, t.entry_at, t.entry_price, t.exit_at, t.exit_price, t.pnl_per_share, t.pnl_pct, CASE t.price_kind WHEN 'bid_ask' THEN '1-minute bid/ask bar high/low, not real quotes' ELSE '1-minute bar high/low, not real quotes' END AS price_basis, t.detail FROM test_trades t WHERE t.test_run_id = nullif(${test_id:sqlstring}, '')::bigint"
+            }
+          ],
+          "id": 8,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "pnl_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "detail"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 27,
+            "w": 12,
+            "h": 5
+          },
+          "description": "Entry at the high of the entry minute, exit at the low of the exit minute (1-minute bars, not real quotes), per share, no fees. no_history means the bars do not reach back to the report."
+        },
+        {
+          "type": "table",
+          "title": "Observation horizons",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT o.horizon, o.planned_at, o.observed_at, o.price, o.pnl_pct, o.status FROM test_observations o JOIN test_trades t ON t.id = o.trade_id WHERE t.test_run_id = nullif(${test_id:sqlstring}, '')::bigint ORDER BY o.planned_at, o.id"
+            }
+          ],
+          "id": 9,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "pnl_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 32,
+            "w": 12,
+            "h": 6
+          },
+          "description": "The low of the 1-minute bar at each horizon after the entry, against the entry price."
+        },
+        {
+          "type": "table",
+          "title": "Look-ahead audit: flagged URLs",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT f->>'url' AS url, f->>'query' AS query, f->>'reason' AS reason FROM test_runs r, jsonb_array_elements(CASE WHEN jsonb_typeof(r.lookahead_flags) = 'array' THEN r.lookahead_flags ELSE '[]'::jsonb END) f WHERE r.id = nullif(${test_id:sqlstring}, '')::bigint"
+            }
+          ],
+          "id": 10,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "reason"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 32,
+            "w": 12,
+            "h": 6
+          },
+          "description": "Web pages or searches of the run that are visibly dated after the cutoff. The prep agent keeps web access in a test run, so an expectation may contain look-ahead that dates cannot reveal; an empty list is not proof there is none."
+        },
+        {
+          "type": "table",
+          "title": "Acceptance failures of this run",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT f->>'check' AS failed_check, f->>'subject' AS subject, f->>'key' AS key, f->>'expected' AS expected, f->>'got' AS got, f->>'detail' AS detail FROM prep_runs pr, jsonb_array_elements(CASE WHEN jsonb_typeof(pr.checks->'failures') = 'array' THEN pr.checks->'failures' ELSE '[]'::jsonb END) f WHERE pr.test_run_id = nullif(${test_id:sqlstring}, '')::bigint"
+            }
+          ],
+          "id": 11,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "detail"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 38,
+            "w": 24,
+            "h": 5
+          },
+          "description": "Every failed check when the run's kernel was rejected; empty for an accepted kernel."
+        },
+        {
+          "type": "row",
+          "title": "Across runs",
+          "id": 12,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 43,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "barchart",
+          "title": "Decisions by type",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT d.decision, count(*) AS runs FROM test_runs r JOIN test_decisions d ON d.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 2 DESC"
+            }
+          ],
+          "id": 13,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 44,
+            "w": 8,
+            "h": 8
+          },
+          "description": "Decisions of the test runs in the time range, shadow decisions (no_buy, abstain) included; kernel_error is a kernel that failed on the real release.",
+          "options": {
+            "legend": {
+              "showLegend": false
+            },
+            "xTickLabelRotation": -30
+          }
+        },
+        {
+          "type": "table",
+          "title": "Mean and median pnl_pct by decision",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT t.decision, count(*) AS runs, round(avg(t.pnl_pct), 3) AS mean_pct, round(percentile_cont(0.5) WITHIN GROUP (ORDER BY t.pnl_pct)::numeric, 3) AS median_pct, round(100.0 * avg((t.pnl_pct > 0)::int), 1) AS hit_pct FROM test_runs r JOIN test_trades t ON t.test_run_id = r.id WHERE t.status = 'closed' AND t.pnl_pct IS NOT NULL AND $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+            }
+          ],
+          "id": 14,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "mean_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "median_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hit_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 8,
+            "y": 44,
+            "w": 16,
+            "h": 8
+          },
+          "description": "Closed simulated trades only (1-minute bar high entry, low exit, per share, no fees), shadow decisions included. Emulated: a handful of runs says little, and web look-ahead may flatter a kernel."
+        },
+        {
+          "type": "table",
+          "title": "Metrics most often the primary driver",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT x->>'key' AS metric, count(*) AS runs_as_primary, count(*) FILTER (WHERE x->>'effect' = 'supports_buy') AS supports_buy, round(avg(t.pnl_pct) FILTER (WHERE x->>'effect' = 'supports_buy' AND t.status = 'closed'), 3) AS mean_pnl_when_supports_buy FROM test_runs r JOIN test_decisions d ON d.test_run_id = r.id JOIN kernels k ON k.test_run_id = r.id CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(d.drivers) = 'array' THEN d.drivers ELSE '[]'::jsonb END) x LEFT JOIN test_trades t ON t.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(k.metadata->'kernel'->'metrics') = 'array' THEN k.metadata->'kernel'->'metrics' ELSE '[]'::jsonb END) m WHERE m->>'key' = x->>'key' AND m->>'role' = 'primary') GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 25"
+            }
+          ],
+          "id": 15,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "mean_pnl_when_supports_buy"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 52,
+            "w": 14,
+            "h": 8
+          },
+          "description": "Metric keys that were declared primary and used as a driver, with how often they said supports_buy and the mean simulated pnl_pct of those runs."
+        },
+        {
+          "type": "barchart",
+          "title": "Acceptance rejections by check",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT c AS failed_check, count(*) AS runs FROM (SELECT DISTINCT pr.id, f->>'check' AS c FROM prep_runs pr JOIN test_runs r ON r.id = pr.test_run_id, jsonb_array_elements(CASE WHEN jsonb_typeof(pr.checks->'failures') = 'array' THEN pr.checks->'failures' ELSE '[]'::jsonb END) f WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company))) x WHERE c IS NOT NULL GROUP BY c ORDER BY runs DESC"
+            }
+          ],
+          "id": 16,
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 14,
+            "y": 52,
+            "w": 10,
+            "h": 8
+          },
+          "description": "Test runs whose kernel failed each acceptance check (load, declared, find, undeclared_key, foreign, decide, consistency, roles, mechanism, expectation). A run that failed several counts once in each.",
+          "options": {
+            "legend": {
+              "showLegend": false
+            },
+            "xTickLabelRotation": -30
+          }
+        }
+      ]
+    }

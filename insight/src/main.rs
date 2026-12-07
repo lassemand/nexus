@@ -2,6 +2,7 @@ mod analyst;
 mod gunzip;
 mod kernels;
 mod metrics;
+mod test_runs;
 
 use std::sync::Arc;
 
@@ -136,7 +137,7 @@ impl InsightServer {
 
 impl InsightServer {
     #[tool(
-        description = concat!("List the analyst's kernels, newest first: target (ticker, MIC, fiscal period, expected date), version, status (candidate, accepted, rejected, superseded, spent), created and accepted times, the prep image, the preparation run's outcome, cpu_seconds, wall_seconds, turns, wasm_bytes, the declared metric keys and code_available (false once the analyst has cleared the code, 30 days after a kernel is finished). ", glossary!())
+        description = concat!("List the analyst's kernels, newest first: target (ticker, MIC, fiscal period, expected date), version, status (candidate, accepted, rejected, superseded, spent), created and accepted times, the prep image, the preparation run's outcome, cpu_seconds, wall_seconds, turns, wasm_bytes, the declared metric keys, each metric's role (primary, secondary, context) and why (how a deviation from the expectation moves the share price), test_run_id (set only for a test kernel) and code_available (false once the analyst has cleared the code, 30 days after a kernel is finished). ", glossary!())
     )]
     async fn list_analyst_kernels(
         &self,
@@ -159,16 +160,21 @@ impl InsightServer {
         #[tool(param)]
         #[schemars(description = "Maximum number of kernels (default 50, at most 100)")]
         limit: Option<i64>,
+        #[tool(param)]
+        #[schemars(
+            description = "Include the kernels of emulated test runs (default false: live kernels only)"
+        )]
+        include_tests: Option<bool>,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "list_analyst_kernels",
-            self.list_analyst_kernels_body(ticker, mic, since, status, limit),
+            self.list_analyst_kernels_body(ticker, mic, since, status, limit, include_tests),
         )
         .await
     }
 
     #[tool(
-        description = concat!("Get one kernel: its kernel.json (declared metrics, lookup, decision rule), the acceptance checks with every failed check (why it was rejected), the preparation run's stats (image, Claude Code version, model, CPU, memory, wall time per phase, turns, tokens, sizes) and the sha256 of its WASM. On request also the Rust source and tests and the run's Claude transcript, each truncated to 200 KiB with a note; once the analyst has cleared the code it says \"code cleared on <date>\" instead. Never returns the WASM bytes. ", glossary!())
+        description = concat!("Get one kernel: its kernel.json (declared metrics with role and why, lookup, decision rule), the acceptance checks with every failed check (why it was rejected), the preparation run's stats (image, Claude Code version, model, CPU, memory, wall time per phase, turns, tokens, sizes) and the sha256 of its WASM. On request also the Rust source and tests and the run's Claude transcript, each truncated to 200 KiB with a note; once the analyst has cleared the code it says \"code cleared on <date>\" instead. Never returns the WASM bytes. ", glossary!())
     )]
     async fn get_analyst_kernel(
         &self,
@@ -181,10 +187,20 @@ impl InsightServer {
         #[tool(param)]
         #[schemars(description = "Include the Claude transcript of the run (default false)")]
         include_transcript: Option<bool>,
+        #[tool(param)]
+        #[schemars(
+            description = "Allow the kernel of an emulated test run (default false: a test kernel is then not found)"
+        )]
+        include_tests: Option<bool>,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "get_analyst_kernel",
-            self.get_analyst_kernel_body(kernel_id, include_source, include_transcript),
+            self.get_analyst_kernel_body(
+                kernel_id,
+                include_source,
+                include_transcript,
+                include_tests,
+            ),
         )
         .await
     }
@@ -197,18 +213,61 @@ impl InsightServer {
         #[tool(param)]
         #[schemars(description = "The kernel id, from list_analyst_kernels")]
         kernel_id: i64,
+        #[tool(param)]
+        #[schemars(
+            description = "Allow the kernel of an emulated test run (default false: a test kernel is then not found)"
+        )]
+        include_tests: Option<bool>,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "get_analyst_kernel_results",
-            self.get_analyst_kernel_results_body(kernel_id),
+            self.get_analyst_kernel_results_body(kernel_id, include_tests),
         )
         .await
+    }
+
+    #[tool(
+        description = concat!("List the analyst's TEST RUNS, newest first. A test run replays a registered company's latest released report as if it were about to come out: the kernel is prepared from information before the report (the cutoff), run on the real release text, and the trade is simulated from historical 1-minute bars. The results EMULATE THE PAST: they are not live insight, are kept apart from the live decisions and trades, and the prep agent keeps web access, so an expectation may contain look-ahead (flagged_urls counts the pages visibly dated after the cutoff). Each row: company, report, cutoff, status (queued, preparing, rejected, failed, deciding, simulating, done), decision, whether it is a shadow decision (anything but buy), pnl_pct of the simulated trade, flagged_urls and duration_seconds. Use get_analyst_test for which values mattered and why. ", glossary!())
+    )]
+    async fn list_analyst_tests(
+        &self,
+        #[tool(param)]
+        #[schemars(description = "Optional ticker to filter by")]
+        ticker: Option<String>,
+        #[tool(param)]
+        #[schemars(
+            description = "Optional lower bound on the run's start time, RFC 3339 or YYYY-MM-DD"
+        )]
+        since: Option<String>,
+        #[tool(param)]
+        #[schemars(description = "Maximum number of runs (default 50, at most 100)")]
+        limit: Option<i64>,
+    ) -> Result<CallToolResult, McpError> {
+        observe(
+            "list_analyst_tests",
+            self.list_analyst_tests_body(ticker, since, limit),
+        )
+        .await
+    }
+
+    #[tool(
+        description = concat!("Get one analyst TEST RUN with the content of the CLI's report: the banner \"TEST RUN: emulated past report, not live results\", the company, report and cutoff, whether web access was allowed (may contain look-ahead) and the flagged URLs, the kernel's decision rule in the agent's words, one row per metric (role, metric, why = how a deviation moves the share price, expected with source and date, found, surprise, effect on the decision; primary first), the decision and reason (a decision other than buy is a shadow decision), the simulated trade (entry and exit are 1-minute bar high/low, not real quotes; pnl_pct per share, no fees) with its observation horizons, and for a rejected run the failed acceptance checks. Emulated results are not live insight: they replay the past, may contain look-ahead through web access, and are never mixed with the live analyst's decisions. ", glossary!())
+    )]
+    async fn get_analyst_test(
+        &self,
+        #[tool(param)]
+        #[schemars(description = "The test run id, from list_analyst_tests")]
+        test_id: i64,
+    ) -> Result<CallToolResult, McpError> {
+        observe("get_analyst_test", self.get_analyst_test_body(test_id)).await
     }
 
     rmcp::tool_box!(InsightServer {
         list_analyst_kernels,
         get_analyst_kernel,
-        get_analyst_kernel_results
+        get_analyst_kernel_results,
+        list_analyst_tests,
+        get_analyst_test
     } kernel_tool_box);
 }
 
@@ -234,6 +293,7 @@ impl InsightServer {
         since: Option<String>,
         status: Option<String>,
         limit: Option<i64>,
+        include_tests: Option<bool>,
     ) -> Result<ToolOutput, McpError> {
         let pool = self.analyst_pool()?;
         let since = parse_since_arg(since)?;
@@ -246,6 +306,7 @@ impl InsightServer {
                 since,
                 status.as_deref(),
                 limit,
+                include_tests.unwrap_or(false),
             ),
         )
         .await
@@ -258,6 +319,7 @@ impl InsightServer {
         kernel_id: i64,
         include_source: Option<bool>,
         include_transcript: Option<bool>,
+        include_tests: Option<bool>,
     ) -> Result<ToolOutput, McpError> {
         let pool = self.analyst_pool()?;
         let kernel = timed_db(
@@ -267,6 +329,7 @@ impl InsightServer {
                 kernel_id,
                 include_source.unwrap_or(false),
                 include_transcript.unwrap_or(false),
+                include_tests.unwrap_or(false),
             ),
         )
         .await
@@ -278,17 +341,48 @@ impl InsightServer {
     async fn get_analyst_kernel_results_body(
         &self,
         kernel_id: i64,
+        include_tests: Option<bool>,
     ) -> Result<ToolOutput, McpError> {
         let pool = self.analyst_pool()?;
         let results = timed_db(
             "get_analyst_kernel_results",
-            kernels::kernel_results(pool, kernel_id),
+            kernels::kernel_results(pool, kernel_id, include_tests.unwrap_or(false)),
         )
         .await
         .map_err(db_error)?
         .ok_or_else(|| unknown_kernel(kernel_id))?;
         let rows = results["decisions"].as_array().map_or(0, Vec::len);
         json_output(&results, rows)
+    }
+}
+
+impl InsightServer {
+    async fn list_analyst_tests_body(
+        &self,
+        ticker: Option<String>,
+        since: Option<String>,
+        limit: Option<i64>,
+    ) -> Result<ToolOutput, McpError> {
+        let pool = self.analyst_pool()?;
+        let since = parse_since_arg(since)?;
+        let tests = timed_db(
+            "list_analyst_tests",
+            test_runs::list_tests(pool, ticker.as_deref(), since, limit),
+        )
+        .await
+        .map_err(db_error)?;
+        json_output(&tests, tests.len())
+    }
+
+    async fn get_analyst_test_body(&self, test_id: i64) -> Result<ToolOutput, McpError> {
+        let pool = self.analyst_pool()?;
+        let test = timed_db("get_analyst_test", test_runs::get_test(pool, test_id))
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| {
+                McpError::invalid_params(format!("no test run with id {test_id}"), None)
+            })?;
+        json_output(&test, 1)
     }
 }
 
@@ -593,10 +687,12 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    const KERNEL_TOOLS: [&str; 3] = [
+    const KERNEL_TOOLS: [&str; 5] = [
         "list_analyst_kernels",
         "get_analyst_kernel",
         "get_analyst_kernel_results",
+        "list_analyst_tests",
+        "get_analyst_test",
     ];
 
     fn server(analyst: bool) -> InsightServer {
@@ -643,7 +739,7 @@ mod tests {
     async fn a_kernel_tool_called_without_the_database_is_not_found() {
         let server = server(false);
         let error = server
-            .get_analyst_kernel_body(1, None, None)
+            .get_analyst_kernel_body(1, None, None, None)
             .await
             .err()
             .expect("an error");
@@ -661,6 +757,23 @@ mod tests {
                 tool.name
             );
             assert!(description.contains("fee-free"), "{}", tool.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tool_descriptions_say_the_results_are_emulated() {
+        for tool in kernel_tools() {
+            if tool.name.contains("analyst_test") {
+                let description = tool.description.to_string();
+                assert!(
+                    description.contains("EMULATE THE PAST")
+                        || description.contains("Emulated results"),
+                    "{}",
+                    tool.name
+                );
+                assert!(description.contains("not live insight"), "{}", tool.name);
+                assert!(description.contains("look-ahead"), "{}", tool.name);
+            }
         }
     }
 

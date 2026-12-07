@@ -12,7 +12,7 @@ data:
     {
       "uid": "nexus-analyst-prep",
       "title": "Analyst prep",
-      "description": "How well kernel preparation performs: coverage, outcomes, resources, output, live extraction and simulated P&L per kernel and per prep image. Reads the analyst database and Prometheus. P&L is simulated, per share, no fees.",
+      "description": "How well kernel preparation performs: coverage, outcomes, resources, output, live extraction and simulated P&L per kernel and per prep image. Reads the analyst database and Prometheus. P&L is simulated, per share, no fees. Emulated test runs are excluded; they are on the Analyst tests dashboard.",
       "tags": [
         "nexus",
         "analyst"
@@ -36,6 +36,12 @@ data:
           "type": "link",
           "url": "/d/nexus-analyst-results",
           "icon": "dashboard"
+        },
+        {
+          "title": "Analyst tests",
+          "type": "link",
+          "url": "/d/nexus-analyst-tests",
+          "icon": "dashboard"
         }
       ],
       "templating": {
@@ -48,8 +54,8 @@ data:
               "type": "grafana-postgresql-datasource",
               "uid": "analyst-postgres"
             },
-            "query": "SELECT image FROM (SELECT DISTINCT image FROM prep_runs WHERE image IS NOT NULL AND target_id IS NOT NULL UNION ALL SELECT '(none)') x ORDER BY 1",
-            "definition": "SELECT image FROM (SELECT DISTINCT image FROM prep_runs WHERE image IS NOT NULL AND target_id IS NOT NULL UNION ALL SELECT '(none)') x ORDER BY 1",
+            "query": "SELECT image FROM (SELECT DISTINCT image FROM prep_runs WHERE image IS NOT NULL AND test_run_id IS NULL AND target_id IS NOT NULL UNION ALL SELECT '(none)') x ORDER BY 1",
+            "definition": "SELECT image FROM (SELECT DISTINCT image FROM prep_runs WHERE image IS NOT NULL AND test_run_id IS NULL AND target_id IS NOT NULL UNION ALL SELECT '(none)') x ORDER BY 1",
             "refresh": 2,
             "sort": 1,
             "multi": true,
@@ -124,7 +130,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT coalesce(round(100.0 * count(*) FILTER (WHERE (k.accepted_at IS NOT NULL AND k.accepted_at <= d.published_at - interval '1 hour')) / nullif(count(*), 0), 1), 0) AS coverage_pct FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.target_id IS NOT NULL AND d.decision <> 'twin_ignored' AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
+              "rawSql": "SELECT coalesce(round(100.0 * count(*) FILTER (WHERE (k.accepted_at IS NOT NULL AND k.accepted_at <= d.published_at - interval '1 hour')) / nullif(count(*), 0), 1), 0) AS coverage_pct FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE test_run_id IS NULL AND target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.target_id IS NOT NULL AND d.decision <> 'twin_ignored' AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
             }
           ],
           "id": 2,
@@ -188,7 +194,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT count(*) AS reports FROM report_targets t WHERE t.expected_at BETWEEN now() AND now() + interval '24 hours' AND t.status NOT IN ('cancelled', 'skipped') AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) AND NOT EXISTS (SELECT 1 FROM kernels k WHERE k.target_id = t.id AND k.status = 'accepted')"
+              "rawSql": "SELECT count(*) AS reports FROM report_targets t WHERE t.expected_at BETWEEN now() AND now() + interval '24 hours' AND t.status NOT IN ('cancelled', 'skipped') AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) AND NOT EXISTS (SELECT 1 FROM kernels k WHERE k.test_run_id IS NULL AND k.target_id = t.id AND k.status = 'accepted')"
             }
           ],
           "id": 3,
@@ -246,7 +252,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT t.ticker || ':' || t.exchange_mic AS company, t.fiscal_period AS report, t.expected_at, t.status, lr.outcome AS last_outcome, left(lr.detail, 300) AS reason, lr.image FROM report_targets t LEFT JOIN LATERAL (SELECT outcome, detail, image FROM prep_runs WHERE target_id = t.id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE t.expected_at BETWEEN now() AND now() + interval '24 hours' AND t.status NOT IN ('cancelled', 'skipped') AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) AND NOT EXISTS (SELECT 1 FROM kernels k WHERE k.target_id = t.id AND k.status = 'accepted') ORDER BY t.expected_at"
+              "rawSql": "SELECT t.ticker || ':' || t.exchange_mic AS company, t.fiscal_period AS report, t.expected_at, t.status, lr.outcome AS last_outcome, left(lr.detail, 300) AS reason, lr.image FROM report_targets t LEFT JOIN LATERAL (SELECT outcome, detail, image FROM prep_runs WHERE test_run_id IS NULL AND target_id = t.id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE t.expected_at BETWEEN now() AND now() + interval '24 hours' AND t.status NOT IN ('cancelled', 'skipped') AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) AND NOT EXISTS (SELECT 1 FROM kernels k WHERE k.test_run_id IS NULL AND k.target_id = t.id AND k.status = 'accepted') ORDER BY t.expected_at"
             }
           ],
           "id": 4,
@@ -282,7 +288,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT d.ticker || ':' || d.exchange_mic AS company, d.fiscal_period AS report, d.published_at AS released, d.decision, lr.outcome AS last_outcome, left(lr.detail, 300) AS reason, coalesce(pr.image, lr.image) AS image, lr.attempt FROM decisions d JOIN report_targets t ON t.id = d.target_id LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id LEFT JOIN LATERAL (SELECT outcome, detail, image, attempt FROM prep_runs WHERE target_id = t.id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.decision <> 'twin_ignored' AND NOT (k.accepted_at IS NOT NULL AND k.accepted_at <= d.published_at - interval '1 hour') AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY d.published_at DESC"
+              "rawSql": "SELECT d.ticker || ':' || d.exchange_mic AS company, d.fiscal_period AS report, d.published_at AS released, d.decision, lr.outcome AS last_outcome, left(lr.detail, 300) AS reason, coalesce(pr.image, lr.image) AS image, lr.attempt FROM decisions d JOIN report_targets t ON t.id = d.target_id LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT outcome, detail, image, attempt FROM prep_runs WHERE test_run_id IS NULL AND target_id = t.id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.decision <> 'twin_ignored' AND NOT (k.accepted_at IS NOT NULL AND k.accepted_at <= d.published_at - interval '1 hour') AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY d.published_at DESC"
             }
           ],
           "id": 5,
@@ -332,7 +338,7 @@ data:
               "format": "time_series",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT $__timeGroupAlias(pr.started_at, '1h'), CASE pr.outcome WHEN 'succeeded' THEN 'accepted' ELSE pr.outcome END AS metric, count(*) AS runs FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1, 2 ORDER BY 1"
+              "rawSql": "SELECT $__timeGroupAlias(pr.started_at, '1h'), CASE pr.outcome WHEN 'succeeded' THEN 'accepted' ELSE pr.outcome END AS metric, count(*) AS runs FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1, 2 ORDER BY 1"
             }
           ],
           "id": 7,
@@ -374,7 +380,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT c AS failed_check, count(*) AS runs FROM (SELECT DISTINCT pr.id, f->>'check' AS c FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id, jsonb_array_elements(CASE WHEN jsonb_typeof(pr.checks->'failures') = 'array' THEN pr.checks->'failures' WHEN jsonb_typeof(pr.checks) = 'array' THEN pr.checks ELSE '[]'::jsonb END) f WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))) x WHERE c IS NOT NULL GROUP BY c ORDER BY runs DESC"
+              "rawSql": "SELECT c AS failed_check, count(*) AS runs FROM (SELECT DISTINCT pr.id, f->>'check' AS c FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL, jsonb_array_elements(CASE WHEN jsonb_typeof(pr.checks->'failures') = 'array' THEN pr.checks->'failures' WHEN jsonb_typeof(pr.checks) = 'array' THEN pr.checks ELSE '[]'::jsonb END) f WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))) x WHERE c IS NOT NULL GROUP BY c ORDER BY runs DESC"
             }
           ],
           "id": 8,
@@ -415,7 +421,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT n::text AS attempts, count(*) AS reports FROM (SELECT count(*) AS n FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY pr.target_id) x GROUP BY n ORDER BY n"
+              "rawSql": "SELECT n::text AS attempts, count(*) AS reports FROM (SELECT count(*) AS n FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY pr.target_id) x GROUP BY n ORDER BY n"
             }
           ],
           "id": 9,
@@ -456,7 +462,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT t.ticker || ':' || t.exchange_mic AS company, t.fiscal_period AS report, k.version, pr.image, k.accepted_at, extract(epoch FROM (t.expected_at - k.accepted_at)) AS time_left FROM kernels k JOIN report_targets t ON t.id = k.target_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id WHERE k.accepted_at IS NOT NULL AND $__timeFilter(k.accepted_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY k.accepted_at DESC"
+              "rawSql": "SELECT t.ticker || ':' || t.exchange_mic AS company, t.fiscal_period AS report, k.version, pr.image, k.accepted_at, extract(epoch FROM (t.expected_at - k.accepted_at)) AS time_left FROM kernels k JOIN report_targets t ON t.id = k.target_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL WHERE k.accepted_at IS NOT NULL AND $__timeFilter(k.accepted_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY k.accepted_at DESC"
             }
           ],
           "id": 10,
@@ -519,7 +525,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, count(*) AS runs, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.cpu_seconds) AS cpu_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.cpu_seconds) AS cpu_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.memory_peak_bytes) AS mem_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.memory_peak_bytes) AS mem_p95 FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, count(*) AS runs, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.cpu_seconds) AS cpu_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.cpu_seconds) AS cpu_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.memory_peak_bytes) AS mem_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.memory_peak_bytes) AS mem_p95 FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
             }
           ],
           "id": 12,
@@ -605,7 +611,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, count(*) AS runs, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.turns) AS turns_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.turns) AS turns_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.input_tokens) AS input_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.input_tokens) AS input_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.output_tokens) AS output_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.output_tokens) AS output_p95 FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, count(*) AS runs, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.turns) AS turns_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.turns) AS turns_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.input_tokens) AS input_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.input_tokens) AS input_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.output_tokens) AS output_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.output_tokens) AS output_p95 FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
             }
           ],
           "id": 13,
@@ -641,7 +647,7 @@ data:
               "format": "time_series",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT $__timeGroupAlias(pr.started_at, '1d'), avg(pr.fetch_seconds) AS fetch, avg(pr.claude_seconds) AS claude, avg(pr.build_seconds) AS build FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+              "rawSql": "SELECT $__timeGroupAlias(pr.started_at, '1d'), avg(pr.fetch_seconds) AS fetch, avg(pr.claude_seconds) AS claude, avg(pr.build_seconds) AS build FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
             }
           ],
           "id": 14,
@@ -683,7 +689,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.wall_seconds) AS wall_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.wall_seconds) AS wall_p95, avg(pr.fetch_seconds) AS fetch_avg, avg(pr.claude_seconds) AS claude_avg, avg(pr.build_seconds) AS build_avg FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.wall_seconds) AS wall_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.wall_seconds) AS wall_p95, avg(pr.fetch_seconds) AS fetch_avg, avg(pr.claude_seconds) AS claude_avg, avg(pr.build_seconds) AS build_avg FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
             }
           ],
           "id": 15,
@@ -943,7 +949,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT pr.wasm_bytes FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE pr.wasm_bytes IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
+              "rawSql": "SELECT pr.wasm_bytes FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE pr.wasm_bytes IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
             }
           ],
           "id": 21,
@@ -982,7 +988,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT pr.source_lines FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE pr.source_lines IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
+              "rawSql": "SELECT pr.source_lines FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE pr.source_lines IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
             }
           ],
           "id": 22,
@@ -1021,7 +1027,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT pr.declared_metrics FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE pr.declared_metrics IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
+              "rawSql": "SELECT pr.declared_metrics FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE pr.declared_metrics IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
             }
           ],
           "id": 23,
@@ -1060,7 +1066,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT pr.fixtures FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE pr.fixtures IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
+              "rawSql": "SELECT pr.fixtures FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE pr.fixtures IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
             }
           ],
           "id": 24,
@@ -1099,7 +1105,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, count(*) AS runs, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.wasm_bytes) AS wasm_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.wasm_bytes) AS wasm_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.source_lines) AS lines_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.source_lines) AS lines_p95, avg(pr.declared_metrics) AS declared_avg, avg(pr.fixtures) AS fixtures_avg, avg(pr.decision_cases) AS cases_avg FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+              "rawSql": "SELECT coalesce(pr.image, '(none)') AS image, count(*) AS runs, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.wasm_bytes) AS wasm_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.wasm_bytes) AS wasm_p95, percentile_cont(0.5) WITHIN GROUP (ORDER BY pr.source_lines) AS lines_p50, percentile_cont(0.95) WITHIN GROUP (ORDER BY pr.source_lines) AS lines_p95, avg(pr.declared_metrics) AS declared_avg, avg(pr.fixtures) AS fixtures_avg, avg(pr.decision_cases) AS cases_avg FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
             }
           ],
           "id": 25,
@@ -1160,7 +1166,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT pr.decision_cases FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE pr.decision_cases IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
+              "rawSql": "SELECT pr.decision_cases FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL WHERE pr.decision_cases IS NOT NULL AND $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company))"
             }
           ],
           "id": 26,
@@ -1199,7 +1205,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT coalesce(coalesce(pr.image, lr.image), '(none)') AS image, count(*) AS releases, percentile_cont(0.5) WITHIN GROUP (ORDER BY d.kernel_micros) AS p50, percentile_cont(0.99) WITHIN GROUP (ORDER BY d.kernel_micros) AS p99 FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.kernel_micros IS NOT NULL AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+              "rawSql": "SELECT coalesce(coalesce(pr.image, lr.image), '(none)') AS image, count(*) AS releases, percentile_cont(0.5) WITHIN GROUP (ORDER BY d.kernel_micros) AS p50, percentile_cont(0.99) WITHIN GROUP (ORDER BY d.kernel_micros) AS p99 FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE test_run_id IS NULL AND target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.kernel_micros IS NOT NULL AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
             }
           ],
           "id": 27,
@@ -1273,7 +1279,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT coalesce(round(100.0 * count(*) FILTER (WHERE jsonb_array_length(jsonb_path_query_array(d.metrics, '$[*] ? (@.current != null)')) < coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END)) / nullif(count(*), 0), 1), 0) AS missing_pct FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.decision IN ('buy', 'no_buy', 'abstain') AND coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END) IS NOT NULL AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
+              "rawSql": "SELECT coalesce(round(100.0 * count(*) FILTER (WHERE jsonb_array_length(jsonb_path_query_array(d.metrics, '$[*] ? (@.current != null)')) < coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END)) / nullif(count(*), 0), 1), 0) AS missing_pct FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE test_run_id IS NULL AND target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.decision IN ('buy', 'no_buy', 'abstain') AND coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END) IS NOT NULL AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
             }
           ],
           "id": 29,
@@ -1337,7 +1343,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT count(*) AS kernel_errors FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.decision = 'kernel_error' AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
+              "rawSql": "SELECT count(*) AS kernel_errors FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE test_run_id IS NULL AND target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.decision = 'kernel_error' AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
             }
           ],
           "id": 30,
@@ -1395,7 +1401,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT d.decision, count(*) AS releases FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 2 DESC"
+              "rawSql": "SELECT d.decision, count(*) AS releases FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE test_run_id IS NULL AND target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 2 DESC"
             }
           ],
           "id": 31,
@@ -1453,7 +1459,7 @@ data:
         },
         {
           "type": "table",
-          "title": "Metrics found per kernel on the real release",
+          "title": "Metrics found per kernel on the real release, with roles, why and drivers",
           "datasource": {
             "type": "grafana-postgresql-datasource",
             "uid": "analyst-postgres"
@@ -1468,7 +1474,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT d.ticker || ':' || d.exchange_mic AS company, d.fiscal_period AS report, k.version AS kernel_version, coalesce(pr.image, lr.image) AS image, d.decision, coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END) AS declared, jsonb_array_length(jsonb_path_query_array(d.metrics, '$[*] ? (@.current != null)')) AS found, coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END) - jsonb_array_length(jsonb_path_query_array(d.metrics, '$[*] ? (@.current != null)')) AS missing, d.published_at AS released FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.kernel_id IS NOT NULL AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY d.published_at DESC LIMIT 200"
+              "rawSql": "SELECT d.ticker || ':' || d.exchange_mic AS company, d.fiscal_period AS report, k.version AS kernel_version, coalesce(pr.image, lr.image) AS image, d.decision, coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END) AS declared, jsonb_array_length(jsonb_path_query_array(d.metrics, '$[*] ? (@.current != null)')) AS found, coalesce(pr.declared_metrics, CASE WHEN jsonb_typeof(k.metadata->'metrics') = 'array' THEN jsonb_array_length(k.metadata->'metrics') END) - jsonb_array_length(jsonb_path_query_array(d.metrics, '$[*] ? (@.current != null)')) AS missing, d.published_at AS released, (SELECT string_agg(m->>'key' || ' [' || coalesce(m->>'role', '?') || '] ' || coalesce(m->>'why', ''), E'\\n' ORDER BY CASE m->>'role' WHEN 'primary' THEN 0 WHEN 'secondary' THEN 1 ELSE 2 END) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(k.metadata->'kernel'->'metrics') = 'array' THEN k.metadata->'kernel'->'metrics' ELSE '[]'::jsonb END) m) AS metric_roles_and_why, (SELECT string_agg(x->>'key' || ': ' || coalesce(x->>'verdict', '?') || ' (' || coalesce(x->>'found', '-') || ' vs ' || coalesce(x->>'expected', '-') || ') -> ' || coalesce(x->>'effect', 'none'), E'\\n') FROM jsonb_array_elements(CASE WHEN jsonb_typeof(d.drivers) = 'array' THEN d.drivers ELSE '[]'::jsonb END) x) AS drivers FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE test_run_id IS NULL AND target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE d.kernel_id IS NOT NULL AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY d.published_at DESC LIMIT 200"
             }
           ],
           "id": 33,
@@ -1489,13 +1495,50 @@ data:
           }
         },
         {
+          "type": "table",
+          "title": "Which values mattered: drivers per live decision",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT d.ticker || ':' || d.exchange_mic AS company, d.fiscal_period AS report, d.published_at AS released, d.decision, coalesce(m.role, '-') AS role, x->>'key' AS metric, m.why, x->>'expected' AS expected, x->>'found' AS found, x->>'surprise' AS surprise, x->>'verdict' AS verdict, x->>'effect' AS effect FROM decisions d LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE test_run_id IS NULL AND target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(d.drivers) = 'array' THEN d.drivers ELSE '[]'::jsonb END) x LEFT JOIN LATERAL (SELECT mm->>'role' AS role, mm->>'why' AS why FROM jsonb_array_elements(CASE WHEN jsonb_typeof(k.metadata->'kernel'->'metrics') = 'array' THEN k.metadata->'kernel'->'metrics' ELSE '[]'::jsonb END) mm WHERE mm->>'key' = x->>'key' LIMIT 1) m ON true WHERE d.kernel_id IS NOT NULL AND $__timeFilter(d.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY d.published_at DESC, CASE m.role WHEN 'primary' THEN 0 WHEN 'secondary' THEN 1 ELSE 2 END LIMIT 500"
+            }
+          ],
+          "id": 41,
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 98,
+            "w": 24,
+            "h": 10
+          },
+          "description": "One row per metric the kernel's decision rule used on a real release: role and why from kernel.json, expected, found, surprise (percentage points for a % unit, else relative %) and the effect on the decision, primary first. Live decisions only; emulated test runs are on the Analyst tests dashboard.",
+          "options": {
+            "showHeader": true,
+            "cellHeight": "sm"
+          }
+        },
+        {
           "type": "row",
           "title": "P&L",
           "id": 34,
           "collapsed": false,
           "gridPos": {
             "x": 0,
-            "y": 98,
+            "y": 108,
             "w": 24,
             "h": 1
           },
@@ -1512,7 +1555,7 @@ data:
           },
           "gridPos": {
             "x": 0,
-            "y": 99,
+            "y": 109,
             "w": 24,
             "h": 3
           },
@@ -1542,7 +1585,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT st.decision, count(*) AS trades, round(avg(st.pnl_pct), 3) AS mean_pct, round(percentile_cont(0.5) WITHIN GROUP (ORDER BY st.pnl_pct)::numeric, 3) AS median_pct, round(100.0 * avg((st.pnl_pct > 0)::int), 1) AS hit_pct FROM sim_trades st JOIN decisions d ON d.id = st.decision_id LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE st.status = 'closed' AND st.pnl_pct IS NOT NULL AND $__timeFilter(st.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (st.ticker || ':' || st.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
+              "rawSql": "SELECT st.decision, count(*) AS trades, round(avg(st.pnl_pct), 3) AS mean_pct, round(percentile_cont(0.5) WITHIN GROUP (ORDER BY st.pnl_pct)::numeric, 3) AS median_pct, round(100.0 * avg((st.pnl_pct > 0)::int), 1) AS hit_pct FROM sim_trades st JOIN decisions d ON d.id = st.decision_id LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE test_run_id IS NULL AND target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE st.status = 'closed' AND st.pnl_pct IS NOT NULL AND $__timeFilter(st.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (st.ticker || ':' || st.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 1"
             }
           ],
           "id": 36,
@@ -1589,7 +1632,7 @@ data:
           },
           "gridPos": {
             "x": 0,
-            "y": 102,
+            "y": 112,
             "w": 12,
             "h": 7
           },
@@ -1615,7 +1658,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT coalesce(coalesce(pr.image, lr.image), '(none)') AS image, st.decision, count(*) AS trades, round(avg(st.pnl_pct), 3) AS mean_pct, round(percentile_cont(0.5) WITHIN GROUP (ORDER BY st.pnl_pct)::numeric, 3) AS median_pct FROM sim_trades st JOIN decisions d ON d.id = st.decision_id LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE st.status = 'closed' AND st.pnl_pct IS NOT NULL AND $__timeFilter(st.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (st.ticker || ':' || st.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1, 2 ORDER BY 1, 2"
+              "rawSql": "SELECT coalesce(coalesce(pr.image, lr.image), '(none)') AS image, st.decision, count(*) AS trades, round(avg(st.pnl_pct), 3) AS mean_pct, round(percentile_cont(0.5) WITHIN GROUP (ORDER BY st.pnl_pct)::numeric, 3) AS median_pct FROM sim_trades st JOIN decisions d ON d.id = st.decision_id LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE test_run_id IS NULL AND target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE st.status = 'closed' AND st.pnl_pct IS NOT NULL AND $__timeFilter(st.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (st.ticker || ':' || st.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1, 2 ORDER BY 1, 2"
             }
           ],
           "id": 37,
@@ -1650,7 +1693,7 @@ data:
           },
           "gridPos": {
             "x": 12,
-            "y": 102,
+            "y": 112,
             "w": 12,
             "h": 7
           },
@@ -1676,7 +1719,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT st.ticker || ':' || st.exchange_mic AS company, d.fiscal_period AS report, coalesce(pr.image, lr.image) AS image, k.version AS kernel_version, st.decision, st.shadow, st.pnl_pct, st.published_at AS released FROM sim_trades st JOIN decisions d ON d.id = st.decision_id LEFT JOIN kernels k ON k.id = d.kernel_id LEFT JOIN prep_runs pr ON pr.kernel_id = k.id LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE st.status = 'closed' AND st.pnl_pct IS NOT NULL AND $__timeFilter(st.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (st.ticker || ':' || st.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY st.published_at DESC LIMIT 500"
+              "rawSql": "SELECT st.ticker || ':' || st.exchange_mic AS company, d.fiscal_period AS report, coalesce(pr.image, lr.image) AS image, k.version AS kernel_version, st.decision, st.shadow, st.pnl_pct, st.published_at AS released FROM sim_trades st JOIN decisions d ON d.id = st.decision_id LEFT JOIN kernels k ON k.id = d.kernel_id AND k.test_run_id IS NULL LEFT JOIN prep_runs pr ON pr.kernel_id = k.id AND pr.test_run_id IS NULL LEFT JOIN LATERAL (SELECT image FROM prep_runs WHERE test_run_id IS NULL AND target_id = d.target_id ORDER BY started_at DESC LIMIT 1) lr ON true WHERE st.status = 'closed' AND st.pnl_pct IS NOT NULL AND $__timeFilter(st.published_at) AND coalesce(coalesce(pr.image, lr.image), '(none)') IN ($image) AND (st.ticker || ':' || st.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY st.published_at DESC LIMIT 500"
             }
           ],
           "id": 38,
@@ -1699,7 +1742,7 @@ data:
           },
           "gridPos": {
             "x": 0,
-            "y": 109,
+            "y": 119,
             "w": 24,
             "h": 10
           },
@@ -1715,7 +1758,7 @@ data:
           "collapsed": false,
           "gridPos": {
             "x": 0,
-            "y": 119,
+            "y": 129,
             "w": 24,
             "h": 1
           },
@@ -1738,7 +1781,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT pr.started_at, t.ticker || ':' || t.exchange_mic AS company, t.fiscal_period AS report, pr.attempt, CASE pr.outcome WHEN 'succeeded' THEN 'accepted' ELSE pr.outcome END AS outcome, pr.image, pr.claude_code_version, pr.model, pr.cpu_seconds, pr.memory_peak_bytes, pr.wall_seconds, pr.fetch_seconds, pr.claude_seconds, pr.build_seconds, pr.turns, pr.input_tokens, pr.output_tokens, pr.wasm_bytes, pr.source_lines, pr.declared_metrics, pr.fixtures, pr.decision_cases, left(pr.detail, 300) AS detail, pr.job_name FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY pr.started_at DESC LIMIT 50"
+              "rawSql": "SELECT pr.started_at, t.ticker || ':' || t.exchange_mic AS company, t.fiscal_period AS report, pr.attempt, CASE pr.outcome WHEN 'succeeded' THEN 'accepted' ELSE pr.outcome END AS outcome, pr.image, pr.claude_code_version, pr.model, pr.cpu_seconds, pr.memory_peak_bytes, pr.wall_seconds, pr.fetch_seconds, pr.claude_seconds, pr.build_seconds, pr.turns, pr.input_tokens, pr.output_tokens, pr.wasm_bytes, pr.source_lines, pr.declared_metrics, pr.fixtures, pr.decision_cases, left(pr.detail, 300) AS detail, (SELECT string_agg(m->>'key' || ' [' || coalesce(m->>'role', '?') || '] ' || coalesce(m->>'why', ''), E'\\n' ORDER BY CASE m->>'role' WHEN 'primary' THEN 0 WHEN 'secondary' THEN 1 ELSE 2 END) FROM jsonb_array_elements(CASE WHEN jsonb_typeof(k.metadata->'kernel'->'metrics') = 'array' THEN k.metadata->'kernel'->'metrics' ELSE '[]'::jsonb END) m) AS metric_roles_and_why, pr.job_name FROM prep_runs pr JOIN report_targets t ON t.id = pr.target_id AND pr.test_run_id IS NULL LEFT JOIN kernels k ON k.id = pr.kernel_id AND k.test_run_id IS NULL WHERE $__timeFilter(pr.started_at) AND coalesce(pr.image, '(none)') IN ($image) AND (t.ticker || ':' || t.exchange_mic IN ($company) OR '__all__' IN ($company)) ORDER BY pr.started_at DESC LIMIT 50"
             }
           ],
           "id": 40,
@@ -1839,7 +1882,7 @@ data:
           },
           "gridPos": {
             "x": 0,
-            "y": 120,
+            "y": 130,
             "w": 24,
             "h": 12
           },
