@@ -1,0 +1,54 @@
+*
+
+Metsä Board Corporation Managers' transactions 21 November 2017 at 4 pm EET
+
+*
+
+Shares have transferred back to Metsäliitto Cooperative, which is a closely associated person to Metsä Board's chairman and two members of the Board, on 20 November 2017 as part of Metsä Group's management share incentive system.
+
+More specific information on the transaction can be found in the table below:
+
++-----------------------------+--------------+----------------------+
+|Closely associated legal |Metsäliitto Cooperative |
+|person subject to the | |
+|notification:  | |
++-----------------------------+--------------+----------------------+
+|Manager within the issuer: |Kari Jordan |
++-----------------------------+--------------+----------------------+
+|Manager's position within the|Chairman of the Board |
+|issuer: | |
++-----------------------------+--------------+----------------------+
+|The issuer: |Metsä Board Corporation |
++-----------------------------+--------------+----------------------+
+|Issuer's LEI-code: |743700KKB8Q035K38488  |
++-----------------------------+--------------+----------------------+
+|Notification type: |Initial notification |
++-----------------------------+--------------+----------------------+
+|Reference number: |743700KKB8Q035K38488_20171120151650_5|
++-----------------------------+--------------+----------------------+
+|Transaction date: |20 November 2017  |
++-----------------------------+--------------+----------------------+
+|Nature of the transaction:   |OTHER |
++-----------------------------+--------------+----------------------+
+|Instrument type:  |SHARE |
++-----------------------------+--------------+----------------------+
+|Instrument's name: |Metsä Board's B share  |
++-----------------------------+--------------+----------------------+
+|Instrument's ISIN-code: |FI0009000665 |
++-----------------------------+--------------+----------------------+
+|Transaction details: |Volume: 8,989 |Unit price: EUR   |
+| | |0.00  |
++-----------------------------+--------------+----------------------+
+|Number of transactions:  |1 |
++-----------------------------+--------------+----------------------+
+|Aggregated transactions: |Volume: 8,989 |Volume weighted |
+| | |average price: EUR |
+| | |0.00  |
++-----------------------------+--------------+----------------------+
+
+METSÄ BOARD CORPORATION
+
+Further information:
+
+Katri Sundström, VP, Investor Relations, Metsä Board, tel. +358 400 976 333
+Juhani Pitkänen, Secretary to the Board, Metsä Board, tel. +358 10 465 5240

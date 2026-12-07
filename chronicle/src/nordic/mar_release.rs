@@ -21,6 +21,7 @@
 //! the manager in a following *Person Discharging Managerial Responsibilities*
 //! block; the trade is attributed to that manager.
 
+use super::esma_release::{price_outlier, tally, Tally};
 use chrono::NaiveDate;
 use model::generated::{
     unified_insider_transaction, MarReleaseDetail, SourceRegistry, UnifiedInsiderTransaction,
@@ -261,7 +262,8 @@ pub fn parse(text: &str, lang: &str) -> Result<Vec<ParsedMarTransaction>, MarPar
     if lang != "en" && lang != "fi" {
         return Err(MarParseError::UnsupportedLang(lang));
     }
-    let doc = scan(text)?;
+    let text = prepare(text);
+    let doc = scan(&text)?;
     doc.finish(&lang)
 }
 
@@ -317,6 +319,27 @@ pub fn classify_nature(nature: &str) -> UnifiedTransactionType {
     }
 }
 
+/// Drop a trailing person-kind marker such as `(Natural Person)` or
+/// `(Luonnollinen henkilö)` from a name.
+fn strip_person_kind(name: &str) -> String {
+    let name = collapse(name);
+    match name.rfind('(') {
+        Some(i)
+            if name.ends_with(')')
+                && [
+                    "natural person",
+                    "legal person",
+                    "luonnollinen henkilö",
+                    "oikeushenkilö",
+                ]
+                .contains(&name[i + 1..name.len() - 1].to_lowercase().as_str()) =>
+        {
+            name[..i].trim().to_string()
+        }
+        _ => name,
+    }
+}
+
 /// "Takaluoma, Sami" -> "Sami Takaluoma". Names without exactly one comma are
 /// kept as given; diacritics are untouched.
 pub fn normalise_name(raw: &str) -> String {
@@ -356,10 +379,257 @@ pub fn parse_decimal(raw: &str) -> Option<Decimal> {
     Decimal::from_str(&normalised).ok()
 }
 
+/// Labels that start a field in a release flattened onto a single line.
+const FLAT_LABELS: &[&str] = &[
+    "Ilmoitusvelvollinen",
+    "Person subject to the notification",
+    "Nimi:",
+    "Name:",
+    "Asema:",
+    "Position:",
+    "Ensimmäinen ilmoitus",
+    "Initial notification",
+    "Initial Notification",
+    "Viitenumero:",
+    "Reference number:",
+    "Liikkeeseenlaskija",
+    "Issuer",
+    "LEI:",
+    "Liiketoimien yksityiskohtaiset tiedot",
+    "Transaction details",
+    "Liiketoimen päivämäärä:",
+    "Transaction date:",
+    "Kauppapaikka:",
+    "Venue:",
+    "Liiketoimen luonne:",
+    "Nature of the transaction:",
+    "Instrumentti:",
+    "Instrument:",
+    "Instrumenttityyppi:",
+    "ISIN:",
+    "Volyymi:",
+    "Volume:",
+    "Yksikköhinta:",
+    "Unit price:",
+    "Liiketoimien yhdistetyt tiedot",
+    "Aggregated transactions",
+    "Keskihinta:",
+    "Lisätietoja",
+    "JAKELU",
+    "FURTHER INFORMATION",
+];
+
+/// Multi-word headings and labels that releases wrap over several lines.
+const WRAPPED_HEADINGS: &[&str] = &[
+    "Ensimmäinen ilmoitus",
+    "Liiketoimien yksityiskohtaiset tiedot",
+    "Liiketoimien yhdistetyt tiedot",
+    "Liikkeeseenlaskijassa johtotehtävissä toimiva henkilö",
+    "Person subject to the notification requirement",
+    "Initial notification",
+    "Transaction details",
+    "Aggregated transactions",
+];
+
+/// Put a release into the shape [`tokenise`] reads: a release flattened onto
+/// one line is split before every field label, and headings wrapped over
+/// several lines are joined.
+fn prepare(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.lines() {
+        if line.len() > 250 && !line.trim_start().starts_with('|') {
+            out.push_str(&split_flat(line));
+        } else {
+            out.push_str(&split_glued(line));
+        }
+        out.push('\n');
+    }
+    join_wrapped(&out)
+}
+
+/// Split a long line before each field label, when it holds enough of them to
+/// be a flattened form and not prose.
+fn split_flat(line: &str) -> String {
+    let mut spaced = String::with_capacity(line.len() + 16);
+    let mut run = 0;
+    let mut pending = String::new();
+    for c in line.chars() {
+        if c == '-' || c == '_' {
+            run += 1;
+            pending.push(c);
+            continue;
+        }
+        if run > 0 {
+            if run >= 5 {
+                spaced.push_str("\n____\n");
+            } else {
+                spaced.push_str(&pending);
+            }
+            run = 0;
+            pending.clear();
+        }
+        spaced.push(c);
+    }
+    if run > 0 && run < 5 {
+        spaced.push_str(&pending);
+    }
+    let mut cuts: Vec<usize> = Vec::new();
+    for label in FLAT_LABELS {
+        for (i, _) in spaced.match_indices(label) {
+            let prev = spaced[..i].chars().next_back();
+            if i > 0 && prev.is_some_and(|c| c.is_whitespace()) {
+                cuts.push(i);
+            }
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    if cuts.len() < 4 {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(spaced.len() + cuts.len());
+    let mut from = 0;
+    for cut in cuts {
+        out.push_str(&spaced[from..cut]);
+        out.push('\n');
+        from = cut;
+    }
+    out.push_str(&spaced[from..]);
+    out
+}
+
+/// A summary label glued to the end of the previous value
+/// (`4.84 EURAggregated transactions`) goes on its own line.
+fn split_glued(line: &str) -> String {
+    for label in ["Aggregated transactions", "Liiketoimien yhdistetyt tiedot"] {
+        if let Some(i) = line.find(label) {
+            if line[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace())
+            {
+                return format!("{}\n{}", &line[..i], &line[i..]);
+            }
+        }
+    }
+    line.to_string()
+}
+
+fn plain_words(line: &str) -> String {
+    collapse(&line.replace(['*', '|'], " ")).to_lowercase()
+}
+
+/// The line without its first `skip` words, as written.
+fn original_tail(line: &str, skip: usize) -> String {
+    let cleaned = line.replace(['*', '|'], " ");
+    cleaned
+        .split_whitespace()
+        .skip(skip)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Join headings wrapped over up to four lines (`Ensimmäinen` / `ilmoitus`)
+/// and the Nokian layout that puts the date between the words of its label
+/// (`Liiketoimen 2016-11-21` / `päivämäärä:`).
+fn join_wrapped(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    'lines: while i < lines.len() {
+        let first = plain_words(lines[i]);
+        if !first.is_empty() {
+            if let (Some(rest), Some(next)) = (first.strip_prefix("liiketoimen "), lines.get(i + 1))
+            {
+                if plain_words(next) == "päivämäärä:" && rest.len() >= 8 {
+                    out.push_str(&format!("Liiketoimen päivämäärä: {rest}\n"));
+                    i += 2;
+                    continue;
+                }
+            }
+            if first.starts_with("ilmoituksen luonne ") {
+                out.push_str(&format!(
+                    "Ilmoituksen luonne: {}\n",
+                    original_tail(lines[i], 2)
+                ));
+                i += 1;
+                continue;
+            }
+            if let Some(next) = lines.get(i + 1) {
+                let next = plain_words(next);
+                let rewritten = if let (Some(_), "number:") =
+                    (first.strip_prefix("reference "), next.as_str())
+                {
+                    Some(format!("Reference number: {}", original_tail(lines[i], 1)))
+                } else if let (Some(_), "date:") =
+                    (first.strip_prefix("transaction "), next.as_str())
+                {
+                    Some(format!("Transaction date: {}", original_tail(lines[i], 1)))
+                } else if let (Some(_), "luonne:") =
+                    (first.strip_prefix("liiketoimen "), next.as_str())
+                {
+                    Some(format!(
+                        "Liiketoimen luonne: {}",
+                        original_tail(lines[i], 1)
+                    ))
+                } else if let (Some(_), "transaction:") =
+                    (first.strip_prefix("nature of "), next.as_str())
+                {
+                    let skip = if first.starts_with("nature of the ") {
+                        3
+                    } else {
+                        2
+                    };
+                    Some(format!(
+                        "Nature of the transaction: {}",
+                        original_tail(lines[i], skip)
+                    ))
+                } else {
+                    None
+                };
+                if let Some(line) = rewritten {
+                    out.push_str(&line);
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+            }
+            for heading in WRAPPED_HEADINGS {
+                let want = heading.to_lowercase();
+                if first == want || !want.starts_with(&format!("{first} ")) {
+                    continue;
+                }
+                let mut have = first.clone();
+                for k in 1..4 {
+                    let Some(next) = lines.get(i + k) else { break };
+                    let next = plain_words(next);
+                    if next.is_empty() {
+                        break;
+                    }
+                    have = format!("{have} {next}");
+                    if have == want {
+                        out.push_str(heading);
+                        out.push('\n');
+                        i += k + 1;
+                        continue 'lines;
+                    }
+                    if !want.starts_with(&have) {
+                        break;
+                    }
+                }
+            }
+        }
+        out.push_str(lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Scanning
 
-const BOX_CHARS: &str = "│|─┬┼┴├┤┌┐└┘═║╔╗╚╝_-= ";
+const BOX_CHARS: &str = "│|─┬┼┴├┤┌┐└┘═║╔╗╚╝_-=+ ";
 
 fn is_space(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\u{00a0}' | '\u{2009}' | '\u{202f}' | '\u{200b}')
@@ -390,6 +660,7 @@ enum Item {
 fn tokenise(text: &str) -> Vec<Item> {
     let mut items = Vec::new();
     for line in text.lines() {
+        let line = line.replace('*', "");
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -414,7 +685,13 @@ fn tokenise(text: &str) -> Vec<Item> {
                 .map(collapse)
                 .collect();
             let label = cells[0].trim_end_matches(':').trim().to_string();
-            let value = cells.get(1).cloned().unwrap_or_default();
+            let value = cells
+                .iter()
+                .skip(1)
+                .filter(|c| !c.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
             items.push(if label.is_empty() {
                 if value.is_empty() {
                     continue;
@@ -443,10 +720,36 @@ fn tokenise(text: &str) -> Vec<Item> {
                     value: cut_checkbox(value).trim().to_string(),
                 });
             }
-            _ => items.push(Item::Text(cut_checkbox(line).trim().to_string())),
+            _ => match colonless_label(line) {
+                Some((label, value)) => items.push(Item::Field {
+                    label: label.to_string(),
+                    value: value.to_string(),
+                }),
+                None => items.push(Item::Text(cut_checkbox(line).trim().to_string())),
+            },
         }
     }
     items
+}
+
+/// Rows that name a price or volume without a colon (`Volume 11,690`,
+/// `Unit price 6.50000 Euro`).
+fn colonless_label(line: &str) -> Option<(&str, &str)> {
+    let lower = line.to_lowercase();
+    if lower.starts_with("volume weighted") {
+        return None;
+    }
+    ["unit price", "volume", "yksikköhinta", "volyymi"]
+        .iter()
+        .find(|k| lower.starts_with(&format!("{k} ")))
+        .and_then(|k| {
+            let value = line[k.len()..].trim();
+            value
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii_digit())
+                .map(|_| (&line[..k.len()], value))
+        })
 }
 
 /// Drop a leading `(X) Legal person ` checkbox and an `(n):` ordinal.
@@ -522,6 +825,8 @@ struct Block {
     /// Raw `(volume, price)` texts; price is filled by `Unit price`.
     amounts: Vec<(Option<String>, Option<String>)>,
     aggregated: bool,
+    /// Raw volumes stated in the `Aggregated transactions` summary.
+    aggregated_volumes: Vec<String>,
 }
 
 #[derive(Default)]
@@ -545,6 +850,7 @@ struct Doc {
 enum Last {
     None,
     Amendment,
+    Price,
     Other,
 }
 
@@ -561,6 +867,23 @@ fn scan(text: &str) -> Result<Doc, MarParseError> {
             Item::Continuation(value) => {
                 if last == Last::Amendment {
                     push_text(&mut doc.amendment_text, &value);
+                } else if last == Last::Price {
+                    if let Some(price) = doc
+                        .blocks
+                        .last_mut()
+                        .and_then(|b| b.amounts.last_mut())
+                        .and_then(|a| a.1.as_mut())
+                    {
+                        let has_digit = |t: &str| t.chars().any(|c| c.is_ascii_digit());
+                        let lower = value.to_lowercase();
+                        let names_a_fill = ["volume", "volyymi", "unit price", "yksikköhinta"]
+                            .iter()
+                            .any(|k| lower.contains(k));
+                        if !names_a_fill && (!has_digit(&value) || !has_digit(price)) {
+                            price.push(' ');
+                            price.push_str(&value);
+                        }
+                    }
                 }
             }
             Item::Text(t) => {
@@ -602,6 +925,9 @@ fn scan(text: &str) -> Result<Doc, MarParseError> {
             Item::Field { label, value } => {
                 last = Last::Other;
                 let l = norm_label(&label);
+                if l == "lisätiedot" {
+                    continue;
+                }
                 if ends_content(&l) {
                     section = Section::End;
                     continue;
@@ -615,12 +941,24 @@ fn scan(text: &str) -> Result<Doc, MarParseError> {
                 {
                     if let Some(b) = doc.blocks.last_mut() {
                         b.aggregated = true;
+                        if let Some(v) = labelled_volume(&value) {
+                            b.aggregated_volumes.push(split_summary(&v));
+                        }
                     }
                     continue;
                 }
                 if l.starts_with("transaction details")
                     || l.starts_with("liiketoimien yksityiskohtaiset")
                 {
+                    if let (Some(b), Some(v)) = (doc.blocks.last_mut(), labelled_volume(&value)) {
+                        let (vol, price) = split_inline_price(&v);
+                        last = if price.is_some() {
+                            Last::Price
+                        } else {
+                            Last::Other
+                        };
+                        b.amounts.push((Some(vol), price));
+                    }
                     continue;
                 }
                 if label_is(&l, &[], &["transaction date", "liiketoimen päivämäärä"]) {
@@ -635,6 +973,85 @@ fn scan(text: &str) -> Result<Doc, MarParseError> {
                     section = Section::Issuer;
                     if !value.is_empty() && doc.blocks.is_empty() {
                         doc.issuer_name = value;
+                    }
+                } else if label_is(&l, &["liiketoimen"], &[]) && parse_date(&value).is_ok() {
+                    section = Section::Transactions;
+                    doc.blocks.push(Block {
+                        date: Some(value),
+                        ..Block::default()
+                    });
+                } else if label_is(&l, &["liiketoimien", "transaction", "aggregated"], &[]) {
+                    if let Some(b) = doc.blocks.last_mut() {
+                        if let Some(v) = labelled_volume(&value) {
+                            if value.to_lowercase().contains("keskihinta")
+                                || value.to_lowercase().contains("weighted")
+                            {
+                                b.aggregated = true;
+                                b.aggregated_volumes.push(split_summary(&v));
+                            } else {
+                                let (vol, price) = split_inline_price(&v);
+                                last = Last::Price;
+                                b.amounts.push((Some(vol), price));
+                            }
+                        }
+                    }
+                } else if label_is(
+                    &l,
+                    &[],
+                    &[
+                        "closely associated legal",
+                        "closely associated person",
+                        "lähipiiriin kuuluva",
+                    ],
+                ) && doc.blocks.is_empty()
+                {
+                    doc.subject_name.get_or_insert(value);
+                    doc.subject_position
+                        .get_or_insert("Closely associated person".to_string());
+                    doc.saw_associate_block = true;
+                    doc.saw_manager_block = true;
+                } else if (label_is(
+                    &l,
+                    &[],
+                    &["manager within the", "johtohenkilö liikkeeseenlaskijassa"],
+                ) || l == "johtohenkilö")
+                    && section != Section::Manager
+                    && doc.blocks.is_empty()
+                {
+                    if doc.saw_associate_block {
+                        doc.manager_name.get_or_insert(value);
+                    } else {
+                        doc.subject_name.get_or_insert(value);
+                    }
+                } else if label_is(&l, &[], &["manager's position", "johtohenkilön asema"])
+                    && doc.blocks.is_empty()
+                {
+                    if doc.saw_associate_block {
+                        doc.manager_position.get_or_insert(value);
+                    } else {
+                        doc.subject_position.get_or_insert(value);
+                    }
+                } else if label_is(&l, &["the issuer"], &[]) {
+                    section = Section::Issuer;
+                    doc.issuer_name = value;
+                } else if label_is(
+                    &l,
+                    &["liikkeeseenlaskijan", "liikkeeseenlaskijan nimi"],
+                    &[],
+                ) && doc.blocks.is_empty()
+                {
+                    if value.len() == 20 && value.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        doc.lei = value;
+                    } else {
+                        doc.issuer_name = value;
+                    }
+                } else if label_is(&l, &[], &["issuer's lei", "liikkeeseenlaskijan lei"])
+                    && doc.blocks.is_empty()
+                {
+                    doc.lei = value;
+                } else if label_is(&l, &[], &["instrument's isin", "instrumentin isin"]) {
+                    if let Some(b) = doc.blocks.last_mut() {
+                        b.isin = value;
                     }
                 } else if label_is(&l, &["name", "nimi"], &[]) {
                     match section {
@@ -684,6 +1101,9 @@ fn scan(text: &str) -> Result<Doc, MarParseError> {
                     last = Last::Amendment;
                 } else if let Some(block) = doc.blocks.last_mut() {
                     scan_block_field(block, &l, &value);
+                    if !block.aggregated && block.amounts.last().is_some_and(|a| a.1.is_some()) {
+                        last = Last::Price;
+                    }
                 }
             }
         }
@@ -724,7 +1144,10 @@ fn heading_section(l: &str) -> Option<Section> {
 
 /// `Some(true)` for an amendment marker, `Some(false)` for an initial one.
 fn notification_kind(l: &str) -> Option<bool> {
-    if l.starts_with("initial notification") || l.starts_with("ensimmäinen ilmoitus") {
+    if l.starts_with("initial notification")
+        || l.starts_with("inital notification")
+        || l.starts_with("ensimmäinen ilmoitus")
+    {
         Some(false)
     } else if l.starts_with("amendment") || l.starts_with("muutos") || l.starts_with("korjaus") {
         Some(true)
@@ -750,6 +1173,18 @@ fn ends_content(l: &str) -> bool {
 
 fn scan_block_field(block: &mut Block, l: &str, value: &str) {
     if block.aggregated {
+        if label_is(l, &[], &["volume weighted", "keskihinta"]) {
+            return;
+        }
+        if label_is(l, &[], &["volume", "volyymi"]) {
+            let (vol, price) = split_inline_price(value);
+            if price.is_some() {
+                block.aggregated = false;
+                block.amounts.push((Some(vol), price));
+            } else {
+                block.aggregated_volumes.push(split_summary(value));
+            }
+        }
         return;
     }
     if label_is(l, &[], &["name of the instrument", "instrumentin nimi"]) {
@@ -763,7 +1198,7 @@ fn scan_block_field(block: &mut Block, l: &str, value: &str) {
         l,
         &[],
         &[
-            "nature of the transaction",
+            "nature of the",
             "nature of transaction",
             "liiketoimen luonne",
         ],
@@ -783,7 +1218,7 @@ fn scan_block_field(block: &mut Block, l: &str, value: &str) {
         block.isin = value.to_string();
     } else if label_is(l, &[], &["volume weighted", "keskihinta"]) {
         // Summary of the block; never a trade.
-    } else if label_is(l, &[], &["volume", "volyymi"]) {
+    } else if label_is(l, &[], &["volume", "volyymi", "määrä"]) {
         // A single row may carry both: `Volume: 5 Unit price: 1.0 EUR`.
         let (vol, price) = split_inline_price(value);
         block.amounts.push((Some(vol), price));
@@ -810,12 +1245,134 @@ fn split_inline_price(value: &str) -> (String, Option<String>) {
     (value.trim().to_string(), None)
 }
 
+/// `Volume: 8,989` -> `8,989`; `None` for a value that is not labelled.
+fn labelled_volume(value: &str) -> Option<String> {
+    let lower = value.to_lowercase();
+    ["volume:", "volyymi:", "määrä:"]
+        .iter()
+        .find(|k| lower.trim_start().starts_with(**k))
+        .map(|k| value.trim_start()[k.len()..].trim().to_string())
+}
+
+/// The volume in `1 348 Keskihinta: EUR`: the text before any price label.
+fn split_summary(value: &str) -> String {
+    let lower = value.to_lowercase();
+    let cut = [
+        "volume weighted",
+        "keskihinta",
+        "average price",
+        "unit price",
+    ]
+    .iter()
+    .filter_map(|k| lower.find(k))
+    .min()
+    .unwrap_or(value.len());
+    value[..cut].trim().to_string()
+}
+
+/// Read a volume. A lone `.` or `,` followed by exactly three digits after one
+/// to three non-zero-led digits is a thousands separator (`1.034`, `8,989`)
+/// when `grouped`; otherwise the usual rules apply.
+fn parse_volume(raw: &str, grouped: bool) -> Option<Decimal> {
+    let s: String = raw.chars().filter(|c| !is_space(*c)).collect();
+    if grouped {
+        let seps: Vec<usize> = s.match_indices(['.', ',']).map(|(i, _)| i).collect();
+        if let [i] = seps[..] {
+            let (head, tail) = (&s[..i], &s[i + 1..]);
+            if (1..=3).contains(&head.len())
+                && !head.starts_with('0')
+                && head.chars().all(|c| c.is_ascii_digit())
+                && tail.len() == 3
+                && tail.chars().all(|c| c.is_ascii_digit())
+            {
+                return Decimal::from_str(&format!("{head}{tail}")).ok();
+            }
+        }
+    }
+    parse_decimal(&s)
+}
+
+/// True if some volume uses a lone `.` or `,` as a decimal separator, so the
+/// form demonstrably does not group thousands with it (`12,5`, `0.25`).
+fn volumes_use_decimal_point(raws: &[&str]) -> bool {
+    raws.iter().any(|raw| {
+        let s: String = raw.chars().filter(|c| !is_space(*c)).collect();
+        let seps: Vec<usize> = s.match_indices(['.', ',']).map(|(i, _)| i).collect();
+        match seps[..] {
+            [i] => {
+                let tail = &s[i + 1..];
+                let head = &s[..i];
+                tail.len() != 3 || head == "0" || head.is_empty()
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Read a block's volumes and check them against its stated aggregated volume.
+/// Thousands grouping is tried first; where the sum then misses the stated
+/// total, the decimal reading is tried, and the block is refused if neither
+/// adds up.
+fn block_volumes(
+    raws: &[&str],
+    aggregated: &[String],
+    decimal_form: bool,
+) -> Result<Vec<Decimal>, MarParseError> {
+    let read = |grouped: bool| -> Result<Vec<Decimal>, MarParseError> {
+        raws.iter()
+            .map(|raw| {
+                parse_volume(raw, grouped)
+                    .filter(|v| !v.is_zero())
+                    .ok_or_else(|| MarParseError::InvalidNumber {
+                        label: "Volume",
+                        value: raw.to_string(),
+                    })
+            })
+            .collect()
+    };
+    let stated = |grouped: bool| -> Vec<Decimal> {
+        aggregated
+            .iter()
+            .filter_map(|v| parse_volume(v, grouped))
+            .collect()
+    };
+    let first = !decimal_form;
+    let volumes = read(first)?;
+    let sum: Decimal = volumes.iter().sum();
+    let stated_first = stated(first);
+    match tally(&stated_first, sum) {
+        Tally::Exact => return Ok(volumes),
+        Tally::OneOff => {
+            warn!(sum = %sum, "volumes differ from the aggregated volume by one share, published as written");
+            return Ok(volumes);
+        }
+        Tally::Mismatch => {}
+    }
+    if let Ok(other) = read(!first) {
+        let other_sum: Decimal = other.iter().sum();
+        if tally(&stated(!first), other_sum) != Tally::Mismatch {
+            return Ok(other);
+        }
+    }
+    Err(MarParseError::AggregateMismatch {
+        stated: stated_first
+            .first()
+            .map(|d| d.to_string())
+            .unwrap_or_default(),
+        sum: sum.to_string(),
+    })
+}
+
 impl Doc {
     fn finish(self, lang: &str) -> Result<Vec<ParsedMarTransaction>, MarParseError> {
-        let subject_name = self.subject_name.ok_or(MarParseError::MissingName)?;
-        let subject_position = self
-            .subject_position
-            .ok_or(MarParseError::MissingPosition)?;
+        let (subject_name, subject_position) = match (self.subject_name, self.subject_position) {
+            (None, None) if !self.saw_associate_block => {
+                (self.manager_name.clone(), self.manager_position.clone())
+            }
+            other => other,
+        };
+        let subject_name = strip_person_kind(&subject_name.ok_or(MarParseError::MissingName)?);
+        let subject_position = subject_position.ok_or(MarParseError::MissingPosition)?;
         let reference = self
             .reference
             .filter(|r| !r.is_empty())
@@ -833,7 +1390,7 @@ impl Doc {
             || self.saw_associate_block;
         let (person_name, person_role) = if associate {
             match (self.manager_name, self.manager_position) {
-                (Some(n), Some(p)) => (normalise_name(&n), p),
+                (Some(n), Some(p)) => (normalise_name(&strip_person_kind(&n)), p),
                 _ if self.saw_associate_block && !self.saw_manager_block => {
                     // Manager is the subject; the block names the associate.
                     (normalise_name(&subject_name), subject_position)
@@ -850,6 +1407,12 @@ impl Doc {
             None
         };
 
+        let all_raw: Vec<&str> = self
+            .blocks
+            .iter()
+            .flat_map(|b| b.amounts.iter().filter_map(|(v, _)| v.as_deref()))
+            .collect();
+        let decimal_form = volumes_use_decimal_point(&all_raw);
         let mut out = Vec::new();
         for block in self.blocks {
             let date_raw = block.date.ok_or(MarParseError::MissingTransactionDate)?;
@@ -866,15 +1429,14 @@ impl Doc {
             if block.amounts.is_empty() {
                 return Err(MarParseError::MissingVolume);
             }
-            for (vol, price) in block.amounts {
-                let vol = vol.ok_or(MarParseError::MissingVolume)?;
+            let raw_volumes = block
+                .amounts
+                .iter()
+                .map(|(v, _)| v.as_deref().ok_or(MarParseError::MissingVolume))
+                .collect::<Result<Vec<_>, _>>()?;
+            let volumes = block_volumes(&raw_volumes, &block.aggregated_volumes, decimal_form)?;
+            for ((_, price), volume) in block.amounts.into_iter().zip(volumes) {
                 let price = price.ok_or(MarParseError::MissingUnitPrice)?;
-                let volume = parse_decimal(&vol).filter(|v| !v.is_zero()).ok_or(
-                    MarParseError::InvalidNumber {
-                        label: "Volume",
-                        value: vol,
-                    },
-                )?;
                 let (unit_price, currency) = parse_price(&price)?;
                 let index = out.len();
                 if matches!(
@@ -918,6 +1480,12 @@ impl Doc {
                 });
             }
         }
+        if let Some(p) = price_outlier(out.iter().map(|t| (t.currency.as_str(), t.unit_price))) {
+            return Err(MarParseError::InvalidNumber {
+                label: "Price(s)",
+                value: p.to_string(),
+            });
+        }
         Ok(out)
     }
 }
@@ -937,35 +1505,70 @@ fn parse_date(raw: &str) -> Result<NaiveDate, MarParseError> {
         .ok_or(MarParseError::InvalidDate(raw))
 }
 
-/// Parse `0.00 EUR`, `EUR 0.00`, `0,00 euroa`, `0 N/A`, and a bare `N/A`
-/// (no price, `None`).
+/// Parse `0.00 EUR`, `EUR 0.00`, `0,00 euroa`, `0 N/A`, and the forms that state
+/// no price (`N/A`, `NaN EUR`, `EUR`, an empty value, `Not Applicable`), which
+/// give `None`. A zero price may come without a currency.
 fn parse_price(raw: &str) -> Result<(Option<Decimal>, String), MarParseError> {
-    let raw = collapse(raw);
-    if matches!(raw.to_uppercase().as_str(), "N/A" | "NA") {
-        return Ok((None, String::new()));
+    let mut raw = collapse(raw);
+    let lower = raw.to_lowercase();
+    if let Some(i) = ["aggregated", "liiketoimien yhdistetyt"]
+        .iter()
+        .filter_map(|k| lower.find(k))
+        .min()
+    {
+        raw.truncate(i);
+        raw = raw.trim().to_string();
     }
     let mut number = String::new();
     let mut unit = String::new();
-    for tok in raw.split(' ') {
+    for tok in raw.split(' ').filter(|t| !t.is_empty()) {
         if tok
             .chars()
             .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
         {
+            let grouping = !number.is_empty()
+                && tok.len() == 3
+                && tok.chars().all(|c| c.is_ascii_digit())
+                && !number.contains(['.', ',']);
+            if !number.is_empty() && !grouping {
+                return Err(MarParseError::InvalidNumber {
+                    label: "Unit price",
+                    value: raw.clone(),
+                });
+            }
             number.push_str(tok);
-        } else {
+        } else if !tok.eq_ignore_ascii_case("nan") {
             if !unit.is_empty() {
                 unit.push(' ');
             }
             unit.push_str(tok);
         }
     }
+    let unit_upper = unit.to_uppercase();
+    let no_unit = matches!(
+        unit_upper.as_str(),
+        "" | "N/A" | "NA" | "-" | "NOT APPLICABLE" | "EI SOVELLU"
+    );
+    if number.is_empty() {
+        return match unit_upper.as_str() {
+            _ if no_unit => Ok((None, String::new())),
+            "EUR" | "EURO" | "EUROA" | "€" => Ok((None, "EUR".to_string())),
+            c if c.len() == 3 && c.chars().all(|ch| ch.is_ascii_alphabetic()) => {
+                Ok((None, c.to_string()))
+            }
+            _ => Err(MarParseError::InvalidNumber {
+                label: "Unit price",
+                value: raw,
+            }),
+        };
+    }
     let price = parse_decimal(&number).ok_or(MarParseError::InvalidNumber {
         label: "Unit price",
         value: raw.clone(),
     })?;
-    let currency = match unit.to_uppercase().as_str() {
+    let currency = match unit_upper.as_str() {
         "EUR" | "EURO" | "EUROA" | "€" => "EUR".to_string(),
-        "N/A" | "NA" | "-" if price.is_zero() => String::new(),
+        _ if no_unit && price.is_zero() => String::new(),
         "PCT" | "%" => return Err(MarParseError::UnsupportedPriceUnit(raw)),
         c if c.len() == 3 && c.chars().all(|ch| ch.is_ascii_alphabetic()) => c.to_string(),
         _ => return Err(MarParseError::InvalidCurrency(raw)),
@@ -1161,6 +1764,148 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_separator_before_three_digits_groups_thousands_in_volumes() {
+        for (raw, want) in [
+            ("1.034", "1034"),
+            ("1,034", "1034"),
+            ("8,989", "8989"),
+            ("12.345", "12345"),
+            ("1 034", "1034"),
+            ("1.034.567", "1034567"),
+        ] {
+            assert_eq!(parse_volume(raw, true).unwrap().to_string(), want, "{raw}");
+        }
+        for (raw, want) in [("12,5", "12.5"), ("0.250", "0.250"), ("1.5", "1.5")] {
+            assert_eq!(parse_volume(raw, true).unwrap().to_string(), want, "{raw}");
+        }
+        assert_eq!(parse_volume("1.034", false).unwrap().to_string(), "1.034");
+    }
+
+    #[test]
+    fn dot_thousands_volume_is_read_as_a_thousand() {
+        let tx = parse(&plain("ACQUISITION", "1.034", "4.64 EUR"), "en").unwrap();
+        assert_eq!(tx[0].volume.to_string(), "1034");
+        let tx = parse(
+            &plain("RECEIPT OF A SHARE-BASED INCENTIVE", "7.446", "0.00 EUR"),
+            "fi",
+        )
+        .unwrap();
+        assert_eq!(tx[0].volume.to_string(), "7446");
+    }
+
+    #[test]
+    fn a_form_that_uses_the_point_as_decimal_keeps_it() {
+        let text = plain("ACQUISITION", "12,5", "2.00 EUR").replace(
+            "(1): Volume: 12,5 Unit price: 2.00 EUR\n",
+            "(1): Volume: 12,5 Unit price: 2.00 EUR\n(2): Volume: 1,034 Unit price: 2.00 EUR\n",
+        );
+        let text = text.replace(
+            "Volume: 12,5 Volume weighted",
+            "Volume: 13,534 Volume weighted",
+        );
+        let tx = parse(&text, "en").unwrap();
+        assert_eq!(tx[1].volume.to_string(), "1.034");
+    }
+
+    #[test]
+    fn the_aggregate_is_checked_against_the_grouped_reading() {
+        let text = plain("ACQUISITION", "1.034", "4.64 EUR");
+        assert_eq!(parse(&text, "en").unwrap()[0].volume.to_string(), "1034");
+        let wrong = text.replace(
+            "Aggregated transactions (1):\nVolume: 1.034",
+            "Aggregated transactions (1):\nVolume: 5",
+        );
+        let err = parse(&wrong, "en").unwrap_err();
+        assert!(
+            matches!(err, MarParseError::AggregateMismatch { .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn pairs_must_add_up_to_the_aggregate_within_one_share() {
+        let base = plain("ACQUISITION", "10", "2.00 EUR").replace(
+            "(1): Volume: 10 Unit price: 2.00 EUR\n",
+            "(1): Volume: 10 Unit price: 2.00 EUR\n(2): Volume: 5 Unit price: 2.00 EUR\n",
+        );
+        for (stated, ok) in [("15", true), ("16", true), ("14", true), ("20", false)] {
+            let text = base.replace(
+                "Aggregated transactions (1):\nVolume: 10",
+                &format!("Aggregated transactions (2):\nVolume: {stated}"),
+            );
+            assert_eq!(parse(&text, "en").is_ok(), ok, "{stated}");
+        }
+    }
+
+    #[test]
+    fn prices_of_one_currency_may_not_differ_by_more_than_a_hundred() {
+        let text = plain("ACQUISITION", "10", "2.00 EUR").replace(
+            "(1): Volume: 10 Unit price: 2.00 EUR\n",
+            "(1): Volume: 10 Unit price: 2.00 EUR\n(2): Volume: 5 Unit price: 2000 EUR\n",
+        );
+        let text = text.replace(
+            "Aggregated transactions (1):\nVolume: 10",
+            "Aggregated transactions (2):\nVolume: 15",
+        );
+        let err = parse(&text, "en").unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MarParseError::InvalidNumber {
+                    label: "Price(s)",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_following_fill_row_is_not_glued_to_the_price() {
+        let table = "Person subject to the notification requirement\n\
+            Name: Doe, Jane\nPosition: CFO\nIssuer: Acme Oyj\nLEI: 123\n\
+            Notification type: INITIAL NOTIFICATION\nReference number: R1\n\
+            | Transaction date: | 2026-01-02 |\n| Nature of the transaction: | ACQUISITION |\n\
+            | Instrument type: | SHARE |\n\
+            | Transaction details: | Volume: 900 | Unit price: 8,225 EUR |\n\
+            | | Volume: 699 | Unit price: 8,22 EUR |\n";
+        let tx = parse(table, "en");
+        assert!(
+            tx.as_ref().map_or(true, |t| t
+                .iter()
+                .all(|x| x.unit_price.is_some_and(|p| p < Decimal::from(100)))),
+            "{tx:?}"
+        );
+        assert!(parse_price("8,225 EUR Volume: 699 Unit price: 8,22 EUR").is_err());
+        assert!(parse_price("8,225 8,22 EUR").is_err());
+        assert!(parse_price("EUR 699 Volume: 4,87 EUR").is_err());
+        assert!(parse_price("0 EUR Corporate Functions").is_err());
+        assert_eq!(
+            parse_price("1 234 EUR").unwrap().0.unwrap().to_string(),
+            "1234"
+        );
+        let blank = table.replace("Unit price: 8,225 EUR", "Unit price: EUR");
+        let blank = blank.replace("Unit price: 8,22 EUR", "Unit price: 4,87 EUR");
+        assert!(
+            parse(&blank, "en").map_or(true, |t| t.iter().all(|x| x.unit_price.is_none())),
+            "currency-only price then a fill row must not become a price"
+        );
+    }
+
+    #[test]
+    fn price_without_a_number_is_none() {
+        for raw in ["NaN EUR", "EUR", "", "Not Applicable", "Ei sovellu"] {
+            let (p, _) = parse_price(raw).unwrap();
+            assert_eq!(p, None, "{raw:?}");
+        }
+        assert_eq!(parse_price("0,00000").unwrap().1, "");
+        assert_eq!(
+            parse_price("4.84 EURAggregated transactions").unwrap(),
+            (Some(Decimal::from_str("4.84").unwrap()), "EUR".to_string())
+        );
+    }
+
+    #[test]
     fn fractional_volume_is_exact() {
         let tx = parse(&plain("ACQUISITION", "12,5", "1.10 EUR"), "en").unwrap();
         assert_eq!(tx[0].volume.to_string(), "12.5");
@@ -1168,10 +1913,15 @@ mod tests {
 
     #[test]
     fn aggregate_is_not_a_trade_and_lines_get_indices() {
-        let text = plain("ACQUISITION", "10", "2.00 EUR").replace(
-            "(1): Volume: 10 Unit price: 2.00 EUR\n",
-            "(1): Volume: 10 Unit price: 2.00 EUR\n(2): Volume: 5 Unit price: 3.00 EUR\n",
-        );
+        let text = plain("ACQUISITION", "10", "2.00 EUR")
+            .replace(
+                "(1): Volume: 10 Unit price: 2.00 EUR\n",
+                "(1): Volume: 10 Unit price: 2.00 EUR\n(2): Volume: 5 Unit price: 3.00 EUR\n",
+            )
+            .replace(
+                "Aggregated transactions (1):\nVolume: 10",
+                "Aggregated transactions (2):\nVolume: 15",
+            );
         let tx = parse(&text, "en").unwrap();
         assert_eq!(tx.len(), 2);
         assert_eq!(tx[1].index, 1);

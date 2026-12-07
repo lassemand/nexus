@@ -1,0 +1,80 @@
+Nokian Renkaat Oyj Pörssitiedote 24.11.2016 klo 14.15
+
+Ilmoitusvelvollinen
+
+Nimi: Stenberg, Pontus  (Luonnollinen henkilö)
+Asema: Muu ylin johto
+Ensimmäinen
+ilmoitus
+Viitenumero: 743700YQIO8Y4L4WKR40_20161124074823_5 
+Liikkeeseenlaskija
+Nimi: Nokian Renkaat Oyj
+LEI: 743700YQIO8Y4L4WKR40 
+Liiketoimien
+yksityiskohtaiset
+tiedot 
+Liiketoimen 2016-11-21
+päivämäärä: 
+Kauppapaikka:  NASDAQ HELSINKI LTD (XHEL) 
+Liiketoimen luonne: Luovutus
+Instrumentti:  Rahoitusinstrumentti, joka liittyy osakkeeseen
+tai vieraan pääoman ehtoiseen instrumenttiin 
+ISIN:  FI4000104955
+Volyymi:  876
+Yksikköhinta:  6,50000 Euro 
+Liiketoimien
+yhdistetyt tiedot 
+Volyymi:  876
+Keskihinta:  6,50000 Euro
+Viitenumero: 743700YQIO8Y4L4WKR40_20161124074845_4 
+Liikkeeseenlaskija
+Nimi: Nokian Renkaat Oyj
+LEI: 743700YQIO8Y4L4WKR40 
+Liiketoimien
+yksityiskohtaiset
+tiedot 
+Liiketoimen 2016-11-22
+päivämäärä: 
+Kauppapaikka:  NASDAQ HELSINKI LTD (XHEL) 
+Liiketoimen luonne: Luovutus
+Instrumentti:  Rahoitusinstrumentti, joka liittyy osakkeeseen
+tai vieraan pääoman ehtoiseen instrumenttiin 
+ISIN:  FI4000104955
+Volyymi:  1 624
+Yksikköhinta:  6,50000 Euro 
+Liiketoimien
+yhdistetyt tiedot 
+Volyymi:  1 624
+Keskihinta:  6,50000 Euro
+
+Viitenumero: 743700YQIO8Y4L4WKR40_20161124074925_5 
+Liikkeeseenlaskija
+Nimi: Nokian Renkaat Oyj
+LEI: 743700YQIO8Y4L4WKR40 
+Liiketoimien
+yksityiskohtaiset
+tiedot 
+Liiketoimen 2016-11-22
+päivämäärä: 
+Kauppapaikka:  NASDAQ HELSINKI LTD (XHEL) 
+Liiketoimen luonne: Luovutus
+Instrumentti:  Rahoitusinstrumentti, joka liittyy osakkeeseen
+tai vieraan pääoman ehtoiseen instrumenttiin 
+ISIN: FI4000104955
+Volyymi:  2 334
+Yksikköhinta:  6,50000 Euro 
+Volyymi:  166
+Yksikköhinta:  6,55000 Euro 
+Liiketoimien
+yhdistetyt tiedot
+Volyymi:  2 500
+Keskihinta: 6,50332 Euro
+
+Nokian Renkaat Oyj
+
+Antti-Jussi Tähtinen
+Markkinointi- ja viestintäjohtaja
+
+Lisätietoja: talousjohtaja, IR Anne Leskelä, puh. 010 401 7481.
+
+Jakelu: Nasdaq Helsinki Oy, media ja www.nokiantyres.com

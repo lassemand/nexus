@@ -1,0 +1,28 @@
+Stock Exchange Release April 23, 2020 11:30 am
+____________________________________________
+
+Person subject to the notification requirement
+Name: Pälsi, Mika
+Position: Other senior manager
+Issuer: Qt Group Plc
+LEI: 743700GO2XU2ZYYDKW67
+
+Notification type: INITIAL NOTIFICATION
+Reference number: 743700GO2XU2ZYYDKW67_20200423101113_11
+____________________________________________
+
+Transaction date: 2020-04-22
+Venue not applicable
+Instrument type: SHARE
+ISIN: FI4000198031
+Nature of the transaction: SUBSCRIPTION
+(X) Linked to stock option programme
+
+Transaction details
+(1): Volume: 4000 Unit price: 4.84 EURAggregated transactions
+(1): Volume: 4000 Volume weighted average price: 4.84 EUR
+
+DISTRIBUTION
+Nasdaq Helsinki
+Principal media
+www.qt.io

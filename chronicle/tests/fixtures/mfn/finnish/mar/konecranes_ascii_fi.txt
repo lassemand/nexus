@@ -1,0 +1,46 @@
+**
+
++--------------------------------+----------------------------------------+--+
+| *Ilmoitusvelvollinen*          |
+| *Nimi:*                        | Nielsen, Anders                        |  |
+| *Asema:*                       | Hallituksen jäsen/varajäsen            |
+|                                |                                        |  |
+| *Ensimmäinen ilmoitus*         |                                        |
+| *Viitenumero:*                 | 549300EF0CDEQZBMA096_20180504130516_86 |
+|                                |                                        |  |
+| *Liikkeeseenlaskija*           |
+| *Nimi:*                        | Konecranes Plc                         |
+| *LEI:*                         | 549300EF0CDEQZBMA096                   |
+|                                |                                        |  |
+| *Liiketoimien                  |
+| yksityiskohtaiset tiedot*      |
+| *Liiketoimen päivämäärä:*      | 2018-05-03+03:00                       |
+| *Kauppapaikka:*                | NASDAQ HELSINKI LTD (XHEL)             |
+| *Liiketoimen luonne:*          | Osakepalkkion vastaanottaminen         |
+|                                |
+| *Instrumentti:*                | Osake                                  |
+| *ISIN:*                        | FI0009005870                           |
+|                                |
+| *Volyymi:*                     |                                    258 |
+| *Yksikköhinta:*                | 0.00 Euro                              |
+|                                |
+| *Liiketoimien yhdistetyt       |
+| tiedot*                        |
+| *Volyymi:*                     |                                    258 |
+| *Keskihinta:*                  | 0.00 Euro                              |
++--------------------------------+----------------------------------------+--+
+
+KONECRANES OYJ
+
+Eero Tuulos
+Sijoittajasuhdejohtaja
+
+LISÄTIETOJA
+Eero Tuulos, sijoittajasuhdejohtaja, puh. +358 (0) 20 427 2050
+
+Konecranes on yksi maailman johtavista nostolaitevalmistajista, ja sen asiakkaita ovat muun muassa koneenrakennus- ja prosessiteollisuus, telakat, satamat ja terminaalit. Yritys toimittaa asiakkailleen toimintaa tehostavia nostoratkaisuja ja huoltopalveluita kaikille nosturimerkeille. Vuonna 2017 konsernin liikevaihto oli yhteensä 3 136 miljoonaa euroa. Yrityksellä on 16 200 työntekijää ja 600 huoltopistettä 50 maassa. Konecranes Oyj:n osakkeet on noteerattu Nasdaq Helsingissä (osakkeen tunnus: KCR).
+
+JAKELU
+Nasdaq Helsinki
+Keskeiset tiedotusvälineet
+www.konecranes.com ( https://www.globenewswire.com/Tracker?data=x-JsFwLhj7yn9bzk-c_DOnRTL4WP1jqgy5g5HlmG9_Quyw0t5qDwZynt_JLL0px5eOxJ7gyLxJg2iJVSkwz6TjYYHpZJqhMvIpGe8fAn2zU= )

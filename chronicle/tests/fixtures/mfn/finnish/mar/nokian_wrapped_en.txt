@@ -1,0 +1,69 @@
+Nokian Tyres plc Stock Exchange Release November 11, 2016, 11:00 a.m.
+Person subject to the notification requirement 
+
+Name: Eronen, Esa (Natural Person)
+Position: Other senior manager 
+Initial
+Notification 
+Reference 743700YQIO8Y4L4WKR40_20161111091119_2 
+number:
+Issuer
+Name: Nokian Tyres plc
+LEI: 743700YQIO8Y4L4WKR40 
+Transaction
+details 
+Transaction 2016-11-09
+date: 
+Venue:  NASDAQ HELSINKI LTD (XHEL) 
+Nature of Disposal 
+transaction: 
+Instrument:  Financial instrument linked to a share or a debt instrument 
+ISIN:  FI4000104955 
+Volume:  5,000
+Unit price:  5.40000 Euro
+Aggregated
+transactions 
+Volume:  5,000
+Volume weighted 5.40000 Euro 
+average price: 
+Transaction
+details 
+Transaction 2016-11-09
+date: 
+Venue:  NASDAQ HELSINKI LTD (XHEL) 
+Nature of Disposal 
+transaction: 
+Instrument:  Financial instrument linked to a share or a debt instrument 
+ISIN:  FI4000104955 
+Volume:  5,000
+Unit price:  5.50000 Euro
+Aggregated
+transactions 
+Volume:  5,000
+Volume weighted 5.50000 Euro 
+average price: 
+Transaction
+details 
+Transaction 2016-11-09
+date: 
+Venue:  NASDAQ HELSINKI LTD (XHEL) 
+Nature of Disposal 
+transaction: 
+Instrument:  Financial instrument linked to a share or a debt instrument 
+ISIN:  FI4000104955
+Volume:  5,000
+Unit price:  5.60000 Euro
+Aggregated
+transactions 
+Volume:  5,000
+Volume weighted 5.60000 Euro 
+average price: 
+
+Nokian Tyres plc
+
+Antti-Jussi Tähtinen
+Vice President, Marketing and Communications
+
+Further information: Anne Leskelä, Vice President, CFO, tel. +358 10 401 7481 
+
+Distribution: Nasdaq Helsinki, media and www.nokiantyres.com

@@ -1,0 +1,51 @@
+*
+
+Metsä Board Corporation Managers' transactions 11 April 2018 at 12 noon EEST
+
+*
+
+The Annual General Meeting of Metsä Board Corporation held on 27 March 2018 decided that approximately one half of the Board's annual remuneration be paid in the Company's B-series shares. Pursuant to such decision, shares have been acquired as follows to the member of the Board Juha Niemelä:
+
++------------------+-------------+---------------------------------------+
+|Manager within the|Juha Niemelä |
+|issuer: | |
++------------------+-------------+---------------------------------------+
+|Manager's position|Member of the Board |
+|within the issuer:| |
++------------------+-------------+---------------------------------------+
+|The issuer: |Metsä Board Corporation |
++------------------+-------------+---------------------------------------+
+|Issuer's LEI-code:|743700KKB8Q035K38488 |
++------------------+-------------+---------------------------------------+
+|Notification type:|Initial notification |
++------------------+-------------+---------------------------------------+
+|Reference number: |743700KKB8Q035K38488_20180410094046_15 |
++------------------+-------------+---------------------------------------+
+|Transaction date: |10 April 2018 |
++------------------+-------------+---------------------------------------+
+|Nature of the |RECEIPT OF A SHARE-BASED INCENTIVE |
+|transaction: | |
++------------------+-------------+---------------------------------------+
+|Instrument type: |SHARE |
++------------------+-------------+---------------------------------------+
+|Instrument's name:|Metsä Board B share |
++------------------+-------------+---------------------------------------+
+|Instrument's ISIN |FI0009000665 |
+|-code: | |
++------------------+-------------+---------------------------------------+
+|Transaction |Volume: 3,737|Unit price: EUR 0.00 |
+|details: | | |
++------------------+-------------+---------------------------------------+
+|Number of |1 |
+|transactions: | |
++------------------+-------------+---------------------------------------+
+|Aggregated |Volume: 3,737|Volume weighted average price: EUR 0.00|
+|transactions: | | |
++------------------+-------------+---------------------------------------+
+
+METSÄ BOARD CORPORATION
+
+Further information:
+
+Katri Sundström, VP, Investor Relations, tel. +358 400 976 333
+Juhani Pitkänen, Secretary to the Board, tel. +358 10 465 5240

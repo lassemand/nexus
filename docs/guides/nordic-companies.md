@@ -242,6 +242,21 @@ code keep only the first (the price differs); a corrected (amended) Finnish
 notification adds a row instead of replacing the first (a Danish one replaces it, see
 below); money is `DOUBLE PRECISION`.
 
+A Finnish trade whose volume was misread (NEX-326: `1,034` read as `1.034`, before the
+parser grouped thousands and checked the aggregate) is **not** replaced when the release
+is parsed correctly and re-published: the volume is part of that key, so the corrected
+row is added next to the wrong one. Repair a company by deleting its Finnish rows before
+re-publishing its history:
+
+```sql
+DELETE FROM insider_filings
+WHERE ticker IN ('<TICKER>', ...) AND transaction_date >= DATE '2016-07-03';
+```
+
+(only for tickers whose insiders all come from Finnish MAR releases, that is companies
+on `XHEL`/`FNFI`; a volume such as `5,000` read as `5` is an integer, so the
+`shares <> trunc(shares)` check alone does not find every misread row).
+
 ### Danish insider transactions
 
 Denmark (`XCSE`, `FNDK`) has no register we read either: under MAR Art. 19(3) each issuer
