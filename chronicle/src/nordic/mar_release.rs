@@ -875,7 +875,11 @@ fn scan(text: &str) -> Result<Doc, MarParseError> {
                         .and_then(|a| a.1.as_mut())
                     {
                         let has_digit = |t: &str| t.chars().any(|c| c.is_ascii_digit());
-                        if !has_digit(&value) || !has_digit(price) {
+                        let lower = value.to_lowercase();
+                        let names_a_fill = ["volume", "volyymi", "unit price", "yksikköhinta"]
+                            .iter()
+                            .any(|k| lower.contains(k));
+                        if !names_a_fill && (!has_digit(&value) || !has_digit(price)) {
                             price.push(' ');
                             price.push_str(&value);
                         }
@@ -1522,7 +1526,11 @@ fn parse_price(raw: &str) -> Result<(Option<Decimal>, String), MarParseError> {
             .chars()
             .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
         {
-            if tok.contains(['.', ',']) && number.contains(['.', ',']) {
+            let grouping = !number.is_empty()
+                && tok.len() == 3
+                && tok.chars().all(|c| c.is_ascii_digit())
+                && !number.contains(['.', ',']);
+            if !number.is_empty() && !grouping {
                 return Err(MarParseError::InvalidNumber {
                     label: "Unit price",
                     value: raw.clone(),
@@ -1536,12 +1544,7 @@ fn parse_price(raw: &str) -> Result<(Option<Decimal>, String), MarParseError> {
             unit.push_str(tok);
         }
     }
-    let mut unit_upper = unit.to_uppercase();
-    if let Some((head, _)) = unit_upper.split_once(' ') {
-        if matches!(head, "EUR" | "EURO" | "EUROA" | "€") {
-            unit_upper = head.to_string();
-        }
-    }
+    let unit_upper = unit.to_uppercase();
     let no_unit = matches!(
         unit_upper.as_str(),
         "" | "N/A" | "NA" | "-" | "NOT APPLICABLE" | "EI SOVELLU"
@@ -1875,6 +1878,18 @@ mod tests {
         );
         assert!(parse_price("8,225 EUR Volume: 699 Unit price: 8,22 EUR").is_err());
         assert!(parse_price("8,225 8,22 EUR").is_err());
+        assert!(parse_price("EUR 699 Volume: 4,87 EUR").is_err());
+        assert!(parse_price("0 EUR Corporate Functions").is_err());
+        assert_eq!(
+            parse_price("1 234 EUR").unwrap().0.unwrap().to_string(),
+            "1234"
+        );
+        let blank = table.replace("Unit price: 8,225 EUR", "Unit price: EUR");
+        let blank = blank.replace("Unit price: 8,22 EUR", "Unit price: 4,87 EUR");
+        assert!(
+            parse(&blank, "en").map_or(true, |t| t.iter().all(|x| x.unit_price.is_none())),
+            "currency-only price then a fill row must not become a price"
+        );
     }
 
     #[test]
