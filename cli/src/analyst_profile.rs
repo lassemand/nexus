@@ -190,6 +190,12 @@ fn inline(value: &Value) -> String {
     }
 }
 
+/// A stored fact: a derived row can have a `source` of its own (an upcoming
+/// event's calendar source), so a fact is a row with a `key` and a source object.
+fn is_fact(row: &Value) -> bool {
+    row.get("key").is_some() && row.get("source").is_some_and(Value::is_object)
+}
+
 /// A profile as readable sections; each stored fact carries a footnote number
 /// and the sources are listed at the end with their as-of date and URL.
 pub fn render_profile(profile: &Value) -> String {
@@ -225,11 +231,15 @@ pub fn render_profile(profile: &Value) -> String {
         if facts.is_empty() {
             out.push_str("  (none)\n");
         }
-        if facts.iter().all(|fact| fact.get("source").is_none()) {
+        if !facts.iter().any(is_fact) {
             render_value(&Value::Array(facts.clone()), 2, &mut out);
             continue;
         }
         for fact in facts {
+            if !is_fact(fact) {
+                render_value(&Value::Array(vec![fact.clone()]), 2, &mut out);
+                continue;
+            }
             let key = text(fact, "key").unwrap_or("?");
             let source = fact.get("source").cloned().unwrap_or(Value::Null);
             let mut note = text(&source, "name").unwrap_or("unknown source").to_owned();
@@ -437,7 +447,8 @@ mod tests {
                      "source": {"name": "Company site", "url": null}, "as_of": null, "observed_at": "2026-11-01T10:00:00Z"}
                 ],
                 "upcoming_events": [
-                    {"expected_date": "2027-02-10", "event_type": "annual_report", "fiscal_period": null}
+                    {"expected_date": "2027-02-10", "event_type": "annual_report", "fiscal_period": null,
+                     "source": "mfn", "known_at": "2026-11-01T00:00:00Z"}
                 ]
             }
         })
@@ -459,10 +470,14 @@ mod tests {
             out.contains("  competitors [2]\n    - name: Bee Co; ticker: BBB; why: same customers")
         );
         assert!(out
-            .contains("UPCOMING EVENTS\n  - event_type: annual_report; expected_date: 2027-02-10"));
+            .contains("UPCOMING EVENTS\n  - event_type: annual_report; expected_date: 2027-02-10; known_at: 2026-11-01T00:00:00Z; source: mfn"));
         assert!(out.contains("[1] Annual report 2025, as of 2026-02-10, https://src.example/ar"));
         assert!(out.contains("[2] Company site"));
         assert!(out.contains("automated research"));
+        assert!(
+            !out.contains("unknown source") && !out.contains("? ["),
+            "{out}"
+        );
     }
 
     #[test]

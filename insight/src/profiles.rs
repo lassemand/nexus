@@ -495,7 +495,7 @@ pub async fn profile_changes(
             sqlx::query_as(&format!(
                 "SELECT {FACT_COLUMNS} FROM profile_facts
                  WHERE ticker = $1 AND exchange_mic = $2 AND section = $3 AND key = $4
-                   AND id <> $5 AND superseded_at = $6
+                   AND id <> $5 AND superseded_at = $6 AND observed_at < $6
                  ORDER BY id DESC LIMIT 1"
             ))
             .bind(ticker)
@@ -1110,6 +1110,80 @@ mod tests {
             "C replaced A, not the history row B"
         );
         assert_eq!(changes[1]["new"]["value"][0], "C");
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn one_upload_with_a_newer_and_an_older_version_pairs_only_with_the_replaced_row(
+        pool: PgPool,
+    ) {
+        both(&pool).await;
+        let r = run(
+            &pool,
+            "AAA",
+            "XSTO",
+            "dynamic",
+            "succeeded",
+            Some("2026-03-01T00:00:00Z"),
+        )
+        .await;
+        fact(
+            &pool,
+            r,
+            "AAA",
+            "board",
+            "members",
+            r#"["A"]"#,
+            Some("2026-05-01T00:00:00Z"),
+            "2026-05-02T00:00:00Z",
+        )
+        .await;
+        let history = |value: &'static str, key: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO profile_facts (ticker, exchange_mic, section, key, value, source_name, as_of,
+                         as_of_precision, known_from, timeless, observed_at, run_id, superseded_at)
+                     VALUES ('AAA', 'XSTO', 'board', $2, $1::jsonb, 'Old report', '2026-01-01T00:00:00Z',
+                         'instant', '2026-01-01T00:00:00Z', false, '2026-09-02T00:00:00Z', $3, '2026-09-02T00:00:00Z')",
+                )
+                .bind(value)
+                .bind(key)
+                .bind(r)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        history(r#"["H"]"#, "members").await;
+        fact(
+            &pool,
+            r,
+            "AAA",
+            "board",
+            "members",
+            r#"["N"]"#,
+            Some("2026-09-01T00:00:00Z"),
+            "2026-09-02T00:00:00Z",
+        )
+        .await;
+
+        let changes = profile_changes(&pool, "AAA", "XSTO", at("2026-06-01T00:00:00Z"))
+            .await
+            .unwrap();
+        let newer = changes
+            .iter()
+            .find(|c| c["new"]["value"][0] == "N")
+            .unwrap();
+        assert_eq!(newer["change"], "superseded");
+        assert_eq!(
+            newer["old"]["value"][0], "A",
+            "the history row stored first is not the replaced one"
+        );
+        let older = changes
+            .iter()
+            .find(|c| c["new"]["value"][0] == "H")
+            .unwrap();
+        assert_eq!(older["change"], "history");
     }
 
     #[sqlx::test(migrations = false)]
