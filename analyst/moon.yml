@@ -7,6 +7,8 @@ tasks:
       - '/signal/migrations/**/*'
       # tests/kernel_uploads.rs and tests/test_runs.rs build the test kernel for wasm32.
       - '/verdict/kernels/test-kernel/**/*'
+      # tests/dashboards.rs runs the SQL of the analyst dashboards (include_str!).
+      - '/infra/charts/nexus/grafana/templates/dashboard-analyst-*.yaml'
   # profile/schema.json is compiled into the binary (include_str!).
   code:
     inputs:
