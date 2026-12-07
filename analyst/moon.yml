@@ -5,7 +5,7 @@ tasks:
     inputs:
       # tests/common/mod.rs applies signal's migrations.
       - '/signal/migrations/**/*'
-      # tests/kernel_uploads.rs builds the test kernel for wasm32.
+      # tests/kernel_uploads.rs and tests/test_runs.rs build the test kernel for wasm32.
       - '/verdict/kernels/test-kernel/**/*'
   # profile/schema.json is compiled into the binary (include_str!).
   code:
