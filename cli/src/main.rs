@@ -1,10 +1,12 @@
+mod analyst_report;
+mod analyst_test;
 mod conductor_token;
 mod lookup;
 mod saxo_auth;
 
 use alpha::CalendarProvider;
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use futures::future::join_all;
 use model::generated::{ReportNote, TickerRegistration};
 use prost::Message;
@@ -164,6 +166,15 @@ enum Commands {
         action: ConductorAction,
     },
 
+    /// Analyst operator commands.
+    ///
+    /// Example: nexus analyst test <TICKER>
+    #[command(subcommand_required = true)]
+    Analyst {
+        #[command(subcommand)]
+        action: AnalystAction,
+    },
+
     /// Print shell completion scripts.
     ///
     /// Install with:
@@ -172,6 +183,74 @@ enum Commands {
     Completions {
         #[command(subcommand)]
         shell: CompletionsShell,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnalystAction {
+    /// Replay a registered company's latest report as a test run.
+    ///
+    /// `nexus analyst test <TICKER>` starts a run, follows it (polling every 5 s;
+    /// a run takes 10 to 30 minutes) and prints which values the kernel found
+    /// important for the share's reaction and why, then what the share did.
+    /// `nexus analyst test status <ID>` follows or shows a run;
+    /// `nexus analyst test list` lists recent runs. The analyst's admin API is
+    /// loopback-only: the command opens a `kubectl port-forward` to
+    /// deploy/analyst (namespace analyst) for its duration. Results emulate the
+    /// past and are never live data.
+    Test(AnalystTest),
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+struct AnalystTest {
+    #[command(subcommand)]
+    action: Option<AnalystTestAction>,
+
+    /// Ticker of a registered company.
+    #[arg(required = true)]
+    ticker: Option<String>,
+
+    /// Exchange MIC; without it, resolved like `nexus register` does.
+    #[arg(long)]
+    mic: Option<String>,
+
+    /// Print the run id and exit instead of following the run.
+    #[arg(long)]
+    no_follow: bool,
+
+    #[command(flatten)]
+    common: AnalystCommon,
+}
+
+#[derive(Args, Clone)]
+struct AnalystCommon {
+    /// Kube context whose cluster runs the analyst.
+    #[arg(long, global = true, default_value = "orbstack")]
+    context: String,
+
+    /// Machine-readable output: one JSON document on stdout, progress on stderr.
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum AnalystTestAction {
+    /// Follow a run, or show a finished one.
+    Status {
+        /// The run's id.
+        id: i64,
+
+        /// Show the run as it is now instead of following it.
+        #[arg(long)]
+        no_follow: bool,
+    },
+
+    /// List recent runs: company, report, decision, pnl_pct and status.
+    List {
+        /// How many runs (newest first, at most 100).
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
     },
 }
 
@@ -505,6 +584,10 @@ async fn main() -> Result<()> {
             tokio::task::spawn_blocking(move || conductor_token::rotate(&tools, &opts)).await?
         }
 
+        Commands::Analyst {
+            action: AnalystAction::Test(test),
+        } => cmd_analyst_test(test).await,
+
         Commands::Completions {
             shell: CompletionsShell::Zsh,
         } => cmd_completions_zsh(),
@@ -728,6 +811,76 @@ async fn resolve_for_unregister(
     match validate_and_resolve(http, input, None).await? {
         Some(r) => Ok((r.canonical, r.exchange_mic)),
         None => anyhow::bail!("not found on Yahoo Finance — pass --mic to unregister it anyway"),
+    }
+}
+
+/// `nexus analyst test`: opens the port-forward, runs the subcommand against the
+/// admin API and exits non-zero when the run was rejected or failed.
+async fn cmd_analyst_test(test: AnalystTest) -> Result<()> {
+    use analyst_test::{Forward, HttpApi, Outcome, Output, POLL_INTERVAL};
+
+    let target = match (&test.action, &test.ticker) {
+        (None, Some(ticker)) => {
+            let http = reqwest::Client::new();
+            match resolve_for_unregister(&http, ticker, test.mic.as_deref()).await {
+                Ok(resolved) => Some(resolved),
+                Err(e) => {
+                    eprintln!("✗ {ticker} — {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        _ => None,
+    };
+    let forward = match Forward::open(&test.common.context).await {
+        Ok(forward) => forward,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            std::process::exit(1);
+        }
+    };
+    let api = HttpApi::new(forward.base.clone());
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let json = test.common.json;
+    let mut out = Output {
+        json,
+        progress: if json { &mut stderr } else { &mut stdout },
+        result: &mut std::io::stdout(),
+    };
+    let stop = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let outcome = match (test.action, target) {
+        (Some(AnalystTestAction::Status { id, no_follow }), _) => {
+            analyst_test::status(&api, id, !no_follow, POLL_INTERVAL, &mut out, stop).await
+        }
+        (Some(AnalystTestAction::List { limit }), _) => {
+            analyst_test::list(&api, limit, &mut out).await
+        }
+        (None, Some((ticker, mic))) => {
+            analyst_test::start(
+                &api,
+                &ticker,
+                &mic,
+                !test.no_follow,
+                POLL_INTERVAL,
+                &mut out,
+                stop,
+            )
+            .await
+        }
+        (None, None) => anyhow::bail!("pass a ticker, or `status <id>` or `list`"),
+    };
+    drop(forward);
+    match outcome {
+        Ok(Outcome::Ok) => Ok(()),
+        Ok(Outcome::RunFailed) => std::process::exit(1),
+        Ok(Outcome::Interrupted) => std::process::exit(130),
+        Err(e) => {
+            eprintln!("✗ {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -1013,6 +1166,67 @@ mod tests {
     use model::asset::mic;
     use model::generated::TickerRegistration;
     use prost::Message;
+
+    #[tokio::test]
+    async fn analyst_test_takes_the_mic_as_given_without_a_lookup() {
+        let http = reqwest::Client::new();
+        let (ticker, mic) = resolve_for_unregister(&http, "abc.st", Some("xsto"))
+            .await
+            .unwrap();
+        assert_eq!((ticker.as_str(), mic.as_str()), ("ABC", "XSTO"));
+        let error = resolve_for_unregister(&http, "ABC", Some("ZZZZ"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unknown MIC 'ZZZZ'");
+    }
+
+    #[test]
+    fn analyst_test_parses_a_ticker_and_the_subcommands() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied()))
+        };
+        let Commands::Analyst {
+            action: AnalystAction::Test(t),
+        } = parse(&["analyst", "test", "ABC", "--mic", "XSTO", "--json"])
+            .unwrap()
+            .command
+        else {
+            panic!("not an analyst test")
+        };
+        assert_eq!(t.ticker.as_deref(), Some("ABC"));
+        assert_eq!(t.mic.as_deref(), Some("XSTO"));
+        assert!(t.common.json && t.action.is_none());
+        assert_eq!(t.common.context, "orbstack");
+
+        let Commands::Analyst {
+            action: AnalystAction::Test(t),
+        } = parse(&["analyst", "test", "status", "7", "--json", "--context", "x"])
+            .unwrap()
+            .command
+        else {
+            panic!("not an analyst test")
+        };
+        assert!(matches!(
+            t.action,
+            Some(AnalystTestAction::Status { id: 7, .. })
+        ));
+        assert!(t.common.json && t.common.context == "x");
+
+        let Commands::Analyst {
+            action: AnalystAction::Test(t),
+        } = parse(&["analyst", "test", "list", "--limit", "5"])
+            .unwrap()
+            .command
+        else {
+            panic!("not an analyst test")
+        };
+        assert!(matches!(
+            t.action,
+            Some(AnalystTestAction::List { limit: 5 })
+        ));
+        assert!(parse(&["analyst", "test"]).is_err());
+    }
 
     #[test]
     fn period_accepts_year_quarter_and_half() {

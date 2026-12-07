@@ -108,6 +108,8 @@ pub struct ReleasedReport {
     pub fiscal_period: Option<String>,
     /// When it was published.
     pub published_at: DateTime<Utc>,
+    /// The release's title, when signal stored one.
+    pub title: Option<String>,
 }
 
 /// Reads signal's database. The pool must be read-only.
@@ -237,7 +239,7 @@ impl SignalSchedule {
             "SELECT source_id AS news_id, COALESCE(lang, '') AS lang,
                     COALESCE(report_kind,
                              CASE event_type WHEN 'annual_report' THEN 'annual' ELSE 'interim' END) AS kind,
-                    fiscal_period, occurred_at AS published_at
+                    fiscal_period, occurred_at AS published_at, description AS title
              FROM special_events
              WHERE ticker = $1 AND exchange_mic = $2
                AND status = 'occurred'

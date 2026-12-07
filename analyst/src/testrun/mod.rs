@@ -214,6 +214,7 @@ impl TestRuns {
             lang: report.lang,
             report_kind: report.kind,
             fiscal_period: report.fiscal_period,
+            title: report.title,
             published_at: report.published_at,
             cutoff: cutoff_of(report.published_at, self.config.prep_lead),
             created_at: now,
@@ -630,6 +631,23 @@ impl TestRuns {
         };
         let decision = self.store.test_decision(id).await?;
         let trade = self.store.test_trade(id).await?;
+        let kernel = self
+            .store
+            .test_kernel_info(id)
+            .await?
+            .map(|(metadata, rejection, checks)| {
+                let declared = metadata.get("kernel").cloned().unwrap_or(Value::Null);
+                json!({
+                    "decision_rule": declared.get("decision_rule"),
+                    "metrics": declared.get("metrics").cloned().unwrap_or_else(|| json!([])),
+                    "rejection_reason": rejection,
+                    "failures": checks
+                        .as_ref()
+                        .and_then(|checks| checks.get("failures"))
+                        .cloned()
+                        .unwrap_or_else(|| json!([])),
+                })
+            });
         let observations = match &trade {
             Some(trade) => self.store.test_observations(trade.id).await?,
             None => Vec::new(),
@@ -643,6 +661,7 @@ impl TestRuns {
                 "lang": run.lang,
                 "kind": run.report_kind,
                 "fiscal_period": run.fiscal_period,
+                "title": run.title,
                 "published_at": run.published_at,
             },
             "cutoff": run.cutoff,
@@ -652,6 +671,7 @@ impl TestRuns {
             "lookahead_flags": run.lookahead_flags.0,
             "error": run.error,
             "kernel_id": run.kernel_id,
+            "kernel": kernel,
             "times": {
                 "created_at": run.created_at,
                 "preparing_at": run.preparing_at,
@@ -693,29 +713,36 @@ impl TestRuns {
         })))
     }
 
-    /// The `limit` latest test runs, newest first, without their results.
+    /// The `limit` latest test runs, newest first, each with its decision and
+    /// `pnl_pct` once there are any, but not the rest of its result.
     pub async fn list(&self, limit: i64) -> Result<Vec<Value>, sqlx::Error> {
-        Ok(self
-            .store
-            .recent_test_runs(limit)
-            .await?
-            .into_iter()
-            .map(|run| {
-                json!({
-                    "test_id": run.id,
-                    "status": run.status,
-                    "ticker": run.ticker,
-                    "exchange_mic": run.exchange_mic,
-                    "news_id": run.news_id,
-                    "fiscal_period": run.fiscal_period,
-                    "published_at": run.published_at,
-                    "cutoff": run.cutoff,
-                    "error": run.error,
-                    "created_at": run.created_at,
-                    "finished_at": run.finished_at,
-                })
-            })
-            .collect())
+        let mut runs = Vec::new();
+        for run in self.store.recent_test_runs(limit).await? {
+            let decision = self.store.test_decision(run.id).await?.map(|d| d.decision);
+            let pnl_pct = self
+                .store
+                .test_trade(run.id)
+                .await?
+                .and_then(|t| t.pnl_pct)
+                .map(|p| p.to_string());
+            runs.push(json!({
+                "test_id": run.id,
+                "status": run.status,
+                "ticker": run.ticker,
+                "exchange_mic": run.exchange_mic,
+                "news_id": run.news_id,
+                "title": run.title,
+                "fiscal_period": run.fiscal_period,
+                "published_at": run.published_at,
+                "cutoff": run.cutoff,
+                "decision": decision,
+                "pnl_pct": pnl_pct,
+                "error": run.error,
+                "created_at": run.created_at,
+                "finished_at": run.finished_at,
+            }));
+        }
+        Ok(runs)
     }
 }
 

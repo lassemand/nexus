@@ -393,8 +393,8 @@ this one, and the chart exposes it nowhere; reach it with `kubectl exec` or a po
 | Request | Answer |
 |---|---|
 | `POST /tests {"ticker", "exchange_mic"}` | `201 {"test_id"}`; `422` (`reason`) for an unregistered company, one with no MFN slug or no released report; `409 {"test_id"}` of an active run when `TEST_MAX_CONCURRENT` are active. |
-| `GET /tests/<id>` | The status, the report (`news_id`, `lang`, `kind`, `fiscal_period`, `published_at`), the `cutoff`, `web_allowed`, `web_urls`, `lookahead_flags`, the `times` of every step, and the `decision` (metrics, drivers, reason, kernel time) and `trade` (prices, result, observations) once there are any. |
-| `GET /tests?limit=` | The latest runs (20, at most 100), without their results. |
+| `GET /tests/<id>` | The status, the report (`news_id`, `lang`, `kind`, `fiscal_period`, `published_at`), the `cutoff`, `web_allowed`, `web_urls`, `lookahead_flags`, the `times` of every step, and the `decision` (metrics, drivers, reason, kernel time) and `trade` (prices, result, observations) once there are any, the report's `title` (NULL for a run queued before it was stored) and a `kernel` block (`decision_rule`, the declared `metrics` with role, why and expected, `rejection_reason` and the acceptance `failures`) for the CLI. |
+| `GET /tests?limit=` | The latest runs (20, at most 100), each with its `decision` and `pnl_pct` once there are any, without the rest of the result. |
 
 **The report** is the company's latest `occurred` quarterly or annual report in signal's `special_events`
 (MFN, not a correction, not superseded); its `news_id`, publish instant, kind and fiscal period are stored.
