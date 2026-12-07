@@ -7,6 +7,10 @@
 //! report may still come. Everything else is kept forever: `sha256`,
 //! `kernel.json` (in `metadata`), `checks`, every `prep_runs` number, the
 //! decisions and the simulated trades.
+//!
+//! The transcript of a profile run (`profile_transcripts`) is deleted
+//! [`KERNEL_CODE_RETENTION`] after the run finished; the run's numbers and
+//! its facts are kept forever.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -29,14 +33,17 @@ pub const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 pub struct Cleared {
     /// Kernels whose code was cleared.
     pub kernels: u64,
-    /// Transcripts deleted.
+    /// Preparation transcripts deleted.
     pub transcripts: u64,
+    /// Profile run transcripts deleted.
+    pub profile_transcripts: u64,
 }
 
 impl Store {
     /// Clears the code of every finished kernel whose retention period has
-    /// passed at `now`, and deletes the transcripts of those kernels' runs and
-    /// of runs that finished without a kernel. One transaction.
+    /// passed at `now`, and deletes the transcripts of those kernels' runs, of
+    /// runs that finished without a kernel and of profile runs that finished
+    /// before the retention period. One transaction.
     pub async fn clear_expired_code(
         &self,
         now: DateTime<Utc>,
@@ -68,10 +75,19 @@ impl Store {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        let profile_transcripts = sqlx::query(
+            "DELETE FROM profile_transcripts t USING profile_runs r
+             WHERE r.id = t.run_id AND r.finished_at IS NOT NULL AND r.finished_at <= $1",
+        )
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
         Ok(Cleared {
             kernels: ids.len() as u64,
             transcripts,
+            profile_transcripts,
         })
     }
 }
@@ -92,10 +108,12 @@ pub async fn run(
             Ok(cleared) => {
                 metrics::kernel_code_cleared(cleared.kernels);
                 metrics::retention_succeeded(now);
-                if cleared.kernels > 0 || cleared.transcripts > 0 {
+                if cleared.kernels > 0 || cleared.transcripts > 0 || cleared.profile_transcripts > 0
+                {
                     info!(
                         kernels = cleared.kernels,
                         transcripts = cleared.transcripts,
+                        profile_transcripts = cleared.profile_transcripts,
                         ?retention,
                         "kernel code cleared"
                     );

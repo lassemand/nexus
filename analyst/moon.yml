@@ -7,3 +7,7 @@ tasks:
       - '/signal/migrations/**/*'
       # tests/kernel_uploads.rs builds the test kernel for wasm32.
       - '/verdict/kernels/test-kernel/**/*'
+  # profile/schema.json is compiled into the binary (include_str!).
+  code:
+    inputs:
+      - 'profile/**/*'

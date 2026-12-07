@@ -213,7 +213,9 @@ hourly sweep (`retention.rs`, the first one at startup) clears, for every kernel
 
 * `kernels.source` and `kernels.wasm` (set to `NULL`) and the `tests` in `metadata`; `code_cleared_at` is set;
 * the transcript of the run that made the kernel; the transcript of a run that ended without a kernel (an
-  abort) is deleted once the run is that old.
+  abort) is deleted once the run is that old;
+* the transcript of every profile run that finished that long ago (`profile_transcripts`; the run's
+  numbers and its facts are kept).
 
 An `accepted` kernel is **never** cleared, however old: its report may still come. The database enforces it
 (`code_cleared_at` is allowed only on a finished kernel, and `source` and `wasm` may be `NULL` only once
@@ -221,6 +223,59 @@ cleared). Kept for ever: `sha256`, `kernel.json` and the fixture ids in `metadat
 `prep_runs` number, the decisions and the simulated trades. Kernels are still never deleted. Metrics:
 `analyst_kernel_code_cleared_total` and `analyst_retention_last_success_timestamp` (alert
 `AnalystKernelRetentionStale`).
+
+## Company profiles
+
+Each registered company has a **profile** (`src/profile/`): versioned facts that the profile Jobs upload
+(the Jobs, the MCP tools and the feed into preparation are separate tasks). Profiles are **point-in-time**:
+a test run that emulates an old report may only see what was known then.
+
+* **The schema** is `profile/schema.json`, compiled into the binary (`ProfileSchema::bundled`): sections,
+  their keys, each key's value shape and whether it is `timeless`. `static` sections (`identity`,
+  `classification`, `business`, `competitors`, `dependencies`, `watched_kpis`) are timeless unless an
+  `as_of` is given; `dynamic` ones (`board`, `management`, `shareholders`, `guidance`,
+  `announcements_summary`, `short_positions`) always need an `as_of`; `derived` ones (`upcoming_events`,
+  `insider_transactions`) are read live from signal and never uploaded. The shape language is described at
+  the top of `src/profile/schema.rs`.
+* **`profile_runs`**: one row per Job: company, `kind` (`static`, `dynamic`, or `section` with its
+  `section`), `trigger` (`registered`, `backfill`, `schedule`, `event`, `manual`, `annual_report`),
+  `status` (`running`, `succeeded`, `failed`, `timed_out`), the image, the Job's numbers (model, CPU,
+  memory, wall, turns, tokens, as for `prep_runs`), the facts stored and unchanged. Its transcript is in
+  `profile_transcripts` and deleted 30 days after the run finished (`retention.rs`).
+* **`profile_facts`** is append-only (a trigger refuses a delete and every update but setting
+  `superseded_at` once): `section`, `key`, `value` (JSONB), `source_name`, `source_url`, `as_of`,
+  `observed_at`, `run_id`, `superseded_at`. `as_of` is an RFC 3339 instant or a `YYYY-MM-DD` day
+  (`as_of_precision`); `known_from` is the instant a read may see the fact: the instant, or **the end of
+  the day** (next UTC midnight) for a day, so a fact dated with the report's own day never leaks into a
+  read earlier that day.
+* **Versions.** Per `section/key` the version ranking highest is current (exactly one has
+  `superseded_at IS NULL`): ranked by `known_from` (a timeless fact without `as_of`: when it was stored),
+  then by when it was stored. A new fact that outranks the current one supersedes it, unless the value is
+  the same, when nothing is stored (`facts_unchanged`); an older one (a backfill) is stored as history,
+  already superseded.
+* **The upload.** `POST /profile-facts` with the run's bearer token (SHA-256 in
+  `profile_runs.upload_token_hash`, constant-time compare): `{"facts": [{"section", "key", "value",
+  "source_name", "source_url"?, "as_of"?}], "stats"?, "transcript"?}` (`stats` and `transcript` as for
+  `POST /kernels`). Unknown sections or keys, a derived section, a section outside the run's kind, a wrong
+  shape, a missing `as_of` on a dated key, an unreadable or future `as_of` (over 5 minutes ahead) reject the
+  whole upload: **422** `{"status": "rejected", "problems": [{"path", "problem"}]}` listing every
+  problem, nothing stored, the run stays `running` (its `detail` holds the problems) so the Job can correct
+  and send again. A valid upload is stored in one transaction and ends the run `succeeded` (201
+  `{"status": "stored", "stored", "unchanged"}`); `{"abort": "<reason>"}` ends it `failed`; 401 for a
+  bad token, 409 for a run no longer running, 413 over 32 MiB.
+* **Reads** (`Profiles`): `profile(ticker, mic, as_of)` returns, per `section/key`, the current version,
+  or at `as_of` the highest-ranking version that is timeless or has `known_from <= as_of`; dated facts
+  after it are never returned. `changes(ticker, mic, since)` lists facts added or superseded after
+  `since`. The derived sections use the same instant: `upcoming_events` are signal's calendar rows
+  (`scheduled`, or `occurred` with an expected day and released after the instant, since signal turns a
+  scheduled row into an occurred one in place) with an expected day from that day on whose `calendar_fetched_at` (else `created_at`) is at or
+  before it, a row superseded by the other calendar source counting until the winner was known;
+  `insider_transactions` are signal's `insider_filings` of the ticker filed in the year before it (a
+  filing day, like a fact's day, is known from its end). One company at one instant reads within 50 ms
+  (test `a_point_in_time_read_stays_within_fifty_milliseconds`, 12 keys x 40 versions x 20 companies).
+* **Limitations.** Signal deletes calendar rows a newer snapshot drops and replaces a Danish insider
+  notification by its amendment, so a derived read at an old instant cannot see those rows as they were.
+  `insider_filings` has no exchange, so the same ticker on two exchanges shares its transactions.
 
 ## Notes
 
@@ -234,7 +289,8 @@ applies to the company's next report after it arrived. Storing a note wakes the 
 
 ## Database
 
-`report_targets`, `kernels`, `prep_runs` and `notes` (`migrations/`). The database
+`report_targets`, `kernels`, `prep_runs` and `notes`, and the profile tables `profile_runs`,
+`profile_transcripts` and `profile_facts` (`migrations/`). The database
 enforces at most one `accepted` kernel per target, one live target per report, and that
 kernels are never deleted: a kernel becomes `spent` once its report is decided. Queries are
 plain `sqlx::query` / `query_as`.

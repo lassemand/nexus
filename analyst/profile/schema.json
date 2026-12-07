@@ -1,0 +1,305 @@
+{
+  "version": 1,
+  "shapes": {
+    "person_role": {
+      "type": "object",
+      "fields": {
+        "person": "string",
+        "role": "string",
+        "since": "date",
+        "independent": "boolean",
+        "note": "string"
+      },
+      "required": ["person", "role"]
+    },
+    "role_change": {
+      "type": "object",
+      "fields": {
+        "date": "date",
+        "person": "string",
+        "change": "string"
+      },
+      "required": ["date", "person", "change"]
+    }
+  },
+  "sections": {
+    "identity": {
+      "part": "static",
+      "keys": {
+        "names": {
+          "timeless": true,
+          "shape": {
+            "type": "object",
+            "fields": {
+              "legal_name": "string",
+              "short_name": "string",
+              "former_names": { "type": "array", "items": "string" }
+            },
+            "required": ["legal_name"]
+          }
+        },
+        "isins": {
+          "timeless": true,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": { "isin": "string", "share_class": "string" },
+              "required": ["isin"]
+            }
+          }
+        },
+        "share_classes": {
+          "timeless": true,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": {
+                "class": "string",
+                "votes_per_share": "number",
+                "listed": "boolean",
+                "ticker": "string",
+                "exchange_mic": "string"
+              },
+              "required": ["class", "listed"]
+            }
+          }
+        },
+        "reporting_currency": { "timeless": true, "shape": "string" },
+        "fiscal_year_end": {
+          "timeless": true,
+          "shape": {
+            "type": "object",
+            "fields": { "month": "integer", "day": "integer" },
+            "required": ["month", "day"]
+          }
+        }
+      }
+    },
+    "classification": {
+      "part": "static",
+      "keys": {
+        "gics": {
+          "timeless": true,
+          "shape": {
+            "type": "object",
+            "fields": {
+              "sector": "string",
+              "industry_group": "string",
+              "industry": "string",
+              "sub_industry": "string"
+            },
+            "required": ["sector", "industry_group", "industry", "sub_industry"]
+          }
+        },
+        "description": { "timeless": true, "shape": "string" }
+      }
+    },
+    "business": {
+      "part": "static",
+      "keys": {
+        "description": { "timeless": true, "shape": "string" },
+        "segments": {
+          "timeless": true,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": {
+                "name": "string",
+                "revenue_share": "number",
+                "fiscal_year": "string",
+                "description": "string"
+              },
+              "required": ["name"]
+            }
+          }
+        },
+        "geographies": {
+          "timeless": true,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": { "region": "string", "revenue_share": "number", "fiscal_year": "string" },
+              "required": ["region"]
+            }
+          }
+        }
+      }
+    },
+    "competitors": {
+      "part": "static",
+      "keys": {
+        "competitors": {
+          "timeless": true,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": {
+                "name": "string",
+                "ticker": "string",
+                "exchange_mic": "string",
+                "why": "string"
+              },
+              "required": ["name", "why"]
+            }
+          }
+        }
+      }
+    },
+    "dependencies": {
+      "part": "static",
+      "keys": {
+        "customers": {
+          "timeless": true,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": { "name": "string", "revenue_share": "number", "note": "string" },
+              "required": ["name"]
+            }
+          }
+        },
+        "suppliers": {
+          "timeless": true,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": { "name": "string", "note": "string" },
+              "required": ["name"]
+            }
+          }
+        },
+        "concentration": { "timeless": true, "shape": "string" }
+      }
+    },
+    "watched_kpis": {
+      "part": "static",
+      "keys": {
+        "kpis": {
+          "timeless": true,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": {
+                "kpi": "string",
+                "how_reported": "string",
+                "why_market_reacts": "string",
+                "unit": "string"
+              },
+              "required": ["kpi", "how_reported", "why_market_reacts"]
+            }
+          }
+        }
+      }
+    },
+    "board": {
+      "part": "dynamic",
+      "keys": {
+        "members": { "timeless": false, "shape": { "type": "array", "items": "#person_role" } },
+        "recent_changes": { "timeless": false, "shape": { "type": "array", "items": "#role_change" } }
+      }
+    },
+    "management": {
+      "part": "dynamic",
+      "keys": {
+        "members": { "timeless": false, "shape": { "type": "array", "items": "#person_role" } },
+        "recent_changes": { "timeless": false, "shape": { "type": "array", "items": "#role_change" } }
+      }
+    },
+    "shareholders": {
+      "part": "dynamic",
+      "keys": {
+        "top_holders": {
+          "timeless": false,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": {
+                "holder": "string",
+                "capital_share": "number",
+                "votes_share": "number",
+                "shares": "number"
+              },
+              "required": ["holder"]
+            }
+          }
+        }
+      }
+    },
+    "guidance": {
+      "part": "dynamic",
+      "keys": {
+        "in_force": {
+          "timeless": false,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": {
+                "metric": "string",
+                "guidance": "string",
+                "period": "string",
+                "issued_at": "date",
+                "source_text": "string"
+              },
+              "required": ["metric", "guidance", "issued_at"]
+            }
+          }
+        }
+      }
+    },
+    "announcements_summary": {
+      "part": "dynamic",
+      "keys": {
+        "items": {
+          "timeless": false,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": {
+                "date": "date",
+                "title": "string",
+                "why_material": "string",
+                "url": "string"
+              },
+              "required": ["date", "title", "why_material"]
+            }
+          }
+        }
+      }
+    },
+    "short_positions": {
+      "part": "dynamic",
+      "keys": {
+        "positions": {
+          "timeless": false,
+          "shape": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "fields": {
+                "holder": "string",
+                "share": "number",
+                "date": "date",
+                "register": { "type": "enum", "values": ["SE", "DK", "FI"] }
+              },
+              "required": ["holder", "share", "date", "register"]
+            }
+          }
+        },
+        "total_share": { "timeless": false, "shape": "number" }
+      }
+    },
+    "upcoming_events": { "part": "derived" },
+    "insider_transactions": { "part": "derived" }
+  }
+}

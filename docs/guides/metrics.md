@@ -226,6 +226,10 @@ arrival to its accepted kernel being in the `KernelRegistry`, loaded and warmed.
 under 1 s. `find` and `decide` calls of the validator are not in `analyst_kernel_run_seconds`,
 which stays the release path's `verdict_run`.
 
+Every `POST /profile-facts` (`analyst/src/profile/upload.rs`) is counted in
+`analyst_profile_uploads_total{outcome}` (`stored`, `rejected`, `aborted`, `unauthorized`,
+`conflict`; a 400 or 413 is not counted).
+
 ## analyst preparation stats and code retention
 
 When a run ends through the API (an upload, a rejection or an abort) the analyst records, from what the Job
