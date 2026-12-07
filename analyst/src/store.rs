@@ -141,22 +141,26 @@ pub struct RunningRun {
 pub struct UploadRun {
     /// The run's id.
     pub id: i64,
-    /// The target it prepares.
-    pub target_id: i64,
+    /// The report target it prepares; none for the run of a test run.
+    pub target_id: Option<i64>,
+    /// The test run it prepares; none for a live preparation.
+    pub test_run_id: Option<i64>,
     /// Its outcome as stored.
     pub outcome: String,
     /// The SHA-256 (hex) of its upload token.
     pub upload_token_hash: String,
-    /// When the run started: the cutoff its kernel's expectations must
-    /// predate.
-    pub started_at: DateTime<Utc>,
+    /// The cutoff its kernel's expectations must predate: when a live run
+    /// started, the cutoff of a test run.
+    pub cutoff: DateTime<Utc>,
 }
 
 /// An uploaded kernel to store, accepted or rejected.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NewKernel {
-    /// The target it was prepared for.
-    pub target_id: i64,
+    /// The target it was prepared for; none for the kernel of a test run.
+    pub target_id: Option<i64>,
+    /// The test run it was prepared for; none for a live kernel.
+    pub test_run_id: Option<i64>,
     /// `src/lib.rs`.
     pub source: String,
     /// The WASM module.
@@ -257,7 +261,7 @@ pub struct Store {
     pub(crate) pool: PgPool,
 }
 
-async fn write_record(
+pub(crate) async fn write_record(
     conn: &mut sqlx::PgConnection,
     run_id: i64,
     record: &RunRecord,
@@ -532,7 +536,8 @@ impl Store {
     /// One run by id.
     pub async fn run(&self, run_id: i64) -> Result<Option<PrepRun>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT id, target_id, outcome, attempt, prepared_for_at FROM prep_runs WHERE id = $1",
+            "SELECT id, target_id, outcome, attempt, prepared_for_at FROM prep_runs
+             WHERE id = $1 AND test_run_id IS NULL",
         )
         .bind(run_id)
         .fetch_optional(&self.pool)
@@ -562,8 +567,10 @@ impl Store {
     /// its outcome.
     pub async fn run_for_upload(&self, hash: &str) -> Result<Option<UploadRun>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT id, target_id, outcome, upload_token_hash, started_at FROM prep_runs
-             WHERE upload_token_hash = $1",
+            "SELECT pr.id, pr.target_id, pr.test_run_id, pr.outcome, pr.upload_token_hash,
+                    COALESCE(tr.cutoff, pr.started_at) AS cutoff
+             FROM prep_runs pr LEFT JOIN test_runs tr ON tr.id = pr.test_run_id
+             WHERE pr.upload_token_hash = $1",
         )
         .bind(hash)
         .fetch_optional(&self.pool)
@@ -584,10 +591,16 @@ impl Store {
         record: &RunRecord,
         kernel: Option<&NewKernel>,
     ) -> Result<Option<ClosedRun>, sqlx::Error> {
+        let live_target = match kernel {
+            Some(kernel) => Some(kernel.target_id.ok_or_else(|| {
+                sqlx::Error::Protocol("a live kernel needs a report target".to_owned())
+            })?),
+            None => None,
+        };
         let mut tx = self.pool.begin().await?;
-        if let Some(kernel) = kernel {
+        if let Some(target_id) = live_target {
             sqlx::query("SELECT id FROM report_targets WHERE id = $1 FOR UPDATE")
-                .bind(kernel.target_id)
+                .bind(target_id)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -606,14 +619,14 @@ impl Store {
             tx.rollback().await?;
             return Ok(None);
         };
-        let kernel_row = match kernel {
-            Some(kernel) => {
+        let kernel_row = match (kernel, live_target) {
+            (Some(kernel), Some(target_id)) => {
                 if kernel.accepted {
                     sqlx::query(
                         "UPDATE kernels SET status = 'superseded', closed_at = $2
                          WHERE target_id = $1 AND status = 'accepted'",
                     )
-                    .bind(kernel.target_id)
+                    .bind(target_id)
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
@@ -627,7 +640,7 @@ impl Store {
                              CASE WHEN $9 THEN NULL ELSE $8 END)
                      RETURNING id, version",
                 )
-                .bind(kernel.target_id)
+                .bind(target_id)
                 .bind(&kernel.source)
                 .bind(&kernel.wasm)
                 .bind(&kernel.sha256)
@@ -640,7 +653,7 @@ impl Store {
                 .await?;
                 Some(row)
             }
-            None => None,
+            _ => None,
         };
         write_record(&mut tx, run_id, record, kernel_row.map(|row| row.id), now).await?;
         tx.commit().await?;

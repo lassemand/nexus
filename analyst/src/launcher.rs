@@ -315,6 +315,13 @@ pub fn build_job(
             request.attempt.to_string(),
         ),
     ]);
+    let mut annotations = annotations;
+    if let Some(test) = &request.test {
+        annotations.insert(
+            "analyst-prep/test-run-id".to_owned(),
+            test.test_run_id.to_string(),
+        );
+    }
     let api_key = EnvVar {
         name: API_KEY_KEY.to_owned(),
         value: None,
@@ -327,15 +334,19 @@ pub fn build_job(
             ..EnvVarSource::default()
         }),
     };
+    let mut variables = vec![
+        env("PREP_UPLOAD_URL", &settings.upload_url),
+        env("PREP_UPLOAD_TOKEN", token.expose()),
+        env("PREP_INPUT", input_json),
+        api_key,
+    ];
+    if let Some(test) = &request.test {
+        variables.push(env("PREP_TEST_CUTOFF", &rfc3339(test.cutoff)));
+    }
     let container = Container {
         name: "prep".to_owned(),
         image: Some(settings.image.clone()),
-        env: Some(vec![
-            env("PREP_UPLOAD_URL", &settings.upload_url),
-            env("PREP_UPLOAD_TOKEN", token.expose()),
-            env("PREP_INPUT", input_json),
-            api_key,
-        ]),
+        env: Some(variables),
         resources: Some(ResourceRequirements {
             requests: Some(BTreeMap::from([
                 ("cpu".to_owned(), Quantity(settings.cpu_request.clone())),
@@ -591,6 +602,7 @@ mod tests {
             run_id: 42,
             attempt: 2,
             started_at: at("2027-01-27T18:30:05Z"),
+            test: None,
             notes: vec![Note {
                 id: 5,
                 ticker: "VOLV B".into(),

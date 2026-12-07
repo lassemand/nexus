@@ -199,6 +199,10 @@ a kernel (`PREP_LEAD` before it, 12 h by default), and records `analyst_targets{
 status every pass, 0 when empty), `analyst_prep_started_total`, `analyst_prep_failed_total{reason}`
 (`launch`, `failed`, `timed_out`, `rejected`) and `analyst_next_report_seconds` (gauge: seconds until the
 soonest report that has no ready kernel, -1 when there is none). The notes consumer records
+`analyst_test_runs_total{outcome}` (`done`, `rejected`, `failed`) counts the test runs that ended and
+`analyst_test_run_seconds{outcome}` (histogram, 30 s to 90 min) their time from queued to ended; a test run's
+uploads are not counted in the `analyst_kernel_*` metrics, which stay live (`analyst/README.md`, "Test runs").
+
 `analyst_notes_total{outcome}` (`stored`, `duplicate`, `rejected_unregistered`, `rejected_too_large`,
 `rejected_invalid`). Settings and behaviour: `analyst/README.md`.
 

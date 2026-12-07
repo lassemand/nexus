@@ -18,15 +18,17 @@ use analyst::metrics::{
     LATENESS_BUCKETS, LOAD_BUCKETS, LOAD_SECONDS, PREP_CPU_SECONDS, PREP_MEMORY_BUCKETS,
     PREP_MEMORY_PEAK_BYTES, PREP_SECONDS_BUCKETS, PREP_WALL_SECONDS, PUBLISH_BUCKETS,
     PUBLISH_TO_DECISION_SECONDS, QUOTE_AGE_BUCKETS, QUOTE_AGE_SECONDS, QUOTE_LATENESS_SECONDS,
-    RELEASE_BUCKETS, RELEASE_TO_DECISION_SECONDS, RUN_BUCKETS, RUN_SECONDS,
+    RELEASE_BUCKETS, RELEASE_TO_DECISION_SECONDS, RUN_BUCKETS, RUN_SECONDS, TEST_RUN_BUCKETS,
+    TEST_RUN_SECONDS,
 };
 use analyst::notes::run_consumer;
 use analyst::{
-    preload, run_quote_stream, run_release_consumer, Config, HttpQuoteSource, JobSettings,
-    KafkaDecisionSink, KafkaTradeSink, KernelRegistry, KernelRuntime, KubeLauncher, NoopLauncher,
-    NoteHandler, PrepLauncher, PrepWatcher, QuoteBook, ReleaseProcessor, RunnerSettings,
-    RuntimeConfig, Scheduler, SchedulerConfig, SessionsCache, SignalSchedule, Store, StreamTimings,
-    SystemClock, TradeRunner, WatchUpdater,
+    preload, run_quote_stream, run_release_consumer, Config, HttpBarSource, HttpQuoteSource,
+    HttpReportSource, JobSettings, KafkaDecisionSink, KafkaTradeSink, KernelRegistry,
+    KernelRuntime, KubeLauncher, NoopLauncher, NoteHandler, PrepLauncher, PrepWatcher, QuoteBook,
+    ReleaseProcessor, RunnerSettings, RuntimeConfig, Scheduler, SchedulerConfig, SessionsCache,
+    SignalSchedule, Store, StreamTimings, SystemClock, TestConfig, TestRuns, TradeRunner,
+    WatchUpdater,
 };
 use anyhow::{Context, Result};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -86,6 +88,7 @@ async fn main() -> Result<()> {
             (PREP_CPU_SECONDS, PREP_SECONDS_BUCKETS),
             (PREP_WALL_SECONDS, PREP_SECONDS_BUCKETS),
             (PREP_MEMORY_PEAK_BYTES, PREP_MEMORY_BUCKETS),
+            (TEST_RUN_SECONDS, TEST_RUN_BUCKETS),
         ],
     )
     .await?;
@@ -152,6 +155,22 @@ async fn main() -> Result<()> {
         )),
         None => Arc::new(NoopLauncher),
     };
+    let sessions = SessionsCache::default();
+    let reports = HttpReportSource::new(&config.mfn_base_url)
+        .map_err(|error| anyhow::anyhow!("cannot create the MFN client: {error}"))?;
+    let bars = HttpBarSource::new(&config.saxo_quotes_url)
+        .map_err(|error| anyhow::anyhow!("cannot create the bars client: {error}"))?;
+    let test_runs = Arc::new(TestRuns::new(
+        store.clone(),
+        signal.clone(),
+        launcher.clone(),
+        Arc::clone(&runtime),
+        Arc::new(reports),
+        Arc::new(bars),
+        sessions.clone(),
+        clock.clone(),
+        TestConfig::from_config(&config),
+    ));
     let scheduler = Arc::new(
         Scheduler::new(
             store.clone(),
@@ -160,7 +179,8 @@ async fn main() -> Result<()> {
             clock.clone(),
             launcher,
         )
-        .with_pass_notify(targets_changed.clone()),
+        .with_pass_notify(targets_changed.clone())
+        .with_test_runs(Arc::clone(&test_runs)),
     );
     let prep_watcher = match kube {
         Some((client, settings)) => {
@@ -205,13 +225,24 @@ async fn main() -> Result<()> {
             error!(%error, "the API stopped");
         }
     });
+    let admin_listener = tokio::net::TcpListener::bind(("127.0.0.1", config.admin_port))
+        .await
+        .with_context(|| format!("cannot listen on ADMIN_PORT {}", config.admin_port))?;
+    let admin_shutdown = stopped(stop_rx.clone());
+    let admin_tests = Arc::clone(&test_runs);
+    let admin = tokio::spawn(async move {
+        if let Err(error) =
+            analyst::testrun::admin::serve(admin_listener, admin_tests, admin_shutdown).await
+        {
+            error!(%error, "the admin API stopped");
+        }
+    });
     preload(&store, &runtime, &registry)
         .await
         .context("cannot load the accepted kernels")?;
     ready.store(true, Ordering::Release);
     let sink = KafkaDecisionSink::new(&config.kafka_brokers, &config.decisions_topic)
         .context("cannot create the decisions producer")?;
-    let sessions = SessionsCache::default();
     sessions.reload(&calendar_pool).await;
     let trade_sink = KafkaTradeSink::new(&config.kafka_brokers, &config.trades_topic)
         .context("cannot create the trades producer")?;
@@ -263,6 +294,8 @@ async fn main() -> Result<()> {
         trades_topic = %config.trades_topic,
         quote_stream_url = %config.quote_stream_url,
         api_port = config.api_port,
+        admin_port = config.admin_port,
+        test_max_concurrent = config.test_max_concurrent,
         quote_max_age = ?config.quote_max_age,
         watch_lead = ?config.watch_lead,
         hold = ?config.hold,
@@ -320,6 +353,7 @@ async fn main() -> Result<()> {
     };
     tokio::join!(
         scheduler.run(wake, stopped(stop_rx.clone())),
+        test_runs.run(stopped(stop_rx.clone())),
         retention,
         jobs,
         consumer,
@@ -329,6 +363,7 @@ async fn main() -> Result<()> {
         watch_list
     );
     let _ = api.await;
+    let _ = admin.await;
     info!("analyst stopped");
     Ok(())
 }

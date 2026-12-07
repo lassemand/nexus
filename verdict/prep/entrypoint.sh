@@ -10,6 +10,11 @@
 # Optional: PREP_MAX_TURNS (80), PREP_MAX_BUDGET_USD (15), PREP_MODEL (opus),
 # MFN_BASE (https://mfn.se), CLAUDE_BIN (claude), CGROUP_DIR (/sys/fs/cgroup),
 # PREP_TRANSCRIPT_MAX_BYTES (8388608).
+# PREP_TEST_CUTOFF (an RFC 3339 instant in UTC, like 2026-11-09T06:00:00Z) puts the
+# Job in test mode: the prompt's test section tells the agent that date is today,
+# the company's feed is paged back far enough to reach reports from before the
+# cutoff (FEED_PAGES defaults to 40), the foreign fixture is a report published
+# before the cutoff, and the agent is told not to abort as already released.
 set -euo pipefail
 
 # EPOCHREALTIME, with a dot whatever the locale.
@@ -26,7 +31,16 @@ MFN_BASE="${MFN_BASE:-https://mfn.se}"
 PREP_MODEL="${PREP_MODEL:-opus}"
 PREP_MAX_TURNS="${PREP_MAX_TURNS:-80}"
 PREP_MAX_BUDGET_USD="${PREP_MAX_BUDGET_USD:-15}"
-FEED_PAGES="${FEED_PAGES:-6}"
+TEST_CUTOFF="${PREP_TEST_CUTOFF:-}"
+if [[ -n "$TEST_CUTOFF" ]]; then
+  [[ "$TEST_CUTOFF" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || {
+    printf 'prep: error: PREP_TEST_CUTOFF must look like 2026-11-09T06:00:00Z, got %s\n' "$TEST_CUTOFF" >&2
+    exit 1
+  }
+  FEED_PAGES="${FEED_PAGES:-40}"
+else
+  FEED_PAGES="${FEED_PAGES:-6}"
+fi
 CGROUP_DIR="${CGROUP_DIR:-/sys/fs/cgroup}"
 TRANSCRIPT_MAX_BYTES="${PREP_TRANSCRIPT_MAX_BYTES:-8388608}"
 
@@ -75,11 +89,25 @@ if [[ -n "$remaining" ]]; then
   log "previous reports not found in the feed: $(tr '\n' ' ' <<<"$remaining")"
 fi
 
-# One other company's report, for the "must abstain" fixture.
-foreign_page="$(curl -fsS -g -G --retry 3 --max-time 60 -A 'nexus-analyst-prep' "$MFN_BASE/all/s/nordic.json" \
-  --data-urlencode 'limit=100' --data-urlencode 'offset=0' \
-  --data-urlencode 'filter=(and(or(.properties.tags@>["sub:report:interim"])))')" || die "cannot read the foreign sample"
-foreign="$(jq -c --arg slug "$slug" '.items // [] | map(select(.author.slug != $slug and ((.content.text // "") | length) > 200)) | first // empty' <<<"$foreign_page")"
+# One other company's report, for the "must abstain" fixture. In test mode it
+# must have been published before the cutoff, so the sample is paged back until
+# one is found.
+foreign=""
+foreign_pages=1
+[[ -n "$TEST_CUTOFF" ]] && foreign_pages="$FEED_PAGES"
+for ((foreign_page_no = 0; foreign_page_no < foreign_pages; foreign_page_no++)); do
+  if ! foreign_page="$(curl -fsS -g -G --retry 3 --max-time 60 -A 'nexus-analyst-prep' "$MFN_BASE/all/s/nordic.json" \
+    --data-urlencode 'limit=100' --data-urlencode "offset=$((foreign_page_no * 100))" \
+    --data-urlencode 'filter=(and(or(.properties.tags@>["sub:report:interim"])))')"; then
+    [[ "$foreign_page_no" -eq 0 ]] && die "cannot read the foreign sample"
+    break
+  fi
+  foreign="$(jq -c --arg slug "$slug" --arg cutoff "$TEST_CUTOFF" \
+    '.items // [] | map(select(.author.slug != $slug and ((.content.text // "") | length) > 200
+       and ($cutoff == "" or ((.content.publish_date // "") < $cutoff)))) | first // empty' <<<"$foreign_page")"
+  [[ -n "$foreign" ]] && break
+  [[ "$(jq '.items // [] | length' <<<"$foreign_page")" -gt 0 ]] || break
+done
 if [[ -n "$foreign" ]]; then
   flang="$(jq -r '.properties.lang // "xx"' <<<"$foreign")"
   fid="$(jq -r '.news_id' <<<"$foreign")"
@@ -91,11 +119,21 @@ fi
 fetch_seconds="$(elapsed "$fetch_started" "$(now)")"
 
 log "starting Claude Code (model $PREP_MODEL, max turns $PREP_MAX_TURNS, budget $PREP_MAX_BUDGET_USD USD)"
+# The prompt: the test section is only for a test run, with its dates filled in.
+if [[ -n "$TEST_CUTOFF" ]]; then
+  report_due_at="$(jq -r '.report.expected_at // empty' "$WORK/input.json")"
+  [[ "$report_due_at" =~ ^[0-9TZ:.+-]+$ ]] || die "PREP_INPUT has no usable report.expected_at"
+  prompt="$(grep -v '^<!-- test-mode:' "$VERDICT_DIR/prep/PROMPT.md" \
+    | sed -e "s|{{TEST_CUTOFF}}|$TEST_CUTOFF|g" -e "s|{{REPORT_DUE_AT}}|$report_due_at|g")"
+  log "test mode: the cutoff is $TEST_CUTOFF"
+else
+  prompt="$(awk '/<!-- test-mode:start -->/ { skip = 1 } !skip { print } /<!-- test-mode:end -->/ { skip = 0 }' "$VERDICT_DIR/prep/PROMPT.md")"
+fi
 cd "$WORK/kernel"
 claude_started="$(now)"
 stream="$WORK/claude-stream.jsonl"
 set +e
-"$CLAUDE_BIN" -p "$(cat "$VERDICT_DIR/prep/PROMPT.md")" \
+"$CLAUDE_BIN" -p "$prompt" \
   --agent analyst \
   --model "$PREP_MODEL" \
   --output-format stream-json \

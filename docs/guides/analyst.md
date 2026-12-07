@@ -108,6 +108,29 @@ per share, without fees or position sizing; a release before the open measures t
 P&L only from `closed` trades and observations with status `ok` that were not late (`(bid(horizon) - entry_ask) / entry_ask * 100`, in SQL `NUMERIC`; late observations are counted separately) and reports how many
 trades were excluded and why. The release session (pre-open or intraday) is found by the same company and an `occurred_at` within 120 s of the trade's publish time, because signal replaces a stored release's `source_id` with the English copy's id when it merges language twins. `trade_results` belongs to the old US earnings strategy and is untouched.
 
+## Test runs
+
+To try the analyst end to end on a registered company now, start a **test run**: it replays the company's
+latest released report as if it were about to come out, with the kernel prepared from information that
+predates "release minus `PREP_LEAD`", and simulates the trade from historical minute bars (`analyst/README.md`,
+"Test runs"). The admin API listens on `127.0.0.1:8082` inside the analyst pod only (no Service, no
+NetworkPolicy opening, so a prep pod cannot start runs):
+
+```bash
+kubectl -n analyst exec deploy/analyst -- curl -s -XPOST localhost:8082/tests \
+  -d '{"ticker":"<TICKER>","exchange_mic":"<MIC>"}'     # 201 {"test_id": 7}; 409 when one is running
+kubectl -n analyst exec deploy/analyst -- curl -s localhost:8082/tests/7
+```
+
+(`curl` has to exist in the image; otherwise port-forward the pod's loopback with
+`kubectl -n analyst port-forward pod/<pod> 8082`.) A run takes 10 to 30 minutes, almost all of it Claude's
+work, and never delays a live preparation: it has its own limit, `TEST_MAX_CONCURRENT` (1). **Its results
+are not live insight.** They are in `test_runs`, `test_decisions`, `test_trades` and `test_observations`, in
+no live table, dashboard or Kafka topic. The prep agent keeps web access in a test run, so every run says
+`web_allowed` (its expectations may contain look-ahead that dates cannot reveal), lists every URL it
+fetched and flags the pages visibly dated after the cutoff. The kernel needs minute bars from saxo-stream
+(`GET /bars`), which may not reach back to an old report (`no_history`).
+
 ## Dashboards
 
 Three Grafana dashboards (folder Nexus) read the analyst; they link to each other.

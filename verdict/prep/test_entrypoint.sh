@@ -17,10 +17,10 @@ mkdir -p "$tmp/www/all/a" "$tmp/www/all/s" "$tmp/uploads"
 python3 - "$tmp/www" <<'PY'
 import json, sys, os
 root = sys.argv[1]
-def item(news_id, lang, slug, title, text):
+def item(news_id, lang, slug, title, text, published="2026-05-12T07:00:00Z"):
     return {"news_id": news_id, "properties": {"lang": lang, "tags": ["sub:report:interim"]},
             "author": {"slug": slug}, "content": {"title": title, "text": text,
-            "publish_date": "2026-05-12T07:00:00Z"}}
+            "publish_date": published}}
 page2 = {"items": [item("id-3", "sv", "acme", "Acme: Delårsrapport", "Nettoomsättningen var 5 (4).\n")], "next_url": None}
 page1 = {"items": [item("id-1", "en", "acme", "Acme: Interim report", "Net sales were 5 (4).\n"),
                    item("id-2", "en", "acme", "Acme: Q1", "Net sales were 3 (2).\n"),
@@ -29,8 +29,11 @@ page1 = {"items": [item("id-1", "en", "acme", "Acme: Interim report", "Net sales
 json.dump(page1, open(os.path.join(root, "all/a/acme.json"), "w"))
 json.dump(page2, open(os.path.join(root, "all/a/acme.json.offset3"), "w"))
 other = {"items": [item("acme-own", "en", "acme", "Acme again", "x" * 300),
-                   item("other-9", "en", "other", "Other: Interim report", "Other Oyj revenue was 41.2 (38.0). " + "y" * 300)]}
+                   item("other-9", "en", "other", "Other: Interim report", "Other Oyj revenue was 41.2 (38.0). " + "y" * 300,
+                        "2026-08-19T07:00:00Z")]}
 json.dump(other, open(os.path.join(root, "all/s/nordic.json"), "w"))
+older = {"items": [item("other-old", "en", "other", "Other: Q1 report", "Other Oyj revenue was 39.9 (37.0). " + "z" * 300)]}
+json.dump(older, open(os.path.join(root, "all/s/nordic.json.offset100"), "w"))
 PY
 
 cat > "$tmp/server.py" <<'PY'
@@ -42,6 +45,7 @@ class H(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         name = os.path.join(root, u.path.lstrip("/"))
         if "offset=3" in u.query: name += ".offset3"
+        elif "offset=100" in u.query: name += ".offset100"
         if not os.path.exists(name):
             self.send_response(404); self.end_headers(); return
         body = open(name, "rb").read().replace(b"PORT", str(self.server.server_port).encode())
@@ -68,6 +72,7 @@ cat > "$tmp/fake-claude" <<'SH'
 # A stand-in for `claude -p`: checks the flags it was started with, and either
 # writes a kernel.json, aborts, or fails, as FAKE_MODE says.
 if [[ "${1:-}" == "--version" ]]; then echo "2.1.285 (Claude Code)"; exit 0; fi
+if [[ "${1:-}" == "-p" ]]; then printf '%s' "$2" > "$WORK/prompt-seen.txt"; fi
 args=" $* "
 for must in "--agent analyst" "--model opus" "--output-format stream-json" "--verbose" "--max-turns 80" "--permission-mode dontAsk" "--no-session-persistence" "'Bash(cargo *)'"; do
   want="${must//\'/}"
@@ -123,6 +128,7 @@ run_entrypoint() {
     MFN_BASE="http://127.0.0.1:$port" CLAUDE_BIN="$tmp/fake-claude" FAKE_MODE="$mode" \
     CGROUP_DIR="${CGROUP_FOR_TEST:-$tmp/cg-full}" \
     ${TRANSCRIPT_CAP:+PREP_TRANSCRIPT_MAX_BYTES="$TRANSCRIPT_CAP"} \
+    ${TEST_CUTOFF_FOR_TEST:+PREP_TEST_CUTOFF="$TEST_CUTOFF_FOR_TEST"} \
     ANTHROPIC_API_KEY=unused PREP_UPLOAD_URL="http://127.0.0.1:$port/upload" PREP_UPLOAD_TOKEN="secret-token" \
     PREP_INPUT="$input" bash "$repo/verdict/prep/entrypoint.sh" > "$tmp/out-$mode.log" 2>&1
 }
@@ -153,6 +159,33 @@ jq -e '[.fixtures[] | select(.foreign == false) | .news_id + ":" + .lang] | sort
 jq -e '[.fixtures[] | select(.foreign == true)] | length == 1 and .[0].news_id == "other-9" and .[0].lang == "en"' "$up" >/dev/null || fail "foreign fixture wrong"
 jq -e '.fixtures[] | select(.news_id == "id-1") | .text == "Acme: Interim report\n\nNet sales were 5 (4).\n"' "$up" >/dev/null || fail "fixture text is not exact (title, blank line, text)"
 grep -q "previous reports not found in the feed: gone" "$tmp/out-ok.log" || fail "a missing report was not reported"
+
+echo "== a live run's prompt has no test section"
+prompt="$tmp/work-ok/prompt-seen.txt"
+[[ -s "$prompt" ]] || fail "the fake claude did not record the prompt"
+grep -q "TEST MODE" "$prompt" && fail "a live prompt carries the test section"
+grep -q "test-mode" "$prompt" && fail "a live prompt carries the test markers"
+grep -q "You are preparing a kernel for ONE upcoming company report" "$prompt" || fail "the live prompt is missing"
+grep -q '"already_released"' "$prompt" || fail "the live prompt lost its already_released rule"
+jq -e '[.fixtures[] | select(.foreign == true)] | .[0].news_id == "other-9"' "$up" >/dev/null || fail "a live run takes the first foreign report"
+
+echo "== a test run: cutoff in the prompt, no already_released abort, a foreign report from before the cutoff"
+TEST_CUTOFF_FOR_TEST=2026-08-18T19:00:00Z run_entrypoint ok || { cat "$tmp/out-ok.log" >&2; fail "entrypoint failed in test mode"; }
+up="$tmp/uploads/0.json"
+prompt="$tmp/work-ok/prompt-seen.txt"
+grep -q 'Today is \*\*2026-08-18T19:00:00Z\*\*' "$prompt" || fail "the cutoff is not the date the agent is told"
+grep -q 'due at \*\*2026-08-19T07:00:00Z\*\*' "$prompt" || fail "the report's publish time is not in the prompt"
+grep -q 'Do not use, read or cite anything published after 2026-08-18T19:00:00Z' "$prompt" || fail "the look-ahead rule is not in the prompt"
+grep -q 'Never write `{"abort":"already_released"}`' "$prompt" || fail "the prompt does not switch the already_released abort off"
+grep -q '{{' "$prompt" && fail "a placeholder was left in the prompt"
+grep -q 'test-mode:' "$prompt" && fail "a test marker was left in the prompt"
+grep -q "test mode: the cutoff is 2026-08-18T19:00:00Z" "$tmp/out-ok.log" || fail "the test mode was not logged"
+jq -e '[.fixtures[] | select(.foreign == true)] | length == 1 and .[0].news_id == "other-old"' "$up" >/dev/null || fail "the foreign report is not one published before the cutoff: $(jq -c '[.fixtures[]|select(.foreign)|.news_id]' "$up")"
+jq -e '[.fixtures[] | select(.foreign == false) | .news_id] | sort == ["id-1","id-2","id-3"]' "$up" >/dev/null || fail "the previous reports were not downloaded in test mode"
+
+echo "== a malformed cutoff fails the Job before anything runs"
+if TEST_CUTOFF_FOR_TEST=yesterday run_entrypoint ok; then fail "expected a failure for a bad cutoff"; fi
+grep -q "PREP_TEST_CUTOFF must look like" "$tmp/out-ok.log" || fail "the bad cutoff was not explained"
 
 echo "== an abort is uploaded as it is"
 run_entrypoint abort || { cat "$tmp/out-abort.log" >&2; fail "entrypoint failed on abort"; }

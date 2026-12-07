@@ -176,7 +176,7 @@ async fn post_kernel(State(state): State<ApiState>, headers: HeaderMap, body: Bo
             return error(StatusCode::BAD_REQUEST, "abort must be a non-empty string");
         };
         let record = crate::run_record::from_body(&value);
-        return abort(&state, run.id, reason, &record).await;
+        return abort(&state, &run, reason, &record).await;
     }
     let record = crate::run_record::from_body(&value);
     let upload: Upload = match serde_json::from_value(value) {
@@ -195,7 +195,9 @@ async fn post_kernel(State(state): State<ApiState>, headers: HeaderMap, body: Bo
     accept_or_reject(&state, &run, upload, wasm, record, received).await
 }
 
-async fn abort(state: &ApiState, run_id: i64, reason: &str, record: &RunRecord) -> Response {
+async fn abort(state: &ApiState, run: &UploadRun, reason: &str, record: &RunRecord) -> Response {
+    let run_id = run.id;
+    let live = run.test_run_id.is_none();
     let reason = clipped(reason.trim());
     let closed = if reason == ALREADY_RELEASED {
         state
@@ -210,8 +212,10 @@ async fn abort(state: &ApiState, run_id: i64, reason: &str, record: &RunRecord) 
     };
     match closed {
         Ok(closed) => {
-            metrics::kernel_upload("aborted");
-            metrics::prep_run_stats(closed.image.as_deref(), "failed", &record.stats);
+            if live {
+                metrics::kernel_upload("aborted");
+                metrics::prep_run_stats(closed.image.as_deref(), "failed", &record.stats);
+            }
             info!(run_id, %reason, "the preparation was aborted");
             (StatusCode::OK, Json(json!({ "status": "aborted" }))).into_response()
         }
@@ -248,7 +252,7 @@ async fn accept_or_reject(
     record: RunRecord,
     received: Instant,
 ) -> Response {
-    let (run_id, target_id, cutoff) = (run.id, run.target_id, run.started_at);
+    let (run_id, target_id, cutoff) = (run.id, run.target_id, run.cutoff);
     let runtime = Arc::clone(&state.runtime);
     let kernel_json = upload.kernel.clone();
     let fixtures = upload.fixtures.clone();
@@ -285,6 +289,7 @@ async fn accept_or_reject(
     });
     let row = NewKernel {
         target_id,
+        test_run_id: run.test_run_id,
         source: upload.source,
         sha256: hex::encode(Sha256::digest(&wasm)),
         wasm,
@@ -304,7 +309,9 @@ async fn accept_or_reject(
         .await;
     match finished {
         Ok(closed) => {
-            metrics::prep_run_stats(closed.image.as_deref(), result.outcome(), &record.stats);
+            if target_id.is_some() {
+                metrics::prep_run_stats(closed.image.as_deref(), result.outcome(), &record.stats);
+            }
             respond_stored(
                 state,
                 run_id,
@@ -328,7 +335,7 @@ async fn accept_or_reject(
 fn respond_stored(
     state: &ApiState,
     run_id: i64,
-    target_id: i64,
+    target_id: Option<i64>,
     accepted: bool,
     kernel: Option<LoadedKernel>,
     closed: ClosedRun,
@@ -343,17 +350,19 @@ fn respond_stored(
     };
     match accepted {
         true => {
-            if let Some(kernel) = kernel {
+            if let (Some(target_id), Some(kernel)) = (target_id, kernel) {
                 let id = u64::try_from(stored.id).unwrap_or(0);
                 state
                     .registry
                     .insert(target_id, Arc::new(kernel.with_id(id)));
             }
-            metrics::kernel_accepted(received.elapsed());
-            metrics::kernel_upload("accepted");
+            if target_id.is_some() {
+                metrics::kernel_accepted(received.elapsed());
+                metrics::kernel_upload("accepted");
+            }
             info!(
                 run_id,
-                target_id,
+                ?target_id,
                 kernel_id = stored.id,
                 version = stored.version,
                 "kernel accepted"
@@ -365,13 +374,15 @@ fn respond_stored(
                 .into_response()
         }
         false => {
-            metrics::kernel_upload("rejected");
-            for check in validation.failed_checks() {
-                metrics::kernel_rejection(check.as_str());
+            if target_id.is_some() {
+                metrics::kernel_upload("rejected");
+                for check in validation.failed_checks() {
+                    metrics::kernel_rejection(check.as_str());
+                }
             }
             info!(
                 run_id,
-                target_id,
+                ?target_id,
                 kernel_id = stored.id,
                 failures = validation.failures.len(),
                 "kernel rejected"

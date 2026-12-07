@@ -117,6 +117,15 @@ pub struct Config {
     pub api_port: u16,
     /// How long the code of a finished kernel is kept (`KERNEL_CODE_RETENTION`).
     pub kernel_code_retention: Duration,
+    /// The loopback-only port of the admin API that starts test runs
+    /// (`ADMIN_PORT`); never the API port.
+    pub admin_port: u16,
+    /// The most test runs active at once, apart from live preparations
+    /// (`TEST_MAX_CONCURRENT`).
+    pub test_max_concurrent: u32,
+    /// Where MFN's feeds are read from, for the report text of a test run
+    /// (`MFN_BASE_URL`).
+    pub mfn_base_url: String,
 }
 
 /// When, after entry, the bid is observed.
@@ -201,6 +210,22 @@ impl Config {
                 .filter(|n| *n >= 1)
                 .ok_or(ConfigError::Number { name, value }),
         };
+        let port = |name: &'static str, default: u16| match text(name) {
+            None => Ok(default),
+            Some(value) => value
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or(ConfigError::Number { name, value }),
+        };
+        let api_port = port("API_PORT", 8081)?;
+        let admin_port = port("ADMIN_PORT", 8082)?;
+        if admin_port == api_port {
+            return Err(ConfigError::Number {
+                name: "ADMIN_PORT",
+                value: admin_port.to_string(),
+            });
+        }
         Ok(Config {
             database_url: required("DATABASE_URL")?,
             signal_database_url: required("SIGNAL_DATABASE_URL")?,
@@ -276,15 +301,10 @@ impl Config {
                 "KERNEL_CODE_RETENTION",
                 duration("KERNEL_CODE_RETENTION", "30d")?,
             )?,
-            api_port: match text("API_PORT") {
-                None => 8081,
-                Some(value) => value.parse::<u16>().ok().filter(|port| *port > 0).ok_or(
-                    ConfigError::Number {
-                        name: "API_PORT",
-                        value,
-                    },
-                )?,
-            },
+            api_port,
+            admin_port,
+            test_max_concurrent: number("TEST_MAX_CONCURRENT", 1)?,
+            mfn_base_url: text("MFN_BASE_URL").unwrap_or_else(|| "https://mfn.se".to_owned()),
         })
     }
 }
@@ -357,6 +377,9 @@ mod tests {
         assert_eq!(config.prep_memory_request, "2Gi");
         assert_eq!(config.prep_memory_limit, "4Gi");
         assert_eq!(config.api_port, 8081);
+        assert_eq!(config.admin_port, 8082);
+        assert_eq!(config.test_max_concurrent, 1);
+        assert_eq!(config.mfn_base_url, "https://mfn.se");
         assert_eq!(
             config.kernel_code_retention,
             Duration::from_secs(30 * 24 * 3600)
@@ -464,6 +487,22 @@ mod tests {
             Config::from_lookup(lookup(&pairs)),
             Err(ConfigError::Ticker("AAA".into()))
         );
+        let mut pairs = REQUIRED.to_vec();
+        pairs.push(("ADMIN_PORT", "8081"));
+        assert!(
+            matches!(
+                Config::from_lookup(lookup(&pairs)),
+                Err(ConfigError::Number {
+                    name: "ADMIN_PORT",
+                    ..
+                })
+            ),
+            "the admin port must not be the API port"
+        );
+        let mut pairs = REQUIRED.to_vec();
+        pairs.extend([("ADMIN_PORT", "9001"), ("TEST_MAX_CONCURRENT", "2")]);
+        let config = Config::from_lookup(lookup(&pairs)).expect("valid");
+        assert_eq!((config.admin_port, config.test_max_concurrent), (9001, 2));
     }
 
     #[test]
