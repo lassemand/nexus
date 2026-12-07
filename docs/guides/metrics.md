@@ -244,6 +244,12 @@ The profile runs (`analyst/README.md`, "Static profile runs") are counted when t
 a Job. The gauge `analyst_profile_queue_depth` is the runs waiting for a slot, set at every scheduler
 pass, and `analyst_profile_jobs_started_total` counts the Jobs created.
 
+Data requests from profile Jobs (`analyst/README.md`, "Data requests") are counted in
+`analyst_profile_data_requests_total{outcome}`: `received` and `dropped` when an upload is stored, then
+`filed` (a Linear issue created), `commented`, `skipped_recent` (the company asked in the last 30 days),
+`suppressed` (the domain was declined in the last 90), `deferred_daily_cap` (counted at every pass a request
+still waits) and `error` (a Linear call failed; the request is retried).
+
 ## analyst preparation stats and code retention
 
 When a run ends through the API (an upload, a rejection or an abort) the analyst records, from what the Job

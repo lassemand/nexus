@@ -28,6 +28,30 @@ vault kv put secret/nexus/analyst-prep ANTHROPIC_API_KEY=<YOUR_ANTHROPIC_API_KEY
 
 Never commit a real key.
 
+`nexus/analyst` also takes the Linear key the analyst files **data requests** with (NEX-320; profile Jobs list the
+sources they cannot reach, the service files one de-duplicated Linear issue per source domain for the owner,
+`analyst/README.md`, "Data requests"). Add it without touching the other keys:
+
+```bash
+vault kv patch secret/nexus/analyst LINEAR_API_KEY=<LINEAR_API_KEY>
+```
+
+Which key: a dedicated Linear OAuth app token (actor `app`, access token starting `lin_oauth_`) with only the
+scopes `read`, `issues:create` and `comments:create` is the narrowest that works: the service reads a team, a
+user, a label, a workflow state and an issue's state, creates issues and comments, and nothing else. Two things
+need more: creating the `data-request` label needs `write`, so **create the label `data-request` in the team
+first** (an issue is filed without a label, with a warning in the log, when it is missing and the key may not
+create it); and a personal API key has no scopes at all, so it can do everything its owner can. Whichever key,
+it is read by the analyst process only: the Job spec builder passes a Job its own environment and the Anthropic
+key, and tests check that no Linear key or setting reaches a Job.
+
+The Deployment reads `LINEAR_API_KEY` (and optionally `PROFILE_REQUEST_ASSIGNEE`, `PROFILE_REQUEST_TEAM`,
+`PROFILE_REQUEST_MAX_NEW_PER_DAY`) from the environment; with no key the service stores data requests and files
+none. The chart wiring (the ExternalSecret key and the environment variable) comes in a second pull request, after the
+`nexus` image that reads it is released (`docs/guides/ci.md`, "Chart and image"). Before the first real filing,
+check in Linear: the issue lands in team `NexusBoard`'s Backlog, assigned to the owner, with label `data-request`
+and no `session:` label.
+
 ## Quote stream settings
 
 `analyst.quoteStreamUrl` (`QUOTE_STREAM_URL`, the `saxo-quotes` WebSocket `/quotes/stream`), `analyst.quoteStreamHeartbeatTimeout`

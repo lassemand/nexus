@@ -5,6 +5,28 @@ use thiserror::Error;
 /// How long a failed preparation waits before it is tried again.
 pub const PREP_RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
+/// A secret setting. Its `Debug` form never shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps `value`.
+    pub fn new(value: impl Into<String>) -> Secret {
+        Secret(value.into())
+    }
+
+    /// The secret itself, for the one place that uses it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
 /// A setting that is missing or unreadable.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum ConfigError {
@@ -152,6 +174,18 @@ pub struct Config {
     /// Where MFN's feeds are read from, for the report text of a test run
     /// (`MFN_BASE_URL`).
     pub mfn_base_url: String,
+    /// The Linear key the service files data requests with (`LINEAR_API_KEY`).
+    /// Unset: requests are stored and not filed. Never passed to a Job.
+    pub linear_api_key: Option<Secret>,
+    /// Linear's GraphQL endpoint (`LINEAR_API_URL`).
+    pub linear_api_url: String,
+    /// The Linear team the data request issues are filed in (`PROFILE_REQUEST_TEAM`).
+    pub profile_request_team: String,
+    /// Who the issues are assigned to, a display name or user id
+    /// (`PROFILE_REQUEST_ASSIGNEE`).
+    pub profile_request_assignee: String,
+    /// The most new issues in 24 hours (`PROFILE_REQUEST_MAX_NEW_PER_DAY`).
+    pub profile_request_max_new_per_day: u32,
 }
 
 /// When, after entry, the bid is observed.
@@ -372,6 +406,14 @@ impl Config {
             admin_port,
             test_max_concurrent: number("TEST_MAX_CONCURRENT", 1)?,
             mfn_base_url: text("MFN_BASE_URL").unwrap_or_else(|| "https://mfn.se".to_owned()),
+            linear_api_key: text("LINEAR_API_KEY").map(Secret::new),
+            linear_api_url: text("LINEAR_API_URL")
+                .unwrap_or_else(|| "https://api.linear.app/graphql".to_owned()),
+            profile_request_team: text("PROFILE_REQUEST_TEAM")
+                .unwrap_or_else(|| "NexusBoard".to_owned()),
+            profile_request_assignee: text("PROFILE_REQUEST_ASSIGNEE")
+                .unwrap_or_else(|| "Lasse Alm".to_owned()),
+            profile_request_max_new_per_day: number("PROFILE_REQUEST_MAX_NEW_PER_DAY", 3)?,
         })
     }
 }
@@ -512,6 +554,40 @@ mod tests {
             pairs.push(bad);
             assert!(Config::from_lookup(lookup(&pairs)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn data_request_settings() {
+        let config = Config::from_lookup(lookup(&REQUIRED)).expect("valid");
+        assert_eq!(config.linear_api_key, None);
+        assert_eq!(config.linear_api_url, "https://api.linear.app/graphql");
+        assert_eq!(config.profile_request_team, "NexusBoard");
+        assert_eq!(config.profile_request_assignee, "Lasse Alm");
+        assert_eq!(config.profile_request_max_new_per_day, 3);
+
+        let mut pairs = REQUIRED.to_vec();
+        pairs.extend([
+            ("LINEAR_API_KEY", "lin_api_secret-value"),
+            (
+                "PROFILE_REQUEST_ASSIGNEE",
+                "6a0d0d0f-18b2-419e-a28a-7cb46cf94c64",
+            ),
+            ("PROFILE_REQUEST_TEAM", "Other"),
+            ("PROFILE_REQUEST_MAX_NEW_PER_DAY", "5"),
+        ]);
+        let config = Config::from_lookup(lookup(&pairs)).expect("valid");
+        assert_eq!(
+            config.linear_api_key.as_ref().map(Secret::expose),
+            Some("lin_api_secret-value")
+        );
+        assert_eq!(config.profile_request_max_new_per_day, 5);
+        assert!(
+            !format!("{config:?}").contains("secret-value"),
+            "the key never shows in a debug print of the settings"
+        );
+        let mut bad = REQUIRED.to_vec();
+        bad.push(("PROFILE_REQUEST_MAX_NEW_PER_DAY", "0"));
+        assert!(Config::from_lookup(lookup(&bad)).is_err());
     }
 
     #[test]

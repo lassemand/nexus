@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use super::runs::{ProfileError, ProfileRunEnd};
+use super::requests::parse_data_requests;
+use super::runs::{ProfileError, ProfileRun, ProfileRunEnd};
 use super::schema::{validate, Problem, ProfileSchema};
 use crate::api::{
     bearer, clipped, constant_time_eq, error, payload_too_large, ApiState, MAX_UPLOAD_BYTES,
@@ -41,6 +42,52 @@ fn summary(problems: &[Problem]) -> String {
         .map(|p| format!("{}: {}", p.path, p.problem))
         .collect();
     clipped(&lines.join("; "))
+}
+
+/// Stores the data requests of an accepted upload or abort. A request without a
+/// `why`, `fields` or a source domain is dropped and logged; neither that nor a
+/// database error fails the upload, which already succeeded. Returns how many
+/// requests were recorded and how many dropped.
+async fn record_data_requests(
+    state: &ApiState,
+    run: &ProfileRun,
+    body: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (usize, usize) {
+    let parsed = parse_data_requests(body.get("data_requests"));
+    for dropped in &parsed.dropped {
+        metrics::profile_data_request("dropped");
+        warn!(
+            run_id = run.id,
+            ticker = %run.ticker,
+            exchange_mic = %run.exchange_mic,
+            index = dropped.index,
+            reason = %dropped.reason,
+            "a data request was dropped"
+        );
+    }
+    let recorded = match state
+        .store
+        .insert_data_requests(run, &parsed.requests, now)
+        .await
+    {
+        Ok(count) => count,
+        Err(error) => {
+            warn!(run_id = run.id, %error, "cannot store the data requests of an upload");
+            0
+        }
+    };
+    for _ in 0..recorded {
+        metrics::profile_data_request("received");
+    }
+    if recorded > 0 {
+        info!(run_id = run.id, ticker = %run.ticker, recorded, "data requests recorded");
+    }
+    (recorded, parsed.dropped.len())
+}
+
+fn requests_summary(recorded: usize, dropped: usize) -> Value {
+    json!({ "recorded": recorded, "dropped": dropped })
 }
 
 pub(crate) async fn post_profile_facts(
@@ -98,7 +145,12 @@ pub(crate) async fn post_profile_facts(
                 outcome("aborted");
                 metrics::profile_run_ended(&run, "failed", now);
                 info!(run_id = run.id, %reason, "the profile run was aborted");
-                (StatusCode::OK, Json(json!({ "status": "aborted" }))).into_response()
+                let (recorded, dropped) = record_data_requests(&state, &run, &body, now).await;
+                let mut answer = json!({ "status": "aborted" });
+                if recorded + dropped > 0 {
+                    answer["data_requests"] = requests_summary(recorded, dropped);
+                }
+                (StatusCode::OK, Json(answer)).into_response()
             }
             Err(ProfileError::NotRunning(_)) => conflict(),
             Err(err) => database(run.id, &err),
@@ -150,11 +202,12 @@ pub(crate) async fn post_profile_facts(
                 unchanged = stored.unchanged,
                 "profile facts stored"
             );
-            (
-                StatusCode::CREATED,
-                Json(json!({ "status": "stored", "stored": stored.stored, "unchanged": stored.unchanged })),
-            )
-                .into_response()
+            let (recorded, dropped) = record_data_requests(&state, &run, &body, now).await;
+            let mut answer = json!({ "status": "stored", "stored": stored.stored, "unchanged": stored.unchanged });
+            if recorded + dropped > 0 {
+                answer["data_requests"] = requests_summary(recorded, dropped);
+            }
+            (StatusCode::CREATED, Json(answer)).into_response()
         }
         Err(ProfileError::NotRunning(_)) => conflict(),
         Err(err) => database(run.id, &err),

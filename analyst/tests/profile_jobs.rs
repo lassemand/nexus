@@ -194,6 +194,11 @@ async fn the_launcher_creates_a_sandboxed_job_labelled_as_a_profile_job(pool: Pg
         "the API key is the only secret a Job sees"
     );
 
+    let posted_text = serde_json::to_string(job).expect("json").to_lowercase();
+    assert!(
+        !posted_text.contains("linear"),
+        "the Job the launcher posts holds no Linear key or setting"
+    );
     let token = env_of(job, "PREP_UPLOAD_TOKEN").expect("a token");
     let run = rig.run(id).await;
     assert_eq!(run.job_name.as_deref(), Some(name));

@@ -16,6 +16,7 @@ pub mod derived;
 pub mod input;
 pub mod job;
 pub mod queue;
+pub mod requests;
 pub mod runs;
 pub mod scheduler;
 pub mod schema;

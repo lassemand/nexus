@@ -465,5 +465,6 @@ pub fn note_payload(ticker: &str, mic: &str, period: &str, text: &str, id: &str)
 }
 
 pub mod kube;
+pub mod linear;
 pub mod rig;
 pub mod trading;
