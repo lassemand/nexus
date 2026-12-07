@@ -794,7 +794,9 @@ async fn a_released_annual_report_queues_one_refresh_per_fiscal_year(pool: PgPoo
 }
 
 #[sqlx::test]
-async fn an_annual_report_without_a_period_counts_for_its_publication_year(pool: PgPool) {
+async fn an_annual_report_without_a_period_counts_for_the_year_before_its_publication(
+    pool: PgPool,
+) {
     let rig = Rig::new(pool).await;
     rig.company("ACM").await;
     let release = annual("ACM", None, utc(2026, 3, 5, 7, 0), "en");
@@ -813,7 +815,13 @@ async fn an_annual_report_without_a_period_counts_for_its_publication_year(pool:
         .await
         .expect("run")
         .expect("exists");
-    assert_eq!(run.trigger_key.as_deref(), Some("2026"));
+    assert_eq!(run.trigger_key.as_deref(), Some("2025"));
+    let copy = annual("ACM", Some("2025"), utc(2026, 3, 5, 7, 0), "sv");
+    assert_eq!(
+        rig.triggers.on_annual_report(&copy).await.expect("handled"),
+        Some(Enqueued::AlreadyFired),
+        "a language copy with the period and one without are the same fiscal year"
+    );
     let stranger = annual("ZZZ", Some("2025"), utc(2026, 3, 5, 7, 0), "en");
     assert_eq!(
         rig.triggers

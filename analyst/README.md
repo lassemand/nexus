@@ -316,7 +316,11 @@ with `PROFILE_ENABLED=true` and `PREP_IMAGE` set.
     start queues nothing new;
   * a released **annual report** (the release consumer, after the decision was made, so it never
     delays it): trigger `annual_report`, once per fiscal year (the year of the report's fiscal period,
-    else of its publication), however many language copies arrive;
+    else the year before its publication, so language copies that disagree on carrying the period
+    still agree), however many language copies arrive. A report that arrives while a static run is
+    queued or running is not queued separately (one active static run per company): a run launched
+    before signal stored the report does not have it in `PROFILE_INPUT.reports`, and it reaches the
+    profile with the next refresh, a manual request or a re-registration;
   * the **admin API** on `127.0.0.1:ADMIN_PORT` (reached with `kubectl exec` or a port-forward, never
     over the network): `POST /profiles/<ticker>/<mic>/static` queues a `manual` run whatever the age
     of the profile: 202 `{"status": "queued", "run_id"}`, 200 `already_active`, 404 for a company

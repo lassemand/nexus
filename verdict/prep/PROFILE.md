@@ -31,9 +31,10 @@ What a good profile has:
 
 * `identity`: `names` (legal and short name), `isins` (every listed class), `share_classes`
   (with votes per share and whether listed), `reporting_currency`, `fiscal_year_end`;
-* `classification`: `gics` with all four levels (the most likely classification when the
-  company states none, saying so in `description`), and a `description` of what sets it
-  apart within it;
+* `classification`: `gics` with all four levels **only when a source states it** (the
+  company, the exchange, an index provider); otherwise leave `gics` out. A `description` of
+  what sets the company apart within its industry is welcome, and may say which sector it
+  most likely belongs to if it labels that as your own analysis;
 * `business`: what it sells to whom, the `segments` with revenue shares of the latest
   fiscal year, the `geographies` with theirs;
 * `competitors`: the listed and unlisted companies it competes with, each with `why`;

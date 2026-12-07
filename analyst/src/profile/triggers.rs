@@ -251,8 +251,10 @@ impl ProfileTriggers {
     }
 
     /// Queues a static refresh for a released annual report, once per fiscal
-    /// year (the year of its fiscal period, else of its publication). The two
-    /// language copies of a release, and a corrected one, fire it once.
+    /// year (the year of its fiscal period, else the year before its
+    /// publication: an annual report comes out after the year it covers, so the
+    /// language copies of one release agree whether or not each carries the
+    /// period). The language copies of a release fire it once.
     pub async fn on_annual_report(
         &self,
         release: &ReleaseInput,
@@ -270,7 +272,7 @@ impl ProfileTriggers {
             .as_deref()
             .and_then(|period| period.get(..4))
             .and_then(|year| year.parse::<i32>().ok())
-            .unwrap_or_else(|| release.published_at.year());
+            .unwrap_or_else(|| release.published_at.year() - 1);
         let key = year.to_string();
         Ok(Some(
             self.queue(
@@ -356,7 +358,10 @@ pub async fn run_registration_consumer(
                 }
                 Err(error) => {
                     warn!(%error, retry_in = ?pause, "registration not handled, will retry");
-                    tokio::time::sleep(pause).await;
+                    tokio::select! {
+                        () = &mut shutdown => return Ok(()),
+                        () = tokio::time::sleep(pause) => {}
+                    }
                     pause = (pause * 2).min(RETRY_MAX);
                 }
             }
