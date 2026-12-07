@@ -330,7 +330,10 @@ pub async fn follow<A: Api>(
     loop {
         let run = api
             .show(id)
-            .await?
+            .await
+            .map_err(|e| {
+                anyhow!("{e}. Test run {id} goes on; resume with: nexus analyst test status {id}")
+            })?
             .ok_or_else(|| anyhow!("no test run {id}"))?;
         print_new_steps(&run, &mut seen, out);
         let status = run.get("status").and_then(Value::as_str).unwrap_or("");
