@@ -5,6 +5,10 @@
 //! * `GET /readyz`: 200 once the accepted kernels are preloaded, 503 before.
 //! * `POST /kernels`: a Job's kernel or abort (`verdict/prep/README.md`, "The
 //!   upload"), authorised by the run's upload token.
+//! * `POST /profile-facts`: a profile Job's facts or abort, authorised by the
+//!   profile run's upload token (`analyst/README.md`, "Company profiles").
+//!   An upload that does not match the profile schema is 422 with every
+//!   problem; the run stays running so the Job can correct it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -62,6 +66,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .route("/kernels", post(post_kernel))
+        .route(
+            "/profile-facts",
+            post(crate::profile::upload::post_profile_facts),
+        )
         .with_state(state)
 }
 
@@ -73,11 +81,11 @@ async fn readyz(State(state): State<ApiState>) -> Response {
     }
 }
 
-fn error(status: StatusCode, message: &str) -> Response {
+pub(crate) fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-fn payload_too_large() -> Response {
+pub(crate) fn payload_too_large() -> Response {
     error(
         StatusCode::PAYLOAD_TOO_LARGE,
         &format!(
@@ -97,7 +105,7 @@ fn conflict() -> Response {
     error(StatusCode::CONFLICT, "the run is not running")
 }
 
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
     let token = token.trim();
@@ -105,7 +113,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Equal in time that depends only on the length.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -116,7 +124,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-fn clipped(text: &str) -> String {
+pub(crate) fn clipped(text: &str) -> String {
     text.chars().take(MAX_DETAIL_CHARS).collect()
 }
 

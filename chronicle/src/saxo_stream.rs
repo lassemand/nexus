@@ -1021,6 +1021,11 @@ async fn main() -> anyhow::Result<()> {
         )
         .context("invalid quote upstream buckets")?
         .set_buckets_for_metric(
+            Matcher::Full("saxo_bars_request_seconds".to_string()),
+            saxo_quotes::BARS_BUCKETS,
+        )
+        .context("invalid bars duration buckets")?
+        .set_buckets_for_metric(
             Matcher::Full("saxo_quote_stream_fanout_seconds".to_string()),
             saxo_quote_stream::FANOUT_BUCKETS,
         )
@@ -1038,6 +1043,7 @@ async fn main() -> anyhow::Result<()> {
         .set(1.0);
     alpha::saxo::api_metrics::describe();
     saxo_quotes::describe();
+    saxo_quotes::describe_bars();
     saxo_quote_stream::describe();
     describe_gauge!(
         "saxo_quote_instruments",
@@ -1163,6 +1169,15 @@ async fn main() -> anyhow::Result<()> {
         },
     );
     let quote_router = saxo_quotes::router(Arc::new(QuoteState {
+        bars: alpha::saxo::BarsClient::new(
+            reqwest::Client::builder()
+                .user_agent("nexus lasse.alm@gsfleet.io")
+                .timeout(saxo_quotes::BARS_DEADLINE)
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .context("failed to build bars HTTP client")?,
+            &args.saxo_api_base,
+        ),
         client: QuoteClient::new(quote_http, &args.saxo_api_base),
         token: quote_token.clone(),
         uics: quote_uics.clone(),

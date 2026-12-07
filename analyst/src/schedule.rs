@@ -90,6 +90,11 @@ impl SignalSchedule {
         SignalSchedule { pool, allowlist }
     }
 
+    /// The read-only pool on signal's database.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     fn allowed(&self, ticker: &str, mic: &str) -> bool {
         self.allowlist.is_empty() || self.allowlist.iter().any(|(t, m)| t == ticker && m == mic)
     }
