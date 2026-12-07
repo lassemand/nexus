@@ -171,20 +171,24 @@ async fn facts(
         .await
 }
 
-/// When each kind of run last succeeded: `(last_static, last_dynamic)`.
+/// When each kind of run last succeeded: `(last_static, last_dynamic)`, not
+/// after `until` when given (a point-in-time read has no later run dates).
 pub async fn last_runs(
     analyst: &PgPool,
     ticker: &str,
     mic: &str,
+    until: Option<DateTime<Utc>>,
 ) -> sqlx::Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
     let (static_at, dynamic_at): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
         "SELECT max(finished_at) FILTER (WHERE kind = 'static'),
                 max(finished_at) FILTER (WHERE kind = 'dynamic')
          FROM profile_runs
-         WHERE ticker = $1 AND exchange_mic = $2 AND status = 'succeeded'",
+         WHERE ticker = $1 AND exchange_mic = $2 AND status = 'succeeded'
+           AND ($3::timestamptz IS NULL OR finished_at <= $3)",
     )
     .bind(ticker)
     .bind(mic)
+    .bind(until)
     .fetch_one(analyst)
     .await?;
     Ok((static_at, dynamic_at))
@@ -295,7 +299,7 @@ pub async fn get_profile(
                 .push(fact_json(&row));
         }
     }
-    let (last_static, last_dynamic) = last_runs(analyst, ticker, mic).await?;
+    let (last_static, last_dynamic) = last_runs(analyst, ticker, mic, as_of).await?;
     let t = as_of.unwrap_or(now);
     let derived = if DERIVED_SECTIONS.iter().any(|s| wanted(s)) {
         let mut d = derived(signal, ticker, mic, t).await?;
@@ -461,8 +465,11 @@ pub async fn list_profiles(
     Ok(out)
 }
 
-/// The facts of a company added or superseded after `since`: each fact stored
-/// since then with the version it replaced (if any) beside it.
+/// The facts of a company stored after `since`, each with the version it
+/// replaced beside it. A fact is `superseded` (it replaced the version whose
+/// `superseded_at` is its own `observed_at`), `added` (nothing before it), or
+/// `history` (an older version stored already superseded by a backfill: it
+/// replaced nothing, and the current value did not change).
 pub async fn profile_changes(
     analyst: &PgPool,
     ticker: &str,
@@ -481,20 +488,27 @@ pub async fn profile_changes(
     .await?;
     let mut out = Vec::with_capacity(added.len());
     for new in added {
-        let old: Option<FactRow> = sqlx::query_as(&format!(
-            "SELECT {FACT_COLUMNS} FROM profile_facts
-             WHERE ticker = $1 AND exchange_mic = $2 AND section = $3 AND key = $4 AND id < $5
-             ORDER BY id DESC LIMIT 1"
-        ))
-        .bind(ticker)
-        .bind(mic)
-        .bind(&new.section)
-        .bind(&new.key)
-        .bind(new.id)
-        .fetch_optional(analyst)
-        .await?;
+        let history = new.superseded_at == Some(new.observed_at);
+        let old: Option<FactRow> = if history {
+            None
+        } else {
+            sqlx::query_as(&format!(
+                "SELECT {FACT_COLUMNS} FROM profile_facts
+                 WHERE ticker = $1 AND exchange_mic = $2 AND section = $3 AND key = $4
+                   AND id <> $5 AND superseded_at = $6
+                 ORDER BY id DESC LIMIT 1"
+            ))
+            .bind(ticker)
+            .bind(mic)
+            .bind(&new.section)
+            .bind(&new.key)
+            .bind(new.id)
+            .bind(new.observed_at)
+            .fetch_optional(analyst)
+            .await?
+        };
         out.push(json!({
-            "change": if old.is_some() { "superseded" } else { "added" },
+            "change": if history { "history" } else if old.is_some() { "superseded" } else { "added" },
             "at": new.observed_at,
             "section": new.section,
             "key": new.key,
@@ -505,12 +519,15 @@ pub async fn profile_changes(
     Ok(out)
 }
 
-/// The registered companies whose current profile matches every given filter:
+/// The registered companies (signal's `companies`; a company with stored facts
+/// that is no longer registered is left out) whose current profile matches every
+/// given filter:
 /// `gics_sector` and `gics_industry` (case-insensitive, whole value) against
 /// `classification/gics`, and `competitor_of` (a ticker, or `TICKER:MIC`, or a
 /// company name) against the entries of `competitors/competitors`.
 pub async fn find_companies(
     analyst: &PgPool,
+    signal: &PgPool,
     gics_sector: Option<&str>,
     gics_industry: Option<&str>,
     competitor_of: Option<&str>,
@@ -523,8 +540,14 @@ pub async fn find_companies(
         Some(value) if !value.is_empty() => (Some(value.to_owned()), None),
         _ => (None, None),
     };
-    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(&format!(
-        "SELECT g.ticker, g.exchange_mic, g.value::text, c.matched::text
+    let registered: std::collections::HashSet<(String, String)> =
+        sqlx::query_as::<_, (String, String)>("SELECT ticker, exchange_mic FROM companies")
+            .fetch_all(signal)
+            .await?
+            .into_iter()
+            .collect();
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT co.ticker, co.exchange_mic, g.value::text, c.matched::text
          FROM (SELECT ticker, exchange_mic FROM profile_facts GROUP BY ticker, exchange_mic) co
          LEFT JOIN profile_facts g ON g.ticker = co.ticker AND g.exchange_mic = co.exchange_mic
               AND g.section = 'classification' AND g.key = 'gics' AND g.superseded_at IS NULL
@@ -542,9 +565,8 @@ pub async fn find_companies(
          WHERE ($1::text IS NULL OR upper(g.value->>'sector') = upper($1))
            AND ($2::text IS NULL OR upper(g.value->>'industry') = upper($2))
            AND ($3::text IS NULL OR c.matched IS NOT NULL)
-         ORDER BY co.exchange_mic, co.ticker
-         LIMIT {LIST_LIMIT}"
-    ))
+         ORDER BY co.exchange_mic, co.ticker",
+    )
     .bind(gics_sector)
     .bind(gics_industry)
     .bind(competitor)
@@ -553,6 +575,8 @@ pub async fn find_companies(
     .await?;
     Ok(rows
         .into_iter()
+        .filter(|(ticker, mic, _, _)| registered.contains(&(ticker.clone(), mic.clone())))
+        .take(LIST_LIMIT)
         .map(|(ticker, mic, gics, matched)| {
             json!({
                 "ticker": ticker,
@@ -1025,6 +1049,130 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn a_backfilled_history_row_is_history_and_later_changes_pair_with_the_right_old(
+        pool: PgPool,
+    ) {
+        both(&pool).await;
+        let r = run(
+            &pool,
+            "AAA",
+            "XSTO",
+            "dynamic",
+            "succeeded",
+            Some("2026-03-01T00:00:00Z"),
+        )
+        .await;
+        let a = fact(
+            &pool,
+            r,
+            "AAA",
+            "board",
+            "members",
+            r#"["A"]"#,
+            Some("2026-05-01T00:00:00Z"),
+            "2026-05-02T00:00:00Z",
+        )
+        .await;
+        let b: i64 = sqlx::query_scalar(
+            "INSERT INTO profile_facts (ticker, exchange_mic, section, key, value, source_name, as_of,
+                 as_of_precision, known_from, timeless, observed_at, run_id, superseded_at)
+             VALUES ('AAA', 'XSTO', 'board', 'members', '[\"B\"]', 'Old report', '2026-01-01T00:00:00Z',
+                 'instant', '2026-01-01T00:00:00Z', false, '2026-07-01T00:00:00Z', $1, '2026-07-01T00:00:00Z')
+             RETURNING id",
+        )
+        .bind(r)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let c = fact(
+            &pool,
+            r,
+            "AAA",
+            "board",
+            "members",
+            r#"["C"]"#,
+            Some("2026-09-01T00:00:00Z"),
+            "2026-09-02T00:00:00Z",
+        )
+        .await;
+        assert!(a < b && b < c);
+
+        let changes = profile_changes(&pool, "AAA", "XSTO", at("2026-06-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0]["change"], "history");
+        assert!(changes[0]["old"].is_null());
+        assert_eq!(changes[0]["new"]["value"][0], "B");
+        assert_eq!(changes[1]["change"], "superseded");
+        assert_eq!(
+            changes[1]["old"]["value"][0], "A",
+            "C replaced A, not the history row B"
+        );
+        assert_eq!(changes[1]["new"]["value"][0], "C");
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn run_dates_of_a_point_in_time_read_stop_at_as_of(pool: PgPool) {
+        both(&pool).await;
+        run(
+            &pool,
+            "AAA",
+            "XSTO",
+            "static",
+            "succeeded",
+            Some("2026-02-01T00:00:00Z"),
+        )
+        .await;
+        run(
+            &pool,
+            "AAA",
+            "XSTO",
+            "static",
+            "succeeded",
+            Some("2026-11-01T00:00:00Z"),
+        )
+        .await;
+        let now = at("2026-12-01T00:00:00Z");
+        let current = get_profile(
+            &pool,
+            &pool,
+            "AAA",
+            "XSTO",
+            None,
+            Some(&["business".to_owned()]),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(current["last_static"], "2026-11-01T00:00:00Z");
+        let earlier = get_profile(
+            &pool,
+            &pool,
+            "AAA",
+            "XSTO",
+            Some(at("2026-03-01T00:00:00Z")),
+            Some(&["business".to_owned()]),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(earlier["last_static"], "2026-02-01T00:00:00Z");
+        let before = get_profile(
+            &pool,
+            &pool,
+            "AAA",
+            "XSTO",
+            Some(at("2026-01-01T00:00:00Z")),
+            Some(&["business".to_owned()]),
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(before["last_static"].is_null());
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn companies_are_found_by_sector_industry_and_competitor(pool: PgPool) {
         both(&pool).await;
         let r = run(
@@ -1097,7 +1245,32 @@ mod tests {
         )
         .await;
 
-        let sector = find_companies(&pool, Some("industrials"), None, None)
+        for ticker in ["AAA", "BBB", "CCC", "DDD"] {
+            company(&pool, ticker, "XSTO").await;
+        }
+        fact(
+            &pool,
+            r,
+            "DDD",
+            "competitors",
+            "competitors",
+            r#"[{"name":"Bee Co","ticker":"BBB","exchange_mic":"XSTO","why":"no gics yet"}]"#,
+            None,
+            "2026-01-11T00:00:00Z",
+        )
+        .await;
+        fact(
+            &pool,
+            r,
+            "GONE",
+            "competitors",
+            "competitors",
+            r#"[{"name":"Bee Co","ticker":"BBB","why":"unregistered"}]"#,
+            None,
+            "2026-01-11T00:00:00Z",
+        )
+        .await;
+        let sector = find_companies(&pool, &pool, Some("industrials"), None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1107,24 +1280,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["AAA", "BBB"]
         );
-        let industry = find_companies(&pool, Some("Industrials"), Some("Aerospace"), None)
+        let industry = find_companies(&pool, &pool, Some("Industrials"), Some("Aerospace"), None)
             .await
             .unwrap();
         assert_eq!(industry.len(), 1);
         assert_eq!(industry[0]["ticker"], "BBB");
         assert_eq!(industry[0]["gics"]["industry"], "Aerospace");
 
-        let lists_bbb = find_companies(&pool, None, None, Some("BBB"))
+        let lists_bbb = find_companies(&pool, &pool, None, None, Some("BBB"))
             .await
             .unwrap();
-        assert_eq!(lists_bbb.len(), 1);
-        assert_eq!(lists_bbb[0]["ticker"], "AAA");
+        assert_eq!(
+            lists_bbb
+                .iter()
+                .map(|c| c["ticker"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["AAA", "DDD"],
+            "a company without a gics fact is found, an unregistered one is not"
+        );
         assert_eq!(lists_bbb[0]["lists_as_competitor"]["why"], "same customers");
-        let with_mic = find_companies(&pool, None, None, Some("BBB:XCSE"))
+        assert!(lists_bbb[1]["gics"].is_null());
+        let with_mic = find_companies(&pool, &pool, None, None, Some("BBB:XCSE"))
             .await
             .unwrap();
         assert!(with_mic.is_empty());
-        let by_name = find_companies(&pool, None, None, Some("bee co"))
+        let by_name = find_companies(&pool, &pool, None, None, Some("bee co"))
             .await
             .unwrap();
         assert_eq!(
@@ -1132,13 +1312,13 @@ mod tests {
                 .iter()
                 .map(|c| c["ticker"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            ["AAA", "CCC"]
+            ["AAA", "CCC", "DDD"]
         );
-        let both_filters = find_companies(&pool, Some("Industrials"), None, Some("BBB"))
+        let both_filters = find_companies(&pool, &pool, Some("Industrials"), None, Some("BBB"))
             .await
             .unwrap();
         assert_eq!(both_filters.len(), 1);
-        assert!(find_companies(&pool, Some("Utilities"), None, None)
+        assert!(find_companies(&pool, &pool, Some("Utilities"), None, None)
             .await
             .unwrap()
             .is_empty());

@@ -264,7 +264,7 @@ impl InsightServer {
     }
 
     #[tool(
-        description = concat!("Get a registered company's profile, as known now or at a past date. The facts come from AUTOMATED RESEARCH: Claude agents read public sources (the company's reports and site, registers, news) and store each fact with its source name and URL, an as_of date (when the fact was published or true; a date-only as_of is the UTC day) and observed_at (when it was stored); they can be wrong or stale, so check the source. Sections: static (rebuilt rarely): identity, classification (GICS sector, industry group, industry, sub-industry, description), business, competitors, dependencies (customers, suppliers), watched_kpis (the KPIs the market watches, with why); dynamic (refreshed more often): board, management, shareholders, guidance, announcements_summary, short_positions; derived from signal's data: upcoming_events (scheduled reports) and insider_transactions (filed in the last year). Point in time: with as_of, each fact is the newest version that was known at that instant (a day-dated fact is known from the end of that day; a timeless fact at any instant), and the derived sections are as signal knew them then, so nothing later leaks in. Without as_of it is the current profile. last_static and last_dynamic are when the last successful run of each kind finished. ", glossary!())
+        description = concat!("Get a registered company's profile, as known now or at a past date. The facts come from AUTOMATED RESEARCH: Claude agents read public sources (the company's reports and site, registers, news) and store each fact with its source name and URL, an as_of date (when the fact was published or true; a date-only as_of is the UTC day) and observed_at (when it was stored); they can be wrong or stale, so check the source. Sections: static (rebuilt rarely): identity, classification (GICS sector, industry group, industry, sub-industry, description), business, competitors, dependencies (customers, suppliers), watched_kpis (the KPIs the market watches, with why); dynamic (refreshed more often): board, management, shareholders, guidance, announcements_summary, short_positions; derived from signal's data: upcoming_events (scheduled reports) and insider_transactions (filed in the last year). Point in time: with as_of, each fact is the newest version that was known at that instant (a day-dated fact is known from the end of that day; a timeless fact at any instant), and the derived sections are as signal knew them then, so nothing later leaks in. Without as_of it is the current profile. last_static and last_dynamic are when the last successful run of each kind finished (with as_of, not after it). ", glossary!())
     )]
     async fn get_company_profile(
         &self,
@@ -311,7 +311,7 @@ impl InsightServer {
     }
 
     #[tool(
-        description = concat!("List the changes to a company's profile since a date: each fact stored since then (change = added, or superseded when it replaced an earlier version), with the old and the new value side by side, each with source, as_of and observed_at. Facts come from automated research, so a change may be a correction of an earlier mistake rather than something that happened in the world; compare as_of with observed_at. ", glossary!())
+        description = concat!("List the changes to a company's profile since a date: each fact stored since then (change = added; superseded when it replaced an earlier version, whose value is given as old; history when a backfill stored an older version that replaced nothing), with the old and the new value side by side, each with source, as_of and observed_at. Facts come from automated research, so a change may be a correction of an earlier mistake rather than something that happened in the world; compare as_of with observed_at. ", glossary!())
     )]
     async fn profile_changes(
         &self,
@@ -337,7 +337,7 @@ impl InsightServer {
     }
 
     #[tool(
-        description = concat!("Find registered companies by their current profile: gics_sector and gics_industry (case-insensitive, whole GICS names such as Industrials and Aerospace & Defense) and competitor_of (a ticker, TICKER:MIC or company name): the companies whose competitors list names that company, with the entry that matched and why. Filters combine with AND; give at least one. Facts come from automated research, and a company without a profile yet is not found. ", glossary!())
+        description = concat!("Find registered companies by their current profile: gics_sector and gics_industry (case-insensitive, whole GICS names such as Industrials and Aerospace & Defense) and competitor_of (a ticker, TICKER:MIC or company name): the companies whose competitors list names that company, with the entry that matched and why. Filters combine with AND; give at least one. Only registered companies are searched. Facts come from automated research, and a company without a profile yet is not found. ", glossary!())
     )]
     async fn find_companies(
         &self,
@@ -583,6 +583,7 @@ impl InsightServer {
             "find_companies",
             profiles::find_companies(
                 analyst,
+                &self.pool,
                 gics_sector.as_deref().filter(|v| !v.trim().is_empty()),
                 gics_industry.as_deref().filter(|v| !v.trim().is_empty()),
                 competitor_of.as_deref().filter(|v| !v.trim().is_empty()),

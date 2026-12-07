@@ -95,6 +95,49 @@ impl Store {
         Ok(at)
     }
 
+    /// When the company's last successful run of `kind` (`static` or `dynamic`)
+    /// finished, not after `until` when given.
+    pub async fn last_profile_success(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        kind: &str,
+        until: Option<DateTime<Utc>>,
+    ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+        let (at,): (Option<DateTime<Utc>>,) = sqlx::query_as(
+            "SELECT max(finished_at) FROM profile_runs
+             WHERE ticker = $1 AND exchange_mic = $2 AND kind = $3 AND status = 'succeeded'
+               AND ($4::timestamptz IS NULL OR finished_at <= $4)",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(kind)
+        .bind(until)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(at)
+    }
+
+    /// The company's queued or running run of `kind`, if any.
+    pub async fn active_profile_run(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        kind: &str,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM profile_runs
+             WHERE ticker = $1 AND exchange_mic = $2 AND kind = $3 AND status IN ('queued', 'running')
+             ORDER BY id LIMIT 1",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(kind)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(id,)| id))
+    }
+
     /// Cancels the company's queued runs and returns them.
     pub async fn cancel_queued_profile_runs(
         &self,

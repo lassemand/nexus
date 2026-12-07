@@ -24,7 +24,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Deserialize;
 
 use super::triggers::{ManualOutcome, ProfileTriggers};
-use super::Profiles;
+use super::{Profile, Profiles};
 use crate::store::Store;
 
 /// The admin routes.
@@ -84,7 +84,25 @@ async fn show_profile(
         Some(parsed) => parsed,
         None => None,
     };
-    match state.profiles.profile(&ticker, &mic, as_of).await {
+    let read = async {
+        let profile = state
+            .profiles
+            .profile(&ticker, &mic, as_of)
+            .await
+            .map_err(|error| error.to_string())?;
+        let last_static = state
+            .store
+            .last_profile_success(&ticker, &mic, "static", as_of)
+            .await
+            .map_err(|error| error.to_string())?;
+        let last_dynamic = state
+            .store
+            .last_profile_success(&ticker, &mic, "dynamic", as_of)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>(profile_json(&profile, last_static, last_dynamic))
+    };
+    match read.await {
         Ok(profile) => (StatusCode::OK, Json(profile)).into_response(),
         Err(error) => {
             warn!(%ticker, %mic, %error, "cannot read a profile");
@@ -95,6 +113,52 @@ async fn show_profile(
                 .into_response()
         }
     }
+}
+
+/// The profile as the CLI and the MCP tool show it: each section an array of
+/// facts (`key`, `value`, `source` with `name` and `url`, `as_of`,
+/// `as_of_precision`, `observed_at`, `superseded_at`), the derived sections as
+/// arrays of rows beside them, and when the last static and dynamic runs
+/// finished (not after `as_of` for a point-in-time read).
+pub fn profile_json(
+    profile: &Profile,
+    last_static: Option<DateTime<Utc>>,
+    last_dynamic: Option<DateTime<Utc>>,
+) -> serde_json::Value {
+    let mut sections = serde_json::Map::new();
+    for (section, facts) in &profile.sections {
+        let rows: Vec<serde_json::Value> = facts
+            .values()
+            .map(|fact| {
+                json!({
+                    "key": fact.key,
+                    "value": fact.value,
+                    "source": {"name": fact.source_name, "url": fact.source_url},
+                    "as_of": fact.as_of,
+                    "as_of_precision": fact.as_of_precision,
+                    "observed_at": fact.observed_at,
+                    "superseded_at": fact.superseded_at,
+                })
+            })
+            .collect();
+        sections.insert(section.clone(), serde_json::Value::Array(rows));
+    }
+    sections.insert(
+        "upcoming_events".to_owned(),
+        serde_json::to_value(&profile.derived.upcoming_events).unwrap_or_default(),
+    );
+    sections.insert(
+        "insider_transactions".to_owned(),
+        serde_json::to_value(&profile.derived.insider_transactions).unwrap_or_default(),
+    );
+    json!({
+        "ticker": profile.ticker,
+        "exchange_mic": profile.exchange_mic,
+        "as_of": profile.as_of,
+        "last_static": last_static,
+        "last_dynamic": last_dynamic,
+        "sections": sections,
+    })
 }
 
 async fn show_run(State(state): State<ReadState>, Path(id): Path<i64>) -> Response {

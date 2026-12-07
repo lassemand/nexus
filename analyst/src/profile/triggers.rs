@@ -297,6 +297,13 @@ impl ProfileTriggers {
         if !self.signal.is_registered(ticker, exchange_mic).await? {
             return Ok(ManualOutcome::NotRegistered);
         }
+        if let Some(id) = self
+            .store
+            .active_profile_run(ticker, exchange_mic, "dynamic")
+            .await?
+        {
+            return Ok(ManualOutcome::AlreadyActive(id));
+        }
         let queued = self
             .store
             .enqueue_profile_run(
