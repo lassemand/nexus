@@ -75,6 +75,8 @@ pub struct NewTestRun {
     pub report_kind: String,
     /// The report's fiscal period, when known.
     pub fiscal_period: Option<String>,
+    /// The report's title, when known.
+    pub title: Option<String>,
     /// When the report was published.
     pub published_at: DateTime<Utc>,
     /// `published_at` minus `PREP_LEAD`.
@@ -111,6 +113,8 @@ pub struct TestRun {
     pub report_kind: String,
     /// The report's fiscal period.
     pub fiscal_period: Option<String>,
+    /// The report's title, when known.
+    pub title: Option<String>,
     /// When the report was published.
     pub published_at: DateTime<Utc>,
     /// Nothing published after this may be used.
@@ -155,7 +159,7 @@ impl TestRun {
 }
 
 const TEST_RUN_COLUMNS: &str = "id, ticker, exchange_mic, status, news_id, lang, report_kind, \
-     fiscal_period, published_at, cutoff, web_allowed, web_urls, lookahead_flags, error, \
+     fiscal_period, title, published_at, cutoff, web_allowed, web_urls, lookahead_flags, error, \
      kernel_id, created_at, preparing_at, deciding_at, simulating_at, finished_at";
 
 /// A test decision to store.
@@ -282,8 +286,8 @@ impl Store {
         }
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO test_runs (ticker, exchange_mic, news_id, lang, report_kind, fiscal_period,
-                                    published_at, cutoff, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                    published_at, cutoff, created_at, title)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              RETURNING id",
         )
         .bind(&new.ticker)
@@ -295,6 +299,7 @@ impl Store {
         .bind(new.published_at)
         .bind(new.cutoff)
         .bind(new.created_at)
+        .bind(&new.title)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -491,6 +496,24 @@ impl Store {
         .await?
         .rows_affected();
         Ok(moved > 0)
+    }
+
+    /// What a test run's kernel declared (`kernel.json`, as stored in the
+    /// kernel's metadata) and the failures of its acceptance, when it got that far.
+    pub async fn test_kernel_info(
+        &self,
+        test_run_id: i64,
+    ) -> Result<Option<(serde_json::Value, Option<String>, Option<serde_json::Value>)>, sqlx::Error>
+    {
+        sqlx::query_as(
+            "SELECT k.metadata, k.rejection_reason, p.checks
+             FROM kernels k
+             LEFT JOIN prep_runs p ON p.kernel_id = k.id
+             WHERE k.test_run_id = $1",
+        )
+        .bind(test_run_id)
+        .fetch_optional(&self.pool)
+        .await
     }
 
     /// The WASM of a test run's kernel, unless its code was already cleared.

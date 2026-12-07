@@ -125,13 +125,50 @@ kubectl -n analyst exec deploy/analyst -- curl -s localhost:8082/tests/7
 ```
 
 (`curl` has to exist in the image; otherwise port-forward the pod's loopback with
-`kubectl -n analyst port-forward pod/<pod> 8082`.) A run takes 10 to 30 minutes, almost all of it Claude's
+`kubectl -n analyst port-forward pod/<pod> 8082`.) The `nexus` CLI does this for you, below. A run takes 10 to 30 minutes, almost all of it Claude's
 work, and never delays a live preparation: it has its own limit, `TEST_MAX_CONCURRENT` (1). **Its results
 are not live insight.** They are in `test_runs`, `test_decisions`, `test_trades` and `test_observations`, in
 no live table, dashboard or Kafka topic. The prep agent keeps web access in a test run, so every run says
 `web_allowed` (its expectations may contain look-ahead that dates cannot reveal), lists every URL it
 fetched and flags the pages visibly dated after the cutoff. The kernel needs minute bars from saxo-stream
 (`GET /bars`), which may not reach back to an old report (`no_history`).
+
+### The `nexus analyst test` command
+
+```bash
+nexus analyst test <TICKER> [--mic <MIC>]     # start a run, follow it, print the report
+nexus analyst test status <id> [--no-follow]  # follow an active run, or show a finished one
+nexus analyst test list [--limit 20]          # recent runs: company, report, decision, pnl_pct, status
+```
+
+All three take `--json` (one JSON document on stdout, progress on stderr, for scripts) and `--context`
+(kube context, default `orbstack`); `test` and `test status` take `--no-follow`. The command opens a
+`kubectl port-forward deploy/analyst :8082` to a random local port for as long as it runs (no `curl` in the
+image needed, nothing exposed), so it needs `kubectl` and access to the cluster. The ticker is resolved like
+`nexus expect` does (Yahoo, or `--mic` as given); the analyst answers a company that is not registered or has
+no released report with one line, and a run already in progress with its id.
+
+It prints the target report and the cutoff, then reads the run every 5 s and prints each step with its time in
+the exchange's zone: preparing, accepted or rejected (every failed check listed), deciding, simulating, done.
+**Ctrl-C stops following, not the run**; it prints `nexus analyst test status <id>` to resume. The exit code is
+1 for a rejected or failed run.
+
+The report, at the end and from `status` for a finished run:
+
+1. the banner `TEST RUN: emulated past report, not live results`, the company, the report and the cutoff, and
+   `web allowed: may contain look-ahead` with the number of flagged URLs;
+2. the **decision rule**, in the agent's words (`decision_rule` of `kernel.json`);
+3. **what mattered and why**: one row per metric, primary first, with role, expected (source and date), found,
+   surprise and effect, and the metric's `why` under it; a missing value reads `missing`;
+4. the decision and its reason;
+5. **what the share did**: entry and exit time and price, marked as 1-minute bar high/low and not real quotes,
+   `pnl_pct`, and the observation horizons; a `no_buy`, `abstain` or `skipped_no_kernel` decision is labelled
+   a shadow decision, and `no_history` and the other statuses say why there is no trade;
+6. the **look-ahead audit**: the URLs the run flagged, if any.
+
+The report title comes from `special_events` and is shown as `(title not recorded)` when it is missing, as for
+a run queued before the analyst stored it. The kernel's declared metrics, rule and failed checks come from the
+admin API's `kernel` block.
 
 ## Dashboards
 

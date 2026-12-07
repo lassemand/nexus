@@ -39,6 +39,17 @@ pub fn local_date(exchange_mic: &str, utc: DateTime<Utc>) -> Option<NaiveDate> {
     Some((utc + Duration::hours(off)).date_naive())
 }
 
+/// The wall-clock time at `exchange_mic`'s own exchange at the instant `utc`,
+/// with the zone's IANA name. `None` for an unknown MIC.
+pub fn local_datetime(
+    exchange_mic: &str,
+    utc: DateTime<Utc>,
+) -> Option<(chrono::NaiveDateTime, &'static str)> {
+    let zone = timezone(exchange_mic)?;
+    let off = offset_hours(zone, utc)?;
+    Some(((utc + Duration::hours(off)).naive_utc(), zone))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +96,23 @@ mod tests {
     fn unknown_mic_has_no_local_date() {
         assert_eq!(timezone("XNAS"), None);
         assert_eq!(local_date("XNAS", Utc::now()), None);
+    }
+
+    #[test]
+    fn local_datetime_follows_the_exchange_zone() {
+        let winter = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+        let summer = Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+        let (stockholm, zone) = local_datetime("XSTO", winter).unwrap();
+        assert_eq!(zone, "Europe/Stockholm");
+        assert_eq!(stockholm.to_string(), "2026-01-15 13:00:00");
+        assert_eq!(
+            local_datetime("XSTO", summer).unwrap().0.to_string(),
+            "2026-07-15 14:00:00"
+        );
+        assert_eq!(
+            local_datetime("XHEL", summer).unwrap().0.to_string(),
+            "2026-07-15 15:00:00"
+        );
+        assert!(local_datetime("XXXX", summer).is_none());
     }
 }
