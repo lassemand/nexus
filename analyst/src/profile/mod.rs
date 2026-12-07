@@ -13,6 +13,7 @@
 
 pub mod admin;
 pub mod derived;
+pub mod input;
 pub mod job;
 pub mod queue;
 pub mod runs;

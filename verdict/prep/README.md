@@ -78,11 +78,28 @@ reports and notes predate it, and the target report is not among them. The Job k
   "languages": ["en", "sv"],
   "previous_reports": [{"news_id": "", "lang": "", "title": "", "published_at": "RFC 3339", "url": ""}],
   "notes": [{"note_id": "", "author": "", "created_at": "RFC 3339", "fiscal_period": null, "text": ""}],
-  "prep_started_at": "RFC 3339"
+  "prep_started_at": "RFC 3339",
+  "profile": {
+    "as_of": "RFC 3339 (prep_started_at)",
+    "sections": {"<section>": {"<key>": {"value": {}, "source_name": "", "source_url": "", "as_of": "RFC 3339"}}},
+    "derived": {"upcoming_events": [], "insider_transactions": []}
+  }
 }
 ```
 
 `previous_reports` are the company's 8 latest report releases published before `prep_started_at`.
+
+`profile` is the company's profile (`analyst/README.md`, "Company profiles") **as of `prep_started_at`**: per
+section and key the version known then, with its `value`, `source_name`, `source_url` and `as_of`, and the
+`derived` sections as signal knew them then. For a live preparation that is the instant it started; for a
+test run it is the cutoff, so no fact from after the report it replays can be in it. The field is absent for
+a company with no stored fact yet (the preparation goes ahead without it and the analyst logs that) and when
+the profile could not be read. The input travels in one environment variable, so it is kept under 120,000
+bytes: when it would be larger, the analyst drops the `announcements_summary` section first, then the derived
+`insider_transactions`, and only then the whole profile, and logs what it dropped.
+
+The agent records the profile facts it relied on in `kernel.json` as `profile_facts_used:
+[{"section", "key"}]`; the analyst stores it with the rest of `kernel.json` and does not check it.
 
 ## The upload
 
