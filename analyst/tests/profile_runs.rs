@@ -902,8 +902,24 @@ async fn the_admin_api_queues_a_static_run_on_request(pool: PgPool) {
     assert_eq!(status, 202, "{spaced}");
     let (status, body) = admin.post("/profiles/NOPE/XSTO/static").await;
     assert_eq!(status, 403, "outside the allowlist: {body}");
-    let (status, _) = admin.post("/profiles/ACM/XSTO/dynamic").await;
-    assert_eq!(status, 404, "only the static run is offered");
+    let (status, dynamic) = admin.post("/profiles/ACM/XSTO/dynamic").await;
+    assert_eq!(
+        status, 202,
+        "a dynamic run is queued beside the static one: {dynamic}"
+    );
+    let dynamic_run = rig
+        .world
+        .store
+        .profile_run(dynamic["run_id"].as_i64().expect("a run id"))
+        .await
+        .expect("run")
+        .expect("exists");
+    assert_eq!(
+        (dynamic_run.kind.as_str(), dynamic_run.trigger.as_str()),
+        ("dynamic", "manual")
+    );
+    let (status, _) = admin.post("/profiles/ACM/XSTO/section").await;
+    assert_eq!(status, 404, "only the static and dynamic runs are offered");
 }
 
 #[sqlx::test]
