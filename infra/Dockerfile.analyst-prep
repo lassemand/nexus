@@ -151,15 +151,18 @@ RUN printf '%s\n' \
 # The pre-built target directory: the template and the dependencies a kernel may
 # add, built once the way a kernel is built (release for wasm32, and the test
 # build). Only the kernel and the SDK are rebuilt at runtime, because their paths
-# differ; every registry crate is reused.
+# differ; every registry crate is reused. It is built as root and copied by the
+# prep user (workspace.sh), so it must be readable by everyone: no incremental
+# state (owner-only lock files, and useless in a copied cache) and a+rX after.
 COPY --from=vendor /opt/vendor-src /opt/prebuild-src
 RUN set -eux; \
-    export CARGO_HOME=/tmp/prebuild-cargo CARGO_TARGET_DIR=/opt/prebuilt/target; \
+    export CARGO_HOME=/tmp/prebuild-cargo CARGO_TARGET_DIR=/opt/prebuilt/target CARGO_INCREMENTAL=0; \
     mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR"; \
     cp /opt/cargo-config.toml "$CARGO_HOME/config.toml"; \
     cd /opt/prebuild-src/kernel; \
     cargo build --release --target wasm32-unknown-unknown; \
     cargo test --no-run; \
+    chmod -R a+rX "$CARGO_TARGET_DIR"; \
     rm -rf "$CARGO_HOME" /opt/prebuild-src
 
 # The version is fixed by the image, so the CLI must not replace itself.
