@@ -269,6 +269,55 @@ impl World {
         }
     }
 
+    /// Stores one profile fact of `ticker` on XSTO, written by its own
+    /// succeeded static run: dated `as_of`, readable from `known_from` on, and
+    /// superseding the section/key's current version.
+    pub async fn profile_fact(
+        &self,
+        ticker: &str,
+        section: &str,
+        key: &str,
+        value: serde_json::Value,
+        as_of: DateTime<Utc>,
+        known_from: DateTime<Utc>,
+    ) {
+        let (run_id,): (i64,) = sqlx::query_as(
+            "INSERT INTO profile_runs (ticker, exchange_mic, kind, trigger, status, started_at, finished_at) \
+             VALUES ($1, 'XSTO', 'static', 'manual', 'succeeded', $2, $2) RETURNING id",
+        )
+        .bind(ticker)
+        .bind(known_from)
+        .fetch_one(&self.analyst)
+        .await
+        .expect("profile run");
+        sqlx::query(
+            "UPDATE profile_facts SET superseded_at = $4 \
+             WHERE ticker = $1 AND section = $2 AND key = $3 AND exchange_mic = 'XSTO' AND superseded_at IS NULL",
+        )
+        .bind(ticker)
+        .bind(section)
+        .bind(key)
+        .bind(known_from)
+        .execute(&self.analyst)
+        .await
+        .expect("supersede");
+        sqlx::query(
+            "INSERT INTO profile_facts (ticker, exchange_mic, section, key, value, source_name, source_url, \
+                 as_of, as_of_precision, known_from, timeless, observed_at, run_id) \
+             VALUES ($1, 'XSTO', $2, $3, $4, 'the annual report', 'https://example.com/ar', $5, 'instant', $6, false, $6, $7)",
+        )
+        .bind(ticker)
+        .bind(section)
+        .bind(key)
+        .bind(value)
+        .bind(as_of)
+        .bind(known_from)
+        .bind(run_id)
+        .execute(&self.analyst)
+        .await
+        .expect("profile fact");
+    }
+
     pub async fn add_company(&self, ticker: &str, mic: &str) {
         sqlx::query(
             "INSERT INTO companies (ticker, exchange_mic, currency) VALUES ($1, $2, 'SEK')",

@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::metrics;
+use crate::profile::input::{fit, profile_input, MAX_PREP_INPUT_BYTES};
+use crate::profile::Profiles;
 use crate::schedule::{Company, PastReport, SignalSchedule};
 use crate::scheduler::{LaunchError, LaunchInfo, PrepLauncher, PrepRequest};
 
@@ -42,6 +44,9 @@ pub const PREP_SECRET: &str = "analyst-prep-secret";
 pub const API_KEY_KEY: &str = "ANTHROPIC_API_KEY";
 /// How long a finished Job is kept, so its logs can be read.
 pub const JOB_TTL: Duration = Duration::from_secs(24 * 3600);
+/// How long reading the profile may take before the preparation goes ahead
+/// without it.
+pub const PROFILE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many previous reports `PREP_INPUT` lists.
 pub const PREVIOUS_REPORTS: i64 = 8;
 /// The uid and gid of the prep image's user.
@@ -126,8 +131,13 @@ pub struct PrepInput {
     pub previous_reports: Vec<InputPreviousReport>,
     /// The notes for the report.
     pub notes: Vec<InputNote>,
-    /// When the preparation started (RFC 3339).
+    /// When the preparation started (RFC 3339); for a test run, its cutoff.
     pub prep_started_at: String,
+    /// The company's profile as of `prep_started_at`, with each fact's value,
+    /// source and `as_of` (`profile::input`). Absent when the company has no
+    /// profile yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<serde_json::Value>,
 }
 
 /// `PREP_INPUT.company`.
@@ -264,6 +274,7 @@ pub fn prep_input(
             })
             .collect(),
         prep_started_at: rfc3339(prep_started_at),
+        profile: None,
     })
 }
 
@@ -530,6 +541,7 @@ pub(crate) async fn create_job(
 pub struct KubeLauncher {
     jobs: Api<Job>,
     signal: SignalSchedule,
+    profiles: Option<Profiles>,
     settings: JobSettings,
 }
 
@@ -544,11 +556,88 @@ impl KubeLauncher {
         KubeLauncher {
             jobs: Api::namespaced(client, &settings.namespace),
             signal,
+            profiles: None,
             settings,
         }
     }
 
-    async fn input(
+    /// Gives every preparation the company's profile as of its start (a test
+    /// run's cutoff), as `PREP_INPUT.profile`.
+    pub fn with_profiles(mut self, profiles: Profiles) -> KubeLauncher {
+        self.profiles = Some(profiles);
+        self
+    }
+
+    /// `PREP_INPUT` for `request`, as of its `started_at`: the previous
+    /// reports, the notes and the profile, with the profile trimmed if the
+    /// input would not fit one environment variable.
+    pub async fn input_for(&self, request: &PrepRequest) -> Result<PrepInput, LaunchError> {
+        let started = std::time::Instant::now();
+        let mut input = self.base_input(request, request.started_at).await?;
+        input.profile = self.profile_of(request).await;
+        let dropped = fit(&mut input, MAX_PREP_INPUT_BYTES);
+        if !dropped.is_empty() {
+            warn!(
+                ticker = %request.target.ticker,
+                exchange_mic = %request.target.exchange_mic,
+                run_id = request.run_id,
+                ?dropped,
+                limit = MAX_PREP_INPUT_BYTES,
+                "PREP_INPUT is too large for an environment variable: trimmed the profile"
+            );
+        }
+        debug!(run_id = request.run_id, took = ?started.elapsed(), "PREP_INPUT built");
+        Ok(input)
+    }
+
+    async fn profile_of(&self, request: &PrepRequest) -> Option<serde_json::Value> {
+        let profiles = self.profiles.as_ref()?;
+        let target = &request.target;
+        let read = tokio::time::timeout(
+            PROFILE_READ_TIMEOUT,
+            profiles.profile(
+                &target.ticker,
+                &target.exchange_mic,
+                Some(request.started_at),
+            ),
+        )
+        .await;
+        match read {
+            Ok(Ok(profile)) => {
+                let value = profile_input(&profile);
+                if value.is_none() {
+                    info!(
+                        ticker = %target.ticker,
+                        exchange_mic = %target.exchange_mic,
+                        run_id = request.run_id,
+                        "the company has no profile yet: the preparation proceeds without one"
+                    );
+                }
+                value
+            }
+            Ok(Err(error)) => {
+                warn!(
+                    ticker = %target.ticker,
+                    exchange_mic = %target.exchange_mic,
+                    run_id = request.run_id,
+                    %error,
+                    "cannot read the company profile: the preparation proceeds without one"
+                );
+                None
+            }
+            Err(_) => {
+                warn!(
+                    ticker = %target.ticker,
+                    exchange_mic = %target.exchange_mic,
+                    run_id = request.run_id,
+                    "reading the company profile timed out: the preparation proceeds without one"
+                );
+                None
+            }
+        }
+    }
+
+    async fn base_input(
         &self,
         request: &PrepRequest,
         now: DateTime<Utc>,
@@ -580,7 +669,7 @@ impl KubeLauncher {
 #[async_trait]
 impl PrepLauncher for KubeLauncher {
     async fn launch(&self, request: &PrepRequest) -> Result<LaunchInfo, LaunchError> {
-        let input = self.input(request, request.started_at).await?;
+        let input = self.input_for(request).await?;
         let input_json = serde_json::to_string(&input)
             .map_err(|error| LaunchError(format!("cannot encode PREP_INPUT: {error}")))?;
         let token = UploadToken::generate()?;

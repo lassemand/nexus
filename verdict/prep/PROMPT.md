@@ -29,8 +29,14 @@ This is a **test run**. The report below has in fact already been published; pre
 ## Where things are
 
 * `/work/input.json`: the task (the company, the report, the languages it publishes in, links to
-  its previous 8 report releases, the user's notes, and `prep_started_at`: the instant the
-  preparation started, which is the date you must not look past).
+  its previous 8 report releases, the user's notes, the company's `profile` when it has one, and
+  `prep_started_at`: the instant the preparation started, which is the date you must not look past).
+  The `profile` is what the analyst knows about the company **as of `prep_started_at`**: sourced
+  facts by section (`identity`, `classification`, `business`, `competitors`, `dependencies`,
+  `watched_kpis`, `board`, `management`, `shareholders`, `guidance`, ...), each with its `value`,
+  `source_name`, `source_url` and `as_of`, and `derived` (the company's upcoming scheduled reports
+  and its recent insider transactions). It is absent for a company with no profile yet; then work
+  from the reports and the web as before.
 * `/work/kernel`: your crate (the template). You may change ONLY `src/lib.rs`, files under
   `tests/`, and the `[dependencies]` of `Cargo.toml`, where you may add only `memchr = "2.8"`,
   `aho-corasick = "1.1"` and `regex = "1.12"`, default features, exactly these requirements:
@@ -56,7 +62,15 @@ This is a **test run**. The report below has in fact already been published; pre
 3. **Research the expectations** for this report: analyst consensus, company guidance,
    management targets, last year's figures and the trend, and the KPIs this company's share price
    reacts to. Read every note in `input.json` (`notes`): each is the user's context for this report.
-   Say, per note, how you used it (in `notes_used`).
+   Say, per note, how you used it (in `notes_used`). If `input.json` has a `profile`, start from it:
+   its `watched_kpis` are the KPIs the market watches and why, a good first list of candidate
+   metrics, and its `guidance` (and the guidance and consensus context in `business` and
+   `management`) is where to begin on expectations. **Do not trust it blindly.** A profile fact
+   is a lead with a source and a date, not a verified expectation: check it against the previous
+   reports and a source of your own, and when a metric's `expected` comes from the profile, cite
+   the profile fact's own source (`source_name`, `source_url`) and its `as_of` as the
+   expectation's source and `source_date`. Record every profile fact you relied on in
+   `profile_facts_used`.
 4. **Choose 3 to 8 metrics** that decide whether this report is a success. The person who reviews
    your kernel wants to understand **why each metric moves the share price**: make that obvious
    from `kernel.json` alone. For each metric record:
@@ -141,6 +155,7 @@ This is a **test run**. The report below has in fact already been published; pre
     }
   ],
   "notes_used": [{"note_id": "...", "how": "..."}],
+  "profile_facts_used": [{"section": "watched_kpis", "key": "kpis"}],
   "model": "the model you are",
   "generated_at": "RFC 3339 instant"
 }
@@ -157,6 +172,9 @@ This is a **test run**. The report below has in fact already been published; pre
      with at least one `buy`, one `no_buy`, and one `abstain` because a metric is missing. `metrics`
      is the array `decide` gets (`key`, `current`, `prior`, `unit`); `why` says which part of the
      rule applies.
+   * `profile_facts_used` lists the `{section, key}` of every `input.json` `profile` fact you used to
+     choose a metric or an expectation, and is `[]` when there is no profile or you used none; it is
+     shown next to the metrics later and is not checked.
    * `rung` is the ladder rung (1 to 4) of the main lookup; `why_not_faster` is required above 1.
 
 10. **Know what is checked.** The analyst runs your WASM with `kernel.json` and the uploaded

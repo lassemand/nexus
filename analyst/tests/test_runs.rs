@@ -18,8 +18,8 @@ use analyst::launcher::{JOB_TTL, PREP_SECRET};
 use analyst::testrun::bars::Bar;
 use analyst::{
     BarSource, Bars, BarsError, JobSettings, KernelRegistry, KernelRuntime, KubeLauncher, NewNote,
-    PrepInput, PrepWatcher, PriceKind, ReportError, ReportSource, RequestError, RuntimeConfig,
-    Scheduler, SchedulerConfig, SessionsCache, SimSettings, TestConfig, TestRuns,
+    PrepInput, PrepWatcher, PriceKind, Profiles, ReportError, ReportSource, RequestError,
+    RuntimeConfig, Scheduler, SchedulerConfig, SessionsCache, SimSettings, TestConfig, TestRuns,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -302,11 +302,11 @@ impl Lab {
             .execute(&w.signal_writer)
             .await
             .expect("company details");
-        let launcher = Arc::new(KubeLauncher::new(
-            kube.client(),
-            w.signal.clone(),
-            job_settings(),
-        ));
+        let launcher = Arc::new(
+            KubeLauncher::new(kube.client(), w.signal.clone(), job_settings()).with_profiles(
+                Profiles::new(w.store.clone(), w.signal.pool().clone(), w.clock.clone()),
+            ),
+        );
         let runtime = Arc::new(KernelRuntime::new(RuntimeConfig::default()).expect("engine"));
         let reports = Arc::new(FakeReports::default());
         reports
@@ -1157,4 +1157,61 @@ async fn a_kernel_that_cannot_be_loaded_ends_the_run_without_calling_mfn(pool: P
     assert_eq!(lab.bars.asked(), 0);
     lab.tests.tick().await;
     assert_eq!(lab.reports.calls(), 0, "and the run does not come back");
+}
+
+#[sqlx::test]
+async fn a_test_run_gets_the_profile_as_of_its_cutoff_not_as_of_now(pool: PgPool) {
+    let lab = Lab::start(pool, Ok(good_bars()), 1).await;
+    lab.history().await;
+    lab.w
+        .profile_fact(
+            "AAA",
+            "watched_kpis",
+            "kpis",
+            json!([{"name": "order intake"}]),
+            utc(2026, 9, 1, 0, 0),
+            utc(2026, 10, 1, 0, 0),
+        )
+        .await;
+    lab.w
+        .profile_fact(
+            "AAA",
+            "guidance",
+            "in_force",
+            json!({"text": "given at the report itself"}),
+            utc(2026, 11, 10, 6, 0),
+            utc(2026, 11, 20, 0, 0),
+        )
+        .await;
+    let id = lab.start_run().await;
+    lab.tests.tick().await;
+    let input: PrepInput =
+        serde_json::from_str(&env(&lab.job(), "PREP_INPUT").expect("input")).expect("json");
+    let profile = input.profile.expect("a profile");
+    assert_eq!(
+        profile["as_of"], "2026-11-09T18:00:00Z",
+        "the cutoff of run {id}, not the instant it was started"
+    );
+    let sections: Vec<&str> = profile["sections"]
+        .as_object()
+        .expect("sections")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        sections,
+        ["watched_kpis"],
+        "a fact known only after the cutoff is absent"
+    );
+    let now_facts = lab
+        .w
+        .store
+        .profile_facts("AAA", "XSTO", Some(now()))
+        .await
+        .expect("facts");
+    assert_eq!(
+        now_facts.len(),
+        2,
+        "the same facts read as of now include the late one: it is the cutoff that hides it"
+    );
 }

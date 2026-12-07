@@ -144,7 +144,11 @@ input="$(jq -n '{company: {ticker: "ACM", exchange_mic: "XSTO", name: "Acme", mf
    report: {kind: "interim", fiscal_period: "Q2 2026", expected_at: "2026-08-19T07:00:00Z", expected_time_known: true},
    languages: ["en", "sv"],
    previous_reports: [{news_id: "id-1", lang: "en"}, {news_id: "id-2", lang: "en"}, {news_id: "id-3", lang: "sv"}, {news_id: "gone", lang: "en"}],
-   notes: [], prep_started_at: "2026-08-18T19:00:00Z"}')"
+   notes: [], prep_started_at: "2026-08-18T19:00:00Z",
+   profile: {as_of: "2026-08-18T19:00:00Z",
+     sections: {watched_kpis: {kpis: {value: [{name: "order intake", why: "leads sales"}], source_name: "annual report",
+                                      source_url: "https://example.com/ar", as_of: "2026-03-01T00:00:00Z"}}},
+     derived: {upcoming_events: [], insider_transactions: []}}}')"
 
 mkdir -p "$tmp/cg-full" "$tmp/cg-nomem" "$tmp/cg-none"
 printf 'usage_usec 812500000\nuser_usec 800000000\nsystem_usec 12500000\n' | tee "$tmp/cg-full/cpu.stat" > "$tmp/cg-nomem/cpu.stat"
@@ -191,6 +195,20 @@ jq -e '[.fixtures[] | select(.foreign == false) | .news_id + ":" + .lang] | sort
 jq -e '[.fixtures[] | select(.foreign == true)] | length == 1 and .[0].news_id == "other-9" and .[0].lang == "en"' "$up" >/dev/null || fail "foreign fixture wrong"
 jq -e '.fixtures[] | select(.news_id == "id-1") | .text == "Acme: Interim report\n\nNet sales were 5 (4).\n"' "$up" >/dev/null || fail "fixture text is not exact (title, blank line, text)"
 grep -q "previous reports not found in the feed: gone" "$tmp/out-ok.log" || fail "a missing report was not reported"
+
+echo "== the profile reaches the agent in input.json as it was given, and a run without one works"
+jq -e '.profile.as_of == "2026-08-18T19:00:00Z"
+       and .profile.sections.watched_kpis.kpis.source_name == "annual report"
+       and .profile.sections.watched_kpis.kpis.value[0].name == "order intake"
+       and .profile.derived.upcoming_events == []' "$tmp/work-ok/input.json" >/dev/null \
+  || fail "the profile did not reach input.json: $(jq -c '.profile' "$tmp/work-ok/input.json")"
+input_with_profile="$input"
+input="$(jq -c 'del(.profile)' <<<"$input")"
+run_entrypoint ok || { cat "$tmp/out-ok.log" >&2; fail "entrypoint failed for a company without a profile"; }
+jq -e 'has("profile") | not' "$tmp/work-ok/input.json" >/dev/null || fail "a profile appeared from nowhere"
+jq -e '.kernel.lookup == "skeleton"' "$tmp/uploads/0.json" >/dev/null || fail "no kernel was uploaded without a profile"
+input="$input_with_profile"
+run_entrypoint ok || { cat "$tmp/out-ok.log" >&2; fail "entrypoint failed after restoring the profile"; }
 
 echo "== a live run's prompt has no test section"
 prompt="$tmp/work-ok/prompt-seen.txt"

@@ -123,6 +123,26 @@ the share price**, from `kernel.json` alone. Every metric declares:
 `decide` cannot read `kernel.json`: write each expectation into the code as a
 constant, the same value as `expected.value`.
 
+## The company profile
+
+`/work/input.json` may have a `profile`: sourced facts about the company as of `prep_started_at` (its sector
+and business, competitors, the KPIs the market watches and why, management, shareholders, guidance, and the
+company's upcoming reports and recent insider transactions), each with its `source_name`, `source_url` and
+`as_of`. Use it as a starting point, not as the answer:
+
+* Take the `watched_kpis` as your first list of candidate metrics and the reason the market watches each
+  (that reason is raw material for the metric's `why`, the mechanism, which you must still state for **this**
+  report and check against the company's previous reports).
+* Take `guidance` and the guidance and consensus context as where to begin on a metric's `expected`.
+* **Do not trust a fact blindly.** It is a lead with a source and a date. Verify it against the previous
+  reports or a source of your own, and when an `expected` comes from a profile fact, cite that fact's own
+  source and date as the expectation's `source` and `source_date` (the `lookahead` check still applies to it).
+* Record every fact you relied on in `kernel.json` as `profile_facts_used: [{"section": ..., "key": ...}]`
+  (`[]` when there is no profile or you used none). It is shown next to the metrics for the reviewer and is
+  not checked.
+
+No profile in the input means the company has none yet: prepare from the reports and the web as usual.
+
 ## Test runs
 
 When your prompt starts with **TEST MODE**, the report you are preparing for has in fact been published, and

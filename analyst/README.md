@@ -378,6 +378,24 @@ On the first start with profiles enabled the backfill queues every registered co
 profile; `ANALYST_TICKERS` limits it for a trial, and `PROFILE_MAX_CONCURRENT` paces it. The cost of a
 run is bounded by `PROFILE_STATIC_BUDGET_USD` per Claude Code run (two runs at most).
 
+### The profile in `PREP_INPUT`
+
+Every preparation starts from the company's profile (`profile/input.rs`, NEX-322). The launcher
+(`KubeLauncher::input_for`) reads `Profiles::profile(ticker, mic, Some(request.started_at))` and puts it in
+`PREP_INPUT.profile`: per section and key the version known at that instant with its `value`, `source_name`,
+`source_url` and `as_of`, and the `derived` sections as signal knew them then. `started_at` is the start of a
+live preparation and the **cutoff** of a test run, so a test run never sees a fact that became known after the
+report it replays (test `a_test_run_gets_the_profile_as_of_its_cutoff_not_as_of_now`). The field is absent for
+a company with no stored fact yet (logged at info, the preparation goes ahead) and when the read fails or
+takes over `PROFILE_READ_TIMEOUT` (5 s; logged at warn). Because the input is one environment variable and
+`execve` caps a string at 128 KiB, `fit` keeps the JSON under `MAX_PREP_INPUT_BYTES` (120,000): when it is
+larger it drops `announcements_summary` first, then `derived.insider_transactions`, then the whole profile,
+and logs what it dropped (warn); reports and notes are never touched. Reading it adds a few milliseconds (a
+test holds the median under 200 ms). The prompt tells the agent to start from `watched_kpis` and the guidance
+context, to verify rather than trust, to cite the fact's own source for an expectation that comes from it,
+and to list what it used in `kernel.json` as `profile_facts_used: [{section, key}]` (stored with the rest of
+`kernel.json`, not checked: the acceptance rules are unchanged).
+
 ## Test runs
 
 A **test run** emulates a registered company's **latest released** quarterly or annual report as if it

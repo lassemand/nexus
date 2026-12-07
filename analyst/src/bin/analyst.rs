@@ -34,10 +34,10 @@ use analyst::profile::watch::ProfileWatcher;
 use analyst::{
     preload, run_quote_stream, run_release_consumer, Config, HttpBarSource, HttpQuoteSource,
     HttpReportSource, JobSettings, KafkaDecisionSink, KafkaTradeSink, KernelRegistry,
-    KernelRuntime, KubeLauncher, NoopLauncher, NoteHandler, PrepLauncher, PrepWatcher, QuoteBook,
-    ReleaseProcessor, RunnerSettings, RuntimeConfig, Scheduler, SchedulerConfig, SessionsCache,
-    SignalSchedule, Store, StreamTimings, SystemClock, TestConfig, TestRuns, TradeRunner,
-    WatchUpdater,
+    KernelRuntime, KubeLauncher, NoopLauncher, NoteHandler, PrepLauncher, PrepWatcher, Profiles,
+    QuoteBook, ReleaseProcessor, RunnerSettings, RuntimeConfig, Scheduler, SchedulerConfig,
+    SessionsCache, SignalSchedule, Store, StreamTimings, SystemClock, TestConfig, TestRuns,
+    TradeRunner, WatchUpdater,
 };
 use anyhow::{Context, Result};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -177,11 +177,11 @@ async fn main() -> Result<()> {
         .as_ref()
         .map(|(client, settings)| (client.clone(), settings.namespace.clone()));
     let launcher: Arc<dyn PrepLauncher> = match &kube {
-        Some((client, settings)) => Arc::new(KubeLauncher::new(
-            client.clone(),
-            signal.clone(),
-            settings.clone(),
-        )),
+        Some((client, settings)) => Arc::new(
+            KubeLauncher::new(client.clone(), signal.clone(), settings.clone()).with_profiles(
+                Profiles::new(store.clone(), signal.pool().clone(), clock.clone()),
+            ),
+        ),
         None => Arc::new(NoopLauncher),
     };
     let sessions = SessionsCache::default();
