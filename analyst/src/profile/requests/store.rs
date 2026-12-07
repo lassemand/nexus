@@ -251,18 +251,18 @@ impl Store {
         Ok(())
     }
 
-    /// How many issues were filed at or after `since`.
-    pub async fn request_issues_filed_since(
+    /// When the issues filed at or after `since` were filed, oldest first.
+    pub async fn request_issue_times_since(
         &self,
         since: DateTime<Utc>,
-    ) -> Result<i64, sqlx::Error> {
-        let (count,): (i64,) = sqlx::query_as(
-            "SELECT count(*) FROM profile_data_request_issues WHERE created_at >= $1",
+    ) -> Result<Vec<DateTime<Utc>>, sqlx::Error> {
+        let rows: Vec<(DateTime<Utc>,)> = sqlx::query_as(
+            "SELECT created_at FROM profile_data_request_issues WHERE created_at >= $1 ORDER BY created_at, id",
         )
         .bind(since)
-        .fetch_one(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(count)
+        Ok(rows.into_iter().map(|(at,)| at).collect())
     }
 
     /// Whether the company filed or commented on the issue at or after `since`.
@@ -285,21 +285,6 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         Ok(found.is_some())
-    }
-
-    /// The profile runs whose requests were filed or commented on the issue
-    /// (id and when the request was stored), oldest first.
-    pub async fn runs_asking_for_issue(
-        &self,
-        linear_issue_id: &str,
-    ) -> Result<Vec<(i64, DateTime<Utc>)>, sqlx::Error> {
-        sqlx::query_as(
-            "SELECT run_id, min(created_at) FROM profile_data_requests
-             WHERE linear_issue_id = $1 GROUP BY run_id ORDER BY min(created_at), run_id",
-        )
-        .bind(linear_issue_id)
-        .fetch_all(&self.pool)
-        .await
     }
 
     /// Marks a request handled: `filed`, `commented`, `skipped_recent` or
@@ -346,22 +331,23 @@ impl Store {
         Ok(())
     }
 
-    /// Notes why a request still waits (the daily cap) without counting a failure.
-    pub async fn note_data_request_waiting(&self, id: i64, why: &str) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE profile_data_requests SET last_error = $2 WHERE id = $1")
-            .bind(id)
-            .bind(why)
-            .execute(&self.pool)
-            .await?;
+    /// Holds a request back until `next_attempt_at` (a slot of the daily cap
+    /// frees then), without counting a failure. Until then it is not due, so it
+    /// does not crowd the batch of requests a pass handles.
+    pub async fn defer_data_request(
+        &self,
+        id: i64,
+        why: &str,
+        next_attempt_at: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE profile_data_requests SET last_error = $2, next_attempt_at = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(why)
+        .bind(next_attempt_at)
+        .execute(&self.pool)
+        .await?;
         Ok(())
-    }
-
-    /// Requests still waiting to be filed.
-    pub async fn pending_data_requests(&self) -> Result<i64, sqlx::Error> {
-        let (count,): (i64,) =
-            sqlx::query_as("SELECT count(*) FROM profile_data_requests WHERE status = 'pending'")
-                .fetch_one(&self.pool)
-                .await?;
-        Ok(count)
     }
 }

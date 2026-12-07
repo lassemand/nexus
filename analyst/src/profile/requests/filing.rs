@@ -9,7 +9,9 @@
 //!   <source>`, assigned to `PROFILE_REQUEST_ASSIGNEE`, label `data-request`,
 //!   state Backlog, and no `session:` label, so conductor never dispatches it;
 //! * at most `PROFILE_REQUEST_MAX_NEW_PER_DAY` new issues in any 24 hours; the
-//!   other requests wait, still pending, until one slot is free again;
+//!   other requests wait, still pending, with their next attempt set to when a
+//!   slot frees (the oldest issue of the window leaves it), so they are not due,
+//!   and do not crowd the batch, until then;
 //! * at most one comment per issue and company in 30 days (a repeat is stored as
 //!   `skipped_recent`);
 //! * a domain whose issue was **canceled** (declined) is not filed again for 90
@@ -86,7 +88,6 @@ enum FilingError {
 struct Resolved {
     team_id: String,
     assignee_id: String,
-    label_id: Option<String>,
     state_id: String,
 }
 
@@ -182,6 +183,7 @@ pub struct FilingWorker {
     clock: Arc<dyn Clock>,
     settings: FilingSettings,
     resolved: Mutex<Option<Resolved>>,
+    label: Mutex<Option<String>>,
 }
 
 impl FilingWorker {
@@ -198,6 +200,7 @@ impl FilingWorker {
             clock,
             settings,
             resolved: Mutex::new(None),
+            label: Mutex::new(None),
         }
     }
 
@@ -208,25 +211,37 @@ impl FilingWorker {
         }
         let team_id = self.linear.team_id(&self.settings.team).await?;
         let assignee_id = self.linear.user_id(&self.settings.assignee).await?;
-        let label_id = match self.linear.label_id(&team_id, LABEL).await? {
-            Some(id) => Some(id),
-            None => match self.linear.create_label(&team_id, LABEL).await {
-                Ok(id) => Some(id),
-                Err(error) => {
-                    warn!(%error, label = LABEL, "cannot create the label; issues are filed without it until it exists");
-                    None
-                }
-            },
-        };
         let state_id = self.linear.backlog_state_id(&team_id).await?;
         let resolved = Resolved {
             team_id,
             assignee_id,
-            label_id,
             state_id,
         };
         *cached = Some(resolved.clone());
         Ok(resolved)
+    }
+
+    /// The id of the `data-request` label, created if it is missing. Only a label
+    /// that exists is remembered: if Linear refuses to create it, issues are
+    /// filed without it and the next one looks again, so a label the operator
+    /// creates later is picked up without a restart.
+    async fn label_for(&self, team_id: &str) -> Result<Option<String>, LinearError> {
+        let mut cached = self.label.lock().await;
+        if let Some(id) = cached.as_ref() {
+            return Ok(Some(id.clone()));
+        }
+        let id = match self.linear.label_id(team_id, LABEL).await? {
+            Some(id) => Some(id),
+            None => match self.linear.create_label(team_id, LABEL).await {
+                Ok(id) => Some(id),
+                Err(error) => {
+                    warn!(%error, label = LABEL, "cannot create the label; this issue is filed without it, and the next one looks again");
+                    None
+                }
+            },
+        };
+        cached.clone_from(&id);
+        Ok(id)
     }
 
     async fn current_issue(
@@ -312,17 +327,24 @@ impl FilingWorker {
                 .await?;
             return Ok(Outcome::Commented);
         }
-        let filed = self
+        let times = self
             .store
-            .request_issues_filed_since(now - CAP_WINDOW)
+            .request_issue_times_since(now - CAP_WINDOW)
             .await?;
-        if filed >= i64::from(self.settings.max_new_per_day) {
+        let max = self.settings.max_new_per_day as usize;
+        if times.len() >= max {
+            let frees_at = times[times.len() - max] + CAP_WINDOW + chrono::Duration::seconds(1);
             self.store
-                .note_data_request_waiting(request.id, "waiting for the daily cap of new issues")
+                .defer_data_request(
+                    request.id,
+                    "waiting for the daily cap of new issues",
+                    frees_at,
+                )
                 .await?;
             return Ok(Outcome::Deferred);
         }
         let resolved = self.resolve().await?;
+        let label_id = self.label_for(&resolved.team_id).await?;
         let runs = vec![(request.run_id, request.created_at)];
         let title = format!("Data request: {}", request.source);
         let created = self
@@ -332,7 +354,7 @@ impl FilingWorker {
                 title: title.clone(),
                 description: issue_body(request, &runs),
                 assignee_id: resolved.assignee_id,
-                label_ids: resolved.label_id.into_iter().collect(),
+                label_ids: label_id.into_iter().collect(),
                 state_id: resolved.state_id,
             })
             .await?;

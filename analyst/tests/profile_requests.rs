@@ -316,6 +316,7 @@ async fn at_most_three_new_issues_a_day_the_rest_wait_for_the_next(pool: PgPool)
         .into_iter()
         .filter(|r| r.status == "pending")
         .collect();
+    let pending_ids = pending.clone();
     assert_eq!(pending.len(), 2, "queued, not lost");
     assert!(
         pending.iter().all(|r| r.attempts == 0),
@@ -327,7 +328,27 @@ async fn at_most_three_new_issues_a_day_the_rest_wait_for_the_next(pool: PgPool)
     );
 
     let again = rig.worker.pass().await.expect("pass");
-    assert_eq!((again.filed, again.deferred), (0, 2), "still the same day");
+    assert_eq!(
+        (again.filed, again.deferred),
+        (0, 0),
+        "the two are held back until a slot frees: not due, not looked at, not counted again"
+    );
+    let first_issue = rig.world.store.all_request_issues().await.expect("issues")[0].created_at;
+    for request in pending_ids {
+        assert_eq!(
+            rig.world
+                .store
+                .all_data_requests()
+                .await
+                .expect("requests")
+                .into_iter()
+                .find(|r| r.id == request.id)
+                .expect("the request")
+                .next_attempt_at,
+            first_issue + Span::hours(24) + Span::seconds(1),
+            "due when the oldest issue of the window leaves it"
+        );
+    }
     rig.world.clock.advance(Span::hours(23));
     assert_eq!(
         rig.worker.pass().await.expect("pass").filed,
@@ -744,6 +765,96 @@ async fn a_label_that_cannot_be_created_does_not_block_filing(pool: PgPool) {
         "filed without the label, still in Backlog"
     );
     assert_eq!(rig.linear.issues()[0].input["assigneeId"], OWNER_ID);
+
+    rig.linear.add_label("data-request", "label-late");
+    rig.ask(
+        "OTH",
+        json!([request(
+            "Forum (forum9.com)",
+            "Posts there lead the reports."
+        )]),
+    )
+    .await;
+    assert_eq!(rig.worker.pass().await.expect("pass").filed, 1);
+    assert_eq!(
+        rig.linear.issues()[1].input["labelIds"],
+        json!(["label-late"]),
+        "a label created later is picked up without a restart"
+    );
+}
+
+#[sqlx::test]
+async fn deferred_requests_do_not_crowd_out_newer_ones(pool: PgPool) {
+    let rig = rig(pool, 1).await;
+    let total = analyst::profile::requests::filing::BATCH as usize + 20;
+    for company in 0..total / 10 {
+        let requests: Vec<Value> = (company * 10..company * 10 + 10)
+            .map(|n| {
+                request(
+                    &format!("Forum {n} (forum{n}.com)"),
+                    "Posts there lead the reports.",
+                )
+            })
+            .collect();
+        rig.ask(&format!("B{company}"), json!(requests)).await;
+    }
+    let first = rig.worker.pass().await.expect("pass");
+    assert_eq!(
+        (first.filed, first.deferred),
+        (1, analyst::profile::requests::filing::BATCH as u32 - 1)
+    );
+    let second = rig.worker.pass().await.expect("pass");
+    assert_eq!(
+        second.deferred as usize,
+        total - analyst::profile::requests::filing::BATCH as usize,
+        "the rest of the backlog is looked at once"
+    );
+    let third = rig.worker.pass().await.expect("pass");
+    assert_eq!(
+        (third.filed, third.deferred),
+        (0, 0),
+        "then the whole backlog waits, not due"
+    );
+
+    rig.ask(
+        "OTH",
+        json!([request(
+            "Forum 0 (forum0.com)",
+            "Posts there lead the reports."
+        )]),
+    )
+    .await;
+    let report = rig.worker.pass().await.expect("pass");
+    assert_eq!(
+        report.commented, 1,
+        "a request for an open issue is handled at once, behind {total} deferred ones"
+    );
+    assert_eq!(rig.linear.comments().len(), 1);
+
+    let due = rig
+        .world
+        .store
+        .due_data_requests(rig.now(), 1000)
+        .await
+        .expect("due");
+    assert!(
+        due.is_empty(),
+        "nothing is due while the cap is full: {}",
+        due.len()
+    );
+    rig.world.clock.advance(Span::hours(25));
+    let next_day = rig.worker.pass().await.expect("pass");
+    assert_eq!(
+        next_day.filed, 1,
+        "a slot freed: the oldest waiting request is filed"
+    );
+    let pending = rig
+        .requests()
+        .await
+        .into_iter()
+        .filter(|r| r.status == "pending")
+        .count();
+    assert_eq!(pending, total - 2);
 }
 
 #[sqlx::test]

@@ -400,11 +400,15 @@ and the analyst service, which alone holds `LINEAR_API_KEY`, files them.
     `co.xx`): a request for a domain with an open issue adds a comment (the company, its fields, why, the
     example, the run); otherwise a new issue is created in `PROFILE_REQUEST_TEAM`: title `Data request:
     <source>`, assigned to `PROFILE_REQUEST_ASSIGNEE`, label `data-request` (created if missing; if Linear
-    refuses, the issue is filed without it and a warning is logged), state **Backlog**, and **no `session:`
+    refuses, the issue is filed without it, a warning is logged and the next issue looks again, so a label created
+    later is picked up without a restart), state **Backlog**, and **no `session:`
     label**, so conductor never dispatches it. Its body: the source, the access needed, the company and
     fields asking, the why, the example, what is done without it and the profile runs that asked;
-  * at most `PROFILE_REQUEST_MAX_NEW_PER_DAY` new issues in any 24 hours; the others stay pending until a slot
-    is free. A comment is not a new issue, so the cap does not stop one;
+  * at most `PROFILE_REQUEST_MAX_NEW_PER_DAY` new issues in any 24 hours; the others stay pending, with their
+    next attempt set to when a slot frees (the oldest issue of the window leaves it), so a waiting request is
+    not due, is not looked at again and does not crowd the 50-request batch of a pass until then. A comment is
+    not a new issue, so the cap does not stop one, and a request for an open issue is handled at once whatever
+    waits behind the cap;
   * at most one comment per issue and company in 30 days (a repeat is stored as `skipped_recent`);
   * the issue's state is read from Linear when a new request for its domain arrives. Canceled (declined)
     suppresses the domain for 90 days from Linear's `canceledAt` (the request is still stored, as
