@@ -169,7 +169,17 @@ impl FakeReports {
 
 #[async_trait]
 impl ReportSource for FakeReports {
-    async fn text(&self, slug: &str, news_id: &str) -> Result<String, ReportError> {
+    async fn text(
+        &self,
+        slug: &str,
+        news_id: &str,
+        published_at: DateTime<Utc>,
+    ) -> Result<String, ReportError> {
+        assert_eq!(
+            published_at,
+            published(),
+            "asked for the replayed report's publish time"
+        );
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(slug, "aaa-group");
         self.texts
@@ -1115,4 +1125,36 @@ async fn a_test_kernels_code_follows_the_retention_period(pool: PgPool) {
     assert_eq!(lab.count("prep_transcripts").await, 0);
     let (_, after) = lab.get_admin(&format!("/tests/{id}")).await;
     assert_eq!(after["decision"]["decision"], "buy", "the results stay");
+}
+
+#[sqlx::test]
+async fn a_kernel_that_cannot_be_loaded_ends_the_run_without_calling_mfn(pool: PgPool) {
+    let lab = Lab::start(pool, Ok(good_bars()), 1).await;
+    lab.history().await;
+    let id = lab.start_run().await;
+    let (status, body) = into_deciding(&lab, id, "2026-11-01").await;
+    assert_eq!(status, 201, "{body}");
+    sqlx::query("UPDATE kernels SET wasm = '\\x0001'::bytea WHERE test_run_id = $1")
+        .bind(id)
+        .execute(&lab.w.analyst)
+        .await
+        .expect("a kernel that is not a module");
+    lab.tests.tick().await;
+    let (_, run) = lab.get_admin(&format!("/tests/{id}")).await;
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(
+        run["error"]
+            .as_str()
+            .expect("error")
+            .contains("does not load"),
+        "{run}"
+    );
+    assert_eq!(
+        lab.reports.calls(),
+        0,
+        "the report is fetched only for a kernel that loads"
+    );
+    assert_eq!(lab.bars.asked(), 0);
+    lab.tests.tick().await;
+    assert_eq!(lab.reports.calls(), 0, "and the run does not come back");
 }

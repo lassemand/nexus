@@ -319,9 +319,12 @@ the **cutoff as the look-ahead limit**. The agent keeps web access (the owner's 
 marked `web_allowed`: every `WebSearch` and `WebFetch` call is read from the transcript into `web_urls` (the
 URL or query and the result URLs), and a call whose URL, query or result mentions a date after the cutoff
 (`YYYY-MM-DD` or `YYYY/MM/DD`) is also in `lookahead_flags`. The flag says where to look; it cannot see an
-undated page. Claude is never given the target's text: the analyst fetches it from MFN
-(`<MFN_BASE_URL>/all/a/<slug>.json?news_id=`, title, blank line, `content.text`) only after the kernel is
-accepted.
+undated page. Claude is never given the target's text: the analyst fetches it from MFN only after the
+kernel is accepted, by paging the company's feed (`<MFN_BASE_URL>/all/a/<slug>.json?limit=100`, following
+`next_url` on the same origin, at most 40 pages) until the release with the stored `news_id` is found or a
+page's oldest item is more than an hour older than the report; the text is the title, a blank line and
+`content.text`, as the release path sees it. The kernel is loaded before MFN is asked, so a kernel that cannot
+load (or whose load panics) fails the run without a request.
 
 **Running the kernel.** The accepted test kernel is loaded from its stored bytes into the same
 `KernelRuntime` and run on the text with `run_blocking`, like a live release: metrics, drivers, decision,

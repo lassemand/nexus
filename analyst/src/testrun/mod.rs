@@ -484,10 +484,15 @@ impl TestRuns {
         Ok(closed)
     }
 
-    async fn report_text(&self, slug: &str, news_id: &str) -> Result<String, String> {
+    async fn report_text(
+        &self,
+        slug: &str,
+        news_id: &str,
+        published_at: DateTime<Utc>,
+    ) -> Result<String, String> {
         let mut last = String::new();
         for attempt in 1..=MFN_ATTEMPTS {
-            match self.reports.text(slug, news_id).await {
+            match self.reports.text(slug, news_id, published_at).await {
                 Ok(text) => return Ok(text),
                 Err(error @ ReportError::NotFound(_)) => return Err(error.to_string()),
                 Err(error) => {
@@ -518,13 +523,6 @@ impl TestRuns {
                 .await;
             return Ok(());
         };
-        let text = match self.report_text(&slug, &run.news_id).await {
-            Ok(text) => text,
-            Err(why) => {
-                self.conclude(run.id, TestStatus::Failed, &why).await;
-                return Ok(());
-            }
-        };
         let runtime = Arc::clone(&self.runtime);
         let id = u64::try_from(kernel_id).unwrap_or(0);
         let loaded = tokio::task::spawn_blocking(move || runtime.load(id, &wasm)).await;
@@ -540,7 +538,22 @@ impl TestRuns {
                 return Ok(());
             }
             Err(error) => {
-                warn!(test_run_id = run.id, %error, "loading the test kernel panicked");
+                self.conclude(
+                    run.id,
+                    TestStatus::Failed,
+                    &format!("loading the test kernel panicked: {error}"),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+        let text = match self
+            .report_text(&slug, &run.news_id, run.published_at)
+            .await
+        {
+            Ok(text) => text,
+            Err(why) => {
+                self.conclude(run.id, TestStatus::Failed, &why).await;
                 return Ok(());
             }
         };
