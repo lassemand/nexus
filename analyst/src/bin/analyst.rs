@@ -4,7 +4,9 @@
 //! with `/healthz` and `/readyz`), and decides on each report release with the
 //! prepared kernel. With
 //! `PREP_IMAGE` set, each preparation is a Kubernetes Job and a watcher reports
-//! how it ended; without it the launcher starts nothing.
+//! how it ended; without it the launcher starts nothing. With `PROFILE_ENABLED`
+//! it also builds each registered company's static profile in a Job of the same
+//! image (`analyst/README.md`, "Company profiles").
 
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,11 +18,19 @@ use analyst::launcher::{JOB_TTL, PREP_SECRET};
 use analyst::metrics::{
     ACCEPT_BUCKETS, ENTRY_DELAY_BUCKETS, ENTRY_DELAY_SECONDS, KERNEL_ACCEPT_SECONDS,
     LATENESS_BUCKETS, LOAD_BUCKETS, LOAD_SECONDS, PREP_CPU_SECONDS, PREP_MEMORY_BUCKETS,
-    PREP_MEMORY_PEAK_BYTES, PREP_SECONDS_BUCKETS, PREP_WALL_SECONDS, PUBLISH_BUCKETS,
-    PUBLISH_TO_DECISION_SECONDS, QUOTE_AGE_BUCKETS, QUOTE_AGE_SECONDS, QUOTE_LATENESS_SECONDS,
-    RELEASE_BUCKETS, RELEASE_TO_DECISION_SECONDS, RUN_BUCKETS, RUN_SECONDS,
+    PREP_MEMORY_PEAK_BYTES, PREP_SECONDS_BUCKETS, PREP_WALL_SECONDS, PROFILE_RUN_SECONDS,
+    PROFILE_SECONDS_BUCKETS, PUBLISH_BUCKETS, PUBLISH_TO_DECISION_SECONDS, QUOTE_AGE_BUCKETS,
+    QUOTE_AGE_SECONDS, QUOTE_LATENESS_SECONDS, RELEASE_BUCKETS, RELEASE_TO_DECISION_SECONDS,
+    RUN_BUCKETS, RUN_SECONDS,
 };
 use analyst::notes::run_consumer;
+use analyst::profile::admin as profile_admin;
+use analyst::profile::job::{
+    KubeProfileLauncher, NoopProfileLauncher, ProfileJobSettings, ProfileLauncher,
+};
+use analyst::profile::scheduler::ProfileScheduler;
+use analyst::profile::triggers::{run_registration_consumer, ProfileTriggers};
+use analyst::profile::watch::ProfileWatcher;
 use analyst::{
     preload, run_quote_stream, run_release_consumer, Config, HttpQuoteSource, JobSettings,
     KafkaDecisionSink, KafkaTradeSink, KernelRegistry, KernelRuntime, KubeLauncher, NoopLauncher,
@@ -86,6 +96,7 @@ async fn main() -> Result<()> {
             (PREP_CPU_SECONDS, PREP_SECONDS_BUCKETS),
             (PREP_WALL_SECONDS, PREP_SECONDS_BUCKETS),
             (PREP_MEMORY_PEAK_BYTES, PREP_MEMORY_BUCKETS),
+            (PROFILE_RUN_SECONDS, PROFILE_SECONDS_BUCKETS),
         ],
     )
     .await?;
@@ -144,6 +155,25 @@ async fn main() -> Result<()> {
         }
         _ => None,
     };
+    let profile_launcher: Arc<dyn ProfileLauncher> = match (&kube, &config.profile_upload_url) {
+        (Some((client, settings)), Some(upload_url)) if config.profile_enabled => {
+            Arc::new(KubeProfileLauncher::new(
+                client.clone(),
+                settings.clone(),
+                ProfileJobSettings {
+                    upload_url: upload_url.clone(),
+                    timeout: config.profile_static_timeout,
+                    model: config.profile_static_model.clone(),
+                    budget_usd: config.profile_static_budget_usd.clone(),
+                    max_turns: config.profile_static_max_turns,
+                },
+            ))
+        }
+        _ => Arc::new(NoopProfileLauncher),
+    };
+    let profile_client = kube
+        .as_ref()
+        .map(|(client, settings)| (client.clone(), settings.namespace.clone()));
     let launcher: Arc<dyn PrepLauncher> = match &kube {
         Some((client, settings)) => Arc::new(KubeLauncher::new(
             client.clone(),
@@ -178,6 +208,37 @@ async fn main() -> Result<()> {
         }
         None => None,
     };
+    let profile_wake = Arc::new(Notify::new());
+    let profile_triggers = config.profile_enabled.then(|| {
+        ProfileTriggers::new(
+            store.clone(),
+            signal.clone(),
+            clock.clone(),
+            profile_wake.clone(),
+            config.profile_static_max_age,
+        )
+    });
+    let profile_scheduler = profile_triggers.is_some().then(|| {
+        ProfileScheduler::new(
+            store.clone(),
+            signal.clone(),
+            profile_launcher,
+            clock.clone(),
+            config.profile_max_concurrent,
+            config.profile_tick,
+        )
+    });
+    let profile_watcher = match (&profile_client, profile_triggers.is_some()) {
+        (Some((client, namespace)), true) => {
+            let watcher =
+                ProfileWatcher::new(client.clone(), namespace, store.clone(), clock.clone());
+            if let Err(error) = watcher.reconcile().await {
+                error!(%error, "cannot reconcile the running profile runs at startup; the re-list will");
+            }
+            Some(watcher)
+        }
+        _ => None,
+    };
     let notes = NoteHandler::new(store.clone(), signal, clock.clone(), wake.clone());
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -205,6 +266,21 @@ async fn main() -> Result<()> {
             error!(%error, "the API stopped");
         }
     });
+    let admin = match &profile_triggers {
+        Some(triggers) => {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", config.admin_port))
+                .await
+                .with_context(|| format!("cannot listen on ADMIN_PORT {}", config.admin_port))?;
+            let triggers = triggers.clone();
+            let shutdown = stopped(stop_rx.clone());
+            Some(tokio::spawn(async move {
+                if let Err(error) = profile_admin::serve(listener, triggers, shutdown).await {
+                    error!(%error, "the admin API stopped");
+                }
+            }))
+        }
+        None => None,
+    };
     preload(&store, &runtime, &registry)
         .await
         .context("cannot load the accepted kernels")?;
@@ -263,6 +339,8 @@ async fn main() -> Result<()> {
         trades_topic = %config.trades_topic,
         quote_stream_url = %config.quote_stream_url,
         api_port = config.api_port,
+        profile_enabled = config.profile_enabled,
+        profile_max_concurrent = config.profile_max_concurrent,
         quote_max_age = ?config.quote_max_age,
         watch_lead = ?config.watch_lead,
         hold = ?config.hold,
@@ -287,6 +365,7 @@ async fn main() -> Result<()> {
             &config.kafka_brokers,
             &config.special_events_topic,
             releases,
+            profile_triggers.clone(),
             stopped(stop_rx.clone()),
         )
         .await
@@ -318,10 +397,47 @@ async fn main() -> Result<()> {
             watcher.run(stopped(stop_rx.clone())).await;
         }
     };
+    let profile_jobs = async {
+        if let Some(watcher) = &profile_watcher {
+            watcher.run(stopped(stop_rx.clone())).await;
+        }
+    };
+    let profile_runs = async {
+        if let Some(scheduler) = &profile_scheduler {
+            scheduler
+                .run(profile_wake.clone(), stopped(stop_rx.clone()))
+                .await;
+        }
+    };
+    let profile_consumer = async {
+        if let Some(triggers) = &profile_triggers {
+            if let Err(error) = run_registration_consumer(
+                &config.kafka_brokers,
+                &config.tickers_topic,
+                triggers,
+                stopped(stop_rx.clone()),
+            )
+            .await
+            {
+                error!(%error, "profile registration consumer stopped");
+            }
+        }
+    };
+    let profile_backfill = async {
+        if let Some(triggers) = &profile_triggers {
+            if let Err(error) = triggers.backfill().await {
+                error!(%error, "cannot queue the static profile backfill");
+            }
+        }
+    };
     tokio::join!(
         scheduler.run(wake, stopped(stop_rx.clone())),
         retention,
         jobs,
+        profile_jobs,
+        profile_runs,
+        profile_consumer,
+        profile_backfill,
         consumer,
         release_consumer,
         calendars,
@@ -329,6 +445,9 @@ async fn main() -> Result<()> {
         watch_list
     );
     let _ = api.await;
+    if let Some(admin) = admin {
+        let _ = admin.await;
+    }
     info!("analyst stopped");
     Ok(())
 }

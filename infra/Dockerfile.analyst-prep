@@ -121,6 +121,11 @@ COPY --from=claude /tmp/claude /usr/local/bin/claude
 # there is no copy under verdict/. The entrypoint copies it into the writable
 # HOME it uses at runtime, because the root filesystem is read-only there.
 COPY --chown=1000:1000 infra/agents/analyst.md /home/prep/.claude/agents/analyst.md
+# The profile agent (`claude --agent profiler`, PROFILE_MODE=static), installed
+# the same way, and the profile schema it builds facts for (the analyst's own
+# file, `analyst/profile/schema.json`).
+COPY --chown=1000:1000 infra/agents/profiler.md /home/prep/.claude/agents/profiler.md
+COPY --chown=1000:1000 analyst/profile/schema.json /verdict/profile/schema.json
 
 # The SDK, the template, and the prompt and scripts of the preparation.
 COPY verdict/sdk      /verdict/sdk

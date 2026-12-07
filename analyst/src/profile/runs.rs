@@ -166,7 +166,7 @@ pub struct ProfileRun {
     pub section: Option<String>,
     /// Why it was started.
     pub trigger: String,
-    /// `running`, `succeeded`, `failed` or `timed_out`.
+    /// `queued`, `running`, `succeeded`, `failed`, `timed_out` or `cancelled`.
     pub status: String,
     /// Why it failed, or the problems of its last rejected upload.
     pub detail: Option<String>,
@@ -198,10 +198,14 @@ pub struct ProfileRun {
     pub facts_stored: Option<i32>,
     /// Uploaded facts equal to the current version, not stored.
     pub facts_unchanged: Option<i32>,
-    /// When it started.
+    /// When a trigger queued it.
+    pub queued_at: DateTime<Utc>,
+    /// When it started: the queue time while queued, the launch time once running.
     pub started_at: DateTime<Utc>,
     /// When it ended.
     pub finished_at: Option<DateTime<Utc>>,
+    /// Makes a trigger fire once (the fiscal year of an annual report run).
+    pub trigger_key: Option<String>,
 }
 
 impl ProfileRun {
@@ -211,11 +215,11 @@ impl ProfileRun {
     }
 }
 
-const RUN_COLUMNS: &str =
+pub(crate) const RUN_COLUMNS: &str =
     "id, ticker, exchange_mic, kind, section, trigger, status, detail, job_name, \
      upload_token_hash, image, claude_code_version, model, cpu_seconds, memory_peak_bytes, \
      wall_seconds, claude_seconds, turns, input_tokens, output_tokens, facts_stored, \
-     facts_unchanged, started_at, finished_at";
+     facts_unchanged, queued_at, started_at, finished_at, trigger_key";
 
 /// What an accepted upload stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,8 +382,8 @@ impl Store {
     pub async fn start_profile_run(&self, run: &NewProfileRun) -> Result<i64, sqlx::Error> {
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO profile_runs (ticker, exchange_mic, kind, section, trigger, job_name,
-                 upload_token_hash, image, started_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+                 upload_token_hash, image, queued_at, started_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) RETURNING id",
         )
         .bind(&run.ticker)
         .bind(&run.exchange_mic)

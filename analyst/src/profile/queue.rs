@@ -1,0 +1,247 @@
+//! The profile run queue in the analyst database: queueing a run, claiming the
+//! oldest one when a slot is free, and the lookups the triggers need.
+
+use chrono::{DateTime, Utc};
+
+use super::runs::{ProfileKind, ProfileRun, ProfileRunEnd, Trigger, RUN_COLUMNS};
+use crate::store::Store;
+
+/// What queueing a run did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Enqueued {
+    /// A new run was queued.
+    Queued(i64),
+    /// The company already has a queued or running static run.
+    AlreadyActive(i64),
+    /// This trigger already fired for its key (an annual report of a fiscal year).
+    AlreadyFired,
+}
+
+impl Store {
+    /// Queues a run of `kind` for a company. At most one static run per company
+    /// is queued or running at a time, and a trigger with a `trigger_key` fires
+    /// once per key.
+    pub async fn enqueue_profile_run(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        kind: &ProfileKind,
+        trigger: Trigger,
+        trigger_key: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Enqueued, sqlx::Error> {
+        let inserted: Option<(i64,)> = sqlx::query_as(
+            "INSERT INTO profile_runs (ticker, exchange_mic, kind, section, trigger, trigger_key,
+                 status, queued_at, started_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $7)
+             ON CONFLICT DO NOTHING RETURNING id",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(kind.as_str())
+        .bind(kind.section())
+        .bind(trigger.as_str())
+        .bind(trigger_key)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((id,)) = inserted {
+            return Ok(Enqueued::Queued(id));
+        }
+        if let Some(key) = trigger_key {
+            let fired: Option<(i64,)> = sqlx::query_as(
+                "SELECT id FROM profile_runs
+                 WHERE ticker = $1 AND exchange_mic = $2 AND trigger = $3 AND trigger_key = $4",
+            )
+            .bind(ticker)
+            .bind(exchange_mic)
+            .bind(trigger.as_str())
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+            if fired.is_some() {
+                return Ok(Enqueued::AlreadyFired);
+            }
+        }
+        let active: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM profile_runs
+             WHERE ticker = $1 AND exchange_mic = $2 AND kind = 'static'
+               AND status IN ('queued', 'running')",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match active {
+            Some((id,)) if matches!(kind, ProfileKind::Static) => Enqueued::AlreadyActive(id),
+            _ => Enqueued::AlreadyFired,
+        })
+    }
+
+    /// When the company's last successful static run finished.
+    pub async fn last_static_success(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+        let (at,): (Option<DateTime<Utc>>,) = sqlx::query_as(
+            "SELECT max(finished_at) FROM profile_runs
+             WHERE ticker = $1 AND exchange_mic = $2 AND kind = 'static' AND status = 'succeeded'",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(at)
+    }
+
+    /// Cancels the company's queued runs and returns them.
+    pub async fn cancel_queued_profile_runs(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        detail: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ProfileRun>, sqlx::Error> {
+        let sql = format!(
+            "UPDATE profile_runs SET status = 'cancelled', detail = $3, finished_at = $4
+             WHERE ticker = $1 AND exchange_mic = $2 AND status = 'queued'
+             RETURNING {RUN_COLUMNS}"
+        );
+        sqlx::query_as(&sql)
+            .bind(ticker)
+            .bind(exchange_mic)
+            .bind(detail)
+            .bind(now)
+            .fetch_all(&self.pool)
+            .await
+    }
+
+    /// Cancels one claimed or queued run that cannot start.
+    pub async fn cancel_profile_run(
+        &self,
+        id: i64,
+        detail: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(sqlx::query(
+            "UPDATE profile_runs SET status = 'cancelled', detail = $2, finished_at = $3
+             WHERE id = $1 AND status IN ('queued', 'running') AND job_name IS NULL",
+        )
+        .bind(id)
+        .bind(detail)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
+    /// Runs waiting for a slot.
+    pub async fn profile_queue_depth(&self) -> Result<i64, sqlx::Error> {
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM profile_runs WHERE status = 'queued'")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count)
+    }
+
+    /// Runs holding a slot.
+    pub async fn running_profile_count(&self) -> Result<i64, sqlx::Error> {
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM profile_runs WHERE status = 'running'")
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count)
+    }
+
+    /// Moves the oldest queued run (not in `exclude`) to running and returns it.
+    pub async fn claim_profile_run(
+        &self,
+        now: DateTime<Utc>,
+        exclude: &[i64],
+    ) -> Result<Option<ProfileRun>, sqlx::Error> {
+        let sql = format!(
+            "UPDATE profile_runs SET status = 'running', started_at = $1
+             WHERE id = (SELECT id FROM profile_runs
+                         WHERE status = 'queued' AND NOT (id = ANY($2))
+                         ORDER BY queued_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
+             RETURNING {RUN_COLUMNS}"
+        );
+        sqlx::query_as(&sql)
+            .bind(now)
+            .bind(exclude)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    /// Puts a claimed run back in the queue, keeping its place.
+    pub async fn requeue_profile_run(&self, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE profile_runs SET status = 'queued', started_at = queued_at
+             WHERE id = $1 AND status = 'running' AND job_name IS NULL",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Records the Job a claimed run was launched as.
+    pub async fn set_profile_launch(
+        &self,
+        id: i64,
+        job_name: &str,
+        upload_token_hash: &str,
+        image: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE profile_runs SET job_name = $2, upload_token_hash = $3, image = $4
+             WHERE id = $1 AND status = 'running'",
+        )
+        .bind(id)
+        .bind(job_name)
+        .bind(upload_token_hash)
+        .bind(image)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The runs holding a slot.
+    pub async fn running_profile_runs(&self) -> Result<Vec<ProfileRun>, sqlx::Error> {
+        let sql =
+            format!("SELECT {RUN_COLUMNS} FROM profile_runs WHERE status = 'running' ORDER BY id");
+        sqlx::query_as(&sql).fetch_all(&self.pool).await
+    }
+
+    /// Ends a run that never launched, as failed.
+    pub async fn fail_unlaunched_profile_run(
+        &self,
+        id: i64,
+        detail: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(sqlx::query(
+            "UPDATE profile_runs SET status = 'failed', detail = $2, finished_at = $3
+             WHERE id = $1 AND status = 'running'",
+        )
+        .bind(id)
+        .bind(detail)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+}
+
+impl ProfileRunEnd {
+    /// The `outcome` label of `analyst_profile_runs_total`.
+    pub fn outcome(self) -> &'static str {
+        match self {
+            ProfileRunEnd::Failed => "failed",
+            ProfileRunEnd::TimedOut => "timed_out",
+        }
+    }
+}

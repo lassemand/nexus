@@ -9,6 +9,8 @@
 VERDICT_DIR="${VERDICT_DIR:-/verdict}"
 WORK="${WORK:-/work}"
 AGENT_SRC="${AGENT_SRC:-/home/prep/.claude/agents/analyst.md}"
+PROFILER_AGENT_SRC="${PROFILER_AGENT_SRC:-/home/prep/.claude/agents/profiler.md}"
+PROFILE_SCHEMA_SRC="${PROFILE_SCHEMA_SRC:-$VERDICT_DIR/profile/schema.json}"
 CARGO_CONFIG_SRC="${CARGO_CONFIG_SRC:-/opt/cargo-config.toml}"
 PREBUILT_TARGET="${PREBUILT_TARGET:-/opt/prebuilt/target}"
 
@@ -35,4 +37,19 @@ prepare_workspace() {
     rm -rf "$CARGO_TARGET_DIR"
     cp -a "$PREBUILT_TARGET" "$CARGO_TARGET_DIR"
   fi
+}
+
+# The workspace of a profile run: no kernel crate, no SDK, no cargo and no
+# pre-built target, only the profiler agent, the profile schema and a directory
+# to work in.
+prepare_profile_workspace() {
+  mkdir -p "$WORK"
+  rm -rf "$WORK/profile"
+  mkdir -p "$WORK/profile/reports"
+  cp "$PROFILE_SCHEMA_SRC" "$WORK/profile/schema.json"
+
+  export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  export HOME="$WORK/home"
+  mkdir -p "$HOME/.claude/agents"
+  cp "$PROFILER_AGENT_SRC" "$HOME/.claude/agents/profiler.md"
 }

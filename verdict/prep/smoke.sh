@@ -26,6 +26,11 @@ echo "--- the agent guide is installed as agent analyst"
 grep -q '^name: analyst$' "$AGENT_SRC" || fail "$AGENT_SRC has no 'name: analyst' frontmatter"
 ok "$AGENT_SRC"
 
+echo "--- the profile agent and the profile schema are installed"
+grep -q '^name: profiler$' "$PROFILER_AGENT_SRC" || fail "$PROFILER_AGENT_SRC has no 'name: profiler' frontmatter"
+jq -e '.sections.identity and .sections.watched_kpis' "$PROFILE_SCHEMA_SRC" >/dev/null || fail "$PROFILE_SCHEMA_SRC is not the profile schema"
+ok "$PROFILER_AGENT_SRC and $PROFILE_SCHEMA_SRC"
+
 echo "--- the workspace and the offline build"
 prepare_workspace
 test -w "$WORK" || fail "$WORK is not writable"
