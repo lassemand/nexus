@@ -1,3 +1,4 @@
+mod analyst_profile;
 mod analyst_report;
 mod analyst_test;
 mod conductor_token;
@@ -199,6 +200,67 @@ enum AnalystAction {
     /// deploy/analyst (namespace analyst) for its duration. Results emulate the
     /// past and are never live data.
     Test(AnalystTest),
+
+    /// Company profiles: show one, queue a manual refresh, follow a run.
+    ///
+    /// `nexus analyst profile show <TICKER> [--as-of <date>]` prints the profile
+    /// in sections with its sources as footnotes (facts come from automated
+    /// research); `refresh <TICKER> --static|--dynamic` queues a run through the
+    /// loopback-only admin API (a `kubectl port-forward` to deploy/analyst) and
+    /// prints its id; `status <ID>` follows it.
+    #[command(subcommand_required = true)]
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+
+        #[command(flatten)]
+        common: AnalystCommon,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    /// Print a company's profile, now or as known at a past date.
+    Show {
+        /// Ticker of a registered company.
+        ticker: String,
+
+        /// Exchange MIC; without it, resolved like `nexus register` does.
+        #[arg(long)]
+        mic: Option<String>,
+
+        /// The profile as known then: RFC 3339 or YYYY-MM-DD (UTC midnight).
+        #[arg(long)]
+        as_of: Option<String>,
+    },
+
+    /// Queue a manual profile run and print its id.
+    Refresh {
+        /// Ticker of a registered company.
+        ticker: String,
+
+        /// Exchange MIC; without it, resolved like `nexus register` does.
+        #[arg(long)]
+        mic: Option<String>,
+
+        /// Rebuild the static sections (business, competitors, KPIs, ...).
+        #[arg(long = "static", group = "kind")]
+        static_profile: bool,
+
+        /// Refresh the dynamic sections (board, management, guidance, ...).
+        #[arg(long, group = "kind")]
+        dynamic: bool,
+    },
+
+    /// Follow a profile run (polling every 5 s), or show a finished one.
+    Status {
+        /// The run id `refresh` printed.
+        id: i64,
+
+        /// Show the run as it is now instead of following it.
+        #[arg(long)]
+        no_follow: bool,
+    },
 }
 
 #[derive(Args)]
@@ -588,6 +650,10 @@ async fn main() -> Result<()> {
             action: AnalystAction::Test(test),
         } => cmd_analyst_test(test).await,
 
+        Commands::Analyst {
+            action: AnalystAction::Profile { action, common },
+        } => cmd_analyst_profile(action, common).await,
+
         Commands::Completions {
             shell: CompletionsShell::Zsh,
         } => cmd_completions_zsh(),
@@ -871,6 +937,85 @@ async fn cmd_analyst_test(test: AnalystTest) -> Result<()> {
             .await
         }
         (None, None) => anyhow::bail!("pass a ticker, or `status <id>` or `list`"),
+    };
+    drop(forward);
+    match outcome {
+        Ok(Outcome::Ok) => Ok(()),
+        Ok(Outcome::RunFailed) => std::process::exit(1),
+        Ok(Outcome::Interrupted) => std::process::exit(130),
+        Err(e) => {
+            eprintln!("✗ {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `nexus analyst profile`: opens the port-forward and runs the subcommand.
+async fn cmd_analyst_profile(action: ProfileAction, common: AnalystCommon) -> Result<()> {
+    use analyst_profile::{HttpApi, Outcome, POLL_INTERVAL};
+
+    let target = match &action {
+        ProfileAction::Show { ticker, mic, .. } | ProfileAction::Refresh { ticker, mic, .. } => {
+            let http = reqwest::Client::new();
+            match resolve_for_unregister(&http, ticker, mic.as_deref()).await {
+                Ok(resolved) => Some(resolved),
+                Err(e) => {
+                    eprintln!("✗ {ticker} — {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        ProfileAction::Status { .. } => None,
+    };
+    let forward = match analyst_test::Forward::open(&common.context).await {
+        Ok(forward) => forward,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            std::process::exit(1);
+        }
+    };
+    let api = HttpApi::new(forward.base.clone());
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let json = common.json;
+    let outcome = match (action, target) {
+        (ProfileAction::Show { as_of, .. }, Some((ticker, mic))) => {
+            analyst_profile::show(&api, &ticker, &mic, as_of.as_deref(), json, &mut stdout).await
+        }
+        (
+            ProfileAction::Refresh {
+                static_profile,
+                dynamic,
+                ..
+            },
+            Some((ticker, mic)),
+        ) => {
+            if static_profile == dynamic {
+                eprintln!("✗ pass exactly one of --static or --dynamic");
+                std::process::exit(2);
+            }
+            let kind = if static_profile { "static" } else { "dynamic" };
+            analyst_profile::refresh(&api, &ticker, &mic, kind, json, &mut stdout).await
+        }
+        (ProfileAction::Status { id, no_follow }, _) => {
+            let stop = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            let progress: &mut dyn std::io::Write = if json { &mut stderr } else { &mut stdout };
+            let mut result = std::io::stdout();
+            analyst_profile::status(
+                &api,
+                id,
+                !no_follow,
+                POLL_INTERVAL,
+                json,
+                progress,
+                &mut result,
+                stop,
+            )
+            .await
+        }
+        _ => anyhow::bail!("a ticker is required"),
     };
     drop(forward);
     match outcome {

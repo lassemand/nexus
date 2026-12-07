@@ -2,6 +2,7 @@ mod analyst;
 mod gunzip;
 mod kernels;
 mod metrics;
+mod profiles;
 mod test_runs;
 
 use std::sync::Arc;
@@ -262,12 +263,113 @@ impl InsightServer {
         observe("get_analyst_test", self.get_analyst_test_body(test_id)).await
     }
 
+    #[tool(
+        description = concat!("Get a registered company's profile, as known now or at a past date. The facts come from AUTOMATED RESEARCH: Claude agents read public sources (the company's reports and site, registers, news) and store each fact with its source name and URL, an as_of date (when the fact was published or true; a date-only as_of is the UTC day) and observed_at (when it was stored); they can be wrong or stale, so check the source. Sections: static (rebuilt rarely): identity, classification (GICS sector, industry group, industry, sub-industry, description), business, competitors, dependencies (customers, suppliers), watched_kpis (the KPIs the market watches, with why); dynamic (refreshed more often): board, management, shareholders, guidance, announcements_summary, short_positions; derived from signal's data: upcoming_events (scheduled reports) and insider_transactions (filed in the last year). Point in time: with as_of, each fact is the newest version that was known at that instant (a day-dated fact is known from the end of that day; a timeless fact at any instant), and the derived sections are as signal knew them then, so nothing later leaks in. Without as_of it is the current profile. last_static and last_dynamic are when the last successful run of each kind finished (with as_of, not after it). ", glossary!())
+    )]
+    async fn get_company_profile(
+        &self,
+        #[tool(param)]
+        #[schemars(description = "The company's ticker")]
+        ticker: String,
+        #[tool(param)]
+        #[schemars(
+            description = "The exchange MIC, e.g. XSTO; optional when the ticker is registered on one exchange"
+        )]
+        mic: Option<String>,
+        #[tool(param)]
+        #[schemars(
+            description = "Optional point in time, RFC 3339 or YYYY-MM-DD (UTC midnight): the profile as known then"
+        )]
+        as_of: Option<String>,
+        #[tool(param)]
+        #[schemars(
+            description = "Optional list of sections to return, e.g. [\"classification\", \"guidance\", \"upcoming_events\"]; default all"
+        )]
+        sections: Option<Vec<String>>,
+    ) -> Result<CallToolResult, McpError> {
+        observe(
+            "get_company_profile",
+            self.get_company_profile_body(ticker, mic, as_of, sections),
+        )
+        .await
+    }
+
+    #[tool(
+        description = concat!("List the registered companies with the age of their profiles: last_static and last_dynamic (when the last successful run of each kind finished) and their ages in days, whether the profile is stale (no successful static run, or the last one older than 365 days), and next_refresh: the run queued or running now and the next scheduled annual report. Refreshes are triggered (registration, an annual report release, a manual request), not timetabled. Facts come from automated research. ", glossary!())
+    )]
+    async fn list_company_profiles(
+        &self,
+        #[tool(param)]
+        #[schemars(description = "Only companies whose profile is stale (default false)")]
+        stale_only: Option<bool>,
+    ) -> Result<CallToolResult, McpError> {
+        observe(
+            "list_company_profiles",
+            self.list_company_profiles_body(stale_only),
+        )
+        .await
+    }
+
+    #[tool(
+        description = concat!("List the changes to a company's profile since a date: each fact stored since then (change = added; superseded when it replaced an earlier version, whose value is given as old; history when a backfill stored an older version that replaced nothing), with the old and the new value side by side, each with source, as_of and observed_at. Facts come from automated research, so a change may be a correction of an earlier mistake rather than something that happened in the world; compare as_of with observed_at. ", glossary!())
+    )]
+    async fn profile_changes(
+        &self,
+        #[tool(param)]
+        #[schemars(description = "The company's ticker")]
+        ticker: String,
+        #[tool(param)]
+        #[schemars(
+            description = "The exchange MIC; optional when the ticker is registered on one exchange"
+        )]
+        mic: Option<String>,
+        #[tool(param)]
+        #[schemars(
+            description = "Lower bound on when the fact was stored, RFC 3339 or YYYY-MM-DD"
+        )]
+        since: String,
+    ) -> Result<CallToolResult, McpError> {
+        observe(
+            "profile_changes",
+            self.profile_changes_body(ticker, mic, since),
+        )
+        .await
+    }
+
+    #[tool(
+        description = concat!("Find registered companies by their current profile: gics_sector and gics_industry (case-insensitive, whole GICS names such as Industrials and Aerospace & Defense) and competitor_of (a ticker, TICKER:MIC or company name): the companies whose competitors list names that company, with the entry that matched and why. Filters combine with AND; give at least one. Only registered companies are searched. Facts come from automated research, and a company without a profile yet is not found. ", glossary!())
+    )]
+    async fn find_companies(
+        &self,
+        #[tool(param)]
+        #[schemars(description = "GICS sector, e.g. Industrials")]
+        gics_sector: Option<String>,
+        #[tool(param)]
+        #[schemars(description = "GICS industry, e.g. Machinery")]
+        gics_industry: Option<String>,
+        #[tool(param)]
+        #[schemars(
+            description = "A company (ticker, TICKER:MIC or name) that the found companies list as a competitor"
+        )]
+        competitor_of: Option<String>,
+    ) -> Result<CallToolResult, McpError> {
+        observe(
+            "find_companies",
+            self.find_companies_body(gics_sector, gics_industry, competitor_of),
+        )
+        .await
+    }
+
     rmcp::tool_box!(InsightServer {
         list_analyst_kernels,
         get_analyst_kernel,
         get_analyst_kernel_results,
         list_analyst_tests,
-        get_analyst_test
+        get_analyst_test,
+        get_company_profile,
+        list_company_profiles,
+        profile_changes,
+        find_companies
     } kernel_tool_box);
 }
 
@@ -383,6 +485,122 @@ impl InsightServer {
                 McpError::invalid_params(format!("no test run with id {test_id}"), None)
             })?;
         json_output(&test, 1)
+    }
+}
+
+impl InsightServer {
+    async fn get_company_profile_body(
+        &self,
+        ticker: String,
+        mic: Option<String>,
+        as_of: Option<String>,
+        sections: Option<Vec<String>>,
+    ) -> Result<ToolOutput, McpError> {
+        let analyst = self.analyst_pool()?;
+        let as_of = parse_since_arg(as_of)?;
+        if let Some(requested) = &sections {
+            profiles::check_sections(requested)
+                .map_err(|message| McpError::invalid_params(message, None))?;
+        }
+        let (ticker, mic) = timed_db(
+            "get_company_profile",
+            profiles::resolve_mic(&self.pool, &ticker, mic.as_deref()),
+        )
+        .await
+        .map_err(lookup_error)?;
+        let profile = timed_db(
+            "get_company_profile",
+            profiles::get_profile(
+                analyst,
+                &self.pool,
+                &ticker,
+                &mic,
+                as_of,
+                sections.as_deref(),
+                Utc::now(),
+            ),
+        )
+        .await
+        .map_err(db_error)?;
+        json_output(&profile, 1)
+    }
+
+    async fn list_company_profiles_body(
+        &self,
+        stale_only: Option<bool>,
+    ) -> Result<ToolOutput, McpError> {
+        let analyst = self.analyst_pool()?;
+        let companies = timed_db(
+            "list_company_profiles",
+            profiles::list_profiles(analyst, &self.pool, stale_only.unwrap_or(false), Utc::now()),
+        )
+        .await
+        .map_err(db_error)?;
+        json_output(&companies, companies.len())
+    }
+
+    async fn profile_changes_body(
+        &self,
+        ticker: String,
+        mic: Option<String>,
+        since: String,
+    ) -> Result<ToolOutput, McpError> {
+        let analyst = self.analyst_pool()?;
+        let since = analyst::parse_since(&since)
+            .map_err(|message| McpError::invalid_params(message, None))?;
+        let (ticker, mic) = timed_db(
+            "profile_changes",
+            profiles::resolve_mic(&self.pool, &ticker, mic.as_deref()),
+        )
+        .await
+        .map_err(lookup_error)?;
+        let changes = timed_db(
+            "profile_changes",
+            profiles::profile_changes(analyst, &ticker, &mic, since),
+        )
+        .await
+        .map_err(db_error)?;
+        json_output(&changes, changes.len())
+    }
+
+    async fn find_companies_body(
+        &self,
+        gics_sector: Option<String>,
+        gics_industry: Option<String>,
+        competitor_of: Option<String>,
+    ) -> Result<ToolOutput, McpError> {
+        let analyst = self.analyst_pool()?;
+        if [&gics_sector, &gics_industry, &competitor_of]
+            .iter()
+            .all(|f| f.as_deref().is_none_or(|v| v.trim().is_empty()))
+        {
+            return Err(McpError::invalid_params(
+                "give at least one of gics_sector, gics_industry, competitor_of",
+                None,
+            ));
+        }
+        let companies = timed_db(
+            "find_companies",
+            profiles::find_companies(
+                analyst,
+                &self.pool,
+                gics_sector.as_deref().filter(|v| !v.trim().is_empty()),
+                gics_industry.as_deref().filter(|v| !v.trim().is_empty()),
+                competitor_of.as_deref().filter(|v| !v.trim().is_empty()),
+            ),
+        )
+        .await
+        .map_err(db_error)?;
+        json_output(&companies, companies.len())
+    }
+}
+
+fn lookup_error(error: profiles::LookupError) -> McpError {
+    match error {
+        profiles::LookupError::Unknown(message) | profiles::LookupError::Ambiguous(message) => {
+            McpError::invalid_params(message, None)
+        }
+        profiles::LookupError::Db(error) => db_error(error),
     }
 }
 
@@ -687,7 +905,11 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    const KERNEL_TOOLS: [&str; 5] = [
+    const KERNEL_TOOLS: [&str; 9] = [
+        "get_company_profile",
+        "list_company_profiles",
+        "profile_changes",
+        "find_companies",
         "list_analyst_kernels",
         "get_analyst_kernel",
         "get_analyst_kernel_results",

@@ -851,6 +851,38 @@ impl Admin {
         }
     }
 
+    async fn start_with_reads(rig: &Rig) -> Admin {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        let profiles = analyst::Profiles::new(
+            rig.world.store.clone(),
+            rig.world.signal.pool().clone(),
+            rig.world.clock.clone(),
+        );
+        let app = admin::router(rig.triggers.clone())
+            .merge(admin::read_router(profiles, rig.world.store.clone()));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Admin {
+            base,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    async fn get(&self, path: &str) -> (u16, Value) {
+        let response = self
+            .client
+            .get(format!("{}{path}", self.base))
+            .send()
+            .await
+            .expect("the server answers");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
     async fn post(&self, path: &str) -> (u16, Value) {
         let response = self
             .client
@@ -902,8 +934,68 @@ async fn the_admin_api_queues_a_static_run_on_request(pool: PgPool) {
     assert_eq!(status, 202, "{spaced}");
     let (status, body) = admin.post("/profiles/NOPE/XSTO/static").await;
     assert_eq!(status, 403, "outside the allowlist: {body}");
-    let (status, _) = admin.post("/profiles/ACM/XSTO/dynamic").await;
-    assert_eq!(status, 404, "only the static run is offered");
+    let (status, dynamic) = admin.post("/profiles/ACM/XSTO/dynamic").await;
+    assert_eq!(
+        status, 202,
+        "a dynamic run is queued beside the static one: {dynamic}"
+    );
+    let dynamic_run = rig
+        .world
+        .store
+        .profile_run(dynamic["run_id"].as_i64().expect("a run id"))
+        .await
+        .expect("run")
+        .expect("exists");
+    assert_eq!(
+        (dynamic_run.kind.as_str(), dynamic_run.trigger.as_str()),
+        ("dynamic", "manual")
+    );
+    let (status, again) = admin.post("/profiles/ACM/XSTO/dynamic").await;
+    assert_eq!(status, 200, "one dynamic run at a time: {again}");
+    assert_eq!(
+        again,
+        json!({"status": "already_active", "run_id": dynamic["run_id"]})
+    );
+    let (status, _) = admin.post("/profiles/ACM/XSTO/section").await;
+    assert_eq!(status, 404, "only the static and dynamic runs are offered");
+}
+
+#[sqlx::test]
+async fn the_admin_api_returns_the_profile_and_a_run_in_the_shape_the_cli_reads(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    rig.company("ACM").await;
+    rig.complete_static("ACM", utc(2026, 12, 1, 8, 0)).await;
+    let admin = Admin::start_with_reads(&rig).await;
+
+    let (status, profile) = admin.get("/profiles/ACM/XSTO").await;
+    assert_eq!(status, 200, "{profile}");
+    assert_eq!(profile["ticker"], "ACM");
+    let fact = &profile["sections"]["identity"][0];
+    assert_eq!(fact["key"], "reporting_currency");
+    assert_eq!(fact["value"], "SEK");
+    assert_eq!(fact["source"]["name"], "annual report");
+    assert!(fact["observed_at"].is_string());
+    assert!(profile["sections"]["upcoming_events"].is_array());
+    assert!(profile["sections"]["insider_transactions"].is_array());
+    assert!(profile["last_static"].is_string(), "{profile}");
+    assert!(profile["last_dynamic"].is_null());
+
+    let (status, earlier) = admin.get("/profiles/ACM/XSTO?as_of=2026-11-01").await;
+    assert_eq!(status, 200);
+    assert!(
+        earlier["last_static"].is_null(),
+        "no look-ahead in the run dates"
+    );
+    let (status, _) = admin.get("/profiles/ACM/XSTO?as_of=yesterday").await;
+    assert_eq!(status, 400);
+
+    let (status, run) = admin.get("/profile-runs/1").await;
+    assert_eq!(status, 200, "{run}");
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(run["kind"], "static");
+    assert_eq!(run["facts_stored"], 1);
+    let (status, _) = admin.get("/profile-runs/999").await;
+    assert_eq!(status, 404);
 }
 
 #[sqlx::test]
