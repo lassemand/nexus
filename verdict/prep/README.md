@@ -52,6 +52,23 @@ claude -p "$(cat PROMPT.md)" --agent analyst --model opus --output-format stream
 * `--permission-mode dontAsk` denies every tool that is not in `--allowedTools` instead of waiting for
   an answer nobody can give. `Bash(cargo *)` is the only command allowed.
 
+## Test mode (`PREP_TEST_CUTOFF`)
+
+A test run (`analyst/README.md`, "Test runs") sets `PREP_TEST_CUTOFF` to an RFC 3339 instant in UTC
+(`2026-11-09T06:00:00Z`; anything else fails the Job at once). The entrypoint then:
+
+* appends the prompt's test section (between the `test-mode` markers of `PROMPT.md`, which a live Job
+  strips) with the cutoff as the date the agent is told it is and `report.expected_at` as when the report
+  is due; the section forbids using anything dated after the cutoff and the `already_released` abort;
+* pages the company's feed up to `FEED_PAGES` (40 instead of 6) so reports from before the cutoff are
+  reached under the newer items;
+* takes the foreign fixture from the first report in the Nordic interim stream published before the cutoff,
+  paging back through it.
+
+`PREP_INPUT` is then built as of the cutoff by the analyst: `prep_started_at` is the cutoff, the previous
+reports and notes predate it, and the target report is not among them. The Job keeps `WebSearch` and
+`WebFetch`; the analyst lists those calls from the transcript.
+
 ## `PREP_INPUT`
 
 ```json

@@ -123,6 +123,14 @@ the share price**, from `kernel.json` alone. Every metric declares:
 `decide` cannot read `kernel.json`: write each expectation into the code as a
 constant, the same value as `expected.value`.
 
+## Test runs
+
+When your prompt starts with **TEST MODE**, the report you are preparing for has in fact been published, and
+the run replays it. Act on the date and the cutoff the prompt gives: use and cite nothing published after
+the cutoff, set every `expected.source_date` on or before its date (the check `lookahead` rejects a later
+one), never write the `already_released` abort, and never look for the report's own text. Your web calls are
+listed and audited for pages dated after the cutoff. Everything else in this guide applies unchanged.
+
 ## The lookup ladder
 
 Use the first rung that works on this company's previous reports, for every

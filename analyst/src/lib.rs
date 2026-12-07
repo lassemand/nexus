@@ -22,6 +22,7 @@ pub mod clock;
 pub mod config;
 pub mod decision;
 mod error;
+pub mod gunzip;
 pub mod handoff;
 pub mod launcher;
 pub mod matching;
@@ -46,6 +47,7 @@ pub mod scheduler;
 pub mod sink;
 pub mod spans;
 pub mod store;
+pub mod testrun;
 pub mod trades;
 pub mod trading;
 mod types;
@@ -83,10 +85,10 @@ pub use runtime::{
     KERNEL_DEADLINE, MAX_INPUT_BYTES, MAX_MODULE_BYTES, MAX_OUTPUT_BYTES, MEMORY_LIMIT_BYTES,
     WARM_SAMPLE,
 };
-pub use schedule::{Company, LatestReport, PastReport, SignalSchedule};
+pub use schedule::{Company, LatestReport, PastReport, ReleasedReport, SignalSchedule};
 pub use scheduler::{
     LaunchError, LaunchInfo, NoopLauncher, PassReport, PrepLauncher, PrepRequest, RunResult,
-    Scheduler, SchedulerConfig, SchedulerError,
+    Scheduler, SchedulerConfig, SchedulerError, TestMode,
 };
 pub use sink::{trace_headers, DecisionSink, KafkaDecisionSink, KafkaTradeSink, TradeSink};
 pub use spans::trace_id_of;
@@ -94,6 +96,11 @@ pub use store::{
     AcceptedKernel, ClosedRun, KernelRow, NewKernel, NewNote, Note, PrepRun, RunRecord, RunStats,
     RunningRun, Store, Target, Transcript, UploadRun,
 };
+pub use testrun::bars::{BarSource, Bars, BarsError, HttpBarSource, PriceKind};
+pub use testrun::mfn::{HttpReportSource, ReportError, ReportSource};
+pub use testrun::sim::SimSettings;
+pub use testrun::store::{TestRun, TestStatus};
+pub use testrun::{RequestError, TestConfig, TestRuns};
 pub use trades::{
     to_proto as trade_to_proto, Entry, Exit, NewObservation, NewTrade, ObservationStatus,
     QuoteInfo, StoredObservation, StoredTrade, TradeStatus, TradeStore,

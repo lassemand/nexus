@@ -73,7 +73,9 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PROFILE_UPLOAD_URL` | `PREP_UPLOAD_URL` with `/kernels` replaced by `/profiles` | Where a profile Job uploads its facts. |
 | `PROFILE_TICK` | `10s` | How often the profile scheduler looks for a free slot, besides when a run is queued. |
 | `TICKERS_TOPIC` | `company.tickers` | Kafka topic of company registrations (consumer group `analyst-profiles`, starting from the latest offset). |
-| `ADMIN_PORT` | `8082` | The admin API, bound to `127.0.0.1` only (with `PROFILE_ENABLED`). |
+| `ADMIN_PORT` | `8082` | The admin API, bound to `127.0.0.1` only and in no Service, must differ from `API_PORT`: the test runs (always, "Test runs") and the profile triggers (with `PROFILE_ENABLED`). |
+| `TEST_MAX_CONCURRENT` | `1` | The most test runs active at once, apart from `PREP_MAX_CONCURRENT`. |
+| `MFN_BASE_URL` | `https://mfn.se` | Where a test run fetches its target report's text. |
 | `KERNEL_CODE_RETENTION` | `30d` | How long the code of a finished kernel (rejected, superseded, spent) is kept; above zero. See "Code retention". |
 | `METRICS_PORT` | `9464` | `/metrics` port. |
 
@@ -369,12 +371,80 @@ that ships this change. The chart pins both images, and a chart only runs agains
 1. Merge this change and let `nexus` and `nexus-analyst-prep` be released (`docs/guides/releases.md`).
 2. In a second pull request, bump the chart's analyst and `PREP_IMAGE` tags to those releases and set
    `PROFILE_ENABLED=true` (and, if wanted, the other `PROFILE_*` settings). With `PROFILE_ENABLED` unset
-   nothing here runs: no consumer, no backfill, no admin listener, no Job. The upload route
+   nothing here runs: no consumer, no backfill, no profile routes on the admin listener, no Job. The upload route
    `POST /profiles` is always served.
 
 On the first start with profiles enabled the backfill queues every registered company without a static
 profile; `ANALYST_TICKERS` limits it for a trial, and `PROFILE_MAX_CONCURRENT` paces it. The cost of a
 run is bounded by `PROFILE_STATIC_BUDGET_USD` per Claude Code run (two runs at most).
+
+## Test runs
+
+A **test run** emulates a registered company's **latest released** quarterly or annual report as if it
+were about to be released, without waiting for the next one: the kernel is prepared at "release minus
+`PREP_LEAD`" from information that predates that instant, then run on the report's real text, and the
+trade is simulated from historical minute bars. The results emulate the past, so they are **never live
+data**: they live in their own tables, appear in no live query, dashboard or Kafka topic, and are never
+produced to `analyst.decisions` or `analyst.trades` (`src/testrun/`).
+
+**Starting and reading a run** (admin API, `127.0.0.1:ADMIN_PORT`; prep pods reach the API port but never
+this one, and the chart exposes it nowhere; reach it with `kubectl exec` or a port-forward):
+
+| Request | Answer |
+|---|---|
+| `POST /tests {"ticker", "exchange_mic"}` | `201 {"test_id"}`; `422` (`reason`) for an unregistered company, one with no MFN slug or no released report; `409 {"test_id"}` of an active run when `TEST_MAX_CONCURRENT` are active. |
+| `GET /tests/<id>` | The status, the report (`news_id`, `lang`, `kind`, `fiscal_period`, `published_at`), the `cutoff`, `web_allowed`, `web_urls`, `lookahead_flags`, the `times` of every step, and the `decision` (metrics, drivers, reason, kernel time) and `trade` (prices, result, observations) once there are any. |
+| `GET /tests?limit=` | The latest runs (20, at most 100), without their results. |
+
+**The report** is the company's latest `occurred` quarterly or annual report in signal's `special_events`
+(MFN, not a correction, not superseded); its `news_id`, publish instant, kind and fiscal period are stored.
+The **cutoff** is `published_at - PREP_LEAD`.
+
+**Only information before the cutoff.** `PREP_INPUT` is built as of the cutoff: `previous_reports` are the 8
+latest report releases published before it (so never the target), `notes` only those received before it
+(for the period, or without one since the previous report), `prep_started_at` is the cutoff. The Job runs
+in **test mode** (`PREP_TEST_CUTOFF`): the prompt's test section tells the agent the cutoff is today and the
+report is due at its publish time, and forbids anything later and the `already_released` abort (an abort in
+a test run just fails it); the previous reports are paged back far enough in the company's feed; the
+foreign fixture is a report published before the cutoff. The kernel goes through the normal acceptance with
+the **cutoff as the look-ahead limit**. The agent keeps web access (the owner's decision), so the run is
+marked `web_allowed`: every `WebSearch` and `WebFetch` call is read from the transcript into `web_urls` (the
+URL or query and the result URLs), and a call whose URL, query or result mentions a date after the cutoff
+(`YYYY-MM-DD` or `YYYY/MM/DD`) is also in `lookahead_flags`. The flag says where to look; it cannot see an
+undated page. Claude is never given the target's text: the analyst fetches it from MFN only after the
+kernel is accepted, by paging the company's feed (`<MFN_BASE_URL>/all/a/<slug>.json?limit=100`, following
+`next_url` on the same origin, at most 40 pages) until the release with the stored `news_id` is found or a
+page's oldest item is more than an hour older than the report; the text is the title, a blank line and
+`content.text`, as the release path sees it. The kernel is loaded before MFN is asked, so a kernel that cannot
+load (or whose load panics) fails the run without a request.
+
+**Running the kernel.** The accepted test kernel is loaded from its stored bytes into the same
+`KernelRuntime` and run on the text with `run_blocking`, like a live release: metrics, drivers, decision,
+reason and kernel time go to `test_decisions`. A test kernel is stored `spent` (never `accepted`), is never in
+the `KernelRegistry`, and is never matched by the release path.
+
+**The trade** (`testrun/sim.rs`) uses the live session rules (`plan_entry`, `exit_target`,
+`observation_slots`, the exchange calendar, `HOLD`, `OBS_HORIZONS`, `CLOSE_BUFFER`) with the decision taken at
+the release instant, and one `GET /bars` request (saxo-stream) for the range: entry is the **high** (ask
+high for `bid_ask` bars) of the entry minute, the exit and every observation the **low** (bid low) of their
+minute, `pnl_pct` in `NUMERIC(14,4)` per share without fees, for every decision including `no_buy` and
+`abstain`. A minute without a bar takes the next bar at most 5 minutes later, else `no_bar`; no minute bars
+that far back is `no_history`; an unreadable answer (3 tries) is `bars_error`; an unknown calendar is
+`calendar_unknown`. A `kernel_error` decision has no trade.
+
+**Storage.** `test_runs` (status `queued`, `preparing`, `rejected`, `failed`, `deciding`, `simulating`,
+`done`, with `created_at`, `preparing_at`, `deciding_at`, `simulating_at`, `finished_at`), `test_decisions`,
+`test_trades`, `test_observations`. The run's preparation run and kernel are rows of `prep_runs` and
+`kernels` with `test_run_id` set and no `target_id` (exactly one of the two). Live code never sees them: the
+scheduler, the registry preload, `Store::run` and the upload lookup by token go through `report_targets` or
+filter `test_run_id IS NULL`, and `insight` and the "Analyst prep" dashboard join `report_targets`. Test
+kernels follow the 30-day code retention. The tick (`TestRuns::run`) starts queued runs, runs deciding ones
+and simulates the rest, so a restart resumes where a run was; a run's Job ending without an upload is
+reported by the Job watcher like any other and fails the run.
+
+Metrics: `analyst_test_runs_total{outcome}` (`done`, `rejected`, `failed`) and `analyst_test_run_seconds`.
+Every step runs in its own root span with `nexus.test_run_id`, never linked to a live release's trace; a
+test upload is not counted in the live `analyst_kernel_*` metrics.
 
 ## Notes
 

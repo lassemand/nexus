@@ -13,6 +13,7 @@ use crate::config::{Config, PREP_RETRY_BACKOFF};
 use crate::metrics;
 use crate::schedule::{match_reports, SignalSchedule};
 use crate::store::{ClosedRun, NewKernel, Note, PrepRun, RunRecord, Store, Target};
+use crate::testrun::TestRuns;
 use crate::types::{ScheduledReport, TargetStatus};
 
 const LOOK_AHEAD_EXTRA: Duration = Duration::days(7);
@@ -29,8 +30,20 @@ pub struct PrepRequest {
     /// The notes the kernel must take into account.
     pub notes: Vec<Note>,
     /// When the run started: the `prep_runs.started_at` the acceptance check
-    /// uses as the cutoff for the kernel's expectations.
+    /// uses as the cutoff for the kernel's expectations. For a test run it is
+    /// the test cutoff: the launcher builds the input as of that instant.
     pub started_at: DateTime<Utc>,
+    /// Set for a test run, whose Job runs in test mode.
+    pub test: Option<TestMode>,
+}
+
+/// What makes a preparation a test run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TestMode {
+    /// The test run.
+    pub test_run_id: i64,
+    /// Nothing published after this may be used.
+    pub cutoff: DateTime<Utc>,
 }
 
 /// What a launcher records about the Job it started.
@@ -195,6 +208,7 @@ pub struct Scheduler {
     launcher: Arc<dyn PrepLauncher>,
     pass_lock: tokio::sync::Mutex<()>,
     after_pass: Option<Arc<Notify>>,
+    tests: Option<Arc<TestRuns>>,
 }
 
 impl Scheduler {
@@ -215,6 +229,29 @@ impl Scheduler {
             launcher,
             pass_lock: tokio::sync::Mutex::new(()),
             after_pass: None,
+            tests: None,
+        }
+    }
+
+    /// Hands the end of every test run's preparation to `tests`: such a run
+    /// has no report target, so none of the target logic applies to it.
+    pub fn with_test_runs(mut self, tests: Arc<TestRuns>) -> Scheduler {
+        self.tests = Some(tests);
+        self
+    }
+
+    /// The test run `run_id` prepares, when it prepares one. Without a
+    /// [`TestRuns`] such a run is unknown here: it is not running.
+    async fn test_run_of(
+        &self,
+        run_id: i64,
+    ) -> Result<Option<(i64, Arc<TestRuns>)>, SchedulerError> {
+        let Some(test_run_id) = self.store.test_run_of_prep_run(run_id).await? else {
+            return Ok(None);
+        };
+        match &self.tests {
+            Some(tests) => Ok(Some((test_run_id, Arc::clone(tests)))),
+            None => Err(SchedulerError::NotRunning(run_id)),
         }
     }
 
@@ -461,6 +498,7 @@ impl Scheduler {
                 attempt: run.attempt,
                 notes,
                 started_at: now,
+                test: None,
             };
             metrics::prep_started();
             match self.launcher.launch(&request).await {
@@ -498,6 +536,9 @@ impl Scheduler {
         result: RunResult,
         detail: Option<&str>,
     ) -> Result<(), SchedulerError> {
+        if let Some((test_run_id, tests)) = self.test_run_of(run_id).await? {
+            return tests.finish_run(test_run_id, run_id, result, detail).await;
+        }
         let _guard = self.pass_lock.lock().await;
         let now = self.clock.now();
         let run = self
@@ -556,6 +597,20 @@ impl Scheduler {
         record: &RunRecord,
         kernel: Option<&NewKernel>,
     ) -> Result<ClosedRun, SchedulerError> {
+        if let Some((test_run_id, tests)) = self.test_run_of(run_id).await? {
+            return match kernel {
+                Some(kernel) => {
+                    tests
+                        .finish_upload(test_run_id, run_id, result, detail, kernel, record)
+                        .await
+                }
+                None => {
+                    tests
+                        .finish_recorded(test_run_id, run_id, result, detail, record)
+                        .await
+                }
+            };
+        }
         let _guard = self.pass_lock.lock().await;
         let now = self.clock.now();
         let run = self
@@ -608,6 +663,11 @@ impl Scheduler {
         detail: &str,
         record: &RunRecord,
     ) -> Result<ClosedRun, SchedulerError> {
+        if let Some((test_run_id, tests)) = self.test_run_of(run_id).await? {
+            return tests
+                .finish_recorded(test_run_id, run_id, RunResult::Failed, Some(detail), record)
+                .await;
+        }
         let _guard = self.pass_lock.lock().await;
         let run = self
             .store

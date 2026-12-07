@@ -48,8 +48,8 @@ data:
               "type": "grafana-postgresql-datasource",
               "uid": "analyst-postgres"
             },
-            "query": "SELECT image FROM (SELECT DISTINCT image FROM prep_runs WHERE image IS NOT NULL UNION ALL SELECT '(none)') x ORDER BY 1",
-            "definition": "SELECT image FROM (SELECT DISTINCT image FROM prep_runs WHERE image IS NOT NULL UNION ALL SELECT '(none)') x ORDER BY 1",
+            "query": "SELECT image FROM (SELECT DISTINCT image FROM prep_runs WHERE image IS NOT NULL AND target_id IS NOT NULL UNION ALL SELECT '(none)') x ORDER BY 1",
+            "definition": "SELECT image FROM (SELECT DISTINCT image FROM prep_runs WHERE image IS NOT NULL AND target_id IS NOT NULL UNION ALL SELECT '(none)') x ORDER BY 1",
             "refresh": 2,
             "sort": 1,
             "multi": true,

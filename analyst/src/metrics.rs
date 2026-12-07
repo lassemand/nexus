@@ -87,6 +87,15 @@ pub const KERNEL_ACCEPT_SECONDS: &str = "analyst_kernel_accept_seconds";
 /// Bucket bounds (seconds) for [`KERNEL_ACCEPT_SECONDS`]; the target is under 1 s.
 pub const ACCEPT_BUCKETS: &[f64] = &[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
 
+/// Counter: test runs that ended, labelled `outcome` (`done`, `rejected`, `failed`).
+pub const TEST_RUNS_TOTAL: &str = "analyst_test_runs_total";
+/// Histogram: seconds from a test run being queued to its end, labelled `outcome`.
+pub const TEST_RUN_SECONDS: &str = "analyst_test_run_seconds";
+/// Bucket bounds (seconds) for [`TEST_RUN_SECONDS`]; a run takes 10 to 30 minutes.
+pub const TEST_RUN_BUCKETS: &[f64] = &[
+    30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1200.0, 1800.0, 2700.0, 3600.0, 5400.0,
+];
+
 /// Histogram: CPU seconds of a preparation Job, from its cgroup, labelled `image` and `outcome`.
 pub const PREP_CPU_SECONDS: &str = "analyst_prep_cpu_seconds";
 /// Histogram: wall seconds of a preparation Job, labelled `image` and `outcome`.
@@ -175,6 +184,14 @@ pub fn describe() {
         KERNEL_ACCEPT_SECONDS,
         "Seconds from a kernel upload's arrival to the kernel being in the registry"
     );
+    metrics::describe_counter!(TEST_RUNS_TOTAL, "Test runs that ended, by outcome");
+    metrics::describe_histogram!(
+        TEST_RUN_SECONDS,
+        "Seconds from a test run being queued to its end, by outcome"
+    );
+    for outcome in ["done", "rejected", "failed"] {
+        metrics::counter!(TEST_RUNS_TOTAL, "outcome" => outcome).absolute(0);
+    }
     metrics::describe_counter!(
         PREP_JOBS_STARTED_TOTAL,
         "Preparation Jobs created on Kubernetes"
@@ -207,6 +224,11 @@ pub(crate) fn prep_run_stats(
         metrics::histogram!(PREP_MEMORY_PEAK_BYTES, "image" => image, "outcome" => outcome)
             .record(peak as f64);
     }
+}
+
+pub(crate) fn test_run_ended(outcome: &'static str, seconds: f64) {
+    metrics::counter!(TEST_RUNS_TOTAL, "outcome" => outcome).increment(1);
+    metrics::histogram!(TEST_RUN_SECONDS, "outcome" => outcome).record(seconds);
 }
 
 pub(crate) fn kernel_code_cleared(count: u64) {

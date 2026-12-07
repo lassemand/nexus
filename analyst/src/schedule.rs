@@ -95,6 +95,21 @@ pub struct PastReport {
     pub url: String,
 }
 
+/// The latest report release of a company, which a test run replays.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct ReleasedReport {
+    /// MFN's news id.
+    pub news_id: String,
+    /// The language of the stored copy.
+    pub lang: String,
+    /// `interim` or `annual`.
+    pub kind: String,
+    /// The fiscal period, when MFN gave one.
+    pub fiscal_period: Option<String>,
+    /// When it was published.
+    pub published_at: DateTime<Utc>,
+}
+
 /// Reads signal's database. The pool must be read-only.
 #[derive(Debug, Clone)]
 pub struct SignalSchedule {
@@ -205,6 +220,39 @@ impl SignalSchedule {
         )
         .bind(ticker)
         .bind(exchange_mic)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// The company's latest quarterly or annual report release published at or
+    /// before `until`: not a correction, from MFN, and not superseded (the same
+    /// winning-row rules as the schedule's).
+    pub async fn latest_released_report(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        until: DateTime<Utc>,
+    ) -> Result<Option<ReleasedReport>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT source_id AS news_id, COALESCE(lang, '') AS lang,
+                    COALESCE(report_kind,
+                             CASE event_type WHEN 'annual_report' THEN 'annual' ELSE 'interim' END) AS kind,
+                    fiscal_period, occurred_at AS published_at
+             FROM special_events
+             WHERE ticker = $1 AND exchange_mic = $2
+               AND status = 'occurred'
+               AND event_type IN ('quarterly_report', 'annual_report')
+               AND NOT is_correction
+               AND superseded_by IS NULL
+               AND source = 'mfn'
+               AND source_id IS NOT NULL
+               AND occurred_at <= $3
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(until)
         .fetch_optional(&self.pool)
         .await
     }

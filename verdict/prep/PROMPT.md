@@ -8,10 +8,29 @@ from those metrics alone, never from the text. The decision drives a simulated t
 metrics matter, how they are located and how they are read is your decision for this
 company, taken from its own previous reports.
 
+<!-- test-mode:start -->
+## TEST MODE: read this first
+
+This is a **test run**. The report below has in fact already been published; pretend it has not.
+
+* Today is **{{TEST_CUTOFF}}** (UTC). That is `prep_started_at` in `/work/input.json`. The report
+  is due at **{{REPORT_DUE_AT}}**. Work as an analyst would on that day.
+* **Do not use, read or cite anything published after {{TEST_CUTOFF}}**: no article, consensus,
+  guidance update, price, filing or comment dated later, and nothing about this report's results
+  or the share's reaction to them. If a search result or a page is dated later, ignore it, and
+  prefer sources you can date before the cutoff. You may search and fetch the web, but every
+  `WebSearch` and `WebFetch` call is recorded and audited for pages dated after the cutoff.
+* Every `expected.source_date` in `kernel.json` must be on or before the date of {{TEST_CUTOFF}}:
+  the analyst rejects a kernel with a later one (the check `lookahead`).
+* Step 2 below ("already released") does **not** apply: the report is already out, by design.
+  Never write `{"abort":"already_released"}`, and never look for the report's own text.
+<!-- test-mode:end -->
+
 ## Where things are
 
 * `/work/input.json`: the task (the company, the report, the languages it publishes in, links to
-  its previous 8 report releases, the user's notes, and `prep_started_at`).
+  its previous 8 report releases, the user's notes, and `prep_started_at`: the instant the
+  preparation started, which is the date you must not look past).
 * `/work/kernel`: your crate (the template). You may change ONLY `src/lib.rs`, files under
   `tests/`, and the `[dependencies]` of `Cargo.toml`, where you may add only `memchr = "2.8"`,
   `aho-corasick = "1.1"` and `regex = "1.12"`, default features, exactly these requirements:

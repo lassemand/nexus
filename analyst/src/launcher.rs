@@ -428,7 +428,7 @@ pub fn build_job(
     token: &UploadToken,
 ) -> Job {
     let labels = BTreeMap::from([(RUN_ID_LABEL.to_owned(), request.run_id.to_string())]);
-    let annotations = BTreeMap::from([
+    let mut annotations = BTreeMap::from([
         (
             "analyst-prep/ticker".to_owned(),
             request.target.ticker.clone(),
@@ -446,17 +446,25 @@ pub fn build_job(
             request.attempt.to_string(),
         ),
     ]);
+    let mut variables = vec![
+        env("PREP_UPLOAD_URL", &settings.upload_url),
+        env("PREP_UPLOAD_TOKEN", token.expose()),
+        env("PREP_INPUT", input_json),
+    ];
+    if let Some(test) = &request.test {
+        annotations.insert(
+            "analyst-prep/test-run-id".to_owned(),
+            test.test_run_id.to_string(),
+        );
+        variables.push(env("PREP_TEST_CUTOFF", &rfc3339(test.cutoff)));
+    }
     assemble_job(
         settings,
         name,
         JobPlan {
             labels,
             annotations,
-            env: vec![
-                env("PREP_UPLOAD_URL", &settings.upload_url),
-                env("PREP_UPLOAD_TOKEN", token.expose()),
-                env("PREP_INPUT", input_json),
-            ],
+            env: variables,
             timeout: settings.timeout,
         },
     )
@@ -633,6 +641,7 @@ mod tests {
             run_id: 42,
             attempt: 2,
             started_at: at("2027-01-27T18:30:05Z"),
+            test: None,
             notes: vec![Note {
                 id: 5,
                 ticker: "VOLV B".into(),
