@@ -231,9 +231,18 @@ arrival to its accepted kernel being in the `KernelRegistry`, loaded and warmed.
 under 1 s. `find` and `decide` calls of the validator are not in `analyst_kernel_run_seconds`,
 which stays the release path's `verdict_run`.
 
-Every `POST /profile-facts` (`analyst/src/profile/upload.rs`) is counted in
+Every `POST /profiles` (`analyst/src/profile/upload.rs`) is counted in
 `analyst_profile_uploads_total{outcome}` (`stored`, `rejected`, `aborted`, `unauthorized`,
 `conflict`; a 400 or 413 is not counted).
+
+The profile runs (`analyst/README.md`, "Static profile runs") are counted when they end in
+`analyst_profile_runs_total{kind,trigger,outcome}` (`kind`: `static`, `dynamic`, `section`; `trigger`:
+`registered`, `backfill`, `schedule`, `event`, `manual`, `annual_report`; `outcome`: `succeeded`,
+`failed`, `timed_out`, `cancelled`, `launch_failed`, `no_upload`, `job_missing`). The histogram
+`analyst_profile_run_seconds{kind}` (buckets 30 s to 1 h, registered with
+`telemetry::serve_with_buckets`) is the time from a run's launch to its end, for the outcomes that ran
+a Job. The gauge `analyst_profile_queue_depth` is the runs waiting for a slot, set at every scheduler
+pass, and `analyst_profile_jobs_started_total` counts the Jobs created.
 
 ## analyst preparation stats and code retention
 

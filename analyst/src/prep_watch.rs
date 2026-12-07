@@ -8,6 +8,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt};
 use k8s_openapi::api::batch::v1::Job;
 use kube::api::{ListParams, WatchEvent, WatchParams};
@@ -18,6 +19,7 @@ use tracing::{debug, info, warn};
 use crate::clock::Clock;
 use crate::launcher::{JOB_SELECTOR, RUN_ID_LABEL};
 use crate::metrics;
+use crate::profile::job::is_profile_job;
 use crate::scheduler::{RunResult, Scheduler, SchedulerError};
 use crate::store::{RunningRun, Store};
 
@@ -172,6 +174,9 @@ impl PrepWatcher {
     /// (the startup reconciliation) only Jobs whose run it closes are counted.
     /// Returns whether it closed the run.
     pub async fn handle(&self, job: &Job, count_closed: bool) -> Result<bool, WatchError> {
+        if is_profile_job(job) {
+            return Ok(false);
+        }
         let state = job_state(job);
         if state == JobState::Running {
             return Ok(false);
@@ -314,7 +319,7 @@ impl PrepWatcher {
         self.sweep(MISSING_GRACE, true).await
     }
 
-    async fn on_event(&self, event: WatchEvent<Job>) -> bool {
+    pub(crate) async fn on_event(&self, event: WatchEvent<Job>) -> bool {
         match event {
             WatchEvent::Added(job) | WatchEvent::Modified(job) => {
                 if let Err(error) = self.handle(&job, true).await {
@@ -339,63 +344,94 @@ impl PrepWatcher {
     /// Re-lists, then watches from the list's version, every [`RELIST_EVERY`]
     /// and whenever the watch ends, until `shutdown` completes.
     pub async fn run(&self, shutdown: impl Future<Output = ()>) {
-        let mut shutdown = std::pin::pin!(shutdown);
-        loop {
-            let version = match self.relist().await {
-                Ok((report, version)) => {
-                    debug!(?report, "preparation Jobs re-listed");
-                    version
+        follow(&self.jobs, JOB_SELECTOR, self, shutdown).await;
+    }
+}
+
+#[async_trait]
+impl JobFollower for PrepWatcher {
+    async fn relist(&self) -> Result<String, WatchError> {
+        let (report, version) = PrepWatcher::relist(self).await?;
+        debug!(?report, "preparation Jobs re-listed");
+        Ok(version)
+    }
+
+    async fn on_event(&self, event: WatchEvent<Job>) -> bool {
+        PrepWatcher::on_event(self, event).await
+    }
+}
+
+/// What [`follow`] needs of a watcher of Jobs.
+#[async_trait]
+pub(crate) trait JobFollower: Send + Sync {
+    /// Handles every listed Job and returns the list's resource version.
+    async fn relist(&self) -> Result<String, WatchError>;
+    /// Handles one watch event; false ends the watch.
+    async fn on_event(&self, event: WatchEvent<Job>) -> bool;
+}
+
+/// Re-lists, then watches the Jobs matching `selector` from the list's
+/// version, every [`RELIST_EVERY`] and whenever the watch ends, until
+/// `shutdown` completes. The re-list is the fallback of the watch.
+pub(crate) async fn follow(
+    jobs: &Api<Job>,
+    selector: &str,
+    follower: &dyn JobFollower,
+    shutdown: impl Future<Output = ()>,
+) {
+    let mut shutdown = std::pin::pin!(shutdown);
+    loop {
+        let version = match follower.relist().await {
+            Ok(version) => version,
+            Err(error) => {
+                warn!(%error, "cannot re-list the Jobs");
+                tokio::select! {
+                    () = &mut shutdown => return,
+                    () = tokio::time::sleep(ERROR_BACKOFF) => continue,
                 }
-                Err(error) => {
-                    warn!(%error, "cannot re-list the preparation Jobs");
+            }
+        };
+        let next_relist = tokio::time::sleep(RELIST_EVERY);
+        let mut next_relist = std::pin::pin!(next_relist);
+        let params = WatchParams::default()
+            .labels(selector)
+            .timeout(WATCH_TIMEOUT_SECS);
+        let started = tokio::time::Instant::now();
+        match jobs.watch(&params, &version).await {
+            Ok(stream) => {
+                let mut stream = stream.boxed();
+                loop {
                     tokio::select! {
                         () = &mut shutdown => return,
-                        () = tokio::time::sleep(ERROR_BACKOFF) => continue,
-                    }
-                }
-            };
-            let next_relist = tokio::time::sleep(RELIST_EVERY);
-            let mut next_relist = std::pin::pin!(next_relist);
-            let params = WatchParams::default()
-                .labels(JOB_SELECTOR)
-                .timeout(WATCH_TIMEOUT_SECS);
-            let started = tokio::time::Instant::now();
-            match self.jobs.watch(&params, &version).await {
-                Ok(stream) => {
-                    let mut stream = stream.boxed();
-                    loop {
-                        tokio::select! {
-                            () = &mut shutdown => return,
-                            () = &mut next_relist => break,
-                            event = stream.try_next() => match event {
-                                Ok(Some(event)) => {
-                                    if !self.on_event(event).await {
-                                        break;
-                                    }
-                                }
-                                Ok(None) => break,
-                                Err(error) => {
-                                    warn!(%error, "the Job watch failed");
+                        () = &mut next_relist => break,
+                        event = stream.try_next() => match event {
+                            Ok(Some(event)) => {
+                                if !follower.on_event(event).await {
                                     break;
                                 }
-                            },
-                        }
-                    }
-                }
-                Err(error) => {
-                    warn!(%error, "cannot watch the preparation Jobs");
-                    tokio::select! {
-                        () = &mut shutdown => return,
-                        () = tokio::time::sleep(ERROR_BACKOFF) => {}
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                warn!(%error, "the Job watch failed");
+                                break;
+                            }
+                        },
                     }
                 }
             }
-            let elapsed = started.elapsed();
-            if elapsed < MIN_WATCH_INTERVAL {
+            Err(error) => {
+                warn!(%error, "cannot watch the Jobs");
                 tokio::select! {
                     () = &mut shutdown => return,
-                    () = tokio::time::sleep(MIN_WATCH_INTERVAL - elapsed) => {}
+                    () = tokio::time::sleep(ERROR_BACKOFF) => {}
                 }
+            }
+        }
+        let elapsed = started.elapsed();
+        if elapsed < MIN_WATCH_INTERVAL {
+            tokio::select! {
+                () = &mut shutdown => return,
+                () = tokio::time::sleep(MIN_WATCH_INTERVAL - elapsed) => {}
             }
         }
     }

@@ -85,7 +85,7 @@ pub use runtime::{
     KERNEL_DEADLINE, MAX_INPUT_BYTES, MAX_MODULE_BYTES, MAX_OUTPUT_BYTES, MEMORY_LIMIT_BYTES,
     WARM_SAMPLE,
 };
-pub use schedule::{Company, PastReport, ReleasedReport, SignalSchedule};
+pub use schedule::{Company, LatestReport, PastReport, ReleasedReport, SignalSchedule};
 pub use scheduler::{
     LaunchError, LaunchInfo, NoopLauncher, PassReport, PrepLauncher, PrepRequest, RunResult,
     Scheduler, SchedulerConfig, SchedulerError, TestMode,

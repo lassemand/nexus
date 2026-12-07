@@ -1,4 +1,4 @@
-//! `POST /profile-facts`: a profile Job's upload or abort.
+//! `POST /profiles`: a profile Job's upload or abort.
 
 use axum::body::Body;
 use axum::extract::State;
@@ -96,6 +96,7 @@ pub(crate) async fn post_profile_facts(
         {
             Ok(()) => {
                 outcome("aborted");
+                metrics::profile_run_ended(&run, "failed", now);
                 info!(run_id = run.id, %reason, "the profile run was aborted");
                 (StatusCode::OK, Json(json!({ "status": "aborted" }))).into_response()
             }
@@ -140,6 +141,7 @@ pub(crate) async fn post_profile_facts(
     {
         Ok(stored) => {
             outcome("stored");
+            metrics::profile_run_ended(&run, "succeeded", now);
             info!(
                 run_id = run.id,
                 ticker = %run.ticker,

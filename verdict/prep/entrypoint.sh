@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The preparation Job's entrypoint: lets Claude Code write, test and build a
-# kernel for one report, then uploads it to the analyst for acceptance.
+# kernel for one report, then uploads it to the analyst for acceptance. With
+# PROFILE_MODE set it runs the profile flow instead (profile.sh).
 #
 # Environment (set by the analyst's launcher):
 #   ANTHROPIC_API_KEY   the Claude API key
@@ -15,16 +16,16 @@
 # the company's feed is paged back far enough to reach reports from before the
 # cutoff (FEED_PAGES defaults to 40), the foreign fixture is a report published
 # before the cutoff, and the agent is told not to abort as already released.
+# Profile Jobs: PROFILE_MODE (static), PROFILE_INPUT, PROFILE_MODEL (opus),
+# PROFILE_MAX_TURNS (80), PROFILE_MAX_BUDGET_USD (10); see profile.sh.
 set -euo pipefail
 
-# EPOCHREALTIME, with a dot whatever the locale.
-now() { local t="$EPOCHREALTIME"; printf '%s' "${t/,/.}"; }
-elapsed() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.3f", b - a }'; }
-started="$(now)"
-
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=common.sh
+source "$here/common.sh"
 # shellcheck source=workspace.sh
 source "$here/workspace.sh"
+started="$(now)"
 
 CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 MFN_BASE="${MFN_BASE:-https://mfn.se}"
@@ -44,8 +45,12 @@ fi
 CGROUP_DIR="${CGROUP_DIR:-/sys/fs/cgroup}"
 TRANSCRIPT_MAX_BYTES="${PREP_TRANSCRIPT_MAX_BYTES:-8388608}"
 
-log() { printf '%s prep: %s\n' "$(date -u +%FT%TZ)" "$*" >&2; }
-die() { log "error: $*"; exit 1; }
+if [[ -n "${PROFILE_MODE:-}" ]]; then
+  # shellcheck source=profile.sh
+  source "$here/profile.sh"
+  profile_main
+  exit 0
+fi
 
 : "${PREP_UPLOAD_URL:?PREP_UPLOAD_URL is required}"
 : "${PREP_UPLOAD_TOKEN:?PREP_UPLOAD_TOKEN is required}"
@@ -55,17 +60,6 @@ prepare_workspace
 printf '%s' "$PREP_INPUT" | jq -e . > "$WORK/input.json" || die "PREP_INPUT is not valid JSON"
 fixtures="$WORK/kernel/tests/fixtures"
 mkdir -p "$fixtures"
-
-# One release as the analyst's runtime will see it: the title, a blank line,
-# then MFN's content.text. Downloaded here, not by the model: a page fetched
-# through WebFetch is summarised, and a fixture has to be the exact text.
-item_text() {
-  jq -j '(.content.title // "") + "\n\n" + (.content.text // "")'
-}
-
-fetch_feed_page() {
-  curl -fsS -g --retry 3 --max-time 60 -A 'nexus-analyst-prep' "$1"
-}
 
 fetch_started="$(now)"
 slug="$(jq -r '.company.mfn_slug // empty' "$WORK/input.json")"
@@ -149,11 +143,6 @@ claude_status=$?
 set -e
 claude_seconds="$(elapsed "$claude_started" "$(now)")"
 
-# The stream is one JSON object per line. Its last `result` line is Claude
-# Code's final result; its `system` `init` line names the model and version.
-stream_object() {
-  jq -cR 'fromjson? | select(type == "object")' "$stream" 2>/dev/null | jq -c "select($1)" | "${2:-tail}" -n1
-}
 : > "$WORK/claude-result.json"
 stream_object '.type == "result"' tail > "$WORK/claude-result.json" || true
 [[ -s "$WORK/claude-result.json" ]] || echo '{}' > "$WORK/claude-result.json"

@@ -57,8 +57,27 @@ pub struct Company {
     pub name: Option<String>,
     /// The company's MFN slug, when it has one.
     pub mfn_slug: Option<String>,
+    /// The company's ISIN, when it has one.
+    pub isin: Option<String>,
     /// The trading currency.
     pub currency: String,
+}
+
+/// A company's newest report release of one kind, as a profile Job needs it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct LatestReport {
+    /// `annual` or `interim`.
+    pub kind: String,
+    /// MFN's news id.
+    pub news_id: String,
+    /// The language of the stored copy.
+    pub lang: String,
+    /// The title.
+    pub title: String,
+    /// When it was published.
+    pub published_at: DateTime<Utc>,
+    /// The release's MFN URL.
+    pub url: String,
 }
 
 /// A report release a company published.
@@ -108,6 +127,11 @@ impl SignalSchedule {
     /// The read-only pool on signal's database.
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Whether `(ticker, exchange_mic)` is inside the allowlist (empty allows all).
+    pub fn allows(&self, ticker: &str, exchange_mic: &str) -> bool {
+        self.allowed(ticker, exchange_mic)
     }
 
     fn allowed(&self, ticker: &str, mic: &str) -> bool {
@@ -191,7 +215,7 @@ impl SignalSchedule {
         exchange_mic: &str,
     ) -> Result<Option<Company>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT ticker, exchange_mic, name, mfn_slug, currency FROM companies
+            "SELECT ticker, exchange_mic, name, mfn_slug, isin, currency FROM companies
              WHERE ticker = $1 AND exchange_mic = $2",
         )
         .bind(ticker)
@@ -230,6 +254,49 @@ impl SignalSchedule {
         .bind(exchange_mic)
         .bind(until)
         .fetch_optional(&self.pool)
+        .await
+    }
+
+    /// Every registered company, in ticker order.
+    pub async fn registered_companies(&self) -> Result<Vec<Company>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT ticker, exchange_mic, name, mfn_slug, isin, currency FROM companies
+             ORDER BY exchange_mic, ticker",
+        )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// The company's newest annual and newest interim report release (no
+    /// corrections): every language copy published on the newest day of its kind.
+    pub async fn latest_reports(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<Vec<LatestReport>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT kind, news_id, lang, title, published_at, url FROM (
+                 SELECT CASE event_type WHEN 'annual_report' THEN 'annual' ELSE 'interim' END AS kind,
+                        source_id AS news_id, COALESCE(lang, '') AS lang,
+                        COALESCE(description, '') AS title, occurred_at AS published_at,
+                        COALESCE(url, '') AS url,
+                        DENSE_RANK() OVER (PARTITION BY event_type
+                                           ORDER BY date_trunc('day', occurred_at) DESC) AS rk,
+                        id
+                 FROM special_events
+                 WHERE ticker = $1 AND exchange_mic = $2
+                   AND status = 'occurred'
+                   AND event_type IN ('quarterly_report', 'annual_report')
+                   AND NOT is_correction
+                   AND source = 'mfn'
+                   AND source_id IS NOT NULL
+             ) ranked
+             WHERE rk = 1
+             ORDER BY kind, published_at DESC, id DESC",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_all(&self.pool)
         .await
     }
 

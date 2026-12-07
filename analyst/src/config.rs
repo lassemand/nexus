@@ -117,8 +117,34 @@ pub struct Config {
     pub api_port: u16,
     /// How long the code of a finished kernel is kept (`KERNEL_CODE_RETENTION`).
     pub kernel_code_retention: Duration,
-    /// The loopback-only port of the admin API that starts test runs
-    /// (`ADMIN_PORT`); never the API port.
+    /// Whether profile runs are queued and started (`PROFILE_ENABLED`). Off
+    /// until the preparation image holds `PROFILE_MODE`, see the chart README.
+    pub profile_enabled: bool,
+    /// The most profile Jobs at once, apart from the preparations
+    /// (`PROFILE_MAX_CONCURRENT`).
+    pub profile_max_concurrent: u32,
+    /// A static profile older than this is rebuilt when its company is
+    /// registered again (`PROFILE_STATIC_MAX_AGE`).
+    pub profile_static_max_age: Duration,
+    /// The model of a static profile Job (`PROFILE_STATIC_MODEL`).
+    pub profile_static_model: String,
+    /// The Claude Code budget of a static profile Job, in USD
+    /// (`PROFILE_STATIC_BUDGET_USD`).
+    pub profile_static_budget_usd: String,
+    /// The turn limit of a static profile Job (`PROFILE_STATIC_MAX_TURNS`).
+    pub profile_static_max_turns: u32,
+    /// How long a static profile Job may run (`PROFILE_STATIC_TIMEOUT`).
+    pub profile_static_timeout: Duration,
+    /// Where a profile Job uploads its facts (`PROFILE_UPLOAD_URL`); by default
+    /// `PREP_UPLOAD_URL` with `/kernels` replaced by `/profiles`.
+    pub profile_upload_url: Option<String>,
+    /// How often the profile scheduler looks for a free slot (`PROFILE_TICK`),
+    /// besides when a run is queued.
+    pub profile_tick: Duration,
+    /// The Kafka topic of company registrations (`TICKERS_TOPIC`).
+    pub tickers_topic: String,
+    /// The loopback-only port of the admin API (`ADMIN_PORT`): the profile
+    /// triggers and the test runs; never the API port.
     pub admin_port: u16,
     /// The most test runs active at once, apart from live preparations
     /// (`TEST_MAX_CONCURRENT`).
@@ -302,6 +328,47 @@ impl Config {
                 duration("KERNEL_CODE_RETENTION", "30d")?,
             )?,
             api_port,
+            profile_enabled: match text("PROFILE_ENABLED").as_deref() {
+                None | Some("false" | "0" | "no") => false,
+                Some("true" | "1" | "yes") => true,
+                Some(value) => {
+                    return Err(ConfigError::Number {
+                        name: "PROFILE_ENABLED",
+                        value: value.to_owned(),
+                    })
+                }
+            },
+            profile_max_concurrent: number("PROFILE_MAX_CONCURRENT", 2)?,
+            profile_static_max_age: positive(
+                "PROFILE_STATIC_MAX_AGE",
+                duration("PROFILE_STATIC_MAX_AGE", "365d")?,
+            )?,
+            profile_static_model: text("PROFILE_STATIC_MODEL").unwrap_or_else(|| "opus".to_owned()),
+            profile_static_budget_usd: match text("PROFILE_STATIC_BUDGET_USD") {
+                None => "10".to_owned(),
+                Some(value) => match value.parse::<f64>() {
+                    Ok(usd) if usd.is_finite() && usd > 0.0 => value,
+                    _ => {
+                        return Err(ConfigError::Number {
+                            name: "PROFILE_STATIC_BUDGET_USD",
+                            value,
+                        })
+                    }
+                },
+            },
+            profile_static_max_turns: number("PROFILE_STATIC_MAX_TURNS", 80)?,
+            profile_static_timeout: positive(
+                "PROFILE_STATIC_TIMEOUT",
+                duration("PROFILE_STATIC_TIMEOUT", "45m")?,
+            )?,
+            profile_upload_url: text("PROFILE_UPLOAD_URL").or_else(|| {
+                text("PREP_UPLOAD_URL").map(|url| match url.strip_suffix("/kernels") {
+                    Some(base) => format!("{base}/profiles"),
+                    None => url,
+                })
+            }),
+            profile_tick: positive("PROFILE_TICK", duration("PROFILE_TICK", "10s")?)?,
+            tickers_topic: text("TICKERS_TOPIC").unwrap_or_else(|| "company.tickers".to_owned()),
             admin_port,
             test_max_concurrent: number("TEST_MAX_CONCURRENT", 1)?,
             mfn_base_url: text("MFN_BASE_URL").unwrap_or_else(|| "https://mfn.se".to_owned()),
@@ -377,6 +444,19 @@ mod tests {
         assert_eq!(config.prep_memory_request, "2Gi");
         assert_eq!(config.prep_memory_limit, "4Gi");
         assert_eq!(config.api_port, 8081);
+        assert!(!config.profile_enabled);
+        assert_eq!(config.profile_max_concurrent, 2);
+        assert_eq!(
+            config.profile_static_max_age,
+            Duration::from_secs(365 * 24 * 3600)
+        );
+        assert_eq!(config.profile_static_model, "opus");
+        assert_eq!(config.profile_static_budget_usd, "10");
+        assert_eq!(config.profile_static_max_turns, 80);
+        assert_eq!(config.profile_static_timeout, Duration::from_secs(45 * 60));
+        assert_eq!(config.profile_upload_url, None);
+        assert_eq!(config.profile_tick, Duration::from_secs(10));
+        assert_eq!(config.tickers_topic, "company.tickers");
         assert_eq!(config.admin_port, 8082);
         assert_eq!(config.test_max_concurrent, 1);
         assert_eq!(config.mfn_base_url, "https://mfn.se");
@@ -391,6 +471,69 @@ mod tests {
                 .map(Horizon::label)
                 .collect::<Vec<_>>(),
             ["1m", "5m", "15m", "30m", "60m", "close"]
+        );
+    }
+
+    #[test]
+    fn profile_settings() {
+        let with = |extra: &'static [(&'static str, &'static str)]| {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.extend_from_slice(extra);
+            Config::from_lookup(lookup(&pairs))
+        };
+        let config = with(&[
+            ("PROFILE_ENABLED", "true"),
+            ("PROFILE_MAX_CONCURRENT", "4"),
+            ("PROFILE_STATIC_MAX_AGE", "90d"),
+            ("PROFILE_STATIC_MODEL", "sonnet"),
+            ("PROFILE_STATIC_BUDGET_USD", "7.5"),
+            ("PROFILE_STATIC_TIMEOUT", "1h"),
+            ("ADMIN_PORT", "9000"),
+        ])
+        .expect("valid");
+        assert!(config.profile_enabled);
+        assert_eq!(config.profile_max_concurrent, 4);
+        assert_eq!(
+            config.profile_static_max_age,
+            Duration::from_secs(90 * 86_400)
+        );
+        assert_eq!(config.profile_static_model, "sonnet");
+        assert_eq!(config.profile_static_budget_usd, "7.5");
+        assert_eq!(config.profile_static_timeout, Duration::from_secs(3600));
+        assert_eq!(config.admin_port, 9000);
+        for bad in [
+            ("PROFILE_ENABLED", "maybe"),
+            ("PROFILE_STATIC_BUDGET_USD", "free"),
+            ("PROFILE_STATIC_BUDGET_USD", "0"),
+            ("PROFILE_MAX_CONCURRENT", "0"),
+            ("ADMIN_PORT", "0"),
+        ] {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.push(bad);
+            assert!(Config::from_lookup(lookup(&pairs)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_profile_upload_url_follows_the_kernel_upload_url() {
+        let url = |extra: &[(&'static str, &'static str)]| {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.extend_from_slice(extra);
+            Config::from_lookup(lookup(&pairs))
+                .expect("valid")
+                .profile_upload_url
+        };
+        assert_eq!(
+            url(&[("PREP_UPLOAD_URL", "http://analyst:8081/kernels")]).as_deref(),
+            Some("http://analyst:8081/profiles")
+        );
+        assert_eq!(
+            url(&[
+                ("PREP_UPLOAD_URL", "http://analyst:8081/kernels"),
+                ("PROFILE_UPLOAD_URL", "http://other/p")
+            ])
+            .as_deref(),
+            Some("http://other/p")
         );
     }
 

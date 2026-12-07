@@ -5,7 +5,7 @@
 //! * `GET /readyz`: 200 once the accepted kernels are preloaded, 503 before.
 //! * `POST /kernels`: a Job's kernel or abort (`verdict/prep/README.md`, "The
 //!   upload"), authorised by the run's upload token.
-//! * `POST /profile-facts`: a profile Job's facts or abort, authorised by the
+//! * `POST /profiles`: a profile Job's facts or abort, authorised by the
 //!   profile run's upload token (`analyst/README.md`, "Company profiles").
 //!   An upload that does not match the profile schema is 422 with every
 //!   problem; the run stays running so the Job can correct it.
@@ -67,7 +67,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/readyz", get(readyz))
         .route("/kernels", post(post_kernel))
         .route(
-            "/profile-facts",
+            "/profiles",
             post(crate::profile::upload::post_profile_facts),
         )
         .with_state(state)

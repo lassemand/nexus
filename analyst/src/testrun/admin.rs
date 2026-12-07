@@ -109,15 +109,29 @@ async fn list(State(tests): State<Arc<TestRuns>>, Query(params): Query<ListParam
     }
 }
 
-/// Serves the admin API on `listener` until `shutdown` completes.
+/// Serves the test-run routes on `listener` until `shutdown` completes.
+///
+/// # Errors
+///
+/// As [`serve_router`].
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    tests: Arc<TestRuns>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    serve_router(listener, router(tests), shutdown).await
+}
+
+/// Serves `app` (the test routes, merged with any other admin routes such as
+/// the profile triggers) on `listener` until `shutdown` completes.
 ///
 /// # Errors
 ///
 /// An `InvalidInput` error, without serving, when `listener` is not bound to a
 /// loopback address; otherwise whatever the server returns.
-pub async fn serve(
+pub async fn serve_router(
     listener: tokio::net::TcpListener,
-    tests: Arc<TestRuns>,
+    app: Router,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     if !listener.local_addr()?.ip().is_loopback() {
@@ -126,7 +140,7 @@ pub async fn serve(
             "the admin API must listen on a loopback address",
         ));
     }
-    axum::serve(listener, router(tests))
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
 }

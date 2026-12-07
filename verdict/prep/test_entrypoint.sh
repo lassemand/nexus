@@ -55,8 +55,12 @@ class H(http.server.BaseHTTPRequestHandler):
         k = len(os.listdir(uploads))
         open(os.path.join(uploads, f"{k}.json"), "wb").write(body)
         open(os.path.join(uploads, f"{k}.auth"), "w").write(self.headers.get("Authorization", ""))
-        status = int(open(mode_file).read().strip() or 200)
-        self.send_response(status); self.end_headers(); self.wfile.write(b'{"status":"x"}')
+        lines = open(mode_file).read().split() or ["200"]
+        status = int(lines[0])
+        if len(lines) > 1:
+            open(mode_file, "w").write("\n".join(lines[1:]))
+        self.send_response(status); self.end_headers()
+        self.wfile.write(b'{"status":"x","problems":[{"path":"facts[0].value","problem":"bad shape"}]}')
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 open(sys.argv[4], "w").write(str(srv.server_port))
 srv.serve_forever()
@@ -74,6 +78,34 @@ cat > "$tmp/fake-claude" <<'SH'
 if [[ "${1:-}" == "--version" ]]; then echo "2.1.285 (Claude Code)"; exit 0; fi
 if [[ "${1:-}" == "-p" ]]; then printf '%s' "$2" > "$WORK/prompt-seen.txt"; fi
 args=" $* "
+if [[ "$args" == *" --agent profiler "* ]]; then
+  n="$(ls "$FAKE_ARGS_DIR" 2>/dev/null | wc -l)"
+  printf '%s\n' "$@" > "$FAKE_ARGS_DIR/args-$n.txt"
+  [[ "$PWD" == */profile ]] || { echo "fake claude: started in $PWD, not the profile directory" >&2; exit 64; }
+  [[ -f "$HOME/.claude/agents/profiler.md" ]] || { echo "fake claude: the profiler agent is not installed under HOME" >&2; exit 64; }
+  [[ -f input.json && -f schema.json ]] || { echo "fake claude: input.json or schema.json missing" >&2; exit 64; }
+  jq -e '.sections.watched_kpis' schema.json >/dev/null || { echo "fake claude: schema.json is not the schema" >&2; exit 64; }
+  [[ "$args" != *"Bash"* ]] || { echo "fake claude: a profile run must have no shell" >&2; exit 64; }
+  good='{"facts":[{"section":"identity","key":"reporting_currency","value":"SEK","source_name":"Annual report"},{"section":"business","key":"description","value":"Makes things","source_name":"Company website","as_of":"2026-05-01"}]}'
+  case "${FAKE_MODE:-profile_ok}" in
+    profile_abort) printf '{"abort":"no public sources"}' > abort.json ;;
+    profile_fail) echo "boom" >&2; exit 2 ;;
+    profile_nofacts) ;;
+    profile_bad) echo '{"facts":[{"section":"identity","key":"nope","value":1,"source_name":"x"}]}' > facts.json ;;
+    profile_retry)
+      if [[ "$n" -eq 0 ]]; then echo '{"facts":[{"section":"identity","key":"nope","value":1,"source_name":"x"}]}' > facts.json
+      else
+        [[ "$args" == *"bad shape"* && "$args" == *"# Correction"* ]] || { echo "fake claude: the problems were not fed back" >&2; exit 64; }
+        echo "$good" > facts.json
+      fi ;;
+    *) echo "$good" > facts.json ;;
+  esac
+  echo '{"type":"system","subtype":"init","model":"claude-opus-5-5-fake","claude_code_version":"2.1.285","session_id":"s1"}'
+  echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
+  echo 'not json, a line the parser must skip'
+  echo '{"type":"result","is_error":false,"total_cost_usd":0.42,"num_turns":7,"duration_ms":1234,"result":"done","usage":{"input_tokens":1000,"output_tokens":250}}'
+  exit 0
+fi
 for must in "--agent analyst" "--model opus" "--output-format stream-json" "--verbose" "--max-turns 80" "--permission-mode dontAsk" "--no-session-persistence" "'Bash(cargo *)'"; do
   want="${must//\'/}"
   [[ "$args" == *"$want"* ]] || { echo "fake claude: missing $must in: $*" >&2; exit 64; }
@@ -224,5 +256,100 @@ echo "== a rejected upload fails the Job"
 echo 422 > "$tmp/status"
 if run_entrypoint ok; then fail "expected a failure on HTTP 422"; fi
 grep -q "HTTP 422" "$tmp/out-ok.log" || fail "the rejection was not logged"
+
+# ---- the profile flow (PROFILE_MODE=static)
+
+profile_input="$(jq -n '{mode: "static",
+   company: {ticker: "ACM", exchange_mic: "XSTO", name: "Acme", isin: "SE0000000001", mfn_slug: "acme", currency: "SEK",
+             news_url: "https://mfn.se/all/a/acme"},
+   languages: ["en", "sv"],
+   reports: [{kind: "annual", news_id: "id-1", lang: "en"}, {kind: "interim", news_id: "id-3", lang: "sv"},
+             {kind: "annual", news_id: "gone", lang: "en"}],
+   current_profile: null, started_at: "2026-12-07T08:00:00Z"}')"
+
+run_profile() {
+  local mode="$1" work="$tmp/work-p-$1"
+  rm -rf "$tmp/uploads"/* "$tmp/fake-args"; mkdir -p "$tmp/fake-args"
+  env -i PATH="$PATH" HOME="$tmp/realhome" \
+    VERDICT_DIR="$repo/verdict" WORK="$work" PROFILER_AGENT_SRC="$repo/infra/agents/profiler.md" \
+    PROFILE_SCHEMA_SRC="$repo/analyst/profile/schema.json" \
+    MFN_BASE="http://127.0.0.1:$port" CLAUDE_BIN="$tmp/fake-claude" FAKE_MODE="$mode" FAKE_ARGS_DIR="$tmp/fake-args" \
+    CGROUP_DIR="$tmp/cg-full" ${PROFILE_ENV:-} \
+    ANTHROPIC_API_KEY=unused PREP_UPLOAD_URL="http://127.0.0.1:$port/profiles" PREP_UPLOAD_TOKEN="secret-token" \
+    PROFILE_MODE="${PROFILE_MODE_FOR_TEST:-static}" PROFILE_INPUT="${PROFILE_INPUT_FOR_TEST:-$profile_input}" \
+    bash "$repo/verdict/prep/entrypoint.sh" > "$tmp/out-p-$mode.log" 2>&1
+}
+
+echo "== a profile run uploads the facts"
+echo 201 > "$tmp/status"
+run_profile profile_ok || { cat "$tmp/out-p-profile_ok.log" >&2; fail "entrypoint failed in the profile run"; }
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 1 ]] || fail "expected one profile upload"
+up="$tmp/uploads/0.json"
+[[ "$(cat "$tmp/uploads/0.auth")" == "Bearer secret-token" ]] || fail "wrong Authorization header on the profile upload"
+jq -e 'keys | sort == ["facts", "stats", "transcript"]' "$up" >/dev/null || fail "unexpected profile upload keys: $(jq -c keys "$up")"
+jq -e '.facts | length == 2 and .[0].section == "identity" and .[1].as_of == "2026-05-01"' "$up" >/dev/null || fail "facts not uploaded as written"
+jq -e '.stats | .claude_code_version == "2.1.285" and .model == "claude-opus-5-5-fake" and .turns == 7 and .input_tokens == 1000 and .output_tokens == 250' "$up" >/dev/null || fail "profile stats wrong: $(jq -c .stats "$up")"
+jq -e '.stats | .cpu_seconds == 812.5 and .memory_peak_bytes == 2147483648 and .build_seconds == null' "$up" >/dev/null || fail "profile resources wrong: $(jq -c .stats "$up")"
+jq -e '.stats | (.wall_seconds, .fetch_seconds, .claude_seconds) | type == "number" and . >= 0' "$up" >/dev/null || fail "profile phases are not numbers: $(jq -c .stats "$up")"
+jq -r '.transcript.gzip_base64' "$up" | base64 -d | gunzip > "$tmp/ptranscript.txt" || fail "the profile transcript is not gzip"
+[[ "$(wc -l < "$tmp/ptranscript.txt")" -eq 4 ]] || fail "the profile transcript is not the whole stream"
+args="$(cat "$tmp/fake-args/args-0.txt")"
+for want in "--agent" "profiler" "--model" "opus" "--max-turns" "80" "--max-budget-usd" "10" "--permission-mode" "dontAsk" "--no-session-persistence" "stream-json" "WebSearch" "WebFetch"; do
+  grep -qxF -- "$want" <<<"$args" || fail "claude was not started with $want: $args"
+done
+grep -q "Bash" <<<"$args" && fail "a profile run was given a shell"
+[[ "$(ls "$tmp/work-p-profile_ok/profile/reports" | sort | tr '\n' ' ')" == "annual__en__id-1.txt interim__sv__id-3.txt " ]] || fail "reports not downloaded: $(ls "$tmp/work-p-profile_ok/profile/reports")"
+[[ "$(cat "$tmp/work-p-profile_ok/profile/reports/annual__en__id-1.txt")" == $'Acme: Interim report\n\nNet sales were 5 (4).' ]] || fail "report text is not exact"
+grep -q "reports not found in the feed: gone" "$tmp/out-p-profile_ok.log" || fail "a missing report was not reported"
+[[ ! -e "$tmp/work-p-profile_ok/kernel" ]] || fail "a profile run set up a kernel crate"
+
+echo "== the profile settings reach Claude Code"
+PROFILE_ENV="PROFILE_MODEL=sonnet PROFILE_MAX_TURNS=30 PROFILE_MAX_BUDGET_USD=3.5" run_profile profile_ok || { cat "$tmp/out-p-profile_ok.log" >&2; fail "entrypoint failed with profile overrides"; }
+args="$(cat "$tmp/fake-args/args-0.txt")"
+for want in "sonnet" "30" "3.5"; do grep -qxF -- "$want" <<<"$args" || fail "override $want missing: $args"; done
+jq -e '.stats.model == "claude-opus-5-5-fake"' "$tmp/uploads/0.json" >/dev/null || fail "the model of the init line is the model used"
+
+echo "== a company without an MFN slug is profiled from the web alone"
+PROFILE_INPUT_FOR_TEST="$(jq '.company.mfn_slug = null | .reports = []' <<<"$profile_input")" run_profile profile_ok || { cat "$tmp/out-p-profile_ok.log" >&2; fail "entrypoint failed without a slug"; }
+[[ -z "$(ls "$tmp/work-p-profile_ok/profile/reports")" ]] || fail "reports were downloaded for a company without a slug"
+
+echo "== a profile abort is uploaded as it is"
+run_profile profile_abort || { cat "$tmp/out-p-profile_abort.log" >&2; fail "entrypoint failed on a profile abort"; }
+up="$tmp/uploads/0.json"
+jq -e '.abort == "no public sources" and (keys | sort == ["abort", "stats", "transcript"])' "$up" >/dev/null || fail "profile abort body wrong: $(jq -c 'del(.transcript)' "$up")"
+jq -e '.stats.turns == 7' "$up" >/dev/null || fail "the profile abort has no stats"
+
+echo "== a rejected upload is corrected once with the problems, then accepted"
+printf '422\n201\n' > "$tmp/status"
+run_profile profile_retry || { cat "$tmp/out-p-profile_retry.log" >&2; fail "entrypoint failed on the retry"; }
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 2 ]] || fail "expected two profile uploads"
+first="$(ls "$tmp/uploads"/*.json | sort -V | head -n1)"
+second="$(ls "$tmp/uploads"/*.json | sort -V | tail -n1)"
+jq -e '.facts[0].key == "nope"' "$first" >/dev/null || fail "the first upload should carry the bad facts"
+jq -e '.facts | length == 2 and .[0].key == "reporting_currency"' "$second" >/dev/null || fail "the second upload should carry the corrected facts"
+jq -e '.stats.turns == 14 and .stats.input_tokens == 2000' "$second" >/dev/null || fail "the retry's stats should add both runs: $(jq -c .stats "$second")"
+jq -r '.transcript.gzip_base64' "$second" | base64 -d | gunzip | wc -l | grep -qx 8 || fail "the transcript should hold both runs"
+[[ "$(ls "$tmp/fake-args" | wc -l)" -eq 2 ]] || fail "Claude Code should have run twice"
+grep -q "the facts were rejected" "$tmp/out-p-profile_retry.log" || fail "the rejection was not logged"
+
+echo "== a second rejection fails the Job"
+printf '422\n422\n' > "$tmp/status"
+if run_profile profile_bad; then fail "expected a failure after two rejections"; fi
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 2 ]] || fail "expected exactly two uploads before failing"
+[[ "$(ls "$tmp/fake-args" | wc -l)" -eq 2 ]] || fail "Claude Code should not run a third time"
+
+echo "== an upload that is not a validation failure is not retried"
+echo 500 > "$tmp/status"
+if run_profile profile_ok; then fail "expected a failure on HTTP 500"; fi
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 1 ]] || fail "an HTTP 500 must not be retried"
+
+echo "== a failing Claude Code, no facts, or a wrong mode fail the Job and upload nothing"
+echo 201 > "$tmp/status"
+if run_profile profile_fail; then fail "expected a failure when Claude Code fails"; fi
+[[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded after a failing profile run"
+if run_profile profile_nofacts; then fail "expected a failure without facts.json"; fi
+[[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded without facts"
+if PROFILE_MODE_FOR_TEST=dynamic run_profile profile_ok; then fail "expected a failure for PROFILE_MODE=dynamic"; fi
+[[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded for an unsupported mode"
 
 echo "All entrypoint checks passed."

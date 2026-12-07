@@ -102,7 +102,7 @@ impl UploadToken {
         &self.0
     }
 
-    fn scrub(&self, text: &str) -> String {
+    pub(crate) fn scrub(&self, text: &str) -> String {
         text.replace(&self.0, REDACTED)
     }
 }
@@ -269,14 +269,19 @@ pub fn prep_input(
 
 /// A Job name for a run: unique even when run ids start over.
 pub fn job_name(run_id: i64) -> Result<String, LaunchError> {
+    job_name_with(APP_NAME, run_id)
+}
+
+/// A Job name `<prefix>-<run id>-<random>`.
+pub(crate) fn job_name_with(prefix: &str, run_id: i64) -> Result<String, LaunchError> {
     let mut suffix = [0u8; 3];
     OsRng
         .try_fill_bytes(&mut suffix)
         .map_err(|_| LaunchError("no randomness for the Job name".to_owned()))?;
-    Ok(format!("{APP_NAME}-{run_id}-{}", hex::encode(suffix)))
+    Ok(format!("{prefix}-{run_id}-{}", hex::encode(suffix)))
 }
 
-fn env(name: &str, value: &str) -> EnvVar {
+pub(crate) fn env(name: &str, value: &str) -> EnvVar {
     EnvVar {
         name: name.to_owned(),
         value: Some(value.to_owned()),
@@ -284,44 +289,27 @@ fn env(name: &str, value: &str) -> EnvVar {
     }
 }
 
-/// The Job for a run: one pod, never retried by Kubernetes, killed after the
-/// timeout, no service account token, and no secret but the API key.
-pub fn build_job(
-    settings: &JobSettings,
-    request: &PrepRequest,
-    name: &str,
-    input_json: &str,
-    token: &UploadToken,
-) -> Job {
-    let labels = BTreeMap::from([
-        (APP_LABEL.to_owned(), APP_NAME.to_owned()),
-        (RUN_ID_LABEL.to_owned(), request.run_id.to_string()),
-    ]);
-    let annotations = BTreeMap::from([
-        (
-            "analyst-prep/ticker".to_owned(),
-            request.target.ticker.clone(),
-        ),
-        (
-            "analyst-prep/exchange-mic".to_owned(),
-            request.target.exchange_mic.clone(),
-        ),
-        (
-            "analyst-prep/target-id".to_owned(),
-            request.target.id.to_string(),
-        ),
-        (
-            "analyst-prep/attempt".to_owned(),
-            request.attempt.to_string(),
-        ),
-    ]);
-    let mut annotations = annotations;
-    if let Some(test) = &request.test {
-        annotations.insert(
-            "analyst-prep/test-run-id".to_owned(),
-            test.test_run_id.to_string(),
-        );
-    }
+/// What differs between the Jobs of the preparation and of a profile: labels,
+/// annotations, the environment (without the API key) and the deadline.
+pub(crate) struct JobPlan {
+    /// Labels on the Job and its pod, besides [`APP_LABEL`].
+    pub labels: BTreeMap<String, String>,
+    /// Annotations on the Job.
+    pub annotations: BTreeMap<String, String>,
+    /// The container's environment, besides the API key.
+    pub env: Vec<EnvVar>,
+    /// The Job's `activeDeadlineSeconds`.
+    pub timeout: Duration,
+}
+
+/// The Job for a plan: one pod, never retried by Kubernetes, killed after the
+/// timeout, no service account token, a read-only root filesystem, and no
+/// secret but the API key. Preparation and profile Jobs are both built here, so
+/// they share one sandbox and the `analyst-prep` NetworkPolicy.
+pub(crate) fn assemble_job(settings: &JobSettings, name: &str, plan: JobPlan) -> Job {
+    let mut labels = plan.labels;
+    labels.insert(APP_LABEL.to_owned(), APP_NAME.to_owned());
+    let annotations = plan.annotations;
     let api_key = EnvVar {
         name: API_KEY_KEY.to_owned(),
         value: None,
@@ -334,19 +322,12 @@ pub fn build_job(
             ..EnvVarSource::default()
         }),
     };
-    let mut variables = vec![
-        env("PREP_UPLOAD_URL", &settings.upload_url),
-        env("PREP_UPLOAD_TOKEN", token.expose()),
-        env("PREP_INPUT", input_json),
-        api_key,
-    ];
-    if let Some(test) = &request.test {
-        variables.push(env("PREP_TEST_CUTOFF", &rfc3339(test.cutoff)));
-    }
+    let mut env = plan.env;
+    env.push(api_key);
     let container = Container {
         name: "prep".to_owned(),
         image: Some(settings.image.clone()),
-        env: Some(variables),
+        env: Some(env),
         resources: Some(ResourceRequirements {
             requests: Some(BTreeMap::from([
                 ("cpu".to_owned(), Quantity(settings.cpu_request.clone())),
@@ -393,7 +374,7 @@ pub fn build_job(
         spec: Some(JobSpec {
             backoff_limit: Some(0),
             active_deadline_seconds: Some(
-                i64::try_from(settings.timeout.as_secs()).unwrap_or(i64::MAX),
+                i64::try_from(plan.timeout.as_secs()).unwrap_or(i64::MAX),
             ),
             ttl_seconds_after_finished: Some(
                 i32::try_from(settings.ttl.as_secs()).unwrap_or(i32::MAX),
@@ -438,6 +419,57 @@ pub fn build_job(
     }
 }
 
+/// The Job for a preparation run.
+pub fn build_job(
+    settings: &JobSettings,
+    request: &PrepRequest,
+    name: &str,
+    input_json: &str,
+    token: &UploadToken,
+) -> Job {
+    let labels = BTreeMap::from([(RUN_ID_LABEL.to_owned(), request.run_id.to_string())]);
+    let mut annotations = BTreeMap::from([
+        (
+            "analyst-prep/ticker".to_owned(),
+            request.target.ticker.clone(),
+        ),
+        (
+            "analyst-prep/exchange-mic".to_owned(),
+            request.target.exchange_mic.clone(),
+        ),
+        (
+            "analyst-prep/target-id".to_owned(),
+            request.target.id.to_string(),
+        ),
+        (
+            "analyst-prep/attempt".to_owned(),
+            request.attempt.to_string(),
+        ),
+    ]);
+    let mut variables = vec![
+        env("PREP_UPLOAD_URL", &settings.upload_url),
+        env("PREP_UPLOAD_TOKEN", token.expose()),
+        env("PREP_INPUT", input_json),
+    ];
+    if let Some(test) = &request.test {
+        annotations.insert(
+            "analyst-prep/test-run-id".to_owned(),
+            test.test_run_id.to_string(),
+        );
+        variables.push(env("PREP_TEST_CUTOFF", &rfc3339(test.cutoff)));
+    }
+    assemble_job(
+        settings,
+        name,
+        JobPlan {
+            labels,
+            annotations,
+            env: variables,
+            timeout: settings.timeout,
+        },
+    )
+}
+
 /// A copy of the Job with the upload token replaced, for logs.
 pub fn redacted(job: &Job) -> Job {
     let mut job = job.clone();
@@ -454,6 +486,44 @@ pub fn redacted(job: &Job) -> Job {
         }
     }
     job
+}
+
+/// Creates `job`, giving up after [`CREATE_TIMEOUT`] and then deleting it, so a
+/// Job that was created too late does not run unrecorded. The token is scrubbed
+/// from every error.
+pub(crate) async fn create_job(
+    jobs: &Api<Job>,
+    name: &str,
+    job: &Job,
+    token: &UploadToken,
+) -> Result<(), LaunchError> {
+    let created =
+        tokio::time::timeout(CREATE_TIMEOUT, jobs.create(&PostParams::default(), job)).await;
+    match created {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(LaunchError(
+            token.scrub(&format!("cannot create Job {name}: {error}")),
+        )),
+        Err(_) => {
+            let deleted = tokio::time::timeout(
+                CREATE_TIMEOUT,
+                jobs.delete(name, &DeleteParams::background()),
+            )
+            .await;
+            match deleted {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    warn!(job_name = %name, error = %token.scrub(&error.to_string()), "cannot delete a Job whose creation timed out");
+                }
+                Err(_) => {
+                    warn!(job_name = %name, "deleting a Job whose creation timed out timed out too");
+                }
+            }
+            Err(LaunchError(format!(
+                "creating Job {name} took longer than {CREATE_TIMEOUT:?}"
+            )))
+        }
+    }
 }
 
 /// Starts each preparation as a Kubernetes Job in `PREP_NAMESPACE`.
@@ -517,38 +587,7 @@ impl PrepLauncher for KubeLauncher {
         let name = job_name(request.run_id)?;
         let job = build_job(&self.settings, request, &name, &input_json, &token);
         debug!(job = ?redacted(&job), "creating the preparation Job");
-        let created = tokio::time::timeout(
-            CREATE_TIMEOUT,
-            self.jobs.create(&PostParams::default(), &job),
-        )
-        .await;
-        match created {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                return Err(LaunchError(
-                    token.scrub(&format!("cannot create Job {name}: {error}")),
-                ));
-            }
-            Err(_) => {
-                let deleted = tokio::time::timeout(
-                    CREATE_TIMEOUT,
-                    self.jobs.delete(&name, &DeleteParams::background()),
-                )
-                .await;
-                match deleted {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => {
-                        warn!(job_name = %name, error = %token.scrub(&error.to_string()), "cannot delete a Job whose creation timed out");
-                    }
-                    Err(_) => {
-                        warn!(job_name = %name, "deleting a Job whose creation timed out timed out too");
-                    }
-                }
-                return Err(LaunchError(format!(
-                    "creating Job {name} took longer than {CREATE_TIMEOUT:?}"
-                )));
-            }
-        }
+        create_job(&self.jobs, &name, &job, &token).await?;
         metrics::prep_job_started();
         info!(
             job_name = %name,
@@ -622,6 +661,7 @@ mod tests {
             exchange_mic: "XSTO".into(),
             name: Some("AB Volvo".into()),
             mfn_slug: slug.map(str::to_owned),
+            isin: None,
             currency: "SEK".into(),
         }
     }

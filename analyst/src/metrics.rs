@@ -64,6 +64,21 @@ pub const KERNEL_UPLOADS_TOTAL: &str = "analyst_kernel_uploads_total";
 /// Counter: profile fact uploads, labelled `outcome` (`stored`, `rejected`,
 /// `aborted`, `unauthorized`, `conflict`).
 pub const PROFILE_UPLOADS_TOTAL: &str = "analyst_profile_uploads_total";
+/// Counter: profile runs that ended, labelled `kind` (`static`, `dynamic`, `section`),
+/// `trigger` (`registered`, `backfill`, `schedule`, `event`, `manual`, `annual_report`) and
+/// `outcome` (`succeeded`, `failed`, `timed_out`, `cancelled`, `launch_failed`, `no_upload`,
+/// `job_missing`).
+pub const PROFILE_RUNS_TOTAL: &str = "analyst_profile_runs_total";
+/// Histogram: seconds from a profile run's launch to its end, labelled `kind`.
+pub const PROFILE_RUN_SECONDS: &str = "analyst_profile_run_seconds";
+/// Gauge: profile runs waiting for a slot.
+pub const PROFILE_QUEUE_DEPTH: &str = "analyst_profile_queue_depth";
+/// Counter: profile Jobs created on Kubernetes.
+pub const PROFILE_JOBS_STARTED_TOTAL: &str = "analyst_profile_jobs_started_total";
+/// Bucket bounds (seconds) for [`PROFILE_RUN_SECONDS`]: a run takes up to 30 minutes.
+pub const PROFILE_SECONDS_BUCKETS: &[f64] = &[
+    30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1200.0, 1800.0, 2700.0, 3600.0,
+];
 /// Counter: rejected kernels, labelled `check` (`load`, `declared`, `find`,
 /// `undeclared_key`, `foreign`, `decide`, `consistency`); one per failed check.
 pub const KERNEL_REJECTIONS_TOTAL: &str = "analyst_kernel_rejections_total";
@@ -128,6 +143,19 @@ pub fn describe() {
     metrics::describe_counter!(NOTES_TOTAL, "Report notes consumed, by outcome");
     metrics::describe_counter!(KERNEL_UPLOADS_TOTAL, "Kernel uploads, by outcome");
     metrics::describe_counter!(PROFILE_UPLOADS_TOTAL, "Profile fact uploads, by outcome");
+    metrics::describe_counter!(
+        PROFILE_RUNS_TOTAL,
+        "Profile runs that ended, by kind, trigger and outcome"
+    );
+    metrics::describe_histogram!(
+        PROFILE_RUN_SECONDS,
+        "Seconds from a profile run's launch to its end, by kind"
+    );
+    metrics::describe_gauge!(PROFILE_QUEUE_DEPTH, "Profile runs waiting for a slot");
+    metrics::describe_counter!(
+        PROFILE_JOBS_STARTED_TOTAL,
+        "Profile Jobs created on Kubernetes"
+    );
     metrics::describe_histogram!(
         PREP_CPU_SECONDS,
         "CPU seconds of a preparation Job from its cgroup, by image and outcome"
@@ -213,6 +241,34 @@ pub(crate) fn retention_succeeded(at: chrono::DateTime<chrono::Utc>) {
 
 pub(crate) fn kernel_upload(outcome: &'static str) {
     metrics::counter!(KERNEL_UPLOADS_TOTAL, "outcome" => outcome).increment(1);
+}
+
+pub(crate) fn profile_run_ended(
+    run: &crate::profile::ProfileRun,
+    outcome: &'static str,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    metrics::counter!(
+        PROFILE_RUNS_TOTAL,
+        "kind" => run.kind.clone(),
+        "trigger" => run.trigger.clone(),
+        "outcome" => outcome
+    )
+    .increment(1);
+    if matches!(outcome, "succeeded" | "failed" | "timed_out" | "no_upload") {
+        let seconds = (now - run.started_at).num_milliseconds() as f64 / 1000.0;
+        if seconds >= 0.0 {
+            metrics::histogram!(PROFILE_RUN_SECONDS, "kind" => run.kind.clone()).record(seconds);
+        }
+    }
+}
+
+pub(crate) fn profile_queue_depth(depth: i64) {
+    metrics::gauge!(PROFILE_QUEUE_DEPTH).set(depth as f64);
+}
+
+pub(crate) fn profile_job_started() {
+    metrics::counter!(PROFILE_JOBS_STARTED_TOTAL).increment(1);
 }
 
 pub(crate) fn profile_upload(outcome: &'static str) {

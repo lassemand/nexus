@@ -84,6 +84,68 @@ impl PrepLauncher for FakeLauncher {
     }
 }
 
+/// A profile launcher for tests: it records every launch and can be told to fail.
+#[derive(Debug, Default)]
+pub struct FakeProfileLauncher {
+    launched: Mutex<Vec<(analyst::profile::ProfileRun, String)>>,
+    failure: Mutex<Option<String>>,
+}
+
+impl FakeProfileLauncher {
+    /// A launcher that succeeds.
+    pub fn new() -> FakeProfileLauncher {
+        FakeProfileLauncher::default()
+    }
+
+    /// Every launch so far, oldest first: the run and its `PROFILE_INPUT`.
+    pub fn launched(&self) -> Vec<(analyst::profile::ProfileRun, String)> {
+        self.launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The tickers launched, oldest first.
+    pub fn tickers(&self) -> Vec<String> {
+        self.launched()
+            .into_iter()
+            .map(|(run, _)| run.ticker)
+            .collect()
+    }
+
+    /// Makes every following launch fail with `message`; `None` makes them succeed again.
+    pub fn fail_with(&self, message: Option<&str>) {
+        *self.failure.lock().unwrap_or_else(|p| p.into_inner()) = message.map(str::to_owned);
+    }
+}
+
+#[async_trait]
+impl analyst::profile::job::ProfileLauncher for FakeProfileLauncher {
+    async fn launch(
+        &self,
+        run: &analyst::profile::ProfileRun,
+        input_json: &str,
+    ) -> Result<LaunchInfo, LaunchError> {
+        self.launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((run.clone(), input_json.to_owned()));
+        match self
+            .failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            Some(message) => Err(LaunchError(message)),
+            None => Ok(LaunchInfo {
+                job_name: Some(format!("fake-profile-{}", run.id)),
+                upload_token_hash: Some(format!("hash-{}", run.id)),
+                image: Some("registry/nexus-analyst-prep:test".to_owned()),
+            }),
+        }
+    }
+}
+
 /// Builds a launcher from signal's read-only schedule and the clock.
 pub type MakeLauncher<'a> =
     Box<dyn FnOnce(SignalSchedule, Arc<ManualClock>) -> Arc<dyn PrepLauncher> + 'a>;
