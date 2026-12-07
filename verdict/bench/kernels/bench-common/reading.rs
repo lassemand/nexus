@@ -9,7 +9,7 @@
 
 use std::str::FromStr;
 
-use verdict_sdk::{Decided, Decimal, Decision, Lang, Metric, Report};
+use verdict_sdk::{Decided, Decimal, Decision, Driver, Effect, Lang, Metric, Report};
 
 /// Metric keys, in the order of the lookups' label ends.
 pub const KEYS: [&str; 3] = ["group_ebit", "farming_ebit", "wild_catch_ebit"];
@@ -216,32 +216,42 @@ fn figure(metrics: &[Metric], key: &str) -> (Option<Decimal>, Option<Decimal>) {
 }
 
 /// The placeholder decision rule, from the metrics alone: group and farming
-/// EBIT both up is `buy`, both down is `no_buy`, anything else abstains.
+/// EBIT both up on the prior period is `buy`, both down is `no_buy`, anything
+/// else abstains. The prior figure is the expectation, and both are drivers.
 pub fn decide(metrics: &[Metric]) -> Decided {
-    let names = ["group EBIT", "farming EBIT"];
+    let mut drivers: Vec<Driver> = Vec::with_capacity(2);
     let mut moves = [Decimal::ZERO; 2];
-    for (slot, (key, name)) in moves.iter_mut().zip(KEYS.iter().zip(names)) {
+    for (slot, key) in moves.iter_mut().zip(&KEYS[..2]) {
         let (current, prior) = figure(metrics, key);
-        let Some(current) = current else {
-            return Decided::abstain(format!("{name} not found"));
-        };
-        let Some(prior) = prior else {
-            return Decided::abstain(format!("prior {name} not found"));
+        let driver = Driver::compare(*key, prior, current, "MNOK", Decimal::ZERO, true);
+        let (Some(current), Some(prior)) = (current, prior) else {
+            let what = if current.is_none() { "" } else { "prior " };
+            drivers.push(driver.with_effect(Effect::Veto));
+            return Decided::abstain(format!("{what}{key} not found"), drivers);
         };
         *slot = current - prior;
+        drivers.push(driver);
+    }
+    let up = |change: Decimal| {
+        if change > Decimal::ZERO {
+            Effect::SupportsBuy
+        } else if change < Decimal::ZERO {
+            Effect::SupportsNoBuy
+        } else {
+            Effect::None
+        }
+    };
+    for (driver, change) in drivers.iter_mut().zip(moves) {
+        driver.effect = up(change);
     }
     let (decision, reason) = if moves[GROUP] > Decimal::ZERO && moves[FARMING] > Decimal::ZERO {
-        (Decision::Buy, "group and farming EBIT up")
+        (Decision::Buy, "group_ebit and farming_ebit up")
     } else if moves[GROUP] < Decimal::ZERO && moves[FARMING] < Decimal::ZERO {
-        (Decision::NoBuy, "group and farming EBIT down")
+        (Decision::NoBuy, "group_ebit and farming_ebit down")
     } else {
-        (Decision::Abstain, "mixed result")
+        (Decision::Abstain, "group_ebit and farming_ebit mixed")
     };
-    Decided {
-        decision,
-        reason: reason.to_owned(),
-        expected: Vec::new(),
-    }
+    Decided::new(decision, reason, drivers)
 }
 
 /// The metrics of the readings, in the order of [`KEYS`].

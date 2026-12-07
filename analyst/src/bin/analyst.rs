@@ -22,7 +22,7 @@ use analyst::metrics::{
 };
 use analyst::notes::run_consumer;
 use analyst::{
-    preload, run_quote_stream, run_release_consumer, Clock, Config, HttpQuoteSource, JobSettings,
+    preload, run_quote_stream, run_release_consumer, Config, HttpQuoteSource, JobSettings,
     KafkaDecisionSink, KafkaTradeSink, KernelRegistry, KernelRuntime, KubeLauncher, NoopLauncher,
     NoteHandler, PrepLauncher, PrepWatcher, QuoteBook, ReleaseProcessor, RunnerSettings,
     RuntimeConfig, Scheduler, SchedulerConfig, SessionsCache, SignalSchedule, Store, StreamTimings,
@@ -148,7 +148,6 @@ async fn main() -> Result<()> {
         Some((client, settings)) => Arc::new(KubeLauncher::new(
             client.clone(),
             signal.clone(),
-            clock.clone() as Arc<dyn Clock>,
             settings.clone(),
         )),
         None => Arc::new(NoopLauncher),

@@ -7,13 +7,15 @@
 //!   any key in [`KEYS`].
 //! * `decide` on invented metrics ([`decision_cases`]): at least one `buy`, one
 //!   `no_buy` and one `abstain` for a missing metric, the same cases as
-//!   `decision_cases` in `kernel.json`.
+//!   `decision_cases` in `kernel.json`, each with its drivers
+//!   (`expected_drivers`) and a reason that names one.
 
 use verdict_kernel::{decide, find, KEYS};
 use verdict_sdk::harness::{
-    assert_abstains, assert_decisions, assert_fixtures, time_per_release, DecisionCase, Fixture,
+    assert_abstains, assert_decisions, assert_drivers, assert_fixtures, time_per_release,
+    DecisionCase, Fixture,
 };
-use verdict_sdk::{Decision, Lang, Metric};
+use verdict_sdk::{Decision, DriverVerdict, Effect, Lang, Metric};
 
 /// One fixture and what `find` must read from it.
 struct Case {
@@ -44,11 +46,13 @@ fn decision_cases() -> Vec<DecisionCase<'static>> {
             name: "every metric missing",
             metrics: Vec::new(),
             expected_decision: Decision::Abstain,
+            expected_drivers: vec![("net_sales", DriverVerdict::Missing, Effect::Veto)],
         },
         DecisionCase {
             name: "a metric without a figure",
             metrics: vec![metric("net_sales", None, Some("100"))],
             expected_decision: Decision::Abstain,
+            expected_drivers: vec![("net_sales", DriverVerdict::Missing, Effect::Veto)],
         },
     ]
 }
@@ -89,6 +93,11 @@ fn foreign_release_gives_no_values() {
 #[test]
 fn decide_follows_the_rule() {
     assert_decisions(decide, &decision_cases());
+}
+
+#[test]
+fn decide_names_its_drivers() {
+    assert_drivers(decide, &decision_cases());
 }
 
 #[test]

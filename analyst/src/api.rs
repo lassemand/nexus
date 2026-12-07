@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use chrono::{DateTime, Utc};
+
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
@@ -31,7 +33,7 @@ use crate::metrics;
 use crate::registry::KernelRegistry;
 use crate::runtime::{KernelRuntime, LoadedKernel};
 use crate::scheduler::{RunResult, Scheduler, SchedulerError};
-use crate::store::{ClosedRun, NewKernel, RunRecord, Store};
+use crate::store::{ClosedRun, NewKernel, RunRecord, Store, UploadRun};
 
 /// The largest upload body accepted: a module and a transcript of up to 8 MiB
 /// each, base64 encoded, and the source, tests and fixtures.
@@ -190,16 +192,7 @@ async fn post_kernel(State(state): State<ApiState>, headers: HeaderMap, body: Bo
     let Some(wasm) = crate::b64::decode(&upload.wasm) else {
         return error(StatusCode::BAD_REQUEST, "wasm is not base64");
     };
-    accept_or_reject(
-        &state,
-        run.id,
-        run.target_id,
-        upload,
-        wasm,
-        record,
-        received,
-    )
-    .await
+    accept_or_reject(&state, &run, upload, wasm, record, received).await
 }
 
 async fn abort(state: &ApiState, run_id: i64, reason: &str, record: &RunRecord) -> Response {
@@ -236,10 +229,11 @@ fn load_and_validate(
     wasm: &[u8],
     kernel_json: &Value,
     fixtures: &[UploadedFixture],
+    cutoff: DateTime<Utc>,
 ) -> (Option<LoadedKernel>, Validation) {
     match runtime.load(u64::try_from(run_id).unwrap_or(0), wasm) {
         Ok(kernel) => {
-            let validation = validate(&kernel, kernel_json, fixtures);
+            let validation = validate(&kernel, kernel_json, fixtures, cutoff);
             (Some(kernel), validation)
         }
         Err(err) => (None, Validation::load_failed(err.to_string())),
@@ -248,19 +242,19 @@ fn load_and_validate(
 
 async fn accept_or_reject(
     state: &ApiState,
-    run_id: i64,
-    target_id: i64,
+    run: &UploadRun,
     upload: Upload,
     wasm: Vec<u8>,
     record: RunRecord,
     received: Instant,
 ) -> Response {
+    let (run_id, target_id, cutoff) = (run.id, run.target_id, run.started_at);
     let runtime = Arc::clone(&state.runtime);
     let kernel_json = upload.kernel.clone();
     let fixtures = upload.fixtures.clone();
     let module = wasm.clone();
     let checked = tokio::task::spawn_blocking(move || {
-        load_and_validate(&runtime, run_id, &module, &kernel_json, &fixtures)
+        load_and_validate(&runtime, run_id, &module, &kernel_json, &fixtures, cutoff)
     })
     .await;
     let (kernel, validation) = match checked {

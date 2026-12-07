@@ -138,6 +138,7 @@ pub fn decision_cases() -> Vec<DecisionCase<'static>> {
         name,
         metrics,
         expected_decision,
+        expected_drivers: Vec::new(),
     };
     vec![
         case(

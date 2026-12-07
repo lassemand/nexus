@@ -215,9 +215,10 @@ impl Rig {
     }
 }
 
-/// A kernel that answers `buy` with three metrics for every release.
+/// A kernel that answers `buy` with three metrics and two drivers for every
+/// release.
 pub fn buy_kernel() -> Vec<u8> {
-    let json = r#"{"decision":"buy","reason":"group and farming EBIT up","metrics":[{"key":"group_ebit","current":"459","prior":"15"},{"key":"farming_ebit","current":"113","prior":"-306"},{"key":"wild_catch_ebit","current":"-20","prior":"3"}]}"#;
+    let json = r#"{"decision":"buy","reason":"group and farming EBIT up","metrics":[{"key":"group_ebit","current":"459","prior":"15"},{"key":"farming_ebit","current":"113","prior":"-306"},{"key":"wild_catch_ebit","current":"-20","prior":"3"}],"drivers":[{"key":"group_ebit","expected":"400","found":"459","surprise":"14.75","verdict":"beat","effect":"supports_buy"},{"key":"farming_ebit","expected":"150","found":"113","surprise":"-24.67","verdict":"miss","effect":"none"}]}"#;
     let escaped = json.replace('"', "\\\"");
     wat::parse_str(format!(
         r#"(module

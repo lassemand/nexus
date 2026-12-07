@@ -3,7 +3,6 @@
 //! and the token's hash.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,7 +23,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
-use crate::clock::Clock;
 use crate::metrics;
 use crate::schedule::{Company, PastReport, SignalSchedule};
 use crate::scheduler::{LaunchError, LaunchInfo, PrepLauncher, PrepRequest};
@@ -451,7 +449,6 @@ pub fn redacted(job: &Job) -> Job {
 pub struct KubeLauncher {
     jobs: Api<Job>,
     signal: SignalSchedule,
-    clock: Arc<dyn Clock>,
     settings: JobSettings,
 }
 
@@ -461,13 +458,11 @@ impl KubeLauncher {
     pub fn new(
         client: kube::Client,
         signal: SignalSchedule,
-        clock: Arc<dyn Clock>,
         settings: JobSettings,
     ) -> KubeLauncher {
         KubeLauncher {
             jobs: Api::namespaced(client, &settings.namespace),
             signal,
-            clock,
             settings,
         }
     }
@@ -504,8 +499,7 @@ impl KubeLauncher {
 #[async_trait]
 impl PrepLauncher for KubeLauncher {
     async fn launch(&self, request: &PrepRequest) -> Result<LaunchInfo, LaunchError> {
-        let now = self.clock.now();
-        let input = self.input(request, now).await?;
+        let input = self.input(request, request.started_at).await?;
         let input_json = serde_json::to_string(&input)
             .map_err(|error| LaunchError(format!("cannot encode PREP_INPUT: {error}")))?;
         let token = UploadToken::generate()?;
@@ -596,6 +590,7 @@ mod tests {
             },
             run_id: 42,
             attempt: 2,
+            started_at: at("2027-01-27T18:30:05Z"),
             notes: vec![Note {
                 id: 5,
                 ticker: "VOLV B".into(),

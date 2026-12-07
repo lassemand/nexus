@@ -219,8 +219,9 @@ The "Analyst prep" dashboard and its alerts (`AnalystPrepCoverageLow` on `analys
 The API (`analyst/src/api.rs`) counts every `POST /kernels` in
 `analyst_kernel_uploads_total{outcome}` (`accepted`, `rejected`, `aborted`, `unauthorized`,
 `conflict`; a 400 or 413 is not counted), every failed check of a rejected kernel once in
-`analyst_kernel_rejections_total{check}` (`load`, `declared`, `find`, `undeclared_key`,
-`foreign`, `decide`, `consistency`), and records `analyst_kernel_accept_seconds` (histogram,
+`analyst_kernel_rejections_total{check}` (`load`, `declared`, `roles`, `mechanism`,
+`expectation`, `lookahead`, `find`, `undeclared_key`, `foreign`, `decide`, `drivers`,
+`consistency`), and records `analyst_kernel_accept_seconds` (histogram,
 buckets 10 ms to 10 s, registered with `telemetry::serve_with_buckets`): from an upload's
 arrival to its accepted kernel being in the `KernelRegistry`, loaded and warmed. The target is
 under 1 s. `find` and `decide` calls of the validator are not in `analyst_kernel_run_seconds`,

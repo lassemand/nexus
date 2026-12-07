@@ -22,7 +22,7 @@ fn json_is_stable() {
     run_into(find, decide, b"text", Lang::Other.code(), &mut out);
     assert_eq!(
         std::str::from_utf8(&out).expect("json is UTF-8"),
-        r#"{"decision":"abstain","reason":"no lookup defined","metrics":[]}"#
+        r#"{"decision":"abstain","reason":"no lookup defined","metrics":[],"drivers":[]}"#
     );
     find_into(find, b"text", Lang::Other.code(), &mut out);
     assert_eq!(
@@ -32,6 +32,6 @@ fn json_is_stable() {
     decide_into(decide, b"[]", &mut out);
     assert_eq!(
         std::str::from_utf8(&out).expect("UTF-8"),
-        r#"{"decision":"abstain","reason":"no lookup defined","expected":[]}"#
+        r#"{"decision":"abstain","reason":"no lookup defined","drivers":[]}"#
     );
 }

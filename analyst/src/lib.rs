@@ -100,5 +100,5 @@ pub use trades::{
 };
 pub use trading::{exit_target, observation_slots, plan_entry, session_cutoff, EntryPlan, Slot};
 pub use types::{ReportKind, ScheduledReport, TargetStatus};
-pub use verdict::{KernelDecided, KernelExpected, KernelFound, KernelMetric, KernelVerdict};
+pub use verdict::{KernelDecided, KernelDriver, KernelFound, KernelMetric, KernelVerdict};
 pub use watch::{scheduled_pairs, TargetSource, WatchUpdater};

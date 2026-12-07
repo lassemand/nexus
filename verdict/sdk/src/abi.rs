@@ -3,10 +3,10 @@ use serde::Serialize;
 use crate::{Decide, Decided, Find, Lang, Metric, Report, Verdict};
 
 const RUN_FALLBACK: &[u8] =
-    br#"{"decision":"abstain","reason":"verdict could not be serialized","metrics":[]}"#;
+    br#"{"decision":"abstain","reason":"verdict could not be serialized","metrics":[],"drivers":[]}"#;
 const FIND_FALLBACK: &[u8] = br#"{"metrics":[]}"#;
 const DECIDE_FALLBACK: &[u8] =
-    br#"{"decision":"abstain","reason":"decision could not be serialized","expected":[]}"#;
+    br#"{"decision":"abstain","reason":"decision could not be serialized","drivers":[]}"#;
 
 #[derive(Serialize)]
 struct Found<'a> {
@@ -22,8 +22,8 @@ fn write_json(value: &impl Serialize, fallback: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Runs `find`, then `decide` on its metrics, and writes the [`Verdict`] as
-/// JSON into `out`: the metrics with `expected` filled from what `decide`
-/// compared against.
+/// JSON into `out`: the metrics with `expected` filled from `decide`'s
+/// drivers, and the drivers.
 ///
 /// `out` is cleared first and its capacity reused. `lang` is a [`Lang::code`].
 /// Input that is not UTF-8 gives an abstain verdict, `"input is not UTF-8"`.
@@ -61,7 +61,7 @@ pub fn find_into(find: Find, input: &[u8], lang: u32, out: &mut Vec<u8>) {
 pub fn decide_into(decide: Decide, input: &[u8], out: &mut Vec<u8>) {
     let decided = match serde_json::from_slice::<Vec<Metric>>(input) {
         Ok(metrics) => decide(&metrics),
-        Err(error) => Decided::abstain(format!("metrics are not valid JSON: {error}")),
+        Err(error) => Decided::abstain(format!("metrics are not valid JSON: {error}"), Vec::new()),
     };
     write_json(&decided, DECIDE_FALLBACK, out);
 }
@@ -146,7 +146,7 @@ macro_rules! export_kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Decision, Expected};
+    use crate::{Decimal, Decision, Driver, Effect};
 
     fn find(report: &Report) -> Vec<Metric> {
         let mut metric = Metric::new("len");
@@ -156,21 +156,26 @@ mod tests {
     }
 
     fn decide(metrics: &[Metric]) -> Decided {
+        let four = Decimal::from(4);
         match metrics.iter().find(|m| m.key == "len") {
-            Some(metric) if metric.current.as_deref() == Some("5") => Decided {
-                decision: Decision::Buy,
-                reason: "five".into(),
-                expected: vec![Expected {
-                    key: "len".into(),
-                    value: "4".into(),
-                }],
-            },
-            Some(_) => Decided {
-                decision: Decision::NoBuy,
-                reason: "not five".into(),
-                expected: Vec::new(),
-            },
-            None => Decided::abstain("len missing"),
+            Some(metric) if metric.current.as_deref() == Some("5") => Decided::new(
+                Decision::Buy,
+                "len five",
+                vec![Driver::compare(
+                    "len",
+                    Some(four),
+                    Some(Decimal::from(5)),
+                    "chars",
+                    Decimal::ONE,
+                    true,
+                )
+                .with_effect(Effect::SupportsBuy)],
+            ),
+            Some(_) => Decided::new(Decision::NoBuy, "len not five", Vec::new()),
+            None => Decided::abstain(
+                "len missing",
+                vec![Driver::missing("len", Some(four), Effect::Veto)],
+            ),
         }
     }
 
@@ -185,10 +190,10 @@ mod tests {
         run_into(find, decide, b"hello", 2, &mut out);
         assert_eq!(
             text(&out),
-            r#"{"decision":"buy","reason":"five","metrics":[{"key":"len","current":"5","prior":null,"expected":"4","unit":"lang 2"}]}"#
+            r#"{"decision":"buy","reason":"len five","metrics":[{"key":"len","current":"5","prior":null,"expected":"4","unit":"lang 2"}],"drivers":[{"key":"len","expected":"4","found":"5","surprise":"25","verdict":"beat","effect":"supports_buy"}]}"#
         );
         run_into(find, decide, b"hi", 1, &mut out);
-        assert!(out.starts_with(br#"{"decision":"no_buy","reason":"not five""#));
+        assert!(out.starts_with(br#"{"decision":"no_buy","reason":"len not five""#));
         assert_eq!(out.capacity(), capacity);
     }
 
@@ -210,12 +215,12 @@ mod tests {
         decide_into(decide, br#"[{"key":"len","current":"5"}]"#, &mut out);
         assert_eq!(
             text(&out),
-            r#"{"decision":"buy","reason":"five","expected":[{"key":"len","value":"4"}]}"#
+            r#"{"decision":"buy","reason":"len five","drivers":[{"key":"len","expected":"4","found":"5","surprise":"25","verdict":"beat","effect":"supports_buy"}]}"#
         );
         decide_into(decide, b"[]", &mut out);
         assert_eq!(
             text(&out),
-            r#"{"decision":"abstain","reason":"len missing","expected":[]}"#
+            r#"{"decision":"abstain","reason":"len missing","drivers":[{"key":"len","expected":"4","found":null,"surprise":null,"verdict":"missing","effect":"veto"}]}"#
         );
     }
 
@@ -230,6 +235,7 @@ mod tests {
             "{}",
             decided.reason
         );
+        assert!(decided.drivers.is_empty());
     }
 
     #[test]
@@ -259,12 +265,25 @@ mod tests {
     }
 
     #[test]
+    fn the_fallbacks_are_valid_json_of_their_types() {
+        let decided: Decided = serde_json::from_slice(DECIDE_FALLBACK).expect("decide fallback");
+        assert_eq!(decided.decision, Decision::Abstain);
+        let verdict: serde_json::Value =
+            serde_json::from_slice(RUN_FALLBACK).expect("run fallback");
+        assert_eq!(verdict["drivers"], serde_json::json!([]));
+        let mut out = Vec::new();
+        run_into(find, decide, b"hello", 1, &mut out);
+        let verdict: serde_json::Value = serde_json::from_slice(&out).expect("verdict");
+        assert_eq!(verdict["drivers"][0]["verdict"], "beat");
+    }
+
+    #[test]
     fn invalid_utf8_abstains() {
         let mut out = Vec::new();
         run_into(find, decide, &[0xff, 0xfe], 1, &mut out);
         assert_eq!(
             text(&out),
-            r#"{"decision":"abstain","reason":"input is not UTF-8","metrics":[]}"#
+            r#"{"decision":"abstain","reason":"input is not UTF-8","metrics":[],"drivers":[]}"#
         );
     }
 }

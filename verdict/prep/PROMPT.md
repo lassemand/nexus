@@ -38,18 +38,38 @@ company, taken from its own previous reports.
    management targets, last year's figures and the trend, and the KPIs this company's share price
    reacts to. Read every note in `input.json` (`notes`): each is the user's context for this report.
    Say, per note, how you used it (in `notes_used`).
-4. **Choose 3 to 8 metrics** that decide whether this report is a success. For each, record why it
-   matters, the expected value (or "beat last year", "above guidance" and so on) with its source
-   URL and date, and **how it is located**, decided from the previous reports: a position (the
-   title, a fixed line), a phrase in each language the company uses, a value pattern, or something
-   else. Check your choice on every previous report in every language, not just one.
+4. **Choose 3 to 8 metrics** that decide whether this report is a success. The person who reviews
+   your kernel wants to understand **why each metric moves the share price**: make that obvious
+   from `kernel.json` alone. For each metric record:
+   * its **role**: `primary` (it drives the decision; at least one), `secondary` (it can change the
+     decision) or `context` (recorded, never decides);
+   * its **mechanism** in `why`, for every `primary` and `secondary` metric: at least one sentence on
+     how a deviation from the expectation moves this company's share price, not what the metric
+     is. Bad: `"Net sales is the company's revenue."` Good: `"Order intake leads sales by two to three
+     quarters here, so a miss against consensus cuts next year's estimates and the share falls
+     even when this quarter's sales beat."`;
+   * its **dated expectation** in `expected`, required for every `primary` and `secondary` metric: the
+     value as a decimal string, its unit, its source (consensus, guidance, last year, ...), the URL
+     when there is one, and `source_date`, the day the expectation was published. It must be on or
+     before the date of `prep_started_at` in `input.json` (UTC): an expectation from after that is
+     look-ahead and rejects the kernel;
+   * **how it is located**, decided from the previous reports: a position (the title, a fixed line),
+     a phrase in each language the company uses, a value pattern, or something else. Check your
+     choice on every previous report in every language, not just one.
 5. **Write the decision rule** as plain text first. Then implement the lookups and the number
    reading in `find`, and the rule in `decide`, in `src/lib.rs`. `find` returns only verified
    metrics: read numbers exactly (`Decimal` only, in this company's format, parentheses and minus
    signs as the guide says) and leave out a metric you could not verify; never return a number you
    did not verify. `decide` uses only the metrics it gets, never the text: a metric the rule needs
-   that is missing means `Abstain` with the reason. `decide` reports in `expected` the value it
-   compared each metric against.
+   that is missing means `Abstain` with the reason. `decide` returns `drivers`, one
+   `verdict_sdk::Driver` per metric it used: `Driver::compare(key, expected, found, unit, band,
+   higher_is_better)` gives the expectation, the value found, the surprise (percentage points for
+   a `%` unit, otherwise relative %) and the verdict (`beat`, `miss`, `inline` within the band,
+   `missing`); `.with_effect(...)` says what it did to the decision (`supports_buy`,
+   `supports_no_buy`, `veto`, `none`); `Driver::missing(key, expected, effect)` is a metric that is
+   not there. Only `primary` and `secondary` metrics may have an effect other than `none`. The
+   `reason` names the key of at least one driver, for example `"order_intake missed consensus by
+   8.2%"`. Every decision returns drivers, an `Abstain` too.
 6. **Choose the lookup yourself**, by the guide's lookup ladder: the cheapest rung that every
    previous report in every language supports (a structural position or fixed prefix, then one
    `memmem` in a known window, then one Aho-Corasick pass, regex last). Implement a cheap
@@ -58,8 +78,9 @@ company, taken from its own previous reports.
 7. **Add tests** in `tests/kernel.rs` using `verdict_sdk::harness`: `check_fixtures` on `find` for
    the last two reports of each language, asserting the current and prior value of every metric;
    `assert_abstains(find, &KEYS, ...)` on the `foreign__` fixture (no current value for any of your
-   keys); and `assert_decisions` on `decide` with invented metrics, the same cases as
-   `decision_cases` in `kernel.json`. Keep the template's own foreign test passing or replace it
+   keys); and `assert_decisions` and `assert_drivers` on `decide` with invented metrics, the same
+   cases as `decision_cases` in `kernel.json` (`expected_drivers` lists the `(key, verdict,
+   effect)` each case must give). Keep the template's own foreign test passing or replace it
    with this one.
 8. Run `cargo test` and `cargo build --release --target wasm32-unknown-unknown` until both pass.
 9. **Write `/work/kernel.json`**, one JSON object, exactly these fields:
@@ -78,8 +99,10 @@ company, taken from its own previous reports.
     {
       "key": "as in the kernel's KEYS and the Metric key",
       "label": "human name",
-      "why": "why it matters for this report",
-      "expected": {"value": "...", "unit": "...", "source_url": "...", "source_date": "YYYY-MM-DD"},
+      "role": "primary",
+      "why": "the mechanism: how a deviation from the expectation moves this share price",
+      "expected": {"value": "123.4", "unit": "MSEK", "source": "consensus compiled by ...",
+                   "source_url": "https://...", "source_date": "YYYY-MM-DD"},
       "located_by": "free text: how the kernel finds it"
     }
   ],
@@ -104,7 +127,9 @@ company, taken from its own previous reports.
 }
 ```
 
-   * `expected` of a metric is `null` when you found no figure you trust.
+   * `role` is `primary`, `secondary` or `context`. `expected` is required for `primary` and
+     `secondary` (`source_url` may be left out); a `context` metric may have `null`. Drop a metric
+     from `primary` or `secondary` when you found no figure you trust for it.
    * `fixtures` lists every fixture the tests assert: the last two reports in each language, with
      `foreign: false`, and the `foreign__` one with `foreign: true` and `expected: []`. `news_id`
      and `lang` are those of the fixture's file name. `current` and `prior` are exact decimal
@@ -122,11 +147,20 @@ company, taken from its own previous reports.
     * **declared**: at least 1 metric, at least 1 own-company fixture with at least 1 expected
       value, and at least 3 `decision_cases` covering `buy`, `no_buy` and `abstain`; every declared
       fixture is one of the downloaded fixtures;
+    * **roles**: every metric has a `role` of `primary`, `secondary` or `context`, and at least one
+      is `primary`;
+    * **mechanism**: every `primary` and `secondary` metric has a `why` of more than one word;
+    * **expectation**: every `primary` and `secondary` metric has `expected` with a decimal-string
+      `value`, a `unit`, a `source` and a `source_date` (`YYYY-MM-DD`);
+    * **lookahead**: no `expected.source_date` is after the date of `prep_started_at`;
     * **find**: on each own-company fixture, `find` reports every expected key with that `current`
       and `prior`, equal as decimals (`1234.50` equals `1234.5`); an expected `null` must be absent;
     * **undeclared_key**: `find` reports no key missing from `metrics`;
     * **foreign**: on the `foreign__` fixture, `find` gives no `current` value for any declared key;
-    * **decide**: `decide` returns each case's `expected_decision` (the reason is not compared);
+    * **decide**: `decide` returns each case's `expected_decision`;
+    * **drivers**: on each case `decide` returns at least one driver, every driver's key is a
+      declared metric, a `context` driver has effect `none`, and the `reason` names a driver's key;
     * **consistency**: `verdict_run` returns the same metrics as `find` on each own-company fixture.
 
-Finish by replying with one short paragraph: the metrics, the decision rule and the lookup.
+Finish by replying with one short paragraph: the metrics and why each moves the price, the
+decision rule and the lookup.

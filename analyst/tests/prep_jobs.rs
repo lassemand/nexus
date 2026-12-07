@@ -34,13 +34,8 @@ fn settings() -> JobSettings {
 
 async fn world(pool: PgPool, kube: &FakeKube, now: DateTime<Utc>) -> World {
     let client = kube.client();
-    World::with_launcher(pool, now, move |signal, clock| {
-        Arc::new(KubeLauncher::new(
-            client,
-            signal,
-            clock as Arc<dyn Clock>,
-            settings(),
-        )) as Arc<dyn PrepLauncher>
+    World::with_launcher(pool, now, move |signal, _clock| {
+        Arc::new(KubeLauncher::new(client, signal, settings())) as Arc<dyn PrepLauncher>
     })
     .await
 }

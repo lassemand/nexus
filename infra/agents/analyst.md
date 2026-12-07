@@ -37,7 +37,8 @@ rungs of the ladder below.
 ## What you may use
 
 * `verdict-sdk` (`Report`, `Lang`, `Metric`, `Decision`, `Decided`,
-  `Expected`, `export_kernel!`, `Decimal`; the harness in tests).
+  `Driver`, `DriverVerdict`, `Effect`, `surprise`, `export_kernel!`, `Decimal`;
+  the harness in tests).
 * Only if your lookup needs them: `memchr`, `aho-corasick`, `regex` (all
   vendored; no approval needed).
 * No other dependencies, no build scripts, no proc-macro crates.
@@ -71,16 +72,56 @@ pub fn decide(metrics: &[Metric]) -> Decided
   decides nothing.
 * **`decide` decides from the metrics alone.** It gets the metrics `find`
   returned and nothing else: **never** the release text, and no other state.
-  Apply your written decision rule and return `Decided { decision, reason,
-  expected }`: `reason` is one short sentence, and `expected` lists, per key,
-  the value the rule compared against (`Expected { key, value }`). A metric the
-  rule needs that is missing, or has no figure, means `Decision::Abstain` with
-  the reason.
+  Apply your written decision rule and return
+  `Decided::new(decision, reason, drivers)`. A metric the rule needs that is
+  missing, or has no figure, means `Decided::abstain(reason, drivers)`.
+* **`decide` says what drove it.** `drivers` has one `Driver` per metric the
+  rule used: `{key, expected, found, surprise, verdict, effect}`.
+  `Driver::compare(key, expected, found, unit, band, higher_is_better)` fills
+  it: `surprise` is `found` against `expected` as a decimal string, in
+  percentage points for a `%` unit and as a relative % otherwise; `verdict`
+  is `inline` when the surprise is within `band` either way, else `beat` or
+  `miss` (a positive surprise is a beat when higher is better), and `missing`
+  when either value is. `.with_effect(effect)` says what the metric did to the
+  decision: `SupportsBuy`, `SupportsNoBuy`, `Veto` (it alone ruled `buy` out or
+  made the rule abstain) or `None`. `Driver::missing(key, expected, effect)` is a
+  metric that is not there. Only `primary` and `secondary` metrics may have an
+  effect other than `None`. `reason` is one short sentence that **names the key
+  of at least one driver** (`"order_intake missed consensus by 8.2%"`), and every
+  decision, an abstain too, has at least one driver.
 * `export_kernel!(crate::find, crate::decide)` exports the WASM ABI (`memory`,
   `verdict_input`, `verdict_run`, `verdict_find`, `verdict_decide`; no
   imports). The release path calls only `verdict_run`, which runs `find` and
-  then `decide` inside the module and copies each `expected` into its metric.
-  Don't write your own exports.
+  then `decide` inside the module, copies each driver's `expected` into its
+  metric, and returns the drivers with the verdict; the analyst stores them in
+  `decisions.drivers`. Don't write your own exports.
+
+## The metrics in `kernel.json`
+
+The person who reviews your kernel wants to understand **why each metric moves
+the share price**, from `kernel.json` alone. Every metric declares:
+
+* `role`: `primary` (it drives the decision; at least one), `secondary` (it can
+  change the decision) or `context` (recorded, never decides).
+* `why`, for every `primary` and `secondary` metric: the **mechanism**, at least
+  one sentence on how a deviation from the expectation moves this company's
+  share price, not what the metric is.
+  * Bad: `"Net sales is the company's revenue."` (a definition; it says nothing
+    about the price).
+  * Good: `"Order intake leads sales by two to three quarters here, so a miss
+    against consensus cuts next year's estimates and the share falls even when
+    this quarter's sales beat."`
+* `expected`, required for every `primary` and `secondary` metric:
+  `{value, unit, source, source_url?, source_date}`. `value` is a decimal
+  string, `unit` its unit (`%` makes the surprise percentage points), `source`
+  where it comes from (consensus, guidance, last year, ...), `source_url` the
+  page when there is one, and `source_date` (`YYYY-MM-DD`) the day the
+  expectation was published. It must be on or before the date of the
+  preparation's start (`prep_started_at`, UTC): a later one is look-ahead and
+  rejects the kernel.
+
+`decide` cannot read `kernel.json`: write each expectation into the code as a
+constant, the same value as `expected.value`.
 
 ## The lookup ladder
 
@@ -209,6 +250,9 @@ Keep these in mind whenever your lookup is broader than a fixed line:
   one `abstain` because a metric is missing. These are the `decision_cases` of
   `kernel.json`. They test that the code does what your rule says, not that
   the rule makes money.
+* `harness::assert_drivers` (or `check_drivers`) on the same cases: each gives
+  at least one driver and a `reason` that names one, and every
+  `(key, verdict, effect)` in the case's `expected_drivers`.
 * **The WASM output must equal the native output byte for byte.** The host runs
   the WASM build; native tests only prove it if both agree.
 * Run `cargo clippy --all-targets -- -D warnings` and build the WASM release
@@ -228,16 +272,29 @@ the scheduler gives you another attempt with the failures listed:
    own-company fixture (`foreign: false`) with at least one expected value, and
    at least 3 `decision_cases` with at least one `buy`, one `no_buy` and one
    `abstain`. Every fixture it declares must be among the uploaded ones.
-3. **find**: on each own-company fixture, `verdict_find` reports every expected
+3. **roles**: every metric has a `role` of `primary`, `secondary` or
+   `context`, and at least one metric is `primary`.
+4. **mechanism**: every `primary` and `secondary` metric has a `why` of more
+   than one word.
+5. **expectation**: every `primary` and `secondary` metric has an `expected`
+   with a decimal-string `value`, a `unit`, a `source` and a `source_date`
+   (`YYYY-MM-DD`); `source_url` is a string when given. An `expected` on a
+   `context` metric is checked the same way.
+6. **lookahead**: no `expected.source_date` is after the date of the
+   preparation's start (for a test run, the run's cutoff).
+7. **find**: on each own-company fixture, `verdict_find` reports every expected
    `key`, and its `current` and `prior` equal the expected ones as decimals
    (`1234.50` equals `1234.5`). An expected `null` means the field must be absent.
-4. **undeclared_key**: `find` reports no key that is not in `kernel.json`'s
+8. **undeclared_key**: `find` reports no key that is not in `kernel.json`'s
    `metrics`.
-5. **foreign**: on the other company's fixture (`foreign: true`), `find`
+9. **foreign**: on the other company's fixture (`foreign: true`), `find`
    returns no `current` value for any declared key.
-6. **decide**: for each `decision_cases` entry, `verdict_decide(metrics)`
-   returns `expected_decision`. The reason is not compared.
-7. **consistency**: `verdict_run` on each own-company fixture returns the same
+10. **decide**: for each `decision_cases` entry, `verdict_decide(metrics)`
+   returns `expected_decision`.
+11. **drivers**: for each `decision_cases` entry, the result has at least one
+   driver, every driver's key is a declared metric, a `context` driver has
+   effect `none`, and the `reason` names the key of a driver.
+12. **consistency**: `verdict_run` on each own-company fixture returns the same
    metrics as `verdict_find`.
 
 ## Corpus

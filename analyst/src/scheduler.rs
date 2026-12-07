@@ -28,6 +28,9 @@ pub struct PrepRequest {
     pub attempt: i32,
     /// The notes the kernel must take into account.
     pub notes: Vec<Note>,
+    /// When the run started: the `prep_runs.started_at` the acceptance check
+    /// uses as the cutoff for the kernel's expectations.
+    pub started_at: DateTime<Utc>,
 }
 
 /// What a launcher records about the Job it started.
@@ -457,6 +460,7 @@ impl Scheduler {
                 run_id: run.id,
                 attempt: run.attempt,
                 notes,
+                started_at: now,
             };
             metrics::prep_started();
             match self.launcher.launch(&request).await {
