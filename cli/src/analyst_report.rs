@@ -57,7 +57,11 @@ fn signed(value: &str, decimals: usize) -> String {
 }
 
 fn surprise_text(surprise: &str, unit: Option<&str>) -> String {
-    let suffix = if unit == Some("%") { "pp" } else { "%" };
+    let suffix = if unit.map(str::trim) == Some("%") {
+        "pp"
+    } else {
+        "%"
+    };
     format!("{} {suffix}", signed(surprise, 1))
 }
 
@@ -162,8 +166,9 @@ pub fn metric_rows(run: &Value) -> Vec<MetricRow> {
             let found = text(&driver, "found")
                 .or_else(|| text(&metric, "current"))
                 .map_or_else(|| "missing".to_owned(), |v| with_unit(v, unit));
+            let surprise_unit = text(&metric, "unit").or(unit);
             let surprise = text(&driver, "surprise")
-                .map_or_else(|| "-".to_owned(), |s| surprise_text(s, unit));
+                .map_or_else(|| "-".to_owned(), |s| surprise_text(s, surprise_unit));
             let effect = if driver.is_null() {
                 "not used".to_owned()
             } else {
@@ -644,6 +649,19 @@ mod tests {
         let sales = rows.iter().find(|r| r.metric == "net_sales").unwrap();
         assert_eq!(sales.effect, "not used");
         assert_eq!(sales.expected, "-");
+    }
+
+    #[test]
+    fn a_padded_percent_unit_is_still_percentage_points() {
+        let mut run = accepted_buy();
+        run["decision"]["metrics"][0]["unit"] = json!(" % ");
+        run["kernel"]["metrics"][1]["expected"]["unit"] = json!("pct");
+        let rows = metric_rows(&run);
+        let row = rows
+            .iter()
+            .find(|r| r.metric == "organic_order_growth")
+            .unwrap();
+        assert_eq!(row.surprise, "+2.1 pp");
     }
 
     #[test]

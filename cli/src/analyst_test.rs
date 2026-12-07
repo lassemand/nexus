@@ -658,6 +658,39 @@ mod tests {
         assert!(text.contains("✗ mechanism [m]: why too short"));
     }
 
+    struct Broken;
+
+    impl Api for Broken {
+        async fn start(&self, _: &str, _: &str) -> Result<i64, StartError> {
+            Ok(7)
+        }
+        async fn show(&self, _: i64) -> Result<Option<Value>> {
+            Err(anyhow!("the analyst is unreachable (connection lost)"))
+        }
+        async fn list(&self, _: i64) -> Result<Vec<Value>> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_says_how_to_resume() {
+        let mut progress = Vec::new();
+        let error = follow(
+            &Broken,
+            7,
+            Duration::from_millis(1),
+            &mut progress,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("unreachable") && error.contains("nexus analyst test status 7"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn stopping_follows_prints_how_to_resume_and_leaves_the_run() {
         let api = Fake::new(vec![run(
