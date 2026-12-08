@@ -451,6 +451,13 @@ async fn dynamic_and_section_jobs_use_the_dynamic_settings_and_name_their_sectio
     assert_eq!(rig.scheduler.pass().await.expect("pass").started, 2);
     let posted = rig.kube.posted();
     assert_eq!(posted.len(), 2);
+    for job in &posted {
+        let text = serde_json::to_string(job).expect("json").to_lowercase();
+        assert!(
+            !text.contains("linear"),
+            "no Linear key or setting reaches a Job: {text}"
+        );
+    }
     let job_for = |ticker: &str| {
         posted
             .iter()

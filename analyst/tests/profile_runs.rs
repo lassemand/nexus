@@ -48,7 +48,8 @@ impl Rig {
             world.clock.clone(),
             wake.clone(),
             MAX_AGE,
-        );
+        )
+        .with_dynamic_enabled(true);
         let scheduler = ProfileScheduler::new(
             world.store.clone(),
             world.signal.clone(),

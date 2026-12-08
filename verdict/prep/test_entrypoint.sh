@@ -418,6 +418,17 @@ args="$(cat "$tmp/fake-args/args-0.txt")"
 grep -q "Refresh the dynamic profile" <<<"$args" || fail "a dynamic run was not given the dynamic prompt"
 grep -q "Bash" <<<"$args" && fail "a dynamic run was given a shell"
 
+echo "== a dynamic run forwards the data requests its facts.json lists, like a static one"
+echo 201 > "$tmp/status"
+PROFILE_MODE_FOR_TEST=dynamic PROFILE_INPUT_FOR_TEST="$dynamic_input" run_profile profile_requests || { cat "$tmp/out-p-profile_requests.log" >&2; fail "entrypoint failed in a dynamic run with data requests"; }
+up="$tmp/uploads/0.json"
+jq -e '.facts[0].section == "board" and (.data_requests | length) == 1 and .data_requests[0].source == "Reddit r/aktier (reddit.com)"' "$up" >/dev/null || fail "a dynamic run does not carry its data requests: $(jq -c '{facts, data_requests}' "$up")"
+jq -e 'keys | sort == ["data_requests", "facts", "stats", "transcript"]' "$up" >/dev/null || fail "unexpected keys in a dynamic upload with data requests: $(jq -c keys "$up")"
+PROFILE_ENV="PROFILE_SECTION=board" PROFILE_MODE_FOR_TEST=section PROFILE_INPUT_FOR_TEST="$(jq '.mode = "section" | .section = "board"' <<<"$dynamic_input")" run_profile profile_requests || { cat "$tmp/out-p-profile_requests.log" >&2; fail "entrypoint failed in a section run with data requests"; }
+jq -e '(.data_requests | length) == 1' "$tmp/uploads/0.json" >/dev/null || fail "a section run does not carry its data requests"
+PROFILE_MODE_FOR_TEST=dynamic PROFILE_INPUT_FOR_TEST="$dynamic_input" run_profile profile_abort_requests || { cat "$tmp/out-p-profile_abort_requests.log" >&2; fail "entrypoint failed on a dynamic abort with data requests"; }
+jq -e '.abort == "no public sources" and (.data_requests | length) == 1' "$tmp/uploads/0.json" >/dev/null || fail "a dynamic abort does not carry its data requests"
+
 echo "== a section run is the same flow with PROFILE_SECTION, and needs it"
 PROFILE_ENV="PROFILE_SECTION=board" PROFILE_MODE_FOR_TEST=section PROFILE_INPUT_FOR_TEST="$(jq '.mode = "section" | .section = "board"' <<<"$dynamic_input")" run_profile profile_ok || { cat "$tmp/out-p-profile_ok.log" >&2; fail "entrypoint failed in the section run"; }
 grep -q "profile section board" "$tmp/out-p-profile_ok.log" || fail "the section was not logged"

@@ -118,7 +118,11 @@ impl Store {
     }
 
     /// When the company's last successful run of `kind` (`static` or `dynamic`)
-    /// finished, not after `until` when given.
+    /// finished, not after `until` when given. `dynamic` counts a `section` run
+    /// too: it refreshes dynamic sections as well, so "when was the dynamic
+    /// profile last refreshed" is the newest of the two (the scheduled
+    /// refresh's own gauge, `analyst_profile_last_success_timestamp`, keeps the
+    /// kinds apart).
     pub async fn last_profile_success(
         &self,
         ticker: &str,
@@ -128,7 +132,8 @@ impl Store {
     ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
         let (at,): (Option<DateTime<Utc>>,) = sqlx::query_as(
             "SELECT max(finished_at) FROM profile_runs
-             WHERE ticker = $1 AND exchange_mic = $2 AND kind = $3 AND status = 'succeeded'
+             WHERE ticker = $1 AND exchange_mic = $2 AND status = 'succeeded'
+               AND (kind = $3 OR ($3 = 'dynamic' AND kind = 'section'))
                AND ($4::timestamptz IS NULL OR finished_at <= $4)",
         )
         .bind(ticker)
@@ -237,10 +242,11 @@ impl Store {
     }
 
     /// Moves the first queued run that is due at `now` (not in `exclude`) to
-    /// running and returns it: a static run first (a new company is profiled at
-    /// once), then a section run (an announcement is not held up by a backlog of
-    /// scheduled refreshes), then a dynamic one; within a kind the one due longest
-    /// ago.
+    /// running and returns it, in this order: a static run (a new company is
+    /// profiled at once); a run someone asked for (`manual`) or an announcement
+    /// caused (`event`), which a person or a news item should not wait for a
+    /// backlog after a restart; the other section runs; the other dynamic runs.
+    /// Within a group the one due longest ago.
     pub async fn claim_profile_run(
         &self,
         now: DateTime<Utc>,
@@ -250,7 +256,12 @@ impl Store {
             "UPDATE profile_runs SET status = 'running', started_at = $1
              WHERE id = (SELECT id FROM profile_runs
                          WHERE status = 'queued' AND NOT (id = ANY($2)) AND run_after <= $1
-                         ORDER BY CASE kind WHEN 'static' THEN 0 WHEN 'section' THEN 1 ELSE 2 END, run_after, id
+                         ORDER BY CASE
+                                    WHEN kind = 'static' THEN 0
+                                    WHEN trigger IN ('manual', 'event') THEN 1
+                                    WHEN kind = 'section' THEN 2
+                                    ELSE 3
+                                  END, run_after, id
                          LIMIT 1 FOR UPDATE SKIP LOCKED)
              RETURNING {RUN_COLUMNS}"
         );

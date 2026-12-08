@@ -84,7 +84,13 @@ pub enum ManualOutcome {
     NotRegistered,
     /// Outside `ANALYST_TICKERS`.
     NotAllowed,
+    /// Dynamic profiles are switched off (`PROFILE_DYNAMIC_ENABLED`).
+    Disabled,
 }
+
+/// The text of the answer when a dynamic run is asked for while dynamic
+/// profiles are off.
+pub const DYNAMIC_DISABLED: &str = "dynamic profiles are disabled (PROFILE_DYNAMIC_ENABLED)";
 
 /// Queues static profile runs.
 #[derive(Clone)]
@@ -94,6 +100,7 @@ pub struct ProfileTriggers {
     clock: Arc<dyn Clock>,
     wake: Arc<Notify>,
     static_max_age: Duration,
+    dynamic_enabled: bool,
 }
 
 impl ProfileTriggers {
@@ -113,7 +120,16 @@ impl ProfileTriggers {
             clock,
             wake,
             static_max_age,
+            dynamic_enabled: false,
         }
+    }
+
+    /// Whether dynamic profiles are on (`PROFILE_DYNAMIC_ENABLED`). Off by
+    /// default: the manual dynamic run is refused (the prep image may not know
+    /// `PROFILE_MODE=dynamic` yet), like the schedule and the event refresh.
+    pub fn with_dynamic_enabled(mut self, enabled: bool) -> ProfileTriggers {
+        self.dynamic_enabled = enabled;
+        self
     }
 
     async fn queue(
@@ -281,45 +297,65 @@ impl ProfileTriggers {
         ))
     }
 
-    /// Queues a dynamic run on request.
+    /// Queues a dynamic run on request. Refused while dynamic profiles are off.
+    /// A manual run is its own run: it does not touch the company's phase, and
+    /// the planner leaves the company alone while it is queued or running.
+    /// Two requests at once give one run, the second answering `AlreadyActive`:
+    /// the database allows one queued or running dynamic run per company, and a
+    /// conflict is an answer, not an error.
     pub async fn request_dynamic(
         &self,
         ticker: &str,
         exchange_mic: &str,
     ) -> Result<ManualOutcome, sqlx::Error> {
+        if !self.dynamic_enabled {
+            return Ok(ManualOutcome::Disabled);
+        }
         if !self.signal.allows(ticker, exchange_mic) {
             return Ok(ManualOutcome::NotAllowed);
         }
         if !self.signal.is_registered(ticker, exchange_mic).await? {
             return Ok(ManualOutcome::NotRegistered);
         }
-        if let Some(id) = self
+        for _ in 0..3 {
+            if let Some(id) = self
+                .store
+                .active_profile_run(ticker, exchange_mic, "dynamic")
+                .await?
+            {
+                return Ok(ManualOutcome::AlreadyActive(id));
+            }
+            let queued = self
+                .store
+                .enqueue_profile_run(
+                    ticker,
+                    exchange_mic,
+                    &ProfileKind::Dynamic,
+                    Trigger::Manual,
+                    None,
+                    self.clock.now(),
+                )
+                .await?;
+            match queued {
+                Enqueued::Queued(id) => {
+                    info!(run_id = id, %ticker, %exchange_mic, "dynamic profile run queued");
+                    self.wake.notify_one();
+                    return Ok(ManualOutcome::Queued(id));
+                }
+                Enqueued::AlreadyActive(id) => return Ok(ManualOutcome::AlreadyActive(id)),
+                Enqueued::AlreadyFired => {}
+            }
+        }
+        match self
             .store
             .active_profile_run(ticker, exchange_mic, "dynamic")
             .await?
         {
-            return Ok(ManualOutcome::AlreadyActive(id));
+            Some(id) => Ok(ManualOutcome::AlreadyActive(id)),
+            None => Err(sqlx::Error::Protocol(
+                "a dynamic run could neither be queued nor found".to_owned(),
+            )),
         }
-        let queued = self
-            .store
-            .enqueue_profile_run(
-                ticker,
-                exchange_mic,
-                &ProfileKind::Dynamic,
-                Trigger::Manual,
-                None,
-                self.clock.now(),
-            )
-            .await?;
-        Ok(match queued {
-            Enqueued::Queued(id) => {
-                info!(run_id = id, %ticker, %exchange_mic, "dynamic profile run queued");
-                self.wake.notify_one();
-                ManualOutcome::Queued(id)
-            }
-            Enqueued::AlreadyActive(id) => ManualOutcome::AlreadyActive(id),
-            Enqueued::AlreadyFired => ManualOutcome::NotAllowed,
-        })
     }
 
     /// Queues a static run on request, whatever the age of the profile.

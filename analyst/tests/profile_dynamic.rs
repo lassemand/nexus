@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use analyst::profile::admin;
 use analyst::profile::dynamic::{DynamicPlanner, FIRST_RUN_DELAY};
 use analyst::profile::events::{EventOutcome, EventRefresh};
 use analyst::profile::job::ProfileLauncher;
 use analyst::profile::phase::{Phase, Schedule, SCHEDULE_ZONE};
 use analyst::profile::queue::Enqueued;
 use analyst::profile::scheduler::ProfileScheduler;
+use analyst::profile::triggers::{ManualOutcome, ProfileTriggers, DYNAMIC_DISABLED};
 use analyst::profile::{validate, ProfileKind, ProfileRunEnd, ProfileSchema};
 use analyst::store::RunRecord;
 use analyst::{Clock, Store};
@@ -1448,4 +1450,400 @@ async fn an_announcement_refresh_is_not_held_up_by_a_backlog_of_scheduled_ones(p
     assert_eq!(rig.scheduler.pass().await.expect("pass").started, 1);
     let (run, _) = rig.launcher.launched().remove(0);
     assert_eq!((run.ticker.as_str(), run.kind.as_str()), ("EVT", "section"));
+}
+
+fn triggers(rig: &Rig, dynamic: bool) -> ProfileTriggers {
+    ProfileTriggers::new(
+        rig.world.store.clone(),
+        rig.world.signal.clone(),
+        rig.world.clock.clone(),
+        rig.wake.clone(),
+        Duration::from_secs(365 * 24 * 3600),
+    )
+    .with_dynamic_enabled(dynamic)
+}
+
+struct AdminApi {
+    base: String,
+    client: reqwest::Client,
+}
+
+impl AdminApi {
+    async fn start(triggers: ProfileTriggers) -> AdminApi {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        tokio::spawn(admin::serve(listener, triggers, std::future::pending()));
+        AdminApi {
+            base,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    async fn post(&self, path: &str) -> (u16, Value) {
+        let response = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .send()
+            .await
+            .expect("the server answers");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+}
+
+#[sqlx::test]
+async fn the_manual_dynamic_route_is_refused_while_dynamic_profiles_are_off(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    rig.company("ACM").await;
+    let off = AdminApi::start(triggers(&rig, false)).await;
+    let (status, body) = off.post("/profiles/ACM/XSTO/dynamic").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], DYNAMIC_DISABLED);
+    assert_eq!(
+        DYNAMIC_DISABLED,
+        "dynamic profiles are disabled (PROFILE_DYNAMIC_ENABLED)"
+    );
+    let (status, body) = off.post("/profiles/NOPE/XSTO/dynamic").await;
+    assert_eq!(
+        status, 409,
+        "refused before the company is looked up: {body}"
+    );
+    let queued: (i64,) = sqlx::query_as("SELECT count(*) FROM profile_runs")
+        .fetch_one(&rig.world.analyst)
+        .await
+        .expect("count");
+    assert_eq!(queued.0, 0, "nothing was queued");
+    let (status, _) = off.post("/profiles/ACM/XSTO/static").await;
+    assert_eq!(status, 202, "the static run is not behind that setting");
+
+    let on = AdminApi::start(triggers(&rig, true)).await;
+    let (status, body) = on.post("/profiles/ACM/XSTO/dynamic").await;
+    assert_eq!(status, 202, "{body}");
+    let run = rig
+        .world
+        .store
+        .profile_run(body["run_id"].as_i64().expect("a run id"))
+        .await
+        .expect("run")
+        .expect("exists");
+    assert_eq!(
+        (run.kind.as_str(), run.trigger.as_str()),
+        ("dynamic", "manual")
+    );
+    let (status, again) = on.post("/profiles/ACM/XSTO/dynamic").await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["status"], "already_active");
+    assert_eq!(
+        triggers(&rig, false)
+            .request_dynamic("ACM", "XSTO")
+            .await
+            .expect("handled"),
+        ManualOutcome::Disabled
+    );
+}
+
+#[sqlx::test]
+async fn a_manual_run_starts_before_a_catch_up_backlog(pool: PgPool) {
+    let rig = Rig::with(pool, Settings::default(), schedule("00:00-24:00"), 1).await;
+    let now = rig.now();
+    for n in 0..4 {
+        let ticker = format!("B{n}");
+        rig.company(&ticker).await;
+        rig.world
+            .store
+            .enqueue_profile_run(
+                &ticker,
+                "XSTO",
+                &ProfileKind::Dynamic,
+                analyst::profile::Trigger::Schedule,
+                None,
+                now - Span::hours(3),
+            )
+            .await
+            .expect("queued");
+    }
+    rig.company("ASKED").await;
+    let outcome = triggers(&rig, true)
+        .request_dynamic("ASKED", "XSTO")
+        .await
+        .expect("handled");
+    assert!(matches!(outcome, ManualOutcome::Queued(_)), "{outcome:?}");
+    assert_eq!(rig.scheduler.pass().await.expect("pass").started, 1);
+    let (run, _) = rig.launcher.launched().remove(0);
+    assert_eq!(
+        (run.ticker.as_str(), run.trigger.as_str()),
+        ("ASKED", "manual"),
+        "a person who asks for a refresh does not wait behind the backlog"
+    );
+    rig.succeed_all_running().await;
+    assert_eq!(rig.scheduler.pass().await.expect("pass").started, 1);
+    assert_eq!(rig.launcher.launched()[1].0.trigger, "schedule");
+}
+
+#[sqlx::test]
+async fn static_runs_and_event_runs_keep_their_place_in_the_order(pool: PgPool) {
+    let rig = Rig::with(pool, Settings::default(), schedule("00:00-24:00"), 1).await;
+    let now = rig.now();
+    for ticker in ["SCHED", "SECT", "EVT", "MAN", "STAT"] {
+        rig.company(ticker).await;
+    }
+    let schedule = analyst::profile::Trigger::Schedule;
+    let store = &rig.world.store;
+    store
+        .enqueue_profile_run(
+            "SCHED",
+            "XSTO",
+            &ProfileKind::Dynamic,
+            schedule,
+            None,
+            now - Span::hours(5),
+        )
+        .await
+        .expect("queued");
+    store
+        .enqueue_profile_run(
+            "SECT",
+            "XSTO",
+            &ProfileKind::Section("board".into()),
+            schedule,
+            None,
+            now - Span::hours(4),
+        )
+        .await
+        .expect("queued");
+    store
+        .enqueue_profile_run(
+            "EVT",
+            "XSTO",
+            &ProfileKind::Section("board".into()),
+            analyst::profile::Trigger::Event,
+            Some("2026-12-07"),
+            now - Span::hours(2),
+        )
+        .await
+        .expect("queued");
+    store
+        .enqueue_profile_run(
+            "MAN",
+            "XSTO",
+            &ProfileKind::Dynamic,
+            analyst::profile::Trigger::Manual,
+            None,
+            now - Span::hours(1),
+        )
+        .await
+        .expect("queued");
+    store
+        .enqueue_profile_run(
+            "STAT",
+            "XSTO",
+            &ProfileKind::Static,
+            analyst::profile::Trigger::Registered,
+            None,
+            now,
+        )
+        .await
+        .expect("queued");
+    let mut order = Vec::new();
+    for _ in 0..5 {
+        assert_eq!(rig.scheduler.pass().await.expect("pass").started, 1);
+        rig.succeed_all_running().await;
+        order.push(rig.launcher.tickers().last().cloned().expect("a launch"));
+    }
+    assert_eq!(
+        order,
+        ["STAT", "EVT", "MAN", "SECT", "SCHED"],
+        "static, then asked for or caused by an announcement (oldest first), then other sections, then scheduled"
+    );
+}
+
+#[sqlx::test]
+async fn two_concurrent_manual_requests_give_one_run(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    let triggers = triggers(&rig, true);
+    for n in 0..6 {
+        let ticker = format!("R{n}");
+        rig.company(&ticker).await;
+        let (first, second) = tokio::join!(
+            triggers.request_dynamic(&ticker, "XSTO"),
+            triggers.request_dynamic(&ticker, "XSTO")
+        );
+        let (first, second) = (first.expect("handled"), second.expect("handled"));
+        let queued: Vec<i64> = [first, second]
+            .iter()
+            .filter_map(|o| match o {
+                ManualOutcome::Queued(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let active: Vec<i64> = [first, second]
+            .iter()
+            .filter_map(|o| match o {
+                ManualOutcome::AlreadyActive(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            (queued.len(), active.len()),
+            (1, 1),
+            "{ticker}: {first:?} {second:?}"
+        );
+        assert_eq!(
+            queued[0], active[0],
+            "the second answers with the first's run"
+        );
+    }
+    let runs: (i64,) = sqlx::query_as("SELECT count(*) FROM profile_runs WHERE kind = 'dynamic'")
+        .fetch_one(&rig.world.analyst)
+        .await
+        .expect("count");
+    assert_eq!(runs.0, 6, "one run per company");
+}
+
+#[sqlx::test]
+async fn the_planner_leaves_a_company_alone_while_its_manual_run_is_active(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    rig.company("ACM").await;
+    let now = rig.now();
+    let phase = phase_with_next_slot(&rig.schedule, now, |gap| {
+        gap > Span::days(2) && gap < Span::days(15)
+    });
+    rig.phase("ACM", phase).await;
+    rig.static_done("ACM", now - Span::days(40)).await;
+    let last_scheduled = now - Span::days(30);
+    sqlx::query(
+        "INSERT INTO profile_runs (ticker, exchange_mic, kind, trigger, status, queued_at, started_at,
+             finished_at, run_after)
+         VALUES ('ACM', 'XSTO', 'dynamic', 'schedule', 'succeeded', $1, $1, $1, $1)",
+    )
+    .bind(last_scheduled)
+    .execute(&rig.world.analyst)
+    .await
+    .expect("the last scheduled refresh");
+    let (_, slot) = rig.schedule.latest_slot(phase, now);
+    assert!(
+        slot > last_scheduled && slot < now,
+        "a slot has come due since the last refresh"
+    );
+    rig.world.clock.set(slot + Span::minutes(2));
+
+    let outcome = triggers(&rig, true)
+        .request_dynamic("ACM", "XSTO")
+        .await
+        .expect("handled");
+    assert!(matches!(outcome, ManualOutcome::Queued(_)), "{outcome:?}");
+    let report = rig.planner.pass().await.expect("pass");
+    assert_eq!(
+        (
+            report.queued,
+            report.caught_up,
+            report.first_runs,
+            report.retried,
+            report.already_active
+        ),
+        (0, 0, 0, 0, 0),
+        "the planner does not touch a company with a manual run queued or running"
+    );
+    assert_eq!(
+        rig.dynamic_runs()
+            .await
+            .iter()
+            .filter(|r| r.1 == "schedule")
+            .count(),
+        1,
+        "no scheduled run was added"
+    );
+    assert_eq!(
+        rig.phase_of("ACM").await,
+        phase,
+        "a manual run does not move the phase"
+    );
+
+    sqlx::query(
+        "UPDATE profile_runs SET status = 'succeeded', finished_at = $1 WHERE trigger = 'manual' AND kind = 'dynamic'",
+    )
+    .bind(rig.now())
+    .execute(&rig.world.analyst)
+    .await
+    .expect("the manual run succeeds");
+    let report = rig.planner.pass().await.expect("pass");
+    assert_eq!(
+        report.queued, 1,
+        "the slot that was due waits for the manual run and is queued after it"
+    );
+    assert_eq!(rig.phase_of("ACM").await, phase);
+
+    sqlx::query(
+        "UPDATE profile_runs SET status = 'succeeded', finished_at = $1 WHERE status = 'queued'",
+    )
+    .bind(rig.now())
+    .execute(&rig.world.analyst)
+    .await
+    .expect("the scheduled run succeeds");
+    let next = rig.schedule.next_slot(phase, rig.now());
+    rig.world.clock.set(next - Span::days(1));
+    sqlx::query(
+        "INSERT INTO profile_runs (ticker, exchange_mic, kind, trigger, status, queued_at, started_at,
+             finished_at, run_after)
+         VALUES ('ACM', 'XSTO', 'dynamic', 'manual', 'succeeded', $1, $1, $1, $1)",
+    )
+    .bind(rig.now())
+    .execute(&rig.world.analyst)
+    .await
+    .expect("a manual refresh the day before the next slot");
+    rig.world.clock.set(next + Span::minutes(2));
+    let report = rig.planner.pass().await.expect("pass");
+    assert_eq!(
+        report.queued, 1,
+        "a successful manual run does not cancel the next scheduled one"
+    );
+    assert_eq!(rig.phase_of("ACM").await, phase);
+}
+
+#[sqlx::test]
+async fn last_dynamic_counts_a_section_refresh_too(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    let store = &rig.world.store;
+    sqlx::query(
+        "INSERT INTO profile_runs (ticker, exchange_mic, kind, section, trigger, status, queued_at, started_at,
+             finished_at, run_after)
+         VALUES ('ACM', 'XSTO', 'static', NULL, 'registered', 'succeeded', $1, $1, $1, $1),
+                ('ACM', 'XSTO', 'dynamic', NULL, 'schedule', 'succeeded', $2, $2, $2, $2),
+                ('ACM', 'XSTO', 'section', 'board', 'event', 'succeeded', $3, $3, $3, $3),
+                ('ACM', 'XSTO', 'section', 'board', 'event', 'failed', $4, $4, $4, $4)",
+    )
+    .bind(utc(2026, 11, 1, 0, 0))
+    .bind(utc(2026, 11, 20, 0, 0))
+    .bind(utc(2026, 11, 25, 0, 0))
+    .bind(utc(2026, 11, 28, 0, 0))
+    .execute(&rig.world.analyst)
+    .await
+    .expect("runs");
+    let last = |kind: &'static str, until: Option<DateTime<Utc>>| {
+        let store = store.clone();
+        async move {
+            store
+                .last_profile_success("ACM", "XSTO", kind, until)
+                .await
+                .expect("last")
+        }
+    };
+    assert_eq!(
+        last("dynamic", None).await,
+        Some(utc(2026, 11, 25, 0, 0)),
+        "the section refresh is newer"
+    );
+    assert_eq!(
+        last("dynamic", Some(utc(2026, 11, 22, 0, 0))).await,
+        Some(utc(2026, 11, 20, 0, 0)),
+        "not after the as_of"
+    );
+    assert_eq!(
+        last("static", None).await,
+        Some(utc(2026, 11, 1, 0, 0)),
+        "static is its own kind"
+    );
+    assert_eq!(last("section", None).await, Some(utc(2026, 11, 25, 0, 0)));
 }

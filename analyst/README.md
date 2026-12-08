@@ -341,8 +341,12 @@ with `PROFILE_ENABLED=true` and `PREP_IMAGE` set.
     over the network): `POST /profiles/<ticker>/<mic>/static` queues a `manual` run whatever the age
     of the profile: 202 `{"status": "queued", "run_id"}`, 200 `already_active`, 404 for a company
     that is not registered, 403 outside `ANALYST_TICKERS`. `POST /profiles/<ticker>/<mic>/dynamic`
-    queues a `dynamic` run the same way (the Job gets `PROFILE_MODE=dynamic`; it needs a prep image that
-    supports that mode). `GET /profiles/<ticker>/<mic>?as_of=` returns the profile as known now or then
+    queues a `dynamic` run the same way (the Job gets `PROFILE_MODE=dynamic`, which needs a prep image that
+    supports it), **only while `PROFILE_DYNAMIC_ENABLED` is on**: otherwise it answers 409 `dynamic profiles
+    are disabled (PROFILE_DYNAMIC_ENABLED)` (before the company is looked up) and the CLI shows that line, so
+    one setting turns the scheduled, the event-driven and the manual refreshes on together. Two requests at
+    once give one run: the database allows one queued or running dynamic run per company, and the loser of
+    the race answers 200 `already_active` with the winner's run id. `GET /profiles/<ticker>/<mic>?as_of=` returns the profile as known now or then
     (`Profiles::profile`) and `GET /profile-runs/<id>` a run's status; the `nexus analyst profile` commands
     use all four (NEX-321).
   `ANALYST_TICKERS` restricts every trigger like it restricts the preparations.
@@ -473,6 +477,17 @@ transactions are not stored; they are read live from signal. Everything here nee
   one due longest ago), so an announcement's refresh is not held up by a backlog of scheduled ones. It still
   waits for a free slot: with every `PROFILE_MAX_CONCURRENT` slot busy with a running Job, an event refresh
   starts when one ends (a Job runs up to `PROFILE_DYNAMIC_TIMEOUT`).
+* **Manual runs** (`nexus analyst profile refresh --dynamic`, `POST .../dynamic`) are their own runs. They
+  start **before** a backlog: the profile scheduler claims a static run first, then a run someone asked for
+  (`manual`) or an announcement caused (`event`), oldest first, then the other section runs, then the
+  scheduled dynamic ones, so a person who asks for a refresh gets it within minutes of a free slot, also
+  right after a restart with a catch-up queued. A manual run does not move the company's phase and does not
+  count as a scheduled run: while one is queued or running the planner leaves the company alone, a slot that
+  fell due meanwhile is queued after the run ends, and a successful manual run never cancels the next
+  scheduled one. **`last_dynamic`** (the profile route, `nexus analyst profile show`, the insight tools) is
+  when the last successful `dynamic` **or `section`** run finished, because a section run also refreshes
+  dynamic sections; the gauge `analyst_profile_last_success_timestamp` keeps the kinds apart, and
+  `AnalystProfileStale` counts only full (`dynamic`) refreshes.
 * **Event-driven refresh** (`profile/events.rs`, group `analyst-profile-events` on `special.events`, from
   the latest offset; the release path's group is untouched): a `company_announcement` whose title or text
   reads like a change of the **board** or the **management** queues a `section` run (trigger `event`) for

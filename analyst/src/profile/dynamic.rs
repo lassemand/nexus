@@ -22,6 +22,11 @@
 //!   outside the window do not count, and what does not fit in a day's window
 //!   carries over to the next. The times are stored with the runs, so a restart
 //!   neither forgets nor repeats them;
+//! * **a manual run** (`POST /profiles/<ticker>/<mic>/dynamic`) is its own run: it
+//!   does not move the company's phase, does not count as a scheduled run (a
+//!   slot it ran next to is still due, and the next one is not cancelled by
+//!   it), and while one is queued or running the planner leaves the company
+//!   alone, queueing its due slot after the manual run ends;
 //! * **a failed scheduled run** is tried once more [`RETRY_BACKOFF`] after it
 //!   ended (the retry has `trigger_key` `retry`); after that the company waits
 //!   for its next slot.
@@ -238,6 +243,10 @@ impl DynamicPlanner {
         let phases = self.assign_phases(&companies, now, &mut report).await?;
         let static_done = self.store.static_success_times().await?;
         let states = self.store.dynamic_run_states().await?;
+        let manual = self
+            .store
+            .companies_with_active_manual_dynamic_run()
+            .await?;
         let tolerance = chrono::Duration::from_std(TOLERANCE).unwrap_or_default();
         let backoff = chrono::Duration::from_std(RETRY_BACKOFF).unwrap_or_default();
 
@@ -251,6 +260,10 @@ impl DynamicPlanner {
             let Some(static_at) = static_done.get(company).copied() else {
                 continue;
             };
+            if manual.contains(company) {
+                next_runs.insert(company, self.schedule.next_slot(phase, now));
+                continue;
+            }
             match states.get(company) {
                 None => {
                     let first = self.first_run_at(phase, static_at);
@@ -453,7 +466,22 @@ impl Store {
             .collect())
     }
 
-    /// Each company's newest dynamic run that was not cancelled.
+    /// The companies with a manual dynamic run queued or running.
+    pub async fn companies_with_active_manual_dynamic_run(
+        &self,
+    ) -> Result<HashSet<Company>, sqlx::Error> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT DISTINCT ticker, exchange_mic FROM profile_runs
+             WHERE kind = 'dynamic' AND trigger = 'manual' AND status IN ('queued', 'running')",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Each company's newest **scheduled** dynamic run (not cancelled): a manual
+    /// run is its own run and neither satisfies a slot nor counts as the last
+    /// scheduled one.
     pub async fn dynamic_run_states(
         &self,
     ) -> Result<HashMap<Company, DynamicRunState>, sqlx::Error> {
@@ -470,7 +498,7 @@ impl Store {
             "SELECT DISTINCT ON (ticker, exchange_mic)
                     ticker, exchange_mic, queued_at, run_after, status, finished_at, trigger_key
              FROM profile_runs
-             WHERE kind = 'dynamic' AND status <> 'cancelled'
+             WHERE kind = 'dynamic' AND status <> 'cancelled' AND trigger <> 'manual'
              ORDER BY ticker, exchange_mic, queued_at DESC, id DESC",
         )
         .fetch_all(&self.pool)

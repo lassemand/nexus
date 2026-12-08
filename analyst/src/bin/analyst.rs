@@ -249,6 +249,7 @@ async fn main() -> Result<()> {
             profile_wake.clone(),
             config.profile_static_max_age,
         )
+        .with_dynamic_enabled(config.profile_dynamic_enabled)
     });
     let dynamic_profiles = profile_triggers.is_some() && config.profile_dynamic_enabled;
     let profile_planner = if dynamic_profiles {

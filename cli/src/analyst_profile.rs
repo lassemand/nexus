@@ -664,6 +664,13 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
+            .and(path("/profiles/OFF/XSTO/dynamic"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+                "error": "dynamic profiles are disabled (PROFILE_DYNAMIC_ENABLED)"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
             .and(path("/profiles/ZZZ/XSTO/static"))
             .respond_with(
                 ResponseTemplate::new(404)
@@ -699,6 +706,14 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "ZZZ:XSTO is not a registered company"
+        );
+        assert_eq!(
+            api.refresh("OFF", "XSTO", "dynamic")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "dynamic profiles are disabled (PROFILE_DYNAMIC_ENABLED)",
+            "a 409 shows the analyst's own text, one line"
         );
         assert!(api.run(99).await.unwrap().is_none());
         let down = HttpApi::new("http://127.0.0.1:1".into());

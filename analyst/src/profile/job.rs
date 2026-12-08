@@ -520,18 +520,31 @@ mod tests {
         names
     }
 
+    fn value_of(job: &Job, name: &str) -> Option<String> {
+        job.spec
+            .iter()
+            .filter_map(|spec| spec.template.spec.as_ref())
+            .flat_map(|pod| pod.containers.iter())
+            .flat_map(|container| container.env.iter().flatten())
+            .find(|var| var.name == name)
+            .and_then(|var| var.value.clone())
+    }
+
+    /// Every kind of profile Job: its exact environment (what differs is the
+    /// mode, the model, the budget, the turns and, for a section, the section),
+    /// its deadline, and that no Linear key or setting and no whole secret
+    /// reaches it.
     #[test]
-    fn a_profile_job_gets_only_its_own_environment_and_never_a_linear_key() {
+    fn every_profile_job_gets_only_its_own_environment_and_never_a_linear_key() {
         let token = UploadToken::generate().expect("token");
-        let job = build_profile_job(
-            &job_settings(),
-            &profile_settings(),
-            &run(),
-            "analyst-profile-7-abcdef",
-            "{}",
-            &token,
-        );
-        let expected = vec![
+        let mut dynamic = run();
+        dynamic.kind = "dynamic".into();
+        dynamic.trigger = "schedule".into();
+        let mut section = run();
+        section.kind = "section".into();
+        section.section = Some("board".into());
+        section.trigger = "event".into();
+        let always = [
             "ANTHROPIC_API_KEY",
             "PREP_UPLOAD_TOKEN",
             "PREP_UPLOAD_URL",
@@ -541,37 +554,71 @@ mod tests {
             "PROFILE_MODE",
             "PROFILE_MODEL",
         ];
-        assert_eq!(
-            env_names(&job),
-            expected,
-            "the whole environment, nothing the analyst itself holds"
-        );
-        let json = serde_json::to_string(&job).expect("json").to_lowercase();
-        assert!(!json.contains("linear"), "{json}");
-        let container = &job
-            .spec
-            .as_ref()
-            .expect("spec")
-            .template
-            .spec
-            .as_ref()
-            .expect("pod")
-            .containers[0];
-        assert!(
-            container.env_from.is_none(),
-            "no whole secret or config map is mounted as environment"
-        );
-        let secrets: Vec<_> = container
-            .env
-            .iter()
-            .flatten()
-            .filter_map(|var| var.value_from.as_ref()?.secret_key_ref.as_ref())
-            .map(|secret| (secret.name.as_str(), secret.key.as_str()))
-            .collect();
-        assert_eq!(
-            secrets,
-            [(crate::launcher::PREP_SECRET, crate::launcher::API_KEY_KEY)]
-        );
+        let cases = [
+            (run(), None, "static", "opus", "10", "80", 2700),
+            (dynamic, None, "dynamic", "sonnet", "3", "60", 1800),
+            (section, Some("board"), "section", "sonnet", "3", "60", 1800),
+        ];
+        for (run, section, mode, model, budget, turns, deadline) in cases {
+            let job = build_profile_job(
+                &job_settings(),
+                &profile_settings(),
+                &run,
+                "analyst-profile-7-abcdef",
+                "{}",
+                &token,
+            );
+            let mut expected: Vec<&str> = always.to_vec();
+            expected.extend(section.map(|_| "PROFILE_SECTION"));
+            expected.sort_unstable();
+            assert_eq!(
+                env_names(&job),
+                expected,
+                "{mode}: the whole environment, nothing the analyst itself holds"
+            );
+            assert_eq!(value_of(&job, "PROFILE_MODE").as_deref(), Some(mode));
+            assert_eq!(value_of(&job, "PROFILE_MODEL").as_deref(), Some(model));
+            assert_eq!(
+                value_of(&job, "PROFILE_MAX_BUDGET_USD").as_deref(),
+                Some(budget)
+            );
+            assert_eq!(value_of(&job, "PROFILE_MAX_TURNS").as_deref(), Some(turns));
+            assert_eq!(value_of(&job, "PROFILE_SECTION").as_deref(), section);
+            assert_eq!(
+                job.spec
+                    .as_ref()
+                    .and_then(|spec| spec.active_deadline_seconds),
+                Some(deadline),
+                "{mode}"
+            );
+            let json = serde_json::to_string(&job).expect("json").to_lowercase();
+            assert!(!json.contains("linear"), "{mode}: {json}");
+            let container = &job
+                .spec
+                .as_ref()
+                .expect("spec")
+                .template
+                .spec
+                .as_ref()
+                .expect("pod")
+                .containers[0];
+            assert!(
+                container.env_from.is_none(),
+                "{mode}: no whole secret or config map is mounted as environment"
+            );
+            let secrets: Vec<_> = container
+                .env
+                .iter()
+                .flatten()
+                .filter_map(|var| var.value_from.as_ref()?.secret_key_ref.as_ref())
+                .map(|secret| (secret.name.as_str(), secret.key.as_str()))
+                .collect();
+            assert_eq!(
+                secrets,
+                [(crate::launcher::PREP_SECRET, crate::launcher::API_KEY_KEY)],
+                "{mode}"
+            );
+        }
     }
 
     #[test]

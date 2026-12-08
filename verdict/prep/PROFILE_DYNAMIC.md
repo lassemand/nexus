@@ -47,3 +47,7 @@ Steps:
 
 If the company cannot be profiled at all (it is not what the input says, no public
 source), write `abort.json`: `{"abort": "<reason>"}`.
+
+If a source you could not reach would have helped (a forum, a register or a provider
+behind a login), list a data request for it in `data_requests` of `facts.json` (or
+`abort.json`); the profile agent guide says how, and what makes a good `why`.
