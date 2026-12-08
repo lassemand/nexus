@@ -919,6 +919,38 @@ groups:
             Preparations fail by reason (launch, failed, timed_out, rejected). Read the
             Job logs in namespace analyst and the Anthropic key in analyst-prep-secret.
 
+      # A registered company's dynamic profile is refreshed every
+      # PROFILE_DYNAMIC_INTERVAL (21d by default); stale is twice that. A company
+      # whose dynamic profile never succeeded counts from its static profile.
+      # The analyst sets the gauges to 0 for a company that is no longer
+      # registered, which the `> 0` filters leave out.
+      - alert: AnalystProfileStale
+        expr: >
+          (
+            time() - max by (ticker, exchange_mic) (analyst_profile_last_success_timestamp{job="analyst", kind="dynamic"} > 0)
+              > 2 * scalar(max(analyst_profile_dynamic_interval_seconds{job="analyst"}))
+          )
+          or
+          (
+            (
+              time() - max by (ticker, exchange_mic) (analyst_profile_last_success_timestamp{job="analyst", kind="static"} > 0)
+                > 2 * scalar(max(analyst_profile_dynamic_interval_seconds{job="analyst"}))
+            )
+            unless on (ticker, exchange_mic)
+            max by (ticker, exchange_mic) (analyst_profile_last_success_timestamp{job="analyst", kind="dynamic"} > 0)
+          )
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The dynamic profile of {{ $labels.ticker }}:{{ $labels.exchange_mic }} is {{ $value | humanizeDuration }} old"
+          description: >-
+            No dynamic profile refresh of this company has succeeded for more than twice
+            PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old).
+            See analyst_profile_runs_total{kind="dynamic"} by outcome, the profile Jobs
+            analyst-profile-* in namespace analyst and the Anthropic key in
+            analyst-prep-secret.
+
       - alert: AnalystDecisionSlow
         expr: >
           histogram_quantile(0.99, sum by (le) (rate(analyst_release_to_decision_seconds_bucket{job="analyst"}[5m]))) > 0.05

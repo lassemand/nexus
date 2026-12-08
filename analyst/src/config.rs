@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use crate::profile::phase::{DailyWindow, Schedule};
+
 /// How long a failed preparation waits before it is tried again.
 pub const PREP_RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
@@ -61,6 +63,9 @@ pub enum ConfigError {
     /// A duration that must be above zero is zero.
     #[error("{0} must be above zero")]
     Positive(&'static str),
+    /// The dynamic refresh interval or daily window is not usable.
+    #[error("{0}")]
+    Schedule(String),
     /// `QUOTE_STREAM_URL` is not a `ws://` URL.
     #[error("QUOTE_STREAM_URL `{0}` is not a ws:// URL")]
     QuoteStreamUrl(String),
@@ -186,6 +191,31 @@ pub struct Config {
     pub profile_request_assignee: String,
     /// The most new issues in 24 hours (`PROFILE_REQUEST_MAX_NEW_PER_DAY`).
     pub profile_request_max_new_per_day: u32,
+    /// Whether the dynamic profile is refreshed (`PROFILE_DYNAMIC_ENABLED`):
+    /// the schedule and the event-driven refresh. Needs `PROFILE_ENABLED`, and,
+    /// like it, stays off until the preparation image holds `PROFILE_MODE=dynamic`.
+    pub profile_dynamic_enabled: bool,
+    /// How often every company's dynamic profile is refreshed, in whole days
+    /// (`PROFILE_DYNAMIC_INTERVAL`).
+    pub profile_dynamic_interval: Duration,
+    /// The hours of the Europe/Stockholm day scheduled refreshes are placed in
+    /// (`PROFILE_DAILY_WINDOW`, `HH:MM-HH:MM`).
+    pub profile_daily_window: DailyWindow,
+    /// Whether an announcement that reads like a board or management change
+    /// queues a refresh of that section (`PROFILE_EVENT_REFRESH`).
+    pub profile_event_refresh: bool,
+    /// The model of a dynamic or section profile Job (`PROFILE_DYNAMIC_MODEL`).
+    pub profile_dynamic_model: String,
+    /// The Claude Code budget of a dynamic or section Job, in USD
+    /// (`PROFILE_DYNAMIC_BUDGET_USD`).
+    pub profile_dynamic_budget_usd: String,
+    /// The turn limit of a dynamic or section Job (`PROFILE_DYNAMIC_MAX_TURNS`).
+    pub profile_dynamic_max_turns: u32,
+    /// How long a dynamic or section Job may run (`PROFILE_DYNAMIC_TIMEOUT`).
+    pub profile_dynamic_timeout: Duration,
+    /// Over how long the refreshes missed during downtime are spread
+    /// (`PROFILE_CATCHUP_SPREAD`).
+    pub profile_catchup_spread: Duration,
 }
 
 /// When, after entry, the bid is observed.
@@ -269,6 +299,21 @@ impl Config {
                 .ok()
                 .filter(|n| *n >= 1)
                 .ok_or(ConfigError::Number { name, value }),
+        };
+        let flag = |name: &'static str, default: bool| match text(name).as_deref() {
+            None => Ok(default),
+            Some("true" | "1" | "yes") => Ok(true),
+            Some("false" | "0" | "no") => Ok(false),
+            Some(value) => Err(ConfigError::Number {
+                name,
+                value: value.to_owned(),
+            }),
+        };
+        let daily_window = || {
+            text("PROFILE_DAILY_WINDOW")
+                .unwrap_or_else(|| "00:00-24:00".to_owned())
+                .parse::<DailyWindow>()
+                .map_err(|error| ConfigError::Schedule(format!("PROFILE_DAILY_WINDOW: {error}")))
         };
         let port = |name: &'static str, default: u16| match text(name) {
             None => Ok(default),
@@ -362,16 +407,7 @@ impl Config {
                 duration("KERNEL_CODE_RETENTION", "30d")?,
             )?,
             api_port,
-            profile_enabled: match text("PROFILE_ENABLED").as_deref() {
-                None | Some("false" | "0" | "no") => false,
-                Some("true" | "1" | "yes") => true,
-                Some(value) => {
-                    return Err(ConfigError::Number {
-                        name: "PROFILE_ENABLED",
-                        value: value.to_owned(),
-                    })
-                }
-            },
+            profile_enabled: flag("PROFILE_ENABLED", false)?,
             profile_max_concurrent: number("PROFILE_MAX_CONCURRENT", 2)?,
             profile_static_max_age: positive(
                 "PROFILE_STATIC_MAX_AGE",
@@ -414,6 +450,39 @@ impl Config {
             profile_request_assignee: text("PROFILE_REQUEST_ASSIGNEE")
                 .unwrap_or_else(|| "Lasse Alm".to_owned()),
             profile_request_max_new_per_day: number("PROFILE_REQUEST_MAX_NEW_PER_DAY", 3)?,
+            profile_dynamic_enabled: flag("PROFILE_DYNAMIC_ENABLED", false)?,
+            profile_dynamic_interval: {
+                let interval = duration("PROFILE_DYNAMIC_INTERVAL", "21d")?;
+                Schedule::new(interval, daily_window()?).map_err(|error| {
+                    ConfigError::Schedule(format!("PROFILE_DYNAMIC_INTERVAL: {error}"))
+                })?;
+                interval
+            },
+            profile_daily_window: daily_window()?,
+            profile_event_refresh: flag("PROFILE_EVENT_REFRESH", true)?,
+            profile_dynamic_model: text("PROFILE_DYNAMIC_MODEL")
+                .unwrap_or_else(|| "sonnet".to_owned()),
+            profile_dynamic_budget_usd: match text("PROFILE_DYNAMIC_BUDGET_USD") {
+                None => "3".to_owned(),
+                Some(value) => match value.parse::<f64>() {
+                    Ok(usd) if usd.is_finite() && usd > 0.0 => value,
+                    _ => {
+                        return Err(ConfigError::Number {
+                            name: "PROFILE_DYNAMIC_BUDGET_USD",
+                            value,
+                        })
+                    }
+                },
+            },
+            profile_dynamic_max_turns: number("PROFILE_DYNAMIC_MAX_TURNS", 60)?,
+            profile_dynamic_timeout: positive(
+                "PROFILE_DYNAMIC_TIMEOUT",
+                duration("PROFILE_DYNAMIC_TIMEOUT", "30m")?,
+            )?,
+            profile_catchup_spread: positive(
+                "PROFILE_CATCHUP_SPREAD",
+                duration("PROFILE_CATCHUP_SPREAD", "4h")?,
+            )?,
         })
     }
 }
@@ -588,6 +657,58 @@ mod tests {
         let mut bad = REQUIRED.to_vec();
         bad.push(("PROFILE_REQUEST_MAX_NEW_PER_DAY", "0"));
         assert!(Config::from_lookup(lookup(&bad)).is_err());
+    }
+
+    #[test]
+    fn dynamic_profile_settings() {
+        let config = Config::from_lookup(lookup(&REQUIRED)).expect("valid");
+        assert!(!config.profile_dynamic_enabled);
+        assert_eq!(
+            config.profile_dynamic_interval,
+            Duration::from_secs(21 * 86_400)
+        );
+        assert_eq!(config.profile_daily_window, DailyWindow::ALL_DAY);
+        assert!(config.profile_event_refresh);
+        assert_eq!(config.profile_dynamic_model, "sonnet");
+        assert_eq!(config.profile_dynamic_budget_usd, "3");
+        assert_eq!(config.profile_dynamic_max_turns, 60);
+        assert_eq!(config.profile_dynamic_timeout, Duration::from_secs(30 * 60));
+        assert_eq!(config.profile_catchup_spread, Duration::from_secs(4 * 3600));
+
+        let mut pairs = REQUIRED.to_vec();
+        pairs.extend([
+            ("PROFILE_DYNAMIC_ENABLED", "true"),
+            ("PROFILE_DYNAMIC_INTERVAL", "14d"),
+            ("PROFILE_DAILY_WINDOW", "08:00-18:30"),
+            ("PROFILE_EVENT_REFRESH", "false"),
+            ("PROFILE_DYNAMIC_MODEL", "opus"),
+            ("PROFILE_DYNAMIC_BUDGET_USD", "1.5"),
+            ("PROFILE_CATCHUP_SPREAD", "2h"),
+        ]);
+        let config = Config::from_lookup(lookup(&pairs)).expect("valid");
+        assert!(config.profile_dynamic_enabled && !config.profile_event_refresh);
+        assert_eq!(
+            config.profile_dynamic_interval,
+            Duration::from_secs(14 * 86_400)
+        );
+        assert_eq!(config.profile_daily_window.to_string(), "08:00-18:30");
+        assert_eq!(config.profile_dynamic_model, "opus");
+        assert_eq!(config.profile_dynamic_budget_usd, "1.5");
+        assert_eq!(config.profile_catchup_spread, Duration::from_secs(7200));
+
+        for bad in [
+            ("PROFILE_DYNAMIC_INTERVAL", "36h"),
+            ("PROFILE_DYNAMIC_INTERVAL", "12h"),
+            ("PROFILE_DAILY_WINDOW", "18:00-08:00"),
+            ("PROFILE_DAILY_WINDOW", "all day"),
+            ("PROFILE_DYNAMIC_BUDGET_USD", "0"),
+            ("PROFILE_EVENT_REFRESH", "sometimes"),
+            ("PROFILE_CATCHUP_SPREAD", "0s"),
+        ] {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.push(bad);
+            assert!(Config::from_lookup(lookup(&pairs)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

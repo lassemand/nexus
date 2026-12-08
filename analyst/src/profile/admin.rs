@@ -7,7 +7,9 @@
 //!   "run_id"}` when one is queued or running; 404 for a company that is not
 //!   registered; 403 for one outside `ANALYST_TICKERS`.
 //! * `POST /profiles/<ticker>/<mic>/dynamic`: the same for a dynamic profile
-//!   run: 202 `queued`, or 200 `already_active` while one is queued or running.
+//!   run: 202 `queued`, or 200 `already_active` while one is queued or running;
+//!   409 `dynamic profiles are disabled (PROFILE_DYNAMIC_ENABLED)` while
+//!   dynamic profiles are off.
 //! * `GET /profiles/<ticker>/<mic>?as_of=<RFC 3339 or YYYY-MM-DD>`: the
 //!   profile as known now or at `as_of` ([`Profiles::profile`]).
 //! * `GET /profile-runs/<id>`: a run's status, for the CLI to follow.
@@ -23,7 +25,7 @@ use tracing::warn;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Deserialize;
 
-use super::triggers::{ManualOutcome, ProfileTriggers};
+use super::triggers::{ManualOutcome, ProfileTriggers, DYNAMIC_DISABLED};
 use super::{Profile, Profiles};
 use crate::store::Store;
 
@@ -233,6 +235,11 @@ fn manual_response(
         Ok(ManualOutcome::NotRegistered) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("{ticker}:{mic} is not a registered company") })),
+        )
+            .into_response(),
+        Ok(ManualOutcome::Disabled) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": DYNAMIC_DISABLED })),
         )
             .into_response(),
         Ok(ManualOutcome::NotAllowed) => (

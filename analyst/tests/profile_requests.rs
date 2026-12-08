@@ -85,6 +85,13 @@ impl Rig {
             })
             .await
             .expect("run");
+        sqlx::query(
+            "UPDATE profile_runs SET status = 'succeeded', finished_at = started_at WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&self.world.analyst)
+        .await
+        .expect("the run is over: a company has at most one active dynamic run");
         self.world
             .store
             .profile_run(id)

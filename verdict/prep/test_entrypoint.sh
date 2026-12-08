@@ -24,6 +24,7 @@ def item(news_id, lang, slug, title, text, published="2026-05-12T07:00:00Z"):
 page2 = {"items": [item("id-3", "sv", "acme", "Acme: Delårsrapport", "Nettoomsättningen var 5 (4).\n")], "next_url": None}
 page1 = {"items": [item("id-1", "en", "acme", "Acme: Interim report", "Net sales were 5 (4).\n"),
                    item("id-2", "en", "acme", "Acme: Q1", "Net sales were 3 (2).\n"),
+                   item("id-4", "en", "acme", "Acme: Long announcement", "z" * 50000),
                    item("noise", "en", "acme", "Acme: Insider", "short")],
          "next_url": "http://127.0.0.1:PORT/all/a/acme.json?limit=100&offset=3"}
 json.dump(page1, open(os.path.join(root, "all/a/acme.json"), "w"))
@@ -87,6 +88,10 @@ if [[ "$args" == *" --agent profiler "* ]]; then
   jq -e '.sections.watched_kpis' schema.json >/dev/null || { echo "fake claude: schema.json is not the schema" >&2; exit 64; }
   [[ "$args" != *"Bash"* ]] || { echo "fake claude: a profile run must have no shell" >&2; exit 64; }
   good='{"facts":[{"section":"identity","key":"reporting_currency","value":"SEK","source_name":"Annual report"},{"section":"business","key":"description","value":"Makes things","source_name":"Company website","as_of":"2026-05-01"}]}'
+  if [[ "$args" == *"Refresh the dynamic profile"* ]]; then
+    [[ -d announcements && -z "$(ls reports)" ]] || { echo "fake claude: a dynamic run reads announcements, not reports" >&2; exit 64; }
+    good='{"facts":[{"section":"board","key":"members","value":[{"person":"A","role":"Chair"}],"source_name":"Company website","as_of":"2026-05-01"}]}'
+  fi
   case "${FAKE_MODE:-profile_ok}" in
     profile_abort) printf '{"abort":"no public sources"}' > abort.json ;;
     profile_requests) echo "$good" | jq -c '. + {data_requests: [{source: "Reddit r/aktier (reddit.com)", access_needed: "account", fields: ["shareholders/top_holders"], why: "Retail sentiment moves the share after reports.", example: "A thread flagged the margin risk.", without_it: "News only."}]}' > facts.json ;;
@@ -380,7 +385,64 @@ if run_profile profile_fail; then fail "expected a failure when Claude Code fail
 [[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded after a failing profile run"
 if run_profile profile_nofacts; then fail "expected a failure without facts.json"; fi
 [[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded without facts"
-if PROFILE_MODE_FOR_TEST=dynamic run_profile profile_ok; then fail "expected a failure for PROFILE_MODE=dynamic"; fi
+if PROFILE_MODE_FOR_TEST=weekly run_profile profile_ok; then fail "expected a failure for PROFILE_MODE=weekly"; fi
 [[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded for an unsupported mode"
+
+dynamic_input="$(jq -n '{mode: "dynamic",
+   company: {ticker: "ACM", exchange_mic: "XSTO", name: "Acme", isin: null, mfn_slug: "acme", currency: "SEK",
+             news_url: "https://mfn.se/all/a/acme"},
+   languages: ["en", "sv"], reports: [], section: null, since: "2026-11-01T00:00:00Z",
+   current_profile: {board: {members: {value: [{person: "A", role: "Member"}], source_name: "Annual report",
+                                       source_url: null, as_of: "2026-03-01T00:00:00Z"}}},
+   announcements: [{news_id: "id-2", lang: "en", title: "Acme: Q1", published_at: "2026-11-20T08:00:00Z", url: "https://mfn.se/a/acme/id-2"},
+                   {news_id: "id-3", lang: "sv", title: "Acme: Delårsrapport", published_at: "2026-11-18T08:00:00Z", url: "https://mfn.se/a/acme/id-3"},
+                   {news_id: "id-4", lang: "en", title: "Acme: Long announcement", published_at: "2026-11-10T08:00:00Z", url: "https://mfn.se/a/acme/id-4"},
+                   {news_id: "gone", lang: "en", title: "Gone", published_at: "2026-11-02T08:00:00Z", url: ""}],
+   started_at: "2026-12-07T08:00:00Z"}')"
+
+echo "== a dynamic run reads the announcements since the last refresh and uploads dynamic facts"
+echo 201 > "$tmp/status"
+PROFILE_MODE_FOR_TEST=dynamic PROFILE_INPUT_FOR_TEST="$dynamic_input" run_profile profile_ok || { cat "$tmp/out-p-profile_ok.log" >&2; fail "entrypoint failed in the dynamic run"; }
+up="$tmp/uploads/0.json"
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 1 ]] || fail "expected one dynamic upload"
+jq -e '.facts | length == 1 and .[0].section == "board" and .[0].key == "members" and .[0].as_of == "2026-05-01"' "$up" >/dev/null || fail "dynamic facts not uploaded as written: $(jq -c .facts "$up")"
+jq -e 'keys | sort == ["facts", "stats", "transcript"]' "$up" >/dev/null || fail "unexpected dynamic upload keys"
+ann="$tmp/work-p-profile_ok/profile/announcements"
+[[ "$(ls "$ann" | sort | tr '\n' ' ')" == "en__id-2.txt en__id-4.txt sv__id-3.txt " ]] || fail "announcements not downloaded: $(ls "$ann")"
+[[ "$(cat "$ann/en__id-2.txt")" == $'Acme: Q1\n\nNet sales were 3 (2).' ]] || fail "announcement text is not exact"
+[[ "$(wc -m < "$ann/en__id-4.txt")" -lt 40100 ]] || fail "a long announcement was not cut: $(wc -m < "$ann/en__id-4.txt") characters"
+[[ "$(wc -m < "$ann/en__id-4.txt")" -gt 39900 ]] || fail "a long announcement was cut too short"
+grep -q "announcements not found in the feed: gone" "$tmp/out-p-profile_ok.log" || fail "a missing announcement was not reported"
+[[ -e "$tmp/work-p-profile_ok/profile/schema.json" && "$(jq -r .mode "$tmp/work-p-profile_ok/profile/input.json")" == dynamic ]] || fail "the dynamic input was not written"
+args="$(cat "$tmp/fake-args/args-0.txt")"
+grep -q "Refresh the dynamic profile" <<<"$args" || fail "a dynamic run was not given the dynamic prompt"
+grep -q "Bash" <<<"$args" && fail "a dynamic run was given a shell"
+
+echo "== a dynamic run forwards the data requests its facts.json lists, like a static one"
+echo 201 > "$tmp/status"
+PROFILE_MODE_FOR_TEST=dynamic PROFILE_INPUT_FOR_TEST="$dynamic_input" run_profile profile_requests || { cat "$tmp/out-p-profile_requests.log" >&2; fail "entrypoint failed in a dynamic run with data requests"; }
+up="$tmp/uploads/0.json"
+jq -e '.facts[0].section == "board" and (.data_requests | length) == 1 and .data_requests[0].source == "Reddit r/aktier (reddit.com)"' "$up" >/dev/null || fail "a dynamic run does not carry its data requests: $(jq -c '{facts, data_requests}' "$up")"
+jq -e 'keys | sort == ["data_requests", "facts", "stats", "transcript"]' "$up" >/dev/null || fail "unexpected keys in a dynamic upload with data requests: $(jq -c keys "$up")"
+PROFILE_ENV="PROFILE_SECTION=board" PROFILE_MODE_FOR_TEST=section PROFILE_INPUT_FOR_TEST="$(jq '.mode = "section" | .section = "board"' <<<"$dynamic_input")" run_profile profile_requests || { cat "$tmp/out-p-profile_requests.log" >&2; fail "entrypoint failed in a section run with data requests"; }
+jq -e '(.data_requests | length) == 1' "$tmp/uploads/0.json" >/dev/null || fail "a section run does not carry its data requests"
+PROFILE_MODE_FOR_TEST=dynamic PROFILE_INPUT_FOR_TEST="$dynamic_input" run_profile profile_abort_requests || { cat "$tmp/out-p-profile_abort_requests.log" >&2; fail "entrypoint failed on a dynamic abort with data requests"; }
+jq -e '.abort == "no public sources" and (.data_requests | length) == 1' "$tmp/uploads/0.json" >/dev/null || fail "a dynamic abort does not carry its data requests"
+
+echo "== a section run is the same flow with PROFILE_SECTION, and needs it"
+PROFILE_ENV="PROFILE_SECTION=board" PROFILE_MODE_FOR_TEST=section PROFILE_INPUT_FOR_TEST="$(jq '.mode = "section" | .section = "board"' <<<"$dynamic_input")" run_profile profile_ok || { cat "$tmp/out-p-profile_ok.log" >&2; fail "entrypoint failed in the section run"; }
+grep -q "profile section board" "$tmp/out-p-profile_ok.log" || fail "the section was not logged"
+jq -e '.facts[0].section == "board"' "$tmp/uploads/0.json" >/dev/null || fail "section facts not uploaded"
+for bad in "" "PROFILE_SECTION=Board;rm" "PROFILE_SECTION=../x"; do
+  if PROFILE_ENV="$bad" PROFILE_MODE_FOR_TEST=section PROFILE_INPUT_FOR_TEST="$dynamic_input" run_profile profile_ok; then fail "expected a failure for a section run with '$bad'"; fi
+done
+[[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded for a section run without a valid section"
+
+echo "== a dynamic run is corrected once like a static one"
+printf '422\n201\n' > "$tmp/status"
+PROFILE_MODE_FOR_TEST=dynamic PROFILE_INPUT_FOR_TEST="$dynamic_input" run_profile profile_retry || { cat "$tmp/out-p-profile_retry.log" >&2; fail "entrypoint failed on the dynamic retry"; }
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 2 ]] || fail "expected two dynamic uploads"
+grep -q "Refresh the dynamic profile" "$tmp/fake-args/args-1.txt" || fail "the correction run lost the dynamic prompt"
+echo 201 > "$tmp/status"
 
 echo "All entrypoint checks passed."

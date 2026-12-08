@@ -253,6 +253,15 @@ Data requests from profile Jobs (`analyst/README.md`, "Data requests") are count
 `filed` (a Linear issue created), `commented`, `skipped_recent` (the company asked in the last 30 days),
 `suppressed` (the domain was declined in the last 90), `deferred_daily_cap` (counted at every pass a request
 still waits) and `error` (a Linear call failed; the request is retried).
+The dynamic refresh (`analyst/README.md`, "Dynamic profile refreshes") adds, per registered company,
+`analyst_profile_next_run_timestamp{ticker,exchange_mic}` (Unix time of the next scheduled run) and
+`analyst_profile_last_success_timestamp{ticker,exchange_mic,kind}` (`static`, `dynamic`, `section`), both
+set by the planner every minute and set to 0 for a company no longer registered, the gauge
+`analyst_profile_dynamic_interval_seconds` (`PROFILE_DYNAMIC_INTERVAL`), and the counter
+`analyst_profile_event_triggers_total{result}` (`queued`, `capped`, `already_active`, `not_registered`) for
+announcements that read like a board or management change. The alert `AnalystProfileStale` fires when a
+company's last successful dynamic refresh, or its static profile if none succeeded, is older than twice the
+interval; `rules/nexus.rules.test.yml` tests it.
 
 ## analyst preparation stats and code retention
 

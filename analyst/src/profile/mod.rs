@@ -12,9 +12,13 @@
 //! profiles".
 
 pub mod admin;
+pub mod consumer;
 pub mod derived;
+pub mod dynamic;
+pub mod events;
 pub mod input;
 pub mod job;
+pub mod phase;
 pub mod queue;
 pub mod requests;
 pub mod runs;

@@ -2150,3 +2150,88 @@ tests:
             exp_annotations:
               summary: "Conductor cache sweep conductor-cache-sweep-author has not swept for 3 days"
               description: "The nightly sweep of conductor's cargo build caches has not succeeded, or has skipped a target dir locked by a build, for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."
+  # ── AnalystProfileStale: a dynamic profile older than 2 x the interval ────
+  # The series are timestamps, so the tests sample hourly and evaluate at
+  # 100h (5.4M s); 2 x 21d is 3.6288M s.
+  - name: AnalystProfileStale fires when the last dynamic refresh is older than twice the interval
+    interval: 1h
+    input_series:
+      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
+        values: '86400+0x100'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="OLD",exchange_mic="XSTO",kind="dynamic"}'
+        values: '100+0x100'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="NEW",exchange_mic="XSTO",kind="dynamic"}'
+        values: '300000+0x100'
+    alert_rule_test:
+      - eval_time: 100h
+        alertname: AnalystProfileStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ticker: OLD
+              exchange_mic: XSTO
+            exp_annotations:
+              summary: "The dynamic profile of OLD:XSTO is 4d 3h 58m 20s old"
+              description: "No dynamic profile refresh of this company has succeeded for more than twice PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old). See analyst_profile_runs_total{kind=\"dynamic\"} by outcome, the profile Jobs analyst-profile-* in namespace analyst and the Anthropic key in analyst-prep-secret."
+
+  - name: AnalystProfileStale counts from the static profile when no dynamic refresh ever succeeded
+    interval: 1h
+    input_series:
+      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
+        values: '86400+0x100'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="STAT",exchange_mic="XSTO",kind="static"}'
+        values: '100+0x100'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="FRESH",exchange_mic="XSTO",kind="static"}'
+        values: '300000+0x100'
+    alert_rule_test:
+      - eval_time: 100h
+        alertname: AnalystProfileStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ticker: STAT
+              exchange_mic: XSTO
+            exp_annotations:
+              summary: "The dynamic profile of STAT:XSTO is 4d 3h 58m 20s old"
+              description: "No dynamic profile refresh of this company has succeeded for more than twice PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old). See analyst_profile_runs_total{kind=\"dynamic\"} by outcome, the profile Jobs analyst-profile-* in namespace analyst and the Anthropic key in analyst-prep-secret."
+
+  - name: AnalystProfileStale is silent when the dynamic profile is fresh, even if the static one is old
+    interval: 1h
+    input_series:
+      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
+        values: '86400+0x100'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="ACM",exchange_mic="XSTO",kind="static"}'
+        values: '100+0x100'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="ACM",exchange_mic="XSTO",kind="dynamic"}'
+        values: '300000+0x100'
+    alert_rule_test:
+      - eval_time: 100h
+        alertname: AnalystProfileStale
+        exp_alerts: []
+
+  - name: AnalystProfileStale is silent for a company that is no longer registered
+    interval: 1h
+    input_series:
+      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
+        values: '86400+0x100'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="GONE",exchange_mic="XSTO",kind="dynamic"}'
+        values: '0+0x100'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="GONE",exchange_mic="XSTO",kind="static"}'
+        values: '0+0x100'
+    alert_rule_test:
+      - eval_time: 100h
+        alertname: AnalystProfileStale
+        exp_alerts: []
+
+  - name: AnalystProfileStale is silent before the interval is known and just inside twice the interval
+    interval: 1h
+    input_series:
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="OLD",exchange_mic="XSTO",kind="dynamic"}'
+        values: '100+0x100'
+      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst",case="other"}'
+        values: '4000000+0x100'
+    alert_rule_test:
+      - eval_time: 100h
+        alertname: AnalystProfileStale
+        exp_alerts: []
+

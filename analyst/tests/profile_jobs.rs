@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use analyst::launcher::{JOB_TTL, PREP_SECRET};
 use analyst::profile::job::{
-    KubeProfileLauncher, ProfileJobSettings, ProfileLauncher, PROFILE_RUN_ID_LABEL,
+    KubeProfileLauncher, ProfileJobSettings, ProfileKindSettings, ProfileLauncher,
+    PROFILE_RUN_ID_LABEL,
 };
 use analyst::profile::scheduler::ProfileScheduler;
 use analyst::profile::triggers::{ProfileTriggers, RegistrationOutcome};
@@ -42,10 +43,18 @@ fn settings() -> JobSettings {
 fn profile_settings() -> ProfileJobSettings {
     ProfileJobSettings {
         upload_url: "http://analyst.analyst.svc.cluster.local:8081/profiles".into(),
-        timeout: Duration::from_secs(2700),
-        model: "opus".into(),
-        budget_usd: "10".into(),
-        max_turns: 80,
+        static_run: ProfileKindSettings {
+            timeout: Duration::from_secs(2700),
+            model: "opus".into(),
+            budget_usd: "10".into(),
+            max_turns: 80,
+        },
+        dynamic_run: ProfileKindSettings {
+            timeout: Duration::from_secs(1800),
+            model: "sonnet".into(),
+            budget_usd: "3".into(),
+            max_turns: 60,
+        },
     }
 }
 
@@ -412,4 +421,79 @@ async fn the_preparation_watcher_ignores_profile_jobs(pool: PgPool) {
         "running",
         "only the profile watcher closes a profile run"
     );
+}
+
+#[sqlx::test]
+async fn dynamic_and_section_jobs_use_the_dynamic_settings_and_name_their_section(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    for ticker in ["DYN", "SEC"] {
+        rig.world.add_company(ticker, "XSTO").await;
+    }
+    let now = rig.world.clock.now();
+    let schedule = analyst::profile::Trigger::Schedule;
+    rig.world
+        .store
+        .enqueue_profile_run("DYN", "XSTO", &ProfileKind::Dynamic, schedule, None, now)
+        .await
+        .expect("queued");
+    rig.world
+        .store
+        .enqueue_profile_run(
+            "SEC",
+            "XSTO",
+            &ProfileKind::Section("management".into()),
+            analyst::profile::Trigger::Event,
+            Some("2026-12-07"),
+            now,
+        )
+        .await
+        .expect("queued");
+    assert_eq!(rig.scheduler.pass().await.expect("pass").started, 2);
+    let posted = rig.kube.posted();
+    assert_eq!(posted.len(), 2);
+    for job in &posted {
+        let text = serde_json::to_string(job).expect("json").to_lowercase();
+        assert!(
+            !text.contains("linear"),
+            "no Linear key or setting reaches a Job: {text}"
+        );
+    }
+    let job_for = |ticker: &str| {
+        posted
+            .iter()
+            .find(|job| job["metadata"]["annotations"]["analyst-prep/ticker"] == ticker)
+            .expect("a Job")
+    };
+    let dynamic = job_for("DYN");
+    assert_eq!(env_of(dynamic, "PROFILE_MODE").as_deref(), Some("dynamic"));
+    assert_eq!(env_of(dynamic, "PROFILE_SECTION"), None);
+    assert_eq!(env_of(dynamic, "PROFILE_MODEL").as_deref(), Some("sonnet"));
+    assert_eq!(
+        env_of(dynamic, "PROFILE_MAX_BUDGET_USD").as_deref(),
+        Some("3")
+    );
+    assert_eq!(env_of(dynamic, "PROFILE_MAX_TURNS").as_deref(), Some("60"));
+    assert_eq!(dynamic["spec"]["activeDeadlineSeconds"], 1800);
+    assert_eq!(
+        dynamic["metadata"]["annotations"]["analyst-prep/profile-kind"],
+        "dynamic"
+    );
+    assert_eq!(
+        dynamic["metadata"]["annotations"]["analyst-prep/profile-trigger"],
+        "schedule"
+    );
+    assert_eq!(
+        dynamic["metadata"]["labels"]["app.kubernetes.io/name"], "analyst-prep",
+        "the same sandbox and NetworkPolicy"
+    );
+    let section = job_for("SEC");
+    assert_eq!(env_of(section, "PROFILE_MODE").as_deref(), Some("section"));
+    assert_eq!(
+        env_of(section, "PROFILE_SECTION").as_deref(),
+        Some("management")
+    );
+    assert_eq!(env_of(section, "PROFILE_MODEL").as_deref(), Some("sonnet"));
+    let input: Value =
+        serde_json::from_str(&env_of(section, "PROFILE_INPUT").expect("input")).expect("JSON");
+    assert_eq!(input["section"], "management");
 }

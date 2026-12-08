@@ -18,9 +18,9 @@ pub enum Enqueued {
 }
 
 impl Store {
-    /// Queues a run of `kind` for a company. At most one static run per company
-    /// is queued or running at a time, and a trigger with a `trigger_key` fires
-    /// once per key.
+    /// Queues a run of `kind` for a company. At most one run of a kind (and
+    /// section) is queued or running per company, and a trigger with a
+    /// `trigger_key` fires once per key (and section).
     pub async fn enqueue_profile_run(
         &self,
         ticker: &str,
@@ -30,10 +30,27 @@ impl Store {
         trigger_key: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Enqueued, sqlx::Error> {
+        self.enqueue_profile_run_after(ticker, exchange_mic, kind, trigger, trigger_key, now, now)
+            .await
+    }
+
+    /// Like [`Store::enqueue_profile_run`], for a run that may not start
+    /// before `run_after`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_profile_run_after(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        kind: &ProfileKind,
+        trigger: Trigger,
+        trigger_key: Option<&str>,
+        now: DateTime<Utc>,
+        run_after: DateTime<Utc>,
+    ) -> Result<Enqueued, sqlx::Error> {
         let inserted: Option<(i64,)> = sqlx::query_as(
             "INSERT INTO profile_runs (ticker, exchange_mic, kind, section, trigger, trigger_key,
-                 status, queued_at, started_at)
-             VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $7)
+                 status, queued_at, started_at, run_after)
+             VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $7, $8)
              ON CONFLICT DO NOTHING RETURNING id",
         )
         .bind(ticker)
@@ -43,6 +60,7 @@ impl Store {
         .bind(trigger.as_str())
         .bind(trigger_key)
         .bind(now)
+        .bind(run_after)
         .fetch_optional(&self.pool)
         .await?;
         if let Some((id,)) = inserted {
@@ -51,12 +69,14 @@ impl Store {
         if let Some(key) = trigger_key {
             let fired: Option<(i64,)> = sqlx::query_as(
                 "SELECT id FROM profile_runs
-                 WHERE ticker = $1 AND exchange_mic = $2 AND trigger = $3 AND trigger_key = $4",
+                 WHERE ticker = $1 AND exchange_mic = $2 AND trigger = $3 AND trigger_key = $4
+                   AND section IS NOT DISTINCT FROM $5",
             )
             .bind(ticker)
             .bind(exchange_mic)
             .bind(trigger.as_str())
             .bind(key)
+            .bind(kind.section())
             .fetch_optional(&self.pool)
             .await?;
             if fired.is_some() {
@@ -65,16 +85,18 @@ impl Store {
         }
         let active: Option<(i64,)> = sqlx::query_as(
             "SELECT id FROM profile_runs
-             WHERE ticker = $1 AND exchange_mic = $2 AND kind = 'static'
-               AND status IN ('queued', 'running')",
+             WHERE ticker = $1 AND exchange_mic = $2 AND kind = $3
+               AND section IS NOT DISTINCT FROM $4 AND status IN ('queued', 'running')",
         )
         .bind(ticker)
         .bind(exchange_mic)
+        .bind(kind.as_str())
+        .bind(kind.section())
         .fetch_optional(&self.pool)
         .await?;
         Ok(match active {
-            Some((id,)) if matches!(kind, ProfileKind::Static) => Enqueued::AlreadyActive(id),
-            _ => Enqueued::AlreadyFired,
+            Some((id,)) => Enqueued::AlreadyActive(id),
+            None => Enqueued::AlreadyFired,
         })
     }
 
@@ -96,7 +118,11 @@ impl Store {
     }
 
     /// When the company's last successful run of `kind` (`static` or `dynamic`)
-    /// finished, not after `until` when given.
+    /// finished, not after `until` when given. `dynamic` counts a `section` run
+    /// too: it refreshes dynamic sections as well, so "when was the dynamic
+    /// profile last refreshed" is the newest of the two (the scheduled
+    /// refresh's own gauge, `analyst_profile_last_success_timestamp`, keeps the
+    /// kinds apart).
     pub async fn last_profile_success(
         &self,
         ticker: &str,
@@ -106,7 +132,8 @@ impl Store {
     ) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
         let (at,): (Option<DateTime<Utc>>,) = sqlx::query_as(
             "SELECT max(finished_at) FROM profile_runs
-             WHERE ticker = $1 AND exchange_mic = $2 AND kind = $3 AND status = 'succeeded'
+             WHERE ticker = $1 AND exchange_mic = $2 AND status = 'succeeded'
+               AND (kind = $3 OR ($3 = 'dynamic' AND kind = 'section'))
                AND ($4::timestamptz IS NULL OR finished_at <= $4)",
         )
         .bind(ticker)
@@ -180,12 +207,28 @@ impl Store {
             > 0)
     }
 
-    /// Runs waiting for a slot.
-    pub async fn profile_queue_depth(&self) -> Result<i64, sqlx::Error> {
-        let (count,): (i64,) =
-            sqlx::query_as("SELECT count(*) FROM profile_runs WHERE status = 'queued'")
-                .fetch_one(&self.pool)
-                .await?;
+    /// Runs waiting for a slot at `now`: queued and past their `run_after`.
+    pub async fn profile_queue_depth(&self, now: DateTime<Utc>) -> Result<i64, sqlx::Error> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM profile_runs WHERE status = 'queued' AND run_after <= $1",
+        )
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    /// Runs queued for later (`run_after` after `now`).
+    pub async fn profile_runs_scheduled_later(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<i64, sqlx::Error> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM profile_runs WHERE status = 'queued' AND run_after > $1",
+        )
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
         Ok(count)
     }
 
@@ -198,7 +241,12 @@ impl Store {
         Ok(count)
     }
 
-    /// Moves the oldest queued run (not in `exclude`) to running and returns it.
+    /// Moves the first queued run that is due at `now` (not in `exclude`) to
+    /// running and returns it, in this order: a static run (a new company is
+    /// profiled at once); a run someone asked for (`manual`) or an announcement
+    /// caused (`event`), which a person or a news item should not wait for a
+    /// backlog after a restart; the other section runs; the other dynamic runs.
+    /// Within a group the one due longest ago.
     pub async fn claim_profile_run(
         &self,
         now: DateTime<Utc>,
@@ -207,8 +255,14 @@ impl Store {
         let sql = format!(
             "UPDATE profile_runs SET status = 'running', started_at = $1
              WHERE id = (SELECT id FROM profile_runs
-                         WHERE status = 'queued' AND NOT (id = ANY($2))
-                         ORDER BY queued_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
+                         WHERE status = 'queued' AND NOT (id = ANY($2)) AND run_after <= $1
+                         ORDER BY CASE
+                                    WHEN kind = 'static' THEN 0
+                                    WHEN trigger IN ('manual', 'event') THEN 1
+                                    WHEN kind = 'section' THEN 2
+                                    ELSE 3
+                                  END, run_after, id
+                         LIMIT 1 FOR UPDATE SKIP LOCKED)
              RETURNING {RUN_COLUMNS}"
         );
         sqlx::query_as(&sql)

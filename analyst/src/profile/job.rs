@@ -23,7 +23,7 @@ use crate::launcher::{
     assemble_job, create_job, env, job_name_with, JobPlan, JobSettings, UploadToken,
 };
 use crate::metrics;
-use crate::schedule::{Company, LatestReport};
+use crate::schedule::{Announcement, Company, LatestReport};
 use crate::scheduler::{LaunchError, LaunchInfo};
 
 /// The label that marks a Job as a profile Job.
@@ -38,19 +38,39 @@ pub const PROFILE_JOB_SELECTOR: &str =
 /// The prefix of a profile Job's name.
 pub const PROFILE_JOB_PREFIX: &str = "analyst-profile";
 
+/// What a kind of profile Job is run with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileKindSettings {
+    /// The Job's `activeDeadlineSeconds`.
+    pub timeout: Duration,
+    /// The model Claude Code uses.
+    pub model: String,
+    /// The Claude Code budget in USD.
+    pub budget_usd: String,
+    /// Claude Code's turn limit.
+    pub max_turns: u32,
+}
+
 /// How the profile Jobs differ from the preparation Jobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileJobSettings {
     /// Where a profile Job uploads its facts (`PROFILE_UPLOAD_URL`).
     pub upload_url: String,
-    /// The Job's `activeDeadlineSeconds` (`PROFILE_STATIC_TIMEOUT`).
-    pub timeout: Duration,
-    /// The model Claude Code uses (`PROFILE_STATIC_MODEL`).
-    pub model: String,
-    /// The Claude Code budget in USD (`PROFILE_STATIC_BUDGET_USD`).
-    pub budget_usd: String,
-    /// Claude Code's turn limit (`PROFILE_STATIC_MAX_TURNS`).
-    pub max_turns: u32,
+    /// The static profile Job (`PROFILE_STATIC_*`).
+    pub static_run: ProfileKindSettings,
+    /// The dynamic and section Jobs (`PROFILE_DYNAMIC_*`).
+    pub dynamic_run: ProfileKindSettings,
+}
+
+impl ProfileJobSettings {
+    /// The settings of a run of `kind` (`static`, `dynamic` or `section`).
+    pub fn for_kind(&self, kind: &str) -> &ProfileKindSettings {
+        if kind == "static" {
+            &self.static_run
+        } else {
+            &self.dynamic_run
+        }
+    }
 }
 
 /// `PROFILE_INPUT`, as `verdict/prep/README.md` defines it.
@@ -67,8 +87,34 @@ pub struct ProfileInput {
     /// The current profile by section and key, when there is one, so a refresh
     /// updates it.
     pub current_profile: Option<Value>,
+    /// The one section a `section` run refreshes.
+    #[serde(default)]
+    pub section: Option<String>,
+    /// For a dynamic or section run: when the profile was last refreshed, the
+    /// start of the `announcements` (RFC 3339).
+    #[serde(default)]
+    pub since: Option<String>,
+    /// For a dynamic or section run: the company's announcements since `since`,
+    /// newest first.
+    #[serde(default)]
+    pub announcements: Vec<ProfileAnnouncement>,
     /// When the run started (RFC 3339).
     pub started_at: String,
+}
+
+/// One of `PROFILE_INPUT.announcements`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileAnnouncement {
+    /// MFN's news id.
+    pub news_id: String,
+    /// The language of the copy.
+    pub lang: String,
+    /// The title.
+    pub title: String,
+    /// When it was published (RFC 3339).
+    pub published_at: String,
+    /// The release's URL.
+    pub url: String,
 }
 
 /// `PROFILE_INPUT.company`.
@@ -177,8 +223,45 @@ pub fn profile_input(
             })
             .collect(),
         current_profile: current,
+        section: None,
+        since: None,
+        announcements: Vec::new(),
         started_at: started_at.to_rfc3339_opts(SecondsFormat::Secs, true),
     }
+}
+
+/// Builds `PROFILE_INPUT` for a dynamic run (`section` is `None`) or a section
+/// run: the company, the current profile and the announcements since `since`.
+pub fn dynamic_input(
+    company: &Company,
+    section: Option<&str>,
+    announcements: &[Announcement],
+    current: Option<Value>,
+    since: DateTime<Utc>,
+    started_at: DateTime<Utc>,
+) -> ProfileInput {
+    let mut input = profile_input(company, &[], current, started_at);
+    input.mode = if section.is_some() {
+        "section"
+    } else {
+        "dynamic"
+    }
+    .to_owned();
+    input.section = section.map(str::to_owned);
+    input.since = Some(since.to_rfc3339_opts(SecondsFormat::Secs, true));
+    input.announcements = announcements
+        .iter()
+        .map(|announcement| ProfileAnnouncement {
+            news_id: announcement.news_id.clone(),
+            lang: announcement.lang.clone(),
+            title: announcement.title.clone(),
+            published_at: announcement
+                .published_at
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            url: announcement.url.clone(),
+        })
+        .collect();
+    input
 }
 
 /// The Job for a profile run.
@@ -206,22 +289,27 @@ pub fn build_profile_job(
             run.trigger.clone(),
         ),
     ]);
+    let kind = profile.for_kind(&run.kind);
+    let mut vars = vec![
+        env("PREP_UPLOAD_URL", &profile.upload_url),
+        env("PREP_UPLOAD_TOKEN", token.expose()),
+        env("PROFILE_MODE", &run.kind),
+        env("PROFILE_INPUT", input_json),
+        env("PROFILE_MODEL", &kind.model),
+        env("PROFILE_MAX_BUDGET_USD", &kind.budget_usd),
+        env("PROFILE_MAX_TURNS", &kind.max_turns.to_string()),
+    ];
+    if let Some(section) = &run.section {
+        vars.push(env("PROFILE_SECTION", section));
+    }
     assemble_job(
         settings,
         name,
         JobPlan {
             labels,
             annotations,
-            env: vec![
-                env("PREP_UPLOAD_URL", &profile.upload_url),
-                env("PREP_UPLOAD_TOKEN", token.expose()),
-                env("PROFILE_MODE", &run.kind),
-                env("PROFILE_INPUT", input_json),
-                env("PROFILE_MODEL", &profile.model),
-                env("PROFILE_MAX_BUDGET_USD", &profile.budget_usd),
-                env("PROFILE_MAX_TURNS", &profile.max_turns.to_string()),
-            ],
-            timeout: profile.timeout,
+            env: vars,
+            timeout: kind.timeout,
         },
     )
 }
@@ -379,10 +467,18 @@ mod tests {
     fn profile_settings() -> ProfileJobSettings {
         ProfileJobSettings {
             upload_url: "http://analyst/profiles".into(),
-            timeout: Duration::from_secs(2700),
-            model: "opus".into(),
-            budget_usd: "10".into(),
-            max_turns: 80,
+            static_run: ProfileKindSettings {
+                timeout: Duration::from_secs(2700),
+                model: "opus".into(),
+                budget_usd: "10".into(),
+                max_turns: 80,
+            },
+            dynamic_run: ProfileKindSettings {
+                timeout: Duration::from_secs(1800),
+                model: "sonnet".into(),
+                budget_usd: "3".into(),
+                max_turns: 60,
+            },
         }
     }
 
@@ -424,18 +520,31 @@ mod tests {
         names
     }
 
+    fn value_of(job: &Job, name: &str) -> Option<String> {
+        job.spec
+            .iter()
+            .filter_map(|spec| spec.template.spec.as_ref())
+            .flat_map(|pod| pod.containers.iter())
+            .flat_map(|container| container.env.iter().flatten())
+            .find(|var| var.name == name)
+            .and_then(|var| var.value.clone())
+    }
+
+    /// Every kind of profile Job: its exact environment (what differs is the
+    /// mode, the model, the budget, the turns and, for a section, the section),
+    /// its deadline, and that no Linear key or setting and no whole secret
+    /// reaches it.
     #[test]
-    fn a_profile_job_gets_only_its_own_environment_and_never_a_linear_key() {
+    fn every_profile_job_gets_only_its_own_environment_and_never_a_linear_key() {
         let token = UploadToken::generate().expect("token");
-        let job = build_profile_job(
-            &job_settings(),
-            &profile_settings(),
-            &run(),
-            "analyst-profile-7-abcdef",
-            "{}",
-            &token,
-        );
-        let expected = vec![
+        let mut dynamic = run();
+        dynamic.kind = "dynamic".into();
+        dynamic.trigger = "schedule".into();
+        let mut section = run();
+        section.kind = "section".into();
+        section.section = Some("board".into());
+        section.trigger = "event".into();
+        let always = [
             "ANTHROPIC_API_KEY",
             "PREP_UPLOAD_TOKEN",
             "PREP_UPLOAD_URL",
@@ -445,37 +554,71 @@ mod tests {
             "PROFILE_MODE",
             "PROFILE_MODEL",
         ];
-        assert_eq!(
-            env_names(&job),
-            expected,
-            "the whole environment, nothing the analyst itself holds"
-        );
-        let json = serde_json::to_string(&job).expect("json").to_lowercase();
-        assert!(!json.contains("linear"), "{json}");
-        let container = &job
-            .spec
-            .as_ref()
-            .expect("spec")
-            .template
-            .spec
-            .as_ref()
-            .expect("pod")
-            .containers[0];
-        assert!(
-            container.env_from.is_none(),
-            "no whole secret or config map is mounted as environment"
-        );
-        let secrets: Vec<_> = container
-            .env
-            .iter()
-            .flatten()
-            .filter_map(|var| var.value_from.as_ref()?.secret_key_ref.as_ref())
-            .map(|secret| (secret.name.as_str(), secret.key.as_str()))
-            .collect();
-        assert_eq!(
-            secrets,
-            [(crate::launcher::PREP_SECRET, crate::launcher::API_KEY_KEY)]
-        );
+        let cases = [
+            (run(), None, "static", "opus", "10", "80", 2700),
+            (dynamic, None, "dynamic", "sonnet", "3", "60", 1800),
+            (section, Some("board"), "section", "sonnet", "3", "60", 1800),
+        ];
+        for (run, section, mode, model, budget, turns, deadline) in cases {
+            let job = build_profile_job(
+                &job_settings(),
+                &profile_settings(),
+                &run,
+                "analyst-profile-7-abcdef",
+                "{}",
+                &token,
+            );
+            let mut expected: Vec<&str> = always.to_vec();
+            expected.extend(section.map(|_| "PROFILE_SECTION"));
+            expected.sort_unstable();
+            assert_eq!(
+                env_names(&job),
+                expected,
+                "{mode}: the whole environment, nothing the analyst itself holds"
+            );
+            assert_eq!(value_of(&job, "PROFILE_MODE").as_deref(), Some(mode));
+            assert_eq!(value_of(&job, "PROFILE_MODEL").as_deref(), Some(model));
+            assert_eq!(
+                value_of(&job, "PROFILE_MAX_BUDGET_USD").as_deref(),
+                Some(budget)
+            );
+            assert_eq!(value_of(&job, "PROFILE_MAX_TURNS").as_deref(), Some(turns));
+            assert_eq!(value_of(&job, "PROFILE_SECTION").as_deref(), section);
+            assert_eq!(
+                job.spec
+                    .as_ref()
+                    .and_then(|spec| spec.active_deadline_seconds),
+                Some(deadline),
+                "{mode}"
+            );
+            let json = serde_json::to_string(&job).expect("json").to_lowercase();
+            assert!(!json.contains("linear"), "{mode}: {json}");
+            let container = &job
+                .spec
+                .as_ref()
+                .expect("spec")
+                .template
+                .spec
+                .as_ref()
+                .expect("pod")
+                .containers[0];
+            assert!(
+                container.env_from.is_none(),
+                "{mode}: no whole secret or config map is mounted as environment"
+            );
+            let secrets: Vec<_> = container
+                .env
+                .iter()
+                .flatten()
+                .filter_map(|var| var.value_from.as_ref()?.secret_key_ref.as_ref())
+                .map(|secret| (secret.name.as_str(), secret.key.as_str()))
+                .collect();
+            assert_eq!(
+                secrets,
+                [(crate::launcher::PREP_SECRET, crate::launcher::API_KEY_KEY)],
+                "{mode}"
+            );
+        }
     }
 
     #[test]

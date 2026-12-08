@@ -851,3 +851,132 @@ async fn a_rejected_upload_can_be_corrected_and_accepted_on_the_same_run(pool: P
     let (status, _) = api.post(TOKEN, &good).await;
     assert_eq!(status, 409, "one accepted upload per run");
 }
+
+fn board_facts(person: &str, as_of: &str) -> Value {
+    json!({"facts": [{"section": "board", "key": "members", "source_name": "Company website",
+                      "as_of": as_of, "value": [{"person": person, "role": "Chair"}]}]})
+}
+
+#[sqlx::test]
+async fn a_dynamic_refresh_stores_only_what_changed(pool: PgPool) {
+    let (api, first) = Api::start(pool, ProfileKind::Dynamic).await;
+    let (status, response) = api.post(TOKEN, &board_facts("A", "2026-03-01")).await;
+    assert_eq!(status, 201, "{response}");
+    assert_eq!(response["stored"], 1);
+
+    api.world.clock.set(utc(2026, 6, 21, 12, 0));
+    let second = run(
+        &api.world.store,
+        ProfileKind::Dynamic,
+        utc(2026, 6, 21, 12, 0),
+        Some("token-2"),
+    )
+    .await;
+    let (status, response) = api.post("token-2", &board_facts("A", "2026-03-01")).await;
+    assert_eq!(status, 201, "{response}");
+    assert_eq!(
+        (response["stored"].as_u64(), response["unchanged"].as_u64()),
+        (Some(0), Some(1)),
+        "an unchanged fact re-sent with its original as_of stores nothing"
+    );
+
+    api.world.clock.set(utc(2026, 7, 12, 12, 0));
+    let third = run(
+        &api.world.store,
+        ProfileKind::Dynamic,
+        utc(2026, 7, 12, 12, 0),
+        Some("token-3"),
+    )
+    .await;
+    let (status, response) = api.post("token-3", &board_facts("A", "2026-06-25")).await;
+    assert_eq!(status, 201, "{response}");
+    assert_eq!(
+        response["unchanged"], 1,
+        "the same value with a later date is still the same fact"
+    );
+
+    api.world.clock.set(utc(2026, 8, 2, 12, 0));
+    let fourth = run(
+        &api.world.store,
+        ProfileKind::Dynamic,
+        utc(2026, 8, 2, 12, 0),
+        Some("token-4"),
+    )
+    .await;
+    let (status, response) = api.post("token-4", &board_facts("B", "2026-07-30")).await;
+    assert_eq!(status, 201, "{response}");
+    assert_eq!(response["stored"], 1, "a changed fact is a new version");
+
+    let history = api
+        .world
+        .store
+        .fact_history(TICKER, MIC, "board", "members")
+        .await
+        .expect("history");
+    assert_eq!(history.len(), 2, "two versions in all, the old one kept");
+    assert_eq!(
+        history[0]
+            .superseded_at
+            .map(|at| at > history[0].observed_at),
+        Some(true)
+    );
+    assert!(history[1].superseded_at.is_none());
+    assert_eq!(history[0].run_id, first);
+    assert_eq!(history[1].run_id, fourth);
+    for run_id in [second, third] {
+        let run = api
+            .world
+            .store
+            .profile_run(run_id)
+            .await
+            .expect("run")
+            .expect("exists");
+        assert_eq!(
+            (run.status.as_str(), run.facts_stored),
+            ("succeeded", Some(0))
+        );
+    }
+    let at_july = profiles(&api.world)
+        .await
+        .profile(TICKER, MIC, Some(utc(2026, 7, 15, 0, 0)))
+        .await
+        .expect("profile");
+    assert_eq!(
+        members(&at_july),
+        Some(json!([{"person": "A", "role": "Chair"}])),
+        "point in time still sees the old board"
+    );
+}
+
+#[sqlx::test]
+async fn a_section_run_may_upload_only_its_section(pool: PgPool) {
+    let (api, _) = Api::start(pool, ProfileKind::Section("management".into())).await;
+    let (status, response) = api.post(TOKEN, &board_facts("A", "2026-03-01")).await;
+    assert_eq!(status, 422, "{response}");
+    assert!(problems(&response)[0]
+        .1
+        .contains("management section run cannot upload section board"));
+    let management = json!({"facts": [{"section": "management", "key": "members", "source_name": "site",
+        "as_of": "2026-03-01", "value": [{"person": "A", "role": "CEO"}]}]});
+    let (status, response) = api.post(TOKEN, &management).await;
+    assert_eq!(status, 201, "{response}");
+}
+
+#[sqlx::test]
+async fn a_dynamic_run_may_upload_dynamic_sections_only_and_each_needs_an_as_of(pool: PgPool) {
+    let (api, _) = Api::start(pool, ProfileKind::Dynamic).await;
+    let bad = json!({"facts": [
+        {"section": "competitors", "key": "competitors", "source_name": "site",
+         "value": [{"name": "C", "why": "same market"}]},
+        {"section": "guidance", "key": "in_force", "source_name": "Q3 report", "value": []}
+    ]});
+    let (status, response) = api.post(TOKEN, &bad).await;
+    assert_eq!(status, 422);
+    let found = problems(&response);
+    let paths: Vec<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(paths, vec!["facts[0].section", "facts[1].as_of"]);
+    assert!(found[0]
+        .1
+        .contains("dynamic run cannot upload section competitors"));
+    assert!(found[1].1.contains("as_of is required"));
+}
