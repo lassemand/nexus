@@ -209,6 +209,10 @@ RUN printf '%s\n' \
 COPY --from=claude   /tmp/claude                         /usr/local/bin/claude
 COPY --from=claude   /tmp/github-mcp-server              /usr/local/bin/github-mcp-server
 COPY --from=builder  /build/target/release/conductor     /usr/local/bin/conductor
+# The nightly sweep of the cargo build caches on /data (NEX-324), built from
+# this same commit, so its pinned version is the image's. The chart's CronJob
+# runs it from the conductor image at the chart's pinned tag.
+COPY --from=builder  /build/target/release/conductor-cache-sweep /usr/local/bin/conductor-cache-sweep
 
 # Builds the agents' environment on /data at every start, then execs
 # `conductor serve`. The chart sets this as the container command; the image's
