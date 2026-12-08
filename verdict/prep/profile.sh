@@ -16,7 +16,10 @@
 #
 # The agent works in $WORK/profile and reads input.json and reports/*.txt
 # there. It writes facts.json ({"facts": [...]}), or abort.json ({"abort":
-# "<reason>"}) when it cannot build the profile. The analyst answers an upload
+# "<reason>"}) when it cannot build the profile. Either may carry
+# "data_requests": [{source, url?, access_needed, fields, why, example,
+# without_it}], sources it could not reach; they are forwarded as they are, and
+# the analyst, which alone holds a Linear key, files them. The Job has none. The analyst answers an upload
 # that does not match the schema with 422 and every problem; the Job then runs
 # the agent once more with the problems and uploads again. A second rejection
 # fails the Job.
@@ -78,7 +81,9 @@ profile_write_body() {
   write_stats ""
   write_transcript
   jq -c --slurpfile stats "$WORK/stats.json" --slurpfile transcript "$WORK/transcript.json" \
-    '{facts: .facts, stats: $stats[0]} + (if $transcript[0] then {transcript: $transcript[0]} else {} end)' \
+    '{facts: .facts, stats: $stats[0]}
+     + (if (.data_requests | type) == "array" and (.data_requests | length) > 0 then {data_requests: .data_requests} else {} end)
+     + (if $transcript[0] then {transcript: $transcript[0]} else {} end)' \
     "$WORK/profile/facts.json" > "$WORK/profile-upload.json"
 }
 
@@ -144,7 +149,9 @@ profile_main() {
       write_stats ""
       write_transcript
       jq -c --slurpfile stats "$WORK/stats.json" --slurpfile transcript "$WORK/transcript.json" \
-        '{abort: .abort, stats: $stats[0]} + (if $transcript[0] then {transcript: $transcript[0]} else {} end)' \
+        '{abort: .abort, stats: $stats[0]}
+         + (if (.data_requests | type) == "array" and (.data_requests | length) > 0 then {data_requests: .data_requests} else {} end)
+         + (if $transcript[0] then {transcript: $transcript[0]} else {} end)' \
         "$WORK/profile/abort.json" > "$WORK/abort-upload.json"
       upload "$WORK/abort-upload.json"
       return 0

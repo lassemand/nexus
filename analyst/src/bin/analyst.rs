@@ -28,6 +28,7 @@ use analyst::profile::admin as profile_admin;
 use analyst::profile::job::{
     KubeProfileLauncher, NoopProfileLauncher, ProfileJobSettings, ProfileLauncher,
 };
+use analyst::profile::requests::{FilingSettings, FilingWorker, LinearApi, LinearClient};
 use analyst::profile::scheduler::ProfileScheduler;
 use analyst::profile::triggers::{run_registration_consumer, ProfileTriggers};
 use analyst::profile::watch::ProfileWatcher;
@@ -258,6 +259,26 @@ async fn main() -> Result<()> {
         }
         _ => None,
     };
+    let filing_worker = match &config.linear_api_key {
+        Some(key) => {
+            let client = LinearClient::new(&config.linear_api_url, key)
+                .map_err(|error| anyhow::anyhow!("cannot create the Linear client: {error}"))?;
+            Some(FilingWorker::new(
+                store.clone(),
+                Arc::new(client) as Arc<dyn LinearApi>,
+                clock.clone(),
+                FilingSettings {
+                    team: config.profile_request_team.clone(),
+                    assignee: config.profile_request_assignee.clone(),
+                    max_new_per_day: config.profile_request_max_new_per_day,
+                },
+            ))
+        }
+        None => {
+            info!("LINEAR_API_KEY is not set: data requests from profile Jobs are stored and not filed");
+            None
+        }
+    };
     let notes = NoteHandler::new(store.clone(), signal.clone(), clock.clone(), wake.clone());
 
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -366,6 +387,7 @@ async fn main() -> Result<()> {
         admin_port = config.admin_port,
         test_max_concurrent = config.test_max_concurrent,
         profile_enabled = config.profile_enabled,
+        data_requests_filed = filing_worker.is_some(),
         profile_max_concurrent = config.profile_max_concurrent,
         quote_max_age = ?config.quote_max_age,
         watch_lead = ?config.watch_lead,
@@ -449,6 +471,11 @@ async fn main() -> Result<()> {
             }
         }
     };
+    let data_requests = async {
+        if let Some(worker) = &filing_worker {
+            worker.run(stopped(stop_rx.clone())).await;
+        }
+    };
     let profile_backfill = async {
         if let Some(triggers) = &profile_triggers {
             if let Err(error) = triggers.backfill().await {
@@ -464,6 +491,7 @@ async fn main() -> Result<()> {
         profile_jobs,
         profile_runs,
         profile_consumer,
+        data_requests,
         profile_backfill,
         consumer,
         release_consumer,

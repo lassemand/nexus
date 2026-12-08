@@ -411,6 +411,73 @@ mod tests {
         assert_eq!(profile_run_id_of(&prep), None);
     }
 
+    fn env_names(job: &Job) -> Vec<String> {
+        let mut names: Vec<String> = job
+            .spec
+            .iter()
+            .filter_map(|spec| spec.template.spec.as_ref())
+            .flat_map(|pod| pod.containers.iter())
+            .flat_map(|container| container.env.iter().flatten())
+            .map(|var| var.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_profile_job_gets_only_its_own_environment_and_never_a_linear_key() {
+        let token = UploadToken::generate().expect("token");
+        let job = build_profile_job(
+            &job_settings(),
+            &profile_settings(),
+            &run(),
+            "analyst-profile-7-abcdef",
+            "{}",
+            &token,
+        );
+        let expected = vec![
+            "ANTHROPIC_API_KEY",
+            "PREP_UPLOAD_TOKEN",
+            "PREP_UPLOAD_URL",
+            "PROFILE_INPUT",
+            "PROFILE_MAX_BUDGET_USD",
+            "PROFILE_MAX_TURNS",
+            "PROFILE_MODE",
+            "PROFILE_MODEL",
+        ];
+        assert_eq!(
+            env_names(&job),
+            expected,
+            "the whole environment, nothing the analyst itself holds"
+        );
+        let json = serde_json::to_string(&job).expect("json").to_lowercase();
+        assert!(!json.contains("linear"), "{json}");
+        let container = &job
+            .spec
+            .as_ref()
+            .expect("spec")
+            .template
+            .spec
+            .as_ref()
+            .expect("pod")
+            .containers[0];
+        assert!(
+            container.env_from.is_none(),
+            "no whole secret or config map is mounted as environment"
+        );
+        let secrets: Vec<_> = container
+            .env
+            .iter()
+            .flatten()
+            .filter_map(|var| var.value_from.as_ref()?.secret_key_ref.as_ref())
+            .map(|secret| (secret.name.as_str(), secret.key.as_str()))
+            .collect();
+        assert_eq!(
+            secrets,
+            [(crate::launcher::PREP_SECRET, crate::launcher::API_KEY_KEY)]
+        );
+    }
+
     #[test]
     fn the_logged_profile_job_has_no_token() {
         let token = UploadToken::generate().expect("token");

@@ -927,6 +927,46 @@ mod tests {
     }
 
     #[test]
+    fn a_preparation_job_never_gets_a_linear_key() {
+        let token = UploadToken::generate().expect("token");
+        let job = build_job(
+            &settings(),
+            &request(),
+            "analyst-prep-42-abcdef",
+            "{}",
+            &token,
+        );
+        let json = serde_json::to_string(&job).expect("json").to_lowercase();
+        assert!(!json.contains("linear"), "{json}");
+        let container = &job
+            .spec
+            .as_ref()
+            .expect("spec")
+            .template
+            .spec
+            .as_ref()
+            .expect("pod")
+            .containers[0];
+        assert!(container.env_from.is_none());
+        let mut names: Vec<&str> = container
+            .env
+            .iter()
+            .flatten()
+            .map(|var| var.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "ANTHROPIC_API_KEY",
+                "PREP_INPUT",
+                "PREP_UPLOAD_TOKEN",
+                "PREP_UPLOAD_URL"
+            ]
+        );
+    }
+
+    #[test]
     fn the_logged_job_has_no_token() {
         let token = UploadToken::generate().expect("token");
         let job = build_job(

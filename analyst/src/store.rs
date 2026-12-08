@@ -259,6 +259,7 @@ pub struct ClosedRun {
 #[derive(Debug, Clone)]
 pub struct Store {
     pub(crate) pool: PgPool,
+    pub(crate) data_request_wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
 pub(crate) async fn write_record(
@@ -318,7 +319,10 @@ pub(crate) async fn write_record(
 impl Store {
     /// Wraps a pool of the analyst database.
     pub fn new(pool: PgPool) -> Store {
-        Store { pool }
+        Store {
+            pool,
+            data_request_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
     }
 
     /// Targets that can still change: waiting, preparing, ready or failed.

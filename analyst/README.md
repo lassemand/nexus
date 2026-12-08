@@ -74,6 +74,11 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PROFILE_TICK` | `10s` | How often the profile scheduler looks for a free slot, besides when a run is queued. |
 | `TICKERS_TOPIC` | `company.tickers` | Kafka topic of company registrations (consumer group `analyst-profiles`, starting from the latest offset). |
 | `ADMIN_PORT` | `8082` | The admin API, bound to `127.0.0.1` only and in no Service, must differ from `API_PORT`: the test runs (always, "Test runs") and the profile triggers (with `PROFILE_ENABLED`). |
+| `LINEAR_API_KEY` | unset | The Linear key the service files data requests with ("Data requests"). Unset: requests are stored and not filed. Held by the analyst process only, never passed to a Job. A personal API key is sent as it is, an OAuth token (`lin_oauth_...`) as a bearer token. |
+| `LINEAR_API_URL` | `https://api.linear.app/graphql` | Linear's GraphQL endpoint (a test points it at a fake). |
+| `PROFILE_REQUEST_TEAM` | `NexusBoard` | The Linear team data request issues are filed in. |
+| `PROFILE_REQUEST_ASSIGNEE` | `Lasse Alm` | Who the issues are assigned to: a display name or a user id. Never the backend agent. |
+| `PROFILE_REQUEST_MAX_NEW_PER_DAY` | `3` | The most new issues in any 24 hours; further requests wait. |
 | `TEST_MAX_CONCURRENT` | `1` | The most test runs active at once, apart from `PREP_MAX_CONCURRENT`. |
 | `MFN_BASE_URL` | `https://mfn.se` | Where a test run fetches its target report's text. |
 | `KERNEL_CODE_RETENTION` | `30d` | How long the code of a finished kernel (rejected, superseded, spent) is kept; above zero. See "Code retention". |
@@ -365,6 +370,58 @@ with `PROFILE_ENABLED=true` and `PREP_IMAGE` set.
   `analyst_profile_run_seconds{kind}` (launch to end), `analyst_profile_queue_depth`,
   `analyst_profile_jobs_started_total`, and the upload counter above. Logs carry `ticker`,
   `exchange_mic` and `run_id`.
+
+### Data requests
+
+A profile Job researches a company on the web, and some useful information sits behind sources it cannot
+reach: a forum that needs an account, a login-only data provider, a register without a public API. The Job
+may **ask for access**, saying why the information matters. It never talks to Linear (it reads arbitrary web
+pages, and a page could otherwise make it file issues, so it holds no Linear key and `assemble_job` passes
+it none; tests check the Job spec of a preparation and of a profile Job). It lists the requests in its upload,
+and the analyst service, which alone holds `LINEAR_API_KEY`, files them.
+
+* **Format** (`data_requests` in a `POST /profiles` upload, next to `facts`, also in an abort):
+  `[{source, url?, access_needed, fields, why, example, without_it}]`: `source` a name and its domain
+  (`Reddit r/aktier (reddit.com)`), `access_needed` an account, an API key, a subscription or other, `fields`
+  the profile keys it would fill (`section/key`), `why` **why the information helps predict the share's
+  reaction to reports**, `example` a concrete case of what it would have found, `without_it` what the profile
+  does now. A request without a `why` or `fields` (or a source domain, or not an object) is **dropped and
+  logged**; the upload is never rejected for it. At most 10 are read from an upload, the texts are clipped and
+  angle brackets in them neutralised (the text ends up in a Linear issue). The answer to the upload carries
+  `data_requests: {recorded, dropped}`. A rejected (422) upload stores none, since the Job sends it again.
+* **Storage** (`profile_data_requests`): every request with its run, company, source domain, Linear issue id and
+  status: `pending` (not yet filed: waiting for the daily cap, or a retry), `filed` (it created the issue),
+  `commented` (it was added to the open issue), `skipped_recent` (the company already asked for this issue in
+  the last 30 days) or `suppressed` (the domain was declined in the last 90 days). `profile_data_request_issues`
+  keeps the issues filed (state `open`, `completed`, `canceled`, `gone`).
+* **Filing** (`profile/requests/filing.rs`): a worker, woken when a request is stored and every 30 s, files each
+  pending request:
+  * **one open issue per source domain** (the host without `www.`, cut to its last two labels, three under
+    `co.xx`): a request for a domain with an open issue adds a comment (the company, its fields, why, the
+    example, the run); otherwise a new issue is created in `PROFILE_REQUEST_TEAM`: title `Data request:
+    <source>`, assigned to `PROFILE_REQUEST_ASSIGNEE`, label `data-request` (created if missing; if Linear
+    refuses, the issue is filed without it, a warning is logged and the next issue looks again, so a label created
+    later is picked up without a restart), state **Backlog**, and **no `session:`
+    label**, so conductor never dispatches it. Its body: the source, the access needed, the company and
+    fields asking, the why, the example, what is done without it and the profile runs that asked;
+  * at most `PROFILE_REQUEST_MAX_NEW_PER_DAY` new issues in any 24 hours; the others stay pending, with their
+    next attempt set to when a slot frees (the oldest issue of the window leaves it), so a waiting request is
+    not due, is not looked at again and does not crowd the 50-request batch of a pass until then. A comment is
+    not a new issue, so the cap does not stop one, and a request for an open issue is handled at once whatever
+    waits behind the cap;
+  * at most one comment per issue and company in 30 days (a repeat is stored as `skipped_recent`);
+  * the issue's state is read from Linear when a new request for its domain arrives. Canceled (declined)
+    suppresses the domain for 90 days from Linear's `canceledAt` (the request is still stored, as
+    `suppressed`); done or deleted lets the next request file a new issue;
+  * a Linear error (HTTP, GraphQL, a missing team or assignee) leaves the request pending and tries again after
+    60 s, doubling to an hour, and stops the pass so an outage is not hammered. It never touches the profile
+    run, which ended with its upload. An issue is filed within a minute of the upload.
+* **Secret**: `LINEAR_API_KEY` is read from Vault `nexus/analyst` into the analyst's environment; see the chart
+  README for the `vault kv patch`. It goes in the analyst's `LINEAR_API_KEY`, never in a Job's
+  environment, and its `Debug` form is redacted. The Linear calls are written from Linear's schema and tested
+  against a fake; the first real filing needs a look (the chart README lists what to check).
+* **Metrics**: `analyst_profile_data_requests_total{outcome}` (`received`, `dropped`, `filed`, `commented`,
+  `skipped_recent`, `suppressed`, `deferred_daily_cap`, `error`).
 
 ### Enabling profiles
 

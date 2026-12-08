@@ -71,6 +71,10 @@ pub const PROFILE_UPLOADS_TOTAL: &str = "analyst_profile_uploads_total";
 pub const PROFILE_RUNS_TOTAL: &str = "analyst_profile_runs_total";
 /// Histogram: seconds from a profile run's launch to its end, labelled `kind`.
 pub const PROFILE_RUN_SECONDS: &str = "analyst_profile_run_seconds";
+/// Counter: data requests from profile Jobs, by outcome: `received` and `dropped`
+/// (at upload), `filed`, `commented`, `skipped_recent`, `suppressed`,
+/// `deferred_daily_cap` and `error` (when filing).
+pub const PROFILE_DATA_REQUESTS_TOTAL: &str = "analyst_profile_data_requests_total";
 /// Gauge: profile runs waiting for a slot.
 pub const PROFILE_QUEUE_DEPTH: &str = "analyst_profile_queue_depth";
 /// Counter: profile Jobs created on Kubernetes.
@@ -150,6 +154,10 @@ pub fn describe() {
     metrics::describe_histogram!(
         PROFILE_RUN_SECONDS,
         "Seconds from a profile run's launch to its end, by kind"
+    );
+    metrics::describe_counter!(
+        PROFILE_DATA_REQUESTS_TOTAL,
+        "Data requests from profile Jobs, by outcome"
     );
     metrics::describe_gauge!(PROFILE_QUEUE_DEPTH, "Profile runs waiting for a slot");
     metrics::describe_counter!(
@@ -261,6 +269,10 @@ pub(crate) fn profile_run_ended(
             metrics::histogram!(PROFILE_RUN_SECONDS, "kind" => run.kind.clone()).record(seconds);
         }
     }
+}
+
+pub(crate) fn profile_data_request(outcome: &'static str) {
+    metrics::counter!(PROFILE_DATA_REQUESTS_TOTAL, "outcome" => outcome).increment(1);
 }
 
 pub(crate) fn profile_queue_depth(depth: i64) {

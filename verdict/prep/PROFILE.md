@@ -46,3 +46,7 @@ What a good profile has:
 
 Write nothing you cannot source. When this is a refresh, correct what changed and keep
 what is still true. If you cannot build the profile at all, write `abort.json`.
+
+If a source you could not reach would have filled part of the profile, list a data
+request for it in `data_requests` (the profile agent guide says how, and what makes a
+good `why`).

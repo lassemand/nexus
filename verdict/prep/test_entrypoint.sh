@@ -89,6 +89,8 @@ if [[ "$args" == *" --agent profiler "* ]]; then
   good='{"facts":[{"section":"identity","key":"reporting_currency","value":"SEK","source_name":"Annual report"},{"section":"business","key":"description","value":"Makes things","source_name":"Company website","as_of":"2026-05-01"}]}'
   case "${FAKE_MODE:-profile_ok}" in
     profile_abort) printf '{"abort":"no public sources"}' > abort.json ;;
+    profile_requests) echo "$good" | jq -c '. + {data_requests: [{source: "Reddit r/aktier (reddit.com)", access_needed: "account", fields: ["shareholders/top_holders"], why: "Retail sentiment moves the share after reports.", example: "A thread flagged the margin risk.", without_it: "News only."}]}' > facts.json ;;
+    profile_abort_requests) printf '{"abort":"no public sources","data_requests":[{"source":"Forum (forum.example.com)","fields":["x/y"],"why":"w"}]}' > abort.json ;;
     profile_fail) echo "boom" >&2; exit 2 ;;
     profile_nofacts) ;;
     profile_bad) echo '{"facts":[{"section":"identity","key":"nope","value":1,"source_name":"x"}]}' > facts.json ;;
@@ -320,6 +322,17 @@ grep -q "Bash" <<<"$args" && fail "a profile run was given a shell"
 [[ "$(cat "$tmp/work-p-profile_ok/profile/reports/annual__en__id-1.txt")" == $'Acme: Interim report\n\nNet sales were 5 (4).' ]] || fail "report text is not exact"
 grep -q "reports not found in the feed: gone" "$tmp/out-p-profile_ok.log" || fail "a missing report was not reported"
 [[ ! -e "$tmp/work-p-profile_ok/kernel" ]] || fail "a profile run set up a kernel crate"
+
+echo "== data requests the agent lists are forwarded, and only then"
+run_profile profile_requests || { cat "$tmp/out-p-profile_requests.log" >&2; fail "entrypoint failed with data requests"; }
+up="$tmp/uploads/0.json"
+jq -e '.data_requests | length == 1 and .[0].source == "Reddit r/aktier (reddit.com)" and .[0].fields == ["shareholders/top_holders"]' "$up" >/dev/null || fail "data requests not forwarded: $(jq -c '.data_requests' "$up")"
+jq -e 'keys | sort == ["data_requests", "facts", "stats", "transcript"]' "$up" >/dev/null || fail "unexpected keys with data requests: $(jq -c keys "$up")"
+run_profile profile_ok || { cat "$tmp/out-p-profile_ok.log" >&2; fail "entrypoint failed without data requests"; }
+jq -e 'has("data_requests") | not' "$tmp/uploads/0.json" >/dev/null || fail "an upload without requests carries an empty data_requests"
+run_profile profile_abort_requests || { cat "$tmp/out-p-profile_abort_requests.log" >&2; fail "entrypoint failed on an abort with data requests"; }
+jq -e '.abort == "no public sources" and (.data_requests | length) == 1 and (keys | sort == ["abort", "data_requests", "stats", "transcript"])' "$tmp/uploads/0.json" >/dev/null || fail "an abort does not carry its data requests: $(jq -c 'del(.transcript)' "$tmp/uploads/0.json")"
+echo 201 > "$tmp/status"
 
 echo "== the profile settings reach Claude Code"
 PROFILE_ENV="PROFILE_MODEL=sonnet PROFILE_MAX_TURNS=30 PROFILE_MAX_BUDGET_USD=3.5" run_profile profile_ok || { cat "$tmp/out-p-profile_ok.log" >&2; fail "entrypoint failed with profile overrides"; }
