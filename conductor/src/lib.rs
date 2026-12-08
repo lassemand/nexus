@@ -22,6 +22,7 @@ pub mod http;
 pub mod linear;
 pub mod linear_api;
 pub mod linear_oauth;
+pub mod pr_sets;
 pub mod registry;
 pub mod resolve;
 pub mod review;

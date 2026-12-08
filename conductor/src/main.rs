@@ -248,6 +248,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let runtime: Arc<dyn SessionRuntime> = Arc::new(TmuxRuntime::from_env());
             let review_bot_login = config.review.bot_login.clone();
             let review_label = config.review.label.clone();
+            let pr_states = github
+                .clone()
+                .map(|g| g as Arc<dyn conductor::pr_sets::PullRequestState>);
             let (dispatcher, sink, rx) = Dispatcher::new_with_reviews(
                 registry,
                 config,
@@ -260,6 +263,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Arc::clone(&runtime),
                 reviews,
             );
+
+            if let Some(states) = pr_states {
+                dispatcher.set_pr_states(states);
+            }
 
             // Hooks drive the tmux-model states; the listener is loopback only,
             // so it is never reachable through the public webhook address.

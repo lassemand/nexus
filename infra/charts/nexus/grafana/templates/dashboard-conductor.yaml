@@ -455,8 +455,8 @@ data:
                 "type": "prometheus",
                 "uid": "nexus-prometheus"
               },
-              "expr": "sum by (outcome) (increase(conductor_set_closes_total{job=\"conductor\"}[$__rate_interval]))",
-              "legendFormat": "{{ "{{" }}outcome{{ "}}" }}"
+              "expr": "sum by (kind, outcome) (increase(conductor_set_closes_total{job=\"conductor\"}[$__rate_interval]))",
+              "legendFormat": "{{ "{{" }}kind{{ "}}" }} {{ "{{" }}outcome{{ "}}" }}"
             }
           ]
         },
