@@ -937,8 +937,12 @@ CARGO_TARGET_DIR"), because that is a bug worth seeing.
   succeeded.
 
 The "Disk" row on the Conductor dashboard shows them, with the VM disk usage.
-Alerts: `ConductorCacheSweepStale` (no success for 3 days, or never a push,
-once the CronJob is 3 days old) and `ConductorDataDiskFull` (node-exporter's
+Alerts: `ConductorCacheSweepStale` fires once the CronJob is 3 days old, on
+any of: no success for 3 days, never a push, or a target dir skipped as locked
+on every run for 3 days. A skip is not a failure, so the run still sets its
+last success; the alert reads the skip gauge,
+`min_over_time(conductor_cache_sweep_skipped_total[3d]) >= 1`. The other alert
+is `ConductorDataDiskFull` (node-exporter's
 `node_filesystem_avail_bytes` for `/var/lib/rancher/k3s`, the btrfs filesystem
 behind local-path, over 85 % for 15 minutes; local-path has no kubelet volume
 stats). The conductor namespace has no NetworkPolicy, so the Pushgateway in

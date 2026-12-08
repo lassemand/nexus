@@ -2062,8 +2062,8 @@ tests:
               severity: warning
               job: conductor-cache-sweep-author
             exp_annotations:
-              summary: "Conductor cache sweep conductor-cache-sweep-author has not succeeded for 3 days"
-              description: "The nightly sweep of conductor's cargo build caches has not succeeded for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."
+              summary: "Conductor cache sweep conductor-cache-sweep-author has not swept for 3 days"
+              description: "The nightly sweep of conductor's cargo build caches has not succeeded, or has skipped a target dir locked by a build, for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."
 
   - name: ConductorCacheSweepStale fires when a sweep never pushed for 3 days
     input_series:
@@ -2082,8 +2082,8 @@ tests:
               severity: warning
               job: conductor-cache-sweep-review
             exp_annotations:
-              summary: "Conductor cache sweep conductor-cache-sweep-review has not succeeded for 3 days"
-              description: "The nightly sweep of conductor's cargo build caches has not succeeded for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."
+              summary: "Conductor cache sweep conductor-cache-sweep-review has not swept for 3 days"
+              description: "The nightly sweep of conductor's cargo build caches has not succeeded, or has skipped a target dir locked by a build, for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."
 
   - name: ConductorDataDiskFull fires over 85 % after 15m and not at 80 %
     input_series:
@@ -2125,3 +2125,28 @@ tests:
       - eval_time: 72h10m
         alertname: ConductorCacheSweepStale
         exp_alerts: []
+
+  - name: ConductorCacheSweepStale fires for a dir skipped as locked every night for 3 days
+    input_series:
+      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-author"}'
+        values: '0+60x4400'
+      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-review"}'
+        values: '0+60x4400'
+      - series: 'conductor_cache_sweep_skipped_total{job="conductor-cache-sweep-author",path="/data/target",reason="locked"}'
+        values: '1x4400'
+      - series: 'conductor_cache_sweep_skipped_total{job="conductor-cache-sweep-review",path="/data/review/target",reason="locked"}'
+        values: '1x2000 0x2400'
+      - series: 'kube_cronjob_created{job="kube-state-metrics",namespace="conductor",cronjob="conductor-cache-sweep"}'
+        values: '0x4400'
+    alert_rule_test:
+      - eval_time: 72h10m
+        alertname: ConductorCacheSweepStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: conductor-cache-sweep-author
+              path: /data/target
+              reason: locked
+            exp_annotations:
+              summary: "Conductor cache sweep conductor-cache-sweep-author has not swept for 3 days"
+              description: "The nightly sweep of conductor's cargo build caches has not succeeded, or has skipped a target dir locked by a build, for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."

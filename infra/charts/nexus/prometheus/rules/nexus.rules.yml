@@ -669,18 +669,23 @@ groups:
 
       # The nightly cargo cache sweep (NEX-324, conductor chart README "Disk")
       # pushes conductor_cache_sweep_last_success_timestamp per container to
-      # the Pushgateway (jobs conductor-cache-sweep-author and -review). Three
-      # days without a success: it failed, was skipped every night by a build
-      # holding the locks for the whole wait, or never pushed at all
-      # (absent_over_time, e.g. an image without the sweep). Only while the
-      # CronJob exists and is older than 3 days, so a fresh deploy or
-      # cacheSweep.enabled=false stays quiet.
+      # the Pushgateway (jobs conductor-cache-sweep-author and -review). Fires
+      # on three days without a success (the run failed, or the CronJob did
+      # not run), on a sweep that never pushed at all (absent_over_time, e.g.
+      # an image without the sweep), and on a target dir skipped every night
+      # for three days because a build held its locks for the whole wait: a
+      # skip still counts as a successful run, so the last-success branch
+      # alone would miss it; the Pushgateway holds each run's skip value until
+      # the next run, so a minimum of 1 over 3 days means every run skipped.
+      # Only while the CronJob exists and is older than 3 days, so a fresh
+      # deploy or cacheSweep.enabled=false stays quiet.
       - alert: ConductorCacheSweepStale
         expr: >
           (
             time() - conductor_cache_sweep_last_success_timestamp{job=~"conductor-cache-sweep-(author|review)"} > 3 * 86400
             or absent_over_time(conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-author"}[3d])
             or absent_over_time(conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-review"}[3d])
+            or min_over_time(conductor_cache_sweep_skipped_total{job=~"conductor-cache-sweep-(author|review)",reason="locked"}[3d]) >= 1
           )
           and on ()
           (time() - kube_cronjob_created{namespace="conductor",cronjob="conductor-cache-sweep"} > 3 * 86400)
@@ -688,12 +693,13 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "Conductor cache sweep {{ $labels.job }} has not succeeded for 3 days"
+          summary: "Conductor cache sweep {{ $labels.job }} has not swept for 3 days"
           description: >-
             The nightly sweep of conductor's cargo build caches has not
-            succeeded for 3 days, so /data keeps growing. See the "Disk" row on
-            the Conductor dashboard, `kubectl -n conductor get jobs` and the
-            logs of the last conductor-cache-sweep Job.
+            succeeded, or has skipped a target dir locked by a build, for 3
+            days, so /data keeps growing. See the "Disk" row on the Conductor
+            dashboard, `kubectl -n conductor get jobs` and the logs of the last
+            conductor-cache-sweep Job.
 
       # local-path keeps every PVC (conductor's /data among them) under
       # /var/lib/rancher/k3s/storage on the VM's btrfs disk and enforces no
