@@ -79,6 +79,18 @@ pub const PROFILE_DATA_REQUESTS_TOTAL: &str = "analyst_profile_data_requests_tot
 pub const PROFILE_QUEUE_DEPTH: &str = "analyst_profile_queue_depth";
 /// Counter: profile Jobs created on Kubernetes.
 pub const PROFILE_JOBS_STARTED_TOTAL: &str = "analyst_profile_jobs_started_total";
+/// Counter: announcements that read like a board or management change, by
+/// result: `queued`, `capped` (already refreshed that day), `already_active`,
+/// `not_registered`.
+pub const PROFILE_EVENT_TRIGGERS_TOTAL: &str = "analyst_profile_event_triggers_total";
+/// Gauge: when a company's next scheduled dynamic run is (Unix time), labelled
+/// `ticker` and `exchange_mic`; 0 once the company is no longer scheduled.
+pub const PROFILE_NEXT_RUN_TIMESTAMP: &str = "analyst_profile_next_run_timestamp";
+/// Gauge: when a company's profile runs last succeeded (Unix time), labelled
+/// `ticker`, `exchange_mic` and `kind`; 0 once the company is no longer registered.
+pub const PROFILE_LAST_SUCCESS_TIMESTAMP: &str = "analyst_profile_last_success_timestamp";
+/// Gauge: the dynamic refresh interval in seconds (`PROFILE_DYNAMIC_INTERVAL`).
+pub const PROFILE_DYNAMIC_INTERVAL_SECONDS: &str = "analyst_profile_dynamic_interval_seconds";
 /// Bucket bounds (seconds) for [`PROFILE_RUN_SECONDS`]: a run takes up to 30 minutes.
 pub const PROFILE_SECONDS_BUCKETS: &[f64] = &[
     30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1200.0, 1800.0, 2700.0, 3600.0,
@@ -160,6 +172,22 @@ pub fn describe() {
         "Data requests from profile Jobs, by outcome"
     );
     metrics::describe_gauge!(PROFILE_QUEUE_DEPTH, "Profile runs waiting for a slot");
+    metrics::describe_counter!(
+        PROFILE_EVENT_TRIGGERS_TOTAL,
+        "Announcements that read like a board or management change, by result"
+    );
+    metrics::describe_gauge!(
+        PROFILE_NEXT_RUN_TIMESTAMP,
+        "Unix time of a company's next scheduled dynamic profile run"
+    );
+    metrics::describe_gauge!(
+        PROFILE_LAST_SUCCESS_TIMESTAMP,
+        "Unix time a company's profile runs of a kind last succeeded"
+    );
+    metrics::describe_gauge!(
+        PROFILE_DYNAMIC_INTERVAL_SECONDS,
+        "The dynamic profile refresh interval in seconds"
+    );
     metrics::describe_counter!(
         PROFILE_JOBS_STARTED_TOTAL,
         "Profile Jobs created on Kubernetes"
@@ -273,6 +301,33 @@ pub(crate) fn profile_run_ended(
 
 pub(crate) fn profile_data_request(outcome: &'static str) {
     metrics::counter!(PROFILE_DATA_REQUESTS_TOTAL, "outcome" => outcome).increment(1);
+}
+
+pub(crate) fn profile_next_run(ticker: &str, exchange_mic: &str, at: f64) {
+    metrics::gauge!(
+        PROFILE_NEXT_RUN_TIMESTAMP,
+        "ticker" => ticker.to_owned(),
+        "exchange_mic" => exchange_mic.to_owned()
+    )
+    .set(at);
+}
+
+pub(crate) fn profile_last_success(ticker: &str, exchange_mic: &str, kind: &str, at: f64) {
+    metrics::gauge!(
+        PROFILE_LAST_SUCCESS_TIMESTAMP,
+        "ticker" => ticker.to_owned(),
+        "exchange_mic" => exchange_mic.to_owned(),
+        "kind" => kind.to_owned()
+    )
+    .set(at);
+}
+
+pub(crate) fn profile_event_trigger(result: &'static str) {
+    metrics::counter!(PROFILE_EVENT_TRIGGERS_TOTAL, "result" => result).increment(1);
+}
+
+pub(crate) fn profile_dynamic_interval(seconds: i64) {
+    metrics::gauge!(PROFILE_DYNAMIC_INTERVAL_SECONDS).set(seconds as f64);
 }
 
 pub(crate) fn profile_queue_depth(depth: i64) {

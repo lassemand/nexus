@@ -11,7 +11,8 @@ uploads is `analyst` (`analyst/`).
 | `common.sh` | What both flows share: timing, logging, Claude Code's result, the Job's own numbers, the transcript, the upload. |
 | `profile.sh` | The profile flow (`PROFILE_MODE=static`), see "The profile flow". |
 | `workspace.sh` | The workspace and cargo setup, shared with `smoke.sh`. |
-| `PROFILE.md` | The task of a profile run. Its system prompt is the profiler agent guide (`infra/agents/profiler.md`, installed as agent `profiler`). |
+| `PROFILE_DYNAMIC.md` | The task of a dynamic or section run (`PROFILE_MODE=dynamic` or `section`). |
+| `PROFILE.md` | The task of a static profile run. Its system prompt is the profiler agent guide (`infra/agents/profiler.md`, installed as agent `profiler`). |
 | `PROMPT.md` | The task Claude Code is given. Its system prompt is the analyst agent guide (`infra/agents/analyst.md`, installed as agent `analyst`). |
 | `smoke.sh` | Checks the image from the inside, no API key needed. |
 | `test_entrypoint.sh` | Tests `entrypoint.sh` with a fake `claude` and a local MFN/upload server. Runs in CI. |
@@ -160,15 +161,21 @@ The checks are listed in `infra/agents/analyst.md` ("What gets a kernel rejected
 
 ## The profile flow
 
-The same image builds a company's **static profile** when `PROFILE_MODE=static` is set (the analyst's
-profile launcher sets it; `analyst/README.md`, "Static profile runs"). The kernel crate, the SDK, cargo and
+The same image builds a company's **static profile** when `PROFILE_MODE=static` is set, and refreshes its
+**dynamic profile** with `PROFILE_MODE=dynamic`, or one dynamic section with `PROFILE_MODE=section` and
+`PROFILE_SECTION` (the analyst's profile launcher sets them; `analyst/README.md`, "Static profile runs" and
+"Dynamic profile refreshes"). The kernel crate, the SDK, cargo and
 the pre-built target are not used: `/work/profile` is the working directory and `HOME` is `/work/home`.
 
 1. `PROFILE_INPUT` is written to `/work/profile/input.json`, and the profile schema
    (`analyst/profile/schema.json`, installed at `/verdict/profile/schema.json`) to `schema.json`.
-2. The newest annual and interim releases named in `reports` are downloaded from MFN's feed into
-   `reports/<kind>__<lang>__<news_id>.txt`, as for a preparation (a company without a slug has none).
-3. Claude Code runs with the prompt `PROFILE.md` and `--agent profiler`:
+2. The releases named in the input are downloaded from MFN's feed: for a static run the newest annual and
+   interim reports named in `reports`, into `reports/<kind>__<lang>__<news_id>.txt`, as for a preparation; for
+   a dynamic or section run the `announcements` since the last refresh, into
+   `announcements/<lang>__<news_id>.txt`, each cut after 40000 characters (up to `PROFILE_FEED_PAGES`, 15,
+   pages of the feed are read). A company without a slug has none.
+3. Claude Code runs with the prompt `PROFILE.md` (`PROFILE_DYNAMIC.md` for a dynamic or section run) and
+   `--agent profiler`:
 
 ```
 claude -p "$(cat PROFILE.md)" --agent profiler --model "$PROFILE_MODEL" --output-format stream-json --verbose \
@@ -186,7 +193,7 @@ claude -p "$(cat PROFILE.md)" --agent profiler --model "$PROFILE_MODEL" --output
    are uploaded; a second rejection, or any other status but 2xx, fails the Job.
 
 Settings: `PROFILE_MODEL` (`opus`), `PROFILE_MAX_TURNS` (80), `PROFILE_MAX_BUDGET_USD` (10, per Claude
-Code run). `PROFILE_INPUT`:
+Code run); the analyst sets them per kind (`PROFILE_STATIC_*`, `PROFILE_DYNAMIC_*`). `PROFILE_INPUT`:
 
 ```json
 {
@@ -195,11 +202,19 @@ Code run). `PROFILE_INPUT`:
   "languages": ["en", "sv"],
   "reports": [{"kind": "annual|interim", "news_id": "", "lang": "", "title": "", "published_at": "RFC 3339", "url": ""}],
   "current_profile": {"<section>": {"<key>": {"value": null, "source_name": "", "source_url": null, "as_of": null}}},
+  "section": null,
+  "since": null,
+  "announcements": [],
   "started_at": "RFC 3339"
 }
 ```
 
-`current_profile` is `null` for a company without facts; with one, the agent refreshes it.
+`current_profile` is `null` for a company without facts; with one, the agent refreshes it. `mode` is
+`static`, `dynamic` or `section`. A static run has `reports`; a dynamic or section run has none and instead
+`since` (RFC 3339, when the profile was last refreshed) and `announcements`
+(`{"news_id", "lang", "title", "published_at", "url"}`, newest first); a section run also has `section`.
+A dynamic run uploads facts for the dynamic sections, a section run for its section only; a fact that did not
+change is sent again with its original `as_of` and stores nothing.
 
 | Status of `POST /profiles` | When |
 |---|---|

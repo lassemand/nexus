@@ -173,6 +173,7 @@ async fn facts(
 
 /// When each kind of run last succeeded: `(last_static, last_dynamic)`, not
 /// after `until` when given (a point-in-time read has no later run dates).
+/// `last_dynamic` counts a section refresh too: it refreshes dynamic sections.
 pub async fn last_runs(
     analyst: &PgPool,
     ticker: &str,
@@ -181,7 +182,7 @@ pub async fn last_runs(
 ) -> sqlx::Result<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)> {
     let (static_at, dynamic_at): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
         "SELECT max(finished_at) FILTER (WHERE kind = 'static'),
-                max(finished_at) FILTER (WHERE kind = 'dynamic')
+                max(finished_at) FILTER (WHERE kind IN ('dynamic', 'section'))
          FROM profile_runs
          WHERE ticker = $1 AND exchange_mic = $2 AND status = 'succeeded'
            AND ($3::timestamptz IS NULL OR finished_at <= $3)",
@@ -375,7 +376,7 @@ async fn ages(analyst: &PgPool) -> sqlx::Result<Vec<AgeRow>> {
     sqlx::query_as(
         "SELECT r.ticker, r.exchange_mic,
                 max(r.finished_at) FILTER (WHERE r.kind = 'static' AND r.status = 'succeeded') AS last_static,
-                max(r.finished_at) FILTER (WHERE r.kind = 'dynamic' AND r.status = 'succeeded') AS last_dynamic,
+                max(r.finished_at) FILTER (WHERE r.kind IN ('dynamic', 'section') AND r.status = 'succeeded') AS last_dynamic,
                 (array_agg(r.id ORDER BY r.id DESC) FILTER (WHERE r.status IN ('queued', 'running')))[1] AS active_run,
                 (array_agg(r.kind ORDER BY r.id DESC) FILTER (WHERE r.status IN ('queued', 'running')))[1] AS active_kind,
                 (array_agg(r.status ORDER BY r.id DESC) FILTER (WHERE r.status IN ('queued', 'running')))[1] AS active_status
@@ -908,6 +909,57 @@ mod tests {
             resolve_mic(&pool, "AAA", Some("XCSE")).await,
             Err(LookupError::Unknown(_))
         ));
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_section_refresh_counts_as_a_dynamic_refresh(pool: PgPool) {
+        both(&pool).await;
+        company(&pool, "AAA", "XSTO").await;
+        run(
+            &pool,
+            "AAA",
+            "XSTO",
+            "static",
+            "succeeded",
+            Some("2026-11-01T00:00:00Z"),
+        )
+        .await;
+        run(
+            &pool,
+            "AAA",
+            "XSTO",
+            "dynamic",
+            "succeeded",
+            Some("2026-11-20T00:00:00Z"),
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO profile_runs (ticker, exchange_mic, kind, section, trigger, status, started_at, finished_at)
+             VALUES ('AAA', 'XSTO', 'section', 'board', 'event', 'succeeded', '2026-11-25T00:00:00Z', '2026-11-25T00:00:00Z'),
+                    ('AAA', 'XSTO', 'section', 'board', 'event', 'failed', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("section runs");
+        let (static_at, dynamic_at) = last_runs(&pool, "AAA", "XSTO", None).await.unwrap();
+        assert_eq!(static_at, Some(at("2026-11-01T00:00:00Z")));
+        assert_eq!(
+            dynamic_at,
+            Some(at("2026-11-25T00:00:00Z")),
+            "the section refresh is newer than the dynamic one; a failed run counts for nothing"
+        );
+        let (_, before) = last_runs(&pool, "AAA", "XSTO", Some(at("2026-11-22T00:00:00Z")))
+            .await
+            .unwrap();
+        assert_eq!(
+            before,
+            Some(at("2026-11-20T00:00:00Z")),
+            "not after the as_of"
+        );
+        let listed = list_profiles(&pool, &pool, false, at("2026-12-01T00:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(listed[0]["last_dynamic_age_days"], 6);
     }
 
     #[sqlx::test(migrations = false)]

@@ -12,11 +12,10 @@ use chrono::Datelike;
 use model::asset::mic;
 use model::generated::TickerRegistration;
 use prost::Message;
-use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
-use rdkafka::{ClientConfig, Message as KafkaMessage};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
+use super::consumer::{consume, PayloadHandler};
 use super::queue::Enqueued;
 use super::runs::{ProfileKind, Trigger};
 use crate::clock::Clock;
@@ -26,9 +25,6 @@ use crate::store::Store;
 
 /// The Kafka consumer group of the profile triggers.
 pub const PROFILES_GROUP: &str = "analyst-profiles";
-
-const RETRY_START: Duration = Duration::from_secs(1);
-const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// What became of one registration event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +84,13 @@ pub enum ManualOutcome {
     NotRegistered,
     /// Outside `ANALYST_TICKERS`.
     NotAllowed,
+    /// Dynamic profiles are switched off (`PROFILE_DYNAMIC_ENABLED`).
+    Disabled,
 }
+
+/// The text of the answer when a dynamic run is asked for while dynamic
+/// profiles are off.
+pub const DYNAMIC_DISABLED: &str = "dynamic profiles are disabled (PROFILE_DYNAMIC_ENABLED)";
 
 /// Queues static profile runs.
 #[derive(Clone)]
@@ -98,6 +100,7 @@ pub struct ProfileTriggers {
     clock: Arc<dyn Clock>,
     wake: Arc<Notify>,
     static_max_age: Duration,
+    dynamic_enabled: bool,
 }
 
 impl ProfileTriggers {
@@ -117,7 +120,16 @@ impl ProfileTriggers {
             clock,
             wake,
             static_max_age,
+            dynamic_enabled: false,
         }
+    }
+
+    /// Whether dynamic profiles are on (`PROFILE_DYNAMIC_ENABLED`). Off by
+    /// default: the manual dynamic run is refused (the prep image may not know
+    /// `PROFILE_MODE=dynamic` yet), like the schedule and the event refresh.
+    pub fn with_dynamic_enabled(mut self, enabled: bool) -> ProfileTriggers {
+        self.dynamic_enabled = enabled;
+        self
     }
 
     async fn queue(
@@ -285,45 +297,65 @@ impl ProfileTriggers {
         ))
     }
 
-    /// Queues a dynamic run on request.
+    /// Queues a dynamic run on request. Refused while dynamic profiles are off.
+    /// A manual run is its own run: it does not touch the company's phase, and
+    /// the planner leaves the company alone while it is queued or running.
+    /// Two requests at once give one run, the second answering `AlreadyActive`:
+    /// the database allows one queued or running dynamic run per company, and a
+    /// conflict is an answer, not an error.
     pub async fn request_dynamic(
         &self,
         ticker: &str,
         exchange_mic: &str,
     ) -> Result<ManualOutcome, sqlx::Error> {
+        if !self.dynamic_enabled {
+            return Ok(ManualOutcome::Disabled);
+        }
         if !self.signal.allows(ticker, exchange_mic) {
             return Ok(ManualOutcome::NotAllowed);
         }
         if !self.signal.is_registered(ticker, exchange_mic).await? {
             return Ok(ManualOutcome::NotRegistered);
         }
-        if let Some(id) = self
+        for _ in 0..3 {
+            if let Some(id) = self
+                .store
+                .active_profile_run(ticker, exchange_mic, "dynamic")
+                .await?
+            {
+                return Ok(ManualOutcome::AlreadyActive(id));
+            }
+            let queued = self
+                .store
+                .enqueue_profile_run(
+                    ticker,
+                    exchange_mic,
+                    &ProfileKind::Dynamic,
+                    Trigger::Manual,
+                    None,
+                    self.clock.now(),
+                )
+                .await?;
+            match queued {
+                Enqueued::Queued(id) => {
+                    info!(run_id = id, %ticker, %exchange_mic, "dynamic profile run queued");
+                    self.wake.notify_one();
+                    return Ok(ManualOutcome::Queued(id));
+                }
+                Enqueued::AlreadyActive(id) => return Ok(ManualOutcome::AlreadyActive(id)),
+                Enqueued::AlreadyFired => {}
+            }
+        }
+        match self
             .store
             .active_profile_run(ticker, exchange_mic, "dynamic")
             .await?
         {
-            return Ok(ManualOutcome::AlreadyActive(id));
+            Some(id) => Ok(ManualOutcome::AlreadyActive(id)),
+            None => Err(sqlx::Error::Protocol(
+                "a dynamic run could neither be queued nor found".to_owned(),
+            )),
         }
-        let queued = self
-            .store
-            .enqueue_profile_run(
-                ticker,
-                exchange_mic,
-                &ProfileKind::Dynamic,
-                Trigger::Manual,
-                None,
-                self.clock.now(),
-            )
-            .await?;
-        Ok(match queued {
-            Enqueued::Queued(id) => {
-                info!(run_id = id, %ticker, %exchange_mic, "dynamic profile run queued");
-                self.wake.notify_one();
-                ManualOutcome::Queued(id)
-            }
-            Enqueued::AlreadyActive(id) => ManualOutcome::AlreadyActive(id),
-            Enqueued::AlreadyFired => ManualOutcome::NotAllowed,
-        })
     }
 
     /// Queues a static run on request, whatever the age of the profile.
@@ -351,6 +383,16 @@ impl ProfileTriggers {
     }
 }
 
+#[async_trait::async_trait]
+impl PayloadHandler for ProfileTriggers {
+    async fn handle(&self, payload: &[u8]) -> Result<(), sqlx::Error> {
+        if let RegistrationOutcome::Invalid(reason) = self.on_registration(payload).await? {
+            warn!(%reason, "registration ignored");
+        }
+        Ok(())
+    }
+}
+
 /// Consumes `topic` in the `analyst-profiles` group until `shutdown`
 /// completes. A first start reads from the **latest** offset (the backfill
 /// covers the companies registered before); an offset is committed only after
@@ -362,53 +404,5 @@ pub async fn run_registration_consumer(
     triggers: &ProfileTriggers,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), rdkafka::error::KafkaError> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", PROFILES_GROUP)
-        .set("auto.offset.reset", "latest")
-        .set("enable.auto.commit", "false")
-        .create()?;
-    consumer.subscribe(&[topic])?;
-    info!(%brokers, %topic, group = PROFILES_GROUP, "profile registration consumer started");
-    let mut shutdown = std::pin::pin!(shutdown);
-    loop {
-        let message = tokio::select! {
-            () = &mut shutdown => return Ok(()),
-            received = consumer.recv() => received,
-        };
-        let message = match message {
-            Ok(message) => message,
-            Err(error) => {
-                warn!(%error, "profile registration consumer error");
-                tokio::time::sleep(RETRY_START).await;
-                continue;
-            }
-        };
-        let mut pause = RETRY_START;
-        loop {
-            let handled = match message.payload() {
-                Some(payload) => triggers.on_registration(payload).await.map(Some),
-                None => Ok(None),
-            };
-            match handled {
-                Ok(outcome) => {
-                    if let Some(RegistrationOutcome::Invalid(reason)) = outcome {
-                        warn!(%reason, "registration ignored");
-                    }
-                    break;
-                }
-                Err(error) => {
-                    warn!(%error, retry_in = ?pause, "registration not handled, will retry");
-                    tokio::select! {
-                        () = &mut shutdown => return Ok(()),
-                        () = tokio::time::sleep(pause) => {}
-                    }
-                    pause = (pause * 2).min(RETRY_MAX);
-                }
-            }
-        }
-        if let Err(error) = consumer.commit_message(&message, CommitMode::Async) {
-            warn!(%error, "could not commit the registration offset");
-        }
-    }
+    consume(brokers, topic, PROFILES_GROUP, triggers, shutdown).await
 }

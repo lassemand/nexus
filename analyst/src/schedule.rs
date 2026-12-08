@@ -63,6 +63,21 @@ pub struct Company {
     pub currency: String,
 }
 
+/// A company announcement, as a dynamic profile Job needs it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Announcement {
+    /// MFN's news id.
+    pub news_id: String,
+    /// The language of the stored copy.
+    pub lang: String,
+    /// The title.
+    pub title: String,
+    /// When it was published.
+    pub published_at: DateTime<Utc>,
+    /// The release's MFN URL.
+    pub url: String,
+}
+
 /// A company's newest report release of one kind, as a profile Job needs it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct LatestReport {
@@ -265,6 +280,37 @@ impl SignalSchedule {
             "SELECT ticker, exchange_mic, name, mfn_slug, isin, currency FROM companies
              ORDER BY exchange_mic, ticker",
         )
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// The company's `limit` newest announcements published at or after
+    /// `since`, newest first (language twins are one row, English preferred).
+    pub async fn announcements_since(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<Announcement>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT source_id AS news_id, COALESCE(lang, '') AS lang,
+                    COALESCE(description, '') AS title, occurred_at AS published_at,
+                    COALESCE(url, '') AS url
+             FROM special_events
+             WHERE ticker = $1 AND exchange_mic = $2
+               AND status = 'occurred'
+               AND event_type = 'company_announcement'
+               AND source = 'mfn'
+               AND source_id IS NOT NULL
+               AND occurred_at >= $3
+             ORDER BY occurred_at DESC, id DESC
+             LIMIT $4",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(since)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await
     }
