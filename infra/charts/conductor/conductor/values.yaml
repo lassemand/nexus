@@ -125,6 +125,43 @@ review:
 # workspace build instead of one per worktree (each was 4-40 GB). Parallel
 # builds then wait on cargo's lock. Empty gives each worktree its own target/.
 cargoTargetDir: "/data/target"
+# Nightly sweep of the cargo build caches (NEX-324): templates/cronjob-cache-sweep.yaml,
+# README "Disk". Removes, under cargo's own build locks and only while a target
+# dir is over its budget: units of an uninstalled rustc, then units unused for
+# unusedDays, then the least recently used (incremental/ first) until under
+# budget; and worktrees/*/target dirs not modified for staleWorktreeDays.
+cacheSweep:
+  enabled: true
+  schedule: "30 3 * * *"
+  timeZone: "Europe/Copenhagen"
+  # A run missed by more than this (cluster down at 03:30) is skipped.
+  startingDeadlineSeconds: 3600
+  # The whole run, lock wait included.
+  activeDeadlineSeconds: 1800
+  # How long to wait for a running build's locks before skipping that target
+  # dir for the night (counted in conductor_cache_sweep_skipped_total).
+  lockWaitMinutes: 20
+  # Units not used for this long are removed while over budget.
+  unusedDays: 14
+  # A worktree target/ not modified for this long is removed whole.
+  staleWorktreeDays: 3
+  # How "last used" is measured: auto picks `fingerprint` on a noatime mount
+  # (conductor's btrfs volume is noatime) and `atime` otherwise.
+  timeRule: "auto"
+  budgetGiB:
+    # /data/target, the authors' shared CARGO_TARGET_DIR.
+    author: 60
+    # /data/review/target, the reviewer's.
+    review: 15
+  pushgatewayUrl: "http://pushgateway.nexus.svc.cluster.local:9091"
+  # Per container. The sweep walks the tree and the toolchain probe runs rustc
+  # on a one-line crate.
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "64Mi"
+    limits:
+      memory: "512Mi"
 persistence:
   # Holds /data/home (Claude transcripts — `claude --resume` depends on them
   # surviving a restart), /data/repo, /data/worktrees, /data/target (the

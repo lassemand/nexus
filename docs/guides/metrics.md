@@ -110,6 +110,10 @@ forced error still pushes a failed run. `Ok(_)` of any value counts as a success
 failure (some companies failed, exit code non-zero) still updates `last_success` and shows up in
 `*_companies_total{outcome="failed"}` instead.
 
+### Conductor cache sweep
+
+The nightly `conductor-cache-sweep` CronJob (NEX-324) pushes one job per container: `conductor-cache-sweep-author` and `conductor-cache-sweep-review`. Two jobs because a POST replaces every series of a metric name within its group. Each pushes `conductor_cache_bytes{path,phase}` (`before`, `after`), `conductor_cache_removed_bytes_total{path,rule}` (`old_toolchain`, `unused`, `budget`, `stale_worktree`; this run's bytes, zero included), `conductor_cache_sweep_skipped_total{path,reason="locked"}` and `conductor_cache_sweep_last_success_timestamp` (only when every removal succeeded), plus the usual `nexus_job_*`. Rules and alerts are in the conductor chart README, "Disk".
+
 ### Chronicle jobs
 
 | Job | Run metrics (last run) |

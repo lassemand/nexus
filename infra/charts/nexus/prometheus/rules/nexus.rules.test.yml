@@ -2042,3 +2042,86 @@ tests:
       - eval_time: 3h
         alertname: AnalystQuoteFallbackUsed
         exp_alerts: []
+
+  - name: ConductorCacheSweepStale fires 3 days after the last success
+    input_series:
+      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-author"}'
+        values: '0x4400'
+      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-review"}'
+        values: '0+60x4400'
+      - series: 'kube_cronjob_created{job="kube-state-metrics",namespace="conductor",cronjob="conductor-cache-sweep"}'
+        values: '0x4400'
+    alert_rule_test:
+      - eval_time: 71h
+        alertname: ConductorCacheSweepStale
+        exp_alerts: []
+      - eval_time: 72h10m
+        alertname: ConductorCacheSweepStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: conductor-cache-sweep-author
+            exp_annotations:
+              summary: "Conductor cache sweep conductor-cache-sweep-author has not succeeded for 3 days"
+              description: "The nightly sweep of conductor's cargo build caches has not succeeded for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."
+
+  - name: ConductorCacheSweepStale fires when a sweep never pushed for 3 days
+    input_series:
+      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-author"}'
+        values: '0+60x4400'
+      - series: 'kube_cronjob_created{job="kube-state-metrics",namespace="conductor",cronjob="conductor-cache-sweep"}'
+        values: '0x4400'
+    alert_rule_test:
+      - eval_time: 71h
+        alertname: ConductorCacheSweepStale
+        exp_alerts: []
+      - eval_time: 72h10m
+        alertname: ConductorCacheSweepStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: conductor-cache-sweep-review
+            exp_annotations:
+              summary: "Conductor cache sweep conductor-cache-sweep-review has not succeeded for 3 days"
+              description: "The nightly sweep of conductor's cargo build caches has not succeeded for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."
+
+  - name: ConductorDataDiskFull fires over 85 % after 15m and not at 80 %
+    input_series:
+      - series: 'node_filesystem_size_bytes{instance="node",mountpoint="/var/lib/rancher/k3s",fstype="btrfs",device="/dev/vdb1"}'
+        values: '1000x60'
+      - series: 'node_filesystem_avail_bytes{instance="node",mountpoint="/var/lib/rancher/k3s",fstype="btrfs",device="/dev/vdb1"}'
+        values: '200x20 100x40'
+      - series: 'node_filesystem_size_bytes{instance="node",mountpoint="/Users",fstype="virtiofs",device="mac"}'
+        values: '1000x60'
+      - series: 'node_filesystem_avail_bytes{instance="node",mountpoint="/Users",fstype="virtiofs",device="mac"}'
+        values: '10x60'
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: ConductorDataDiskFull
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: ConductorDataDiskFull
+        exp_alerts: []
+      - eval_time: 37m
+        alertname: ConductorDataDiskFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: node
+              mountpoint: /var/lib/rancher/k3s
+              fstype: btrfs
+              device: /dev/vdb1
+            exp_annotations:
+              summary: "The VM disk behind local-path is 90% full"
+              description: "The OrbStack VM filesystem that holds every local-path volume is over 85 % full. Conductor's /data is usually the biggest: see the \"Disk\" row on the Conductor dashboard, run the cache sweep by hand (`kubectl -n conductor create job --from=cronjob/conductor-cache-sweep cache-sweep-manual`) or lower cacheSweep.budgetGiB."
+
+  - name: ConductorCacheSweepStale is quiet without the CronJob or while it is young
+    input_series:
+      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-author"}'
+        values: '0x4400'
+      - series: 'kube_cronjob_created{job="kube-state-metrics",namespace="conductor",cronjob="other"}'
+        values: '0x4400'
+    alert_rule_test:
+      - eval_time: 72h10m
+        alertname: ConductorCacheSweepStale
+        exp_alerts: []

@@ -1,0 +1,138 @@
+{{- if .Values.cacheSweep.enabled }}
+# Nightly sweep of the cargo build caches on conductor's volume (NEX-324): the
+# authors' shared CARGO_TARGET_DIR (/data/target), the leftover
+# worktrees/*/target dirs and the reviewer's /data/review/target. Nothing else
+# ever removes anything from them, and local-path does not enforce the PVC
+# size, so the VM's disk fills instead. Rules and settings: this chart's
+# README, "Disk".
+#
+# Least privilege, matching the reviewer boundary (NEX-285): one container per
+# uid, each mounting only its own area of the volume through subPath. Neither
+# sees /data/home, /data/state, /data/review/identity or the other's area; no
+# secret, no service-account token, no root, no capability, read-only root
+# filesystem. The sweep never deletes without cargo's own build locks, which
+# are flock locks in the shared kernel, so a build in the conductor pod and the
+# sweep exclude each other; a build that starts meanwhile waits for it.
+#
+# The PVC is local-path ReadWriteOnce on a single node; its PV is pinned to
+# that node, so this pod lands beside conductor and can mount it.
+#
+# The command runs the sweep only if the pinned image has it, so this template
+# is harmless on an image from before the sweep (conductor-v0.6.0 and older):
+# the run logs that and exits 0, and ConductorCacheSweepStale fires after 3
+# days without a success.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: conductor-cache-sweep
+  labels:
+    app: conductor-cache-sweep
+spec:
+  schedule: {{ .Values.cacheSweep.schedule | quote }}
+  timeZone: {{ .Values.cacheSweep.timeZone | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: {{ .Values.cacheSweep.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # 30 minutes in all: up to lockWaitMinutes waiting for a running build,
+      # the rest for the sweep itself (about a second per target dir on the
+      # cluster when there is little to remove).
+      activeDeadlineSeconds: {{ .Values.cacheSweep.activeDeadlineSeconds }}
+      # A retry would start after the night's window; the next night runs anyway.
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app: conductor-cache-sweep
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: conductor-data
+            - name: author-tmp
+              emptyDir:
+                sizeLimit: 256Mi
+            - name: review-tmp
+              emptyDir:
+                sizeLimit: 256Mi
+          containers:
+            {{- range $role := list "author" "review" }}
+            {{- $uid := ternary 1000 1001 (eq $role "author") }}
+            - name: sweep-{{ $role }}
+              image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag }}"
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/sh
+                - -c
+                - >-
+                  if ! command -v conductor-cache-sweep >/dev/null 2>&1; then
+                  echo "conductor-cache-sweep is not in this image yet; nothing swept" >&2;
+                  exit 0; fi;
+                  exec conductor-cache-sweep
+              securityContext:
+                runAsUser: {{ $uid }}
+                runAsGroup: {{ $uid }}
+                runAsNonRoot: true
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              env:
+                - name: CACHE_SWEEP_ROLE
+                  value: {{ $role | quote }}
+                {{- if eq $role "author" }}
+                - name: CACHE_SWEEP_TARGET
+                  value: "/data/target"
+                - name: CACHE_SWEEP_WORKTREES
+                  value: "/data/worktrees"
+                - name: CACHE_SWEEP_BUDGET_GIB
+                  value: {{ $.Values.cacheSweep.budgetGiB.author | quote }}
+                {{- else }}
+                - name: CACHE_SWEEP_TARGET
+                  value: "/data/review/target"
+                - name: CACHE_SWEEP_BUDGET_GIB
+                  value: {{ $.Values.cacheSweep.budgetGiB.review | quote }}
+                {{- end }}
+                - name: CACHE_SWEEP_UNUSED_DAYS
+                  value: {{ $.Values.cacheSweep.unusedDays | quote }}
+                - name: CACHE_SWEEP_LOCK_WAIT_MINUTES
+                  value: {{ $.Values.cacheSweep.lockWaitMinutes | quote }}
+                - name: CACHE_SWEEP_STALE_WORKTREE_DAYS
+                  value: {{ $.Values.cacheSweep.staleWorktreeDays | quote }}
+                - name: CACHE_SWEEP_TIME_RULE
+                  value: {{ $.Values.cacheSweep.timeRule | quote }}
+                # The toolchain probe builds a one-line crate here.
+                - name: CACHE_SWEEP_PROBE_DIR
+                  value: "/tmp"
+                - name: TMPDIR
+                  value: "/tmp"
+                - name: PUSHGATEWAY_URL
+                  value: {{ $.Values.cacheSweep.pushgatewayUrl | quote }}
+              resources:
+                {{- toYaml $.Values.cacheSweep.resources | nindent 16 }}
+              volumeMounts:
+                - name: {{ $role }}-tmp
+                  mountPath: /tmp
+                {{- if eq $role "author" }}
+                - name: data
+                  subPath: target
+                  mountPath: /data/target
+                - name: data
+                  subPath: worktrees
+                  mountPath: /data/worktrees
+                {{- else }}
+                - name: data
+                  subPath: review/target
+                  mountPath: /data/review/target
+                {{- end }}
+            {{- end }}
+{{- end }}
