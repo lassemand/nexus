@@ -694,12 +694,25 @@ mod tests {
         assert!(parse_duration("soon").is_err());
     }
 
+    static SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    /// Fake `claude`, `vault` and `kubectl` scripts in a temporary directory.
+    ///
+    /// Writing an executable while another thread forks lets the child inherit
+    /// the open write handle, and `exec` of that file then fails with `ETXTBSY`.
+    /// `new` therefore writes the scripts under the write lock of `SPAWN`, and
+    /// each `Fakes` holds a read guard for its lifetime so its process starts
+    /// never overlap another test's writes. A test must create only one `Fakes`
+    /// at a time: a second `new` in the same thread would wait for the write
+    /// lock while this one holds a read guard, and deadlock.
     struct Fakes {
         dir: PathBuf,
+        _spawn: std::sync::RwLockReadGuard<'static, ()>,
     }
 
     impl Fakes {
         fn new(sessions: &str, metrics_ts: &str) -> Self {
+            let writing = SPAWN.write().unwrap_or_else(|e| e.into_inner());
             let dir =
                 std::env::temp_dir().join(format!("nexus-token-test-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
@@ -731,7 +744,9 @@ mod tests {
                     "case \"$*\" in\n *'sessions list'*) echo x >> {d}/calls; if [ -f {d}/busy_after_first ] && [ $(wc -l < {d}/calls) -gt 1 ]; then cat {d}/busy_after_first; else cat {d}/sessions.json; fi;;\n *'get secret'*) cat {d}/secret;;\n *curl*) cat {d}/metrics;;\n *'rollout status'*) test ! -f {d}/rollout_fails || {{ echo timed out >&2; exit 1; }};;\n *logs*) echo 'pod log line';;\n esac"
                 ),
             );
-            Self { dir }
+            drop(writing);
+            let _spawn = SPAWN.read().unwrap_or_else(|e| e.into_inner());
+            Self { dir, _spawn }
         }
 
         fn tools(&self) -> Tools {
