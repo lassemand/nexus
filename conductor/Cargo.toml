@@ -7,6 +7,12 @@ edition = "2021"
 name = "conductor"
 path = "src/main.rs"
 
+# The nightly sweep of the cargo build caches on /data (NEX-324), run by the
+# chart's CronJob from the conductor image.
+[[bin]]
+name = "conductor-cache-sweep"
+path = "src/bin/cache_sweep.rs"
+
 # A stand-in for an interactive `claude`, used only by the tmux end-to-end
 # tests. It is built with the package so tests can find it through
 # `CARGO_BIN_EXE_fake-claude-tty`; nothing ships it.
@@ -35,6 +41,7 @@ async-trait = "0.1"
 thiserror = "1"
 metrics = "0.24"
 telemetry = { path = "../telemetry" }
+anyhow = "1"
 
 [dev-dependencies]
 tracing-test = "0.2"

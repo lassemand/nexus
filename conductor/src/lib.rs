@@ -11,6 +11,7 @@
 //! of those sessions.
 
 pub mod agents;
+pub mod cache_sweep;
 pub mod closing;
 pub mod credential;
 pub mod dispatcher;
