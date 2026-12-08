@@ -15,7 +15,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use super::job::{current_profile, profile_input, ProfileLauncher};
+use super::job::{current_profile, dynamic_input, profile_input, ProfileLauncher};
 use super::runs::ProfileRun;
 use crate::clock::Clock;
 use crate::metrics;
@@ -24,6 +24,14 @@ use crate::store::Store;
 
 /// How long a run waits for signal to store its company before it is cancelled.
 pub const REGISTRATION_GRACE: Duration = Duration::from_secs(5 * 60);
+/// How far back the announcements of a company never refreshed reach: the
+/// `announcements_summary` covers the last three months.
+pub const DEFAULT_LOOKBACK: chrono::Duration = chrono::Duration::days(90);
+/// The furthest back a refresh reads announcements, however long ago the
+/// profile was last refreshed.
+pub const MAX_LOOKBACK: chrono::Duration = chrono::Duration::days(120);
+/// The most announcements one run is given.
+pub const MAX_ANNOUNCEMENTS: i64 = 150;
 
 /// What one pass did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +113,7 @@ impl ProfileScheduler {
                 Started::Failed => report.failed += 1,
             }
         }
-        metrics::profile_queue_depth(self.store.profile_queue_depth().await?);
+        metrics::profile_queue_depth(self.store.profile_queue_depth(self.clock.now()).await?);
         Ok(report)
     }
 
@@ -151,23 +159,45 @@ impl ProfileScheduler {
             }
             return Ok(Started::Cancelled);
         };
-        let reports = match self
-            .signal
-            .latest_reports(&run.ticker, &run.exchange_mic)
-            .await
-        {
-            Ok(reports) => reports,
-            Err(error) => {
-                warn!(run_id = run.id, ticker = %run.ticker, %error, "cannot read the latest reports from signal");
-                return self.defer(run, "signal unavailable").await;
-            }
-        };
         let facts = self
             .store
             .profile_facts(&run.ticker, &run.exchange_mic, None)
             .await?;
-        let mut input = profile_input(&company, &reports, current_profile(&facts), now);
-        input.mode = run.kind.clone();
+        let current = current_profile(&facts);
+        let input = if run.kind == "static" {
+            match self
+                .signal
+                .latest_reports(&run.ticker, &run.exchange_mic)
+                .await
+            {
+                Ok(reports) => profile_input(&company, &reports, current, now),
+                Err(error) => {
+                    warn!(run_id = run.id, ticker = %run.ticker, %error, "cannot read the latest reports from signal");
+                    return self.defer(run, "signal unavailable").await;
+                }
+            }
+        } else {
+            let section = run.section.as_deref();
+            let since = self
+                .store
+                .last_refresh_started(&run.ticker, &run.exchange_mic, section)
+                .await?
+                .unwrap_or(now - DEFAULT_LOOKBACK)
+                .max(now - MAX_LOOKBACK);
+            match self
+                .signal
+                .announcements_since(&run.ticker, &run.exchange_mic, since, MAX_ANNOUNCEMENTS)
+                .await
+            {
+                Ok(announcements) => {
+                    dynamic_input(&company, section, &announcements, current, since, now)
+                }
+                Err(error) => {
+                    warn!(run_id = run.id, ticker = %run.ticker, %error, "cannot read the announcements from signal");
+                    return self.defer(run, "signal unavailable").await;
+                }
+            }
+        };
         let json = match serde_json::to_string(&input) {
             Ok(json) => json,
             Err(error) => {

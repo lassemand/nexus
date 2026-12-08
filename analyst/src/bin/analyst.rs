@@ -25,9 +25,13 @@ use analyst::metrics::{
 };
 use analyst::notes::run_consumer;
 use analyst::profile::admin as profile_admin;
+use analyst::profile::dynamic::DynamicPlanner;
+use analyst::profile::events::{run_event_consumer, EventRefresh};
 use analyst::profile::job::{
-    KubeProfileLauncher, NoopProfileLauncher, ProfileJobSettings, ProfileLauncher,
+    KubeProfileLauncher, NoopProfileLauncher, ProfileJobSettings, ProfileKindSettings,
+    ProfileLauncher,
 };
+use analyst::profile::phase::Schedule;
 use analyst::profile::requests::{FilingSettings, FilingWorker, LinearApi, LinearClient};
 use analyst::profile::scheduler::ProfileScheduler;
 use analyst::profile::triggers::{run_registration_consumer, ProfileTriggers};
@@ -165,10 +169,18 @@ async fn main() -> Result<()> {
                 settings.clone(),
                 ProfileJobSettings {
                     upload_url: upload_url.clone(),
-                    timeout: config.profile_static_timeout,
-                    model: config.profile_static_model.clone(),
-                    budget_usd: config.profile_static_budget_usd.clone(),
-                    max_turns: config.profile_static_max_turns,
+                    static_run: ProfileKindSettings {
+                        timeout: config.profile_static_timeout,
+                        model: config.profile_static_model.clone(),
+                        budget_usd: config.profile_static_budget_usd.clone(),
+                        max_turns: config.profile_static_max_turns,
+                    },
+                    dynamic_run: ProfileKindSettings {
+                        timeout: config.profile_dynamic_timeout,
+                        model: config.profile_dynamic_model.clone(),
+                        budget_usd: config.profile_dynamic_budget_usd.clone(),
+                        max_turns: config.profile_dynamic_max_turns,
+                    },
                 },
             ))
         }
@@ -236,6 +248,29 @@ async fn main() -> Result<()> {
             clock.clone(),
             profile_wake.clone(),
             config.profile_static_max_age,
+        )
+    });
+    let dynamic_profiles = profile_triggers.is_some() && config.profile_dynamic_enabled;
+    let profile_planner = if dynamic_profiles {
+        let schedule = Schedule::new(config.profile_dynamic_interval, config.profile_daily_window)
+            .context("invalid dynamic profile schedule")?;
+        Some(DynamicPlanner::new(
+            store.clone(),
+            signal.clone(),
+            clock.clone(),
+            profile_wake.clone(),
+            schedule,
+            config.profile_catchup_spread,
+        ))
+    } else {
+        None
+    };
+    let profile_events = (dynamic_profiles && config.profile_event_refresh).then(|| {
+        EventRefresh::new(
+            store.clone(),
+            signal.clone(),
+            clock.clone(),
+            profile_wake.clone(),
         )
     });
     let profile_scheduler = profile_triggers.is_some().then(|| {
@@ -388,6 +423,10 @@ async fn main() -> Result<()> {
         test_max_concurrent = config.test_max_concurrent,
         profile_enabled = config.profile_enabled,
         data_requests_filed = filing_worker.is_some(),
+        profile_dynamic = dynamic_profiles,
+        profile_dynamic_interval = ?config.profile_dynamic_interval,
+        profile_daily_window = %config.profile_daily_window,
+        profile_event_refresh = profile_events.is_some(),
         profile_max_concurrent = config.profile_max_concurrent,
         quote_max_age = ?config.quote_max_age,
         watch_lead = ?config.watch_lead,
@@ -476,6 +515,25 @@ async fn main() -> Result<()> {
             worker.run(stopped(stop_rx.clone())).await;
         }
     };
+    let profile_plan = async {
+        if let Some(planner) = &profile_planner {
+            planner.run(stopped(stop_rx.clone())).await;
+        }
+    };
+    let profile_event_consumer = async {
+        if let Some(refresh) = &profile_events {
+            if let Err(error) = run_event_consumer(
+                &config.kafka_brokers,
+                &config.special_events_topic,
+                refresh,
+                stopped(stop_rx.clone()),
+            )
+            .await
+            {
+                error!(%error, "profile event consumer stopped");
+            }
+        }
+    };
     let profile_backfill = async {
         if let Some(triggers) = &profile_triggers {
             if let Err(error) = triggers.backfill().await {
@@ -492,6 +550,8 @@ async fn main() -> Result<()> {
         profile_runs,
         profile_consumer,
         data_requests,
+        profile_plan,
+        profile_event_consumer,
         profile_backfill,
         consumer,
         release_consumer,

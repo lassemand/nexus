@@ -12,11 +12,10 @@ use chrono::Datelike;
 use model::asset::mic;
 use model::generated::TickerRegistration;
 use prost::Message;
-use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
-use rdkafka::{ClientConfig, Message as KafkaMessage};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
+use super::consumer::{consume, PayloadHandler};
 use super::queue::Enqueued;
 use super::runs::{ProfileKind, Trigger};
 use crate::clock::Clock;
@@ -26,9 +25,6 @@ use crate::store::Store;
 
 /// The Kafka consumer group of the profile triggers.
 pub const PROFILES_GROUP: &str = "analyst-profiles";
-
-const RETRY_START: Duration = Duration::from_secs(1);
-const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// What became of one registration event.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +347,16 @@ impl ProfileTriggers {
     }
 }
 
+#[async_trait::async_trait]
+impl PayloadHandler for ProfileTriggers {
+    async fn handle(&self, payload: &[u8]) -> Result<(), sqlx::Error> {
+        if let RegistrationOutcome::Invalid(reason) = self.on_registration(payload).await? {
+            warn!(%reason, "registration ignored");
+        }
+        Ok(())
+    }
+}
+
 /// Consumes `topic` in the `analyst-profiles` group until `shutdown`
 /// completes. A first start reads from the **latest** offset (the backfill
 /// covers the companies registered before); an offset is committed only after
@@ -362,53 +368,5 @@ pub async fn run_registration_consumer(
     triggers: &ProfileTriggers,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), rdkafka::error::KafkaError> {
-    let consumer: StreamConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set("group.id", PROFILES_GROUP)
-        .set("auto.offset.reset", "latest")
-        .set("enable.auto.commit", "false")
-        .create()?;
-    consumer.subscribe(&[topic])?;
-    info!(%brokers, %topic, group = PROFILES_GROUP, "profile registration consumer started");
-    let mut shutdown = std::pin::pin!(shutdown);
-    loop {
-        let message = tokio::select! {
-            () = &mut shutdown => return Ok(()),
-            received = consumer.recv() => received,
-        };
-        let message = match message {
-            Ok(message) => message,
-            Err(error) => {
-                warn!(%error, "profile registration consumer error");
-                tokio::time::sleep(RETRY_START).await;
-                continue;
-            }
-        };
-        let mut pause = RETRY_START;
-        loop {
-            let handled = match message.payload() {
-                Some(payload) => triggers.on_registration(payload).await.map(Some),
-                None => Ok(None),
-            };
-            match handled {
-                Ok(outcome) => {
-                    if let Some(RegistrationOutcome::Invalid(reason)) = outcome {
-                        warn!(%reason, "registration ignored");
-                    }
-                    break;
-                }
-                Err(error) => {
-                    warn!(%error, retry_in = ?pause, "registration not handled, will retry");
-                    tokio::select! {
-                        () = &mut shutdown => return Ok(()),
-                        () = tokio::time::sleep(pause) => {}
-                    }
-                    pause = (pause * 2).min(RETRY_MAX);
-                }
-            }
-        }
-        if let Err(error) = consumer.commit_message(&message, CommitMode::Async) {
-            warn!(%error, "could not commit the registration offset");
-        }
-    }
+    consume(brokers, topic, PROFILES_GROUP, triggers, shutdown).await
 }

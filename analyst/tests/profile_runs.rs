@@ -207,7 +207,11 @@ async fn a_registration_without_a_mic_is_a_us_listing_and_junk_is_ignored(pool: 
         );
     }
     assert_eq!(
-        rig.world.store.profile_queue_depth().await.expect("depth"),
+        rig.world
+            .store
+            .profile_queue_depth(rig.world.clock.now())
+            .await
+            .expect("depth"),
         1
     );
 }
@@ -223,7 +227,11 @@ async fn a_fresh_profile_is_not_rebuilt_but_a_stale_one_is(pool: PgPool) {
         .expect("handled");
     assert_eq!(outcome, RegistrationOutcome::Fresh);
     assert_eq!(
-        rig.world.store.profile_queue_depth().await.expect("depth"),
+        rig.world
+            .store
+            .profile_queue_depth(rig.world.clock.now())
+            .await
+            .expect("depth"),
         0
     );
     assert!(!notified(&rig.wake).await);
@@ -430,7 +438,11 @@ async fn at_most_the_concurrency_limit_runs_at_once_and_the_oldest_goes_first(po
         2
     );
     assert_eq!(
-        rig.world.store.profile_queue_depth().await.expect("depth"),
+        rig.world
+            .store
+            .profile_queue_depth(rig.world.clock.now())
+            .await
+            .expect("depth"),
         3
     );
     assert_eq!(
@@ -1012,7 +1024,11 @@ async fn the_admin_api_refuses_a_company_that_is_not_registered(pool: PgPool) {
         ManualOutcome::NotRegistered
     );
     assert_eq!(
-        rig.world.store.profile_queue_depth().await.expect("depth"),
+        rig.world
+            .store
+            .profile_queue_depth(rig.world.clock.now())
+            .await
+            .expect("depth"),
         0
     );
 }

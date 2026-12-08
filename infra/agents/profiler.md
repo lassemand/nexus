@@ -73,6 +73,27 @@ each fact's source and date. Check it against what you find: keep what is still 
 (send it again or leave it out, an identical value is not stored twice), correct what
 changed, add what is missing. Do not delete a fact by omitting it.
 
+## The dynamic profile
+
+A dynamic run (`mode` `dynamic`, or `section` for one section) refreshes what changes
+over time: `board`, `management`, `shareholders`, `guidance`, `announcements_summary`
+and `short_positions`. Every key of a dynamic section is dated, so every fact needs
+an `as_of`.
+
+* **What changed** shows in the `announcements` since the last refresh and in the
+  company's own pages. Read the announcements first.
+* **Unchanged facts are sent again with their original `as_of`** (and source), copied
+  from `current_profile`. The analyst keeps the version it has when the value is the
+  same, so a refresh that finds nothing stores nothing. Do not give an unchanged fact
+  today's date: it did not change today.
+* **Changed facts carry the date of the change** and the source that says so. They
+  supersede the old version, which is kept.
+* `announcements_summary` is the material announcements of the last three months, not
+  all of them. `short_positions` comes from the public short position register of the
+  company's country (Sweden, Denmark, Finland), as published; leave it out when you
+  cannot read the register.
+* A `section` run refreshes one section and writes facts for no other.
+
 ## Output
 
 Write `facts.json` in your working directory:

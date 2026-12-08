@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# The profile flow of the Job's entrypoint (PROFILE_MODE=static): lets Claude
-# Code build one company's static profile from the web and the company's own
-# reports, then uploads the facts to the analyst, which validates them against
-# the profile schema. Sourced by entrypoint.sh, which also sources common.sh and
+# The profile flow of the Job's entrypoint: lets Claude Code build one company's
+# static profile (PROFILE_MODE=static) from the web and the company's own
+# reports, or refresh its dynamic profile (PROFILE_MODE=dynamic) or one dynamic
+# section of it (PROFILE_MODE=section with PROFILE_SECTION) from the web and the
+# company's announcements since the last refresh, then uploads the facts to the
+# analyst, which validates them against the profile schema. Sourced by entrypoint.sh, which also sources common.sh and
 # workspace.sh.
 #
 # Environment (set by the analyst's launcher):
 #   ANTHROPIC_API_KEY   the Claude API key
 #   PREP_UPLOAD_URL     where to POST the facts (the analyst's /profiles)
 #   PREP_UPLOAD_TOKEN   bearer token for that POST
-#   PROFILE_MODE        static
+#   PROFILE_MODE        static, dynamic or section
+#   PROFILE_SECTION     the section of a section run (a dynamic section of the schema)
 #   PROFILE_INPUT       the JSON document described in verdict/prep/README.md
 # Optional: PROFILE_MODEL (opus), PROFILE_MAX_TURNS (80), PROFILE_MAX_BUDGET_USD
 # (10), MFN_BASE, FEED_PAGES, CLAUDE_BIN, CGROUP_DIR, PREP_TRANSCRIPT_MAX_BYTES.
@@ -95,7 +98,14 @@ profile_main() {
   PROFILE_STREAM_PARTS=()
   claude_status=0
 
-  [[ "$PROFILE_MODE" == static ]] || die "PROFILE_MODE must be static, not $PROFILE_MODE"
+  case "$PROFILE_MODE" in
+    static) profile_prompt="$VERDICT_DIR/prep/PROFILE.md" ;;
+    dynamic) profile_prompt="$VERDICT_DIR/prep/PROFILE_DYNAMIC.md" ;;
+    section)
+      [[ "${PROFILE_SECTION:-}" =~ ^[a-z][a-z_]*$ ]] || die "PROFILE_MODE=section needs PROFILE_SECTION, a section name"
+      profile_prompt="$VERDICT_DIR/prep/PROFILE_DYNAMIC.md" ;;
+    *) die "PROFILE_MODE must be static, dynamic or section, not $PROFILE_MODE" ;;
+  esac
   : "${PREP_UPLOAD_URL:?PREP_UPLOAD_URL is required}"
   : "${PREP_UPLOAD_TOKEN:?PREP_UPLOAD_TOKEN is required}"
   : "${PROFILE_INPUT:?PROFILE_INPUT is required}"
@@ -104,38 +114,50 @@ profile_main() {
   printf '%s' "$PROFILE_INPUT" | jq -e . > "$WORK/profile/input.json" || die "PROFILE_INPUT is not valid JSON"
   jq -e '.company.ticker and .company.exchange_mic' "$WORK/profile/input.json" >/dev/null || die "PROFILE_INPUT has no company"
 
-  # The reports named in the input, exactly as MFN has them. Downloaded here,
-  # not by the model: a page fetched through WebFetch is summarised.
+  # The releases named in the input, exactly as MFN has them: the newest
+  # reports of a static run, the announcements since the last refresh of a
+  # dynamic one. Downloaded here, not by the model: a page fetched through
+  # WebFetch is summarised.
   fetch_started="$(now)"
-  local slug wanted remaining url page item id kind lang
+  local slug wanted remaining url page item id kind lang pages key dir
   slug="$(jq -r '.company.mfn_slug // empty' "$WORK/profile/input.json")"
-  wanted="$(jq -r '.reports[]?.news_id' "$WORK/profile/input.json" | sort -u)"
+  if [[ "$PROFILE_MODE" == static ]]; then
+    key=reports; dir=reports; pages="$FEED_PAGES"
+  else
+    key=announcements; dir=announcements; pages="${PROFILE_FEED_PAGES:-15}"
+    mkdir -p "$WORK/profile/announcements"
+  fi
+  wanted="$(jq -r --arg key "$key" '.[$key][]?.news_id' "$WORK/profile/input.json" | sort -u)"
   if [[ -n "$slug" && -n "$wanted" ]]; then
     remaining="$wanted"
     url="$MFN_BASE/all/a/${slug}.json?limit=100"
-    for _ in $(seq 1 "$FEED_PAGES"); do
+    for _ in $(seq 1 "$pages"); do
       [[ -n "$remaining" && -n "$url" ]] || break
       page="$(fetch_feed_page "$url")" || die "cannot read the company feed $url"
       while IFS= read -r id; do
         item="$(jq -c --arg id "$id" '.items // [] | map(select(.news_id == $id)) | first // empty' <<<"$page")"
         [[ -n "$item" ]] || continue
-        kind="$(jq -r --arg id "$id" '[.reports[] | select(.news_id == $id)][0].kind // "report"' "$WORK/profile/input.json")"
+        kind="$(jq -r --arg key "$key" --arg id "$id" '[.[$key][] | select(.news_id == $id)][0].kind // "announcement"' "$WORK/profile/input.json")"
         lang="$(jq -r '.properties.lang // "xx"' <<<"$item")"
-        item_text <<<"$item" > "$WORK/profile/reports/${kind}__${lang}__${id}.txt"
+        if [[ "$key" == reports ]]; then
+          item_text <<<"$item" > "$WORK/profile/$dir/${kind}__${lang}__${id}.txt"
+        else
+          item_text_capped <<<"$item" > "$WORK/profile/$dir/${lang}__${id}.txt"
+        fi
         remaining="$(grep -vxF "$id" <<<"$remaining" || true)"
       done <<<"$remaining"
       url="$(jq -r '.next_url // empty' <<<"$page")"
     done
     if [[ -n "$remaining" ]]; then
-      log "reports not found in the feed: $(tr '\n' ' ' <<<"$remaining")"
+      log "$key not found in the feed: $(tr '\n' ' ' <<<"$remaining")"
     fi
   fi
   fetch_seconds="$(elapsed "$fetch_started" "$(now)")"
 
-  log "starting Claude Code (profile $PROFILE_MODE, model $PROFILE_MODEL, max turns $PROFILE_MAX_TURNS, budget $PROFILE_MAX_BUDGET_USD USD)"
+  log "starting Claude Code (profile $PROFILE_MODE${PROFILE_SECTION:+ $PROFILE_SECTION}, model $PROFILE_MODEL, max turns $PROFILE_MAX_TURNS, budget $PROFILE_MAX_BUDGET_USD USD)"
   stream="$WORK/claude-stream.jsonl"
   claude_started="$(now)"
-  profile_run_claude "$(cat "$VERDICT_DIR/prep/PROFILE.md")" 1
+  profile_run_claude "$(cat "$profile_prompt")" 1
   attempts=1
 
   claude_before=0
@@ -174,7 +196,7 @@ profile_main() {
     rm -f "$WORK/profile/abort.json"
     claude_before="$claude_seconds"
     claude_started="$(now)"
-    profile_run_claude "$(cat "$VERDICT_DIR/prep/PROFILE.md")
+    profile_run_claude "$(cat "$profile_prompt")
 
 # Correction
 

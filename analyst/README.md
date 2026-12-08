@@ -79,6 +79,15 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PROFILE_REQUEST_TEAM` | `NexusBoard` | The Linear team data request issues are filed in. |
 | `PROFILE_REQUEST_ASSIGNEE` | `Lasse Alm` | Who the issues are assigned to: a display name or a user id. Never the backend agent. |
 | `PROFILE_REQUEST_MAX_NEW_PER_DAY` | `3` | The most new issues in any 24 hours; further requests wait. |
+| `PROFILE_DYNAMIC_ENABLED` | `false` | Refresh the dynamic profile ("Dynamic profile refreshes"): the schedule and the event-driven refresh. Needs `PROFILE_ENABLED`; stays off until the preparation image holds `PROFILE_MODE=dynamic`. |
+| `PROFILE_DYNAMIC_INTERVAL` | `21d` | How often each company's dynamic profile is refreshed: a whole number of days. |
+| `PROFILE_DAILY_WINDOW` | `00:00-24:00` | The hours of the Europe/Stockholm day scheduled refreshes are placed in (`HH:MM-HH:MM`, `24:00` allowed as the end; it must end after it starts). |
+| `PROFILE_EVENT_REFRESH` | `true` | An announcement that reads like a board or management change queues a refresh of that section (with `PROFILE_DYNAMIC_ENABLED`). |
+| `PROFILE_DYNAMIC_MODEL` | `sonnet` | The model of a dynamic or section Job. |
+| `PROFILE_DYNAMIC_BUDGET_USD` | `3` | The Claude Code budget of a dynamic or section Job (per Claude Code run; a corrected upload runs it twice). |
+| `PROFILE_DYNAMIC_MAX_TURNS` | `60` | The turn limit of a dynamic or section Job. |
+| `PROFILE_DYNAMIC_TIMEOUT` | `30m` | The `activeDeadlineSeconds` of a dynamic or section Job. |
+| `PROFILE_CATCHUP_SPREAD` | `4h` | Over how long the refreshes missed while the analyst was down are spread. |
 | `TEST_MAX_CONCURRENT` | `1` | The most test runs active at once, apart from `PREP_MAX_CONCURRENT`. |
 | `MFN_BASE_URL` | `https://mfn.se` | Where a test run fetches its target report's text. |
 | `KERNEL_CODE_RETENTION` | `30d` | How long the code of a finished kernel (rejected, superseded, spent) is kept; above zero. See "Code retention". |
@@ -422,6 +431,77 @@ and the analyst service, which alone holds `LINEAR_API_KEY`, files them.
   against a fake; the first real filing needs a look (the chart README lists what to check).
 * **Metrics**: `analyst_profile_data_requests_total{outcome}` (`received`, `dropped`, `filed`, `commented`,
   `skipped_recent`, `suppressed`, `deferred_daily_cap`, `error`).
+### Dynamic profile refreshes
+
+The dynamic part of a profile (`board`, `management`, `shareholders`, `guidance`,
+`announcements_summary`, `short_positions`) is refreshed by a Job every `PROFILE_DYNAMIC_INTERVAL`, and
+`board` and `management` also when an announcement says they changed. Upcoming events and insider
+transactions are not stored; they are read live from signal. Everything here needs `PROFILE_ENABLED` and
+`PROFILE_DYNAMIC_ENABLED`.
+
+* **Phases** (`profile/phase.rs`, table `profile_phases`). A company's runs are at `phase + k * interval`:
+  a day in the interval and a minute of the local day inside `PROFILE_DAILY_WINDOW`. The phase is chosen
+  **once** and stored, so adding a company never moves another. It starts at the day of a hash of
+  `ticker:mic` and takes the first day from there that has the fewest companies, so with `N` companies and
+  `D` days no day has more than `ceil(N / D)` runs (a hash alone would not keep 40 companies within 3 per
+  day over 21). The minute is the middle of the widest gap between the day's other companies and the
+  window's edges, so a day's runs are spread over the window. A stored phase that no longer fits the
+  interval or window (they were changed) is chosen again; the others stay. Slots are counted from a fixed
+  Monday (2026-01-05) in Europe/Stockholm time, so a slot is at the same local time all year.
+* **The planner** (`profile/dynamic.rs`) looks at the schedule every minute and only queues, as `dynamic`
+  runs with trigger `schedule`; the profile scheduler starts them, so a slot that finds the
+  `PROFILE_MAX_CONCURRENT` slots busy waits for a free one and never starts above the limit (a static run, a
+  new company, goes first). For each company with a successful static profile:
+  * **first run**: at the company's next slot if that is within 3 days of the static profile, otherwise 30
+    minutes after it (the window does not apply to the first run). A first run that is already overdue by
+    more than an hour (the feature was just turned on for companies with old static profiles, or the analyst
+    was down) is a missed slot, below, so turning it on queues no company at once;
+  * **a due slot**: the newest slot after the company's last scheduled run (and its static profile). Within
+    an hour of it, the run is queued at once, so a scheduled refresh starts within the hour of its slot
+    (when a slot is free);
+  * **a missed slot** (the analyst was down, so the slot is older than an hour): run once, however many
+    slots were missed. The missed companies are queued in schedule order with `run_after` times spread over
+    `PROFILE_CATCHUP_SPREAD` **of window time**: hours outside `PROFILE_DAILY_WINDOW` do not count, so a
+    pod that comes back at 19:30 with a 08:00-18:00 window spreads its runs over the next morning, and what
+    does not fit in a day's window carries over to the next. The times are stored with the runs
+    (`profile_runs.run_after`; a queued run is claimed only once it is due), so a restart neither forgets nor
+    repeats the catch-up;
+  * **a failed scheduled run** (Job failed, timed out, upload rejected twice) is tried once more an hour
+    after it ended (the retry has `trigger_key` `retry`); after that the company waits for its next slot.
+    `AnalystProfileStale` fires when twice the interval has passed without a success.
+  The profile scheduler claims a static run first, then a `section` run, then a dynamic one (within a kind the
+  one due longest ago), so an announcement's refresh is not held up by a backlog of scheduled ones. It still
+  waits for a free slot: with every `PROFILE_MAX_CONCURRENT` slot busy with a running Job, an event refresh
+  starts when one ends (a Job runs up to `PROFILE_DYNAMIC_TIMEOUT`).
+* **Event-driven refresh** (`profile/events.rs`, group `analyst-profile-events` on `special.events`, from
+  the latest offset; the release path's group is untouched): a `company_announcement` whose title or text
+  reads like a change of the **board** or the **management** queues a `section` run (trigger `event`) for
+  that section, when the company is registered (and inside `ANALYST_TICKERS`). It starts within seconds of
+  the event. At most one run per company, section and (UTC) day; the language twins of an announcement
+  queue one. The patterns are in code, per language (sv, da, fi, en): a **role** (CEO, CFO, verkställande
+  direktör, VD, ekonomichef, bestyrelsesmedlem, toimitusjohtaja, hallituksen jäsen, chair, "to the board",
+  ...) and a **change** (appoints, resigns, steps down, utser, avgår, udnævner, fratræder, nimittää, eroaa,
+  a *new* role holder ...) within 8 words of each other, with no auditor in between. The board's roles are
+  the ways a person is on it, because "the board appoints" says nothing about the board changing. The
+  matching is deliberately simple: a false match costs one capped run, a miss is caught by the next
+  scheduled refresh.
+* **The Job** is the static Job's (same image, agent `profiler`, sandbox and upload) with
+  `PROFILE_MODE=dynamic`, or `section` with `PROFILE_SECTION`, the model, budget, turns and deadline of the
+  `PROFILE_DYNAMIC_*` settings, and the prompt `verdict/prep/PROFILE_DYNAMIC.md`. `PROFILE_INPUT` has the
+  company, the `current_profile` (every fact with its source and date) and the company's `announcements`
+  since the profile was last refreshed (`since`: the start of the last successful dynamic run, or of a
+  section run of the same section; without one, 90 days; never more than 120 days or 150 announcements). The
+  entrypoint downloads their texts from MFN (cut at 40000 characters). The Job uploads facts for the
+  dynamic sections only (a section run: its section only), each with `as_of`, `source_name` and
+  `source_url`: **unchanged facts are sent again with their original `as_of`, so no new version is stored**
+  (the store skips a fact whose value equals the current one); a changed fact supersedes the old.
+* **Metrics**: `analyst_profile_next_run_timestamp{ticker,exchange_mic}` (the time of the company's queued
+  dynamic run, else its next slot; a company without a static profile has none), `analyst_profile_last_success_timestamp{ticker,exchange_mic,kind}`
+  (`static`, `dynamic`, `section`), `analyst_profile_dynamic_interval_seconds`,
+  `analyst_profile_event_triggers_total{result}` (`queued`, `capped`, `already_active`,
+  `not_registered`), and the run metrics above. A company no longer registered gets its gauges set to 0.
+  Alert `AnalystProfileStale`: a company's last successful dynamic refresh (or, with none, its static
+  profile) is older than twice the interval.
 
 ### Enabling profiles
 
@@ -434,6 +514,11 @@ that ships this change. The chart pins both images, and a chart only runs agains
    `PROFILE_ENABLED=true` (and, if wanted, the other `PROFILE_*` settings). With `PROFILE_ENABLED` unset
    nothing here runs: no consumer, no backfill, no profile routes on the admin listener, no Job. The upload route
    `POST /profiles` is always served.
+
+Dynamic refreshes are the third step, for the same reason: the preparation image must know
+`PROFILE_MODE=dynamic` and `section` before the analyst starts such a Job. After that release, set
+`PROFILE_DYNAMIC_ENABLED=true` in the chart (and, if wanted, the `PROFILE_DYNAMIC_*` settings, the
+interval and the window). Until then no planner runs and no announcement is read.
 
 On the first start with profiles enabled the backfill queues every registered company without a static
 profile; `ANALYST_TICKERS` limits it for a trial, and `PROFILE_MAX_CONCURRENT` paces it. The cost of a

@@ -20,6 +20,12 @@ item_text() {
   jq -j '(.content.title // "") + "\n\n" + (.content.text // "")'
 }
 
+# The same, with the text cut to its first 40000 characters: an announcement the
+# model reads to see what changed does not need an annual report's length.
+item_text_capped() {
+  jq -j '(.content.title // "") + "\n\n" + ((.content.text // "") | .[0:40000])'
+}
+
 fetch_feed_page() {
   curl -fsS -g --retry 3 --max-time 60 -A 'nexus-analyst-prep' "$1"
 }
