@@ -693,6 +693,7 @@ esac
             deliver_timeout: Duration::from_secs(10),
             interrupt_grace: Duration::from_millis(300),
             start_backoff: Duration::from_millis(500),
+            resume: conductor::recovery::ResumeSettings::default(),
             review: conductor::review::ReviewConfig {
                 launch: Some(launch),
                 allowed_authors: vec!["lassemand".into(), "nexus-mcp[bot]".into()],

@@ -24,7 +24,9 @@ use clap::Subcommand;
 
 use crate::closing::{close_group, CloseMode, CloseOutcome};
 use crate::dispatcher::{launch_session, SessionEnv};
-use crate::registry::{Group, GroupKey, GroupState, QueuedEvent, Registry, RunOutcome, RunResult};
+use crate::registry::{
+    Group, GroupKey, GroupState, LostResumes, QueuedEvent, Registry, RunOutcome, RunResult,
+};
 use crate::tmux::SessionRuntime;
 use crate::InboundEvent;
 
@@ -254,6 +256,7 @@ async fn list(
 ) -> Result<i32, SessionsError> {
     // Unlocked read, so this works while the server is mid-write.
     let mut groups = registry.snapshot().await?;
+    let lost = registry.lost_resumes().await?;
 
     let mut clients = std::collections::HashMap::new();
     for g in &groups {
@@ -270,6 +273,21 @@ async fn list(
                 obj.insert(
                     "model_source".into(),
                     if g.model_from_set { "set" } else { "default" }.into(),
+                );
+                obj.insert(
+                    "resume".into(),
+                    pending_resume(g).map_or(
+                        serde_json::Value::Null,
+                        |(id, event)| serde_json::json!({ "event_id": id, "event": event }),
+                    ),
+                );
+                let slug = g.key.slug();
+                obj.insert(
+                    "lost_resumes".into(),
+                    serde_json::to_value(
+                        lost.iter().filter(|l| l.group == slug).collect::<Vec<_>>(),
+                    )
+                    .unwrap_or_default(),
                 );
             }
             items.push(v);
@@ -301,6 +319,7 @@ async fn list(
         "LAST ISSUE",
         "LAST ACTIVE",
         "LAST RUN",
+        "RESUME",
         "MODEL",
         "SESSION",
         "WORKTREE",
@@ -315,6 +334,7 @@ async fn list(
             g.issues.last().cloned().unwrap_or_else(|| "-".into()),
             format!("{} ago", human_duration(now - g.last_active)),
             describe_outcome(g.last_run.as_ref()),
+            describe_resume(g, &lost, now),
             describe_model(g),
             // Enough to correlate with a log line without filling the row.
             g.session_id.to_string()[..8].to_string(),
@@ -324,6 +344,51 @@ async fn list(
 
     write_table(out, &rows)?;
     Ok(0)
+}
+
+/// The resume queued for a group, with its row id, if there is one.
+fn pending_resume(g: &Group) -> Option<(i64, &InboundEvent)> {
+    g.pending
+        .iter()
+        .find(|q| matches!(q.event, InboundEvent::ResumeLost { .. }))
+        .map(|q| (q.id, &q.event))
+}
+
+/// A group's lost-turn recovery in a few words: the queued resume with its
+/// attempt and when it is due, or an issue given up on, or `-`.
+fn describe_resume(g: &Group, lost: &[LostResumes], now: DateTime<Utc>) -> String {
+    if let Some((
+        _,
+        InboundEvent::ResumeLost {
+            issue,
+            attempt,
+            max,
+            not_before,
+            checked,
+            original,
+            ..
+        },
+    )) = pending_resume(g)
+    {
+        let subject = issue.clone().unwrap_or_else(|| {
+            crate::recovery::resume_target(original)
+                .map(|t| t.key)
+                .unwrap_or_else(|| "?".into())
+        });
+        let when = if *checked {
+            "ready".to_string()
+        } else if *not_before > now {
+            format!("in {}", human_duration(*not_before - now))
+        } else {
+            "checking".to_string()
+        };
+        return format!("{subject} {attempt}/{max} {when}");
+    }
+    let slug = g.key.slug();
+    match lost.iter().find(|l| l.group == slug && l.given_up) {
+        Some(l) => format!("{} gave up ({} lost)", l.issue, l.attempts),
+        None => "-".into(),
+    }
 }
 
 /// Sort key putting active groups first.
@@ -543,7 +608,11 @@ async fn attach(
         if state.is_tmux() && state != GroupState::NoSession && !runtime.exists(slug).await {
             let mut txn = registry.begin().await?;
             let reset = txn
-                .mark_session_gone(&key, chrono::Duration::seconds(STARTING_GRACE))
+                .mark_session_gone(
+                    &key,
+                    crate::recovery::LostCause::SessionVanished,
+                    chrono::Duration::seconds(STARTING_GRACE),
+                )
                 .await?;
             txn.commit().await?;
             if reset {
@@ -849,6 +918,24 @@ fn summarise(queued: &QueuedEvent) -> String {
             request.review_number,
             request.trigger.as_str()
         ),
+        InboundEvent::ResumeLost {
+            original,
+            cause,
+            attempt,
+            max,
+            ..
+        } => {
+            let inner = summarise(&QueuedEvent {
+                id: queued.id,
+                event: (**original).clone(),
+                received_at: queued.received_at,
+            });
+            let inner = inner.split_once("  ").map(|(_, r)| r).unwrap_or(&inner);
+            format!(
+                "{received}  resume {attempt}/{max} after {}: {inner}",
+                cause.as_str()
+            )
+        }
     }
 }
 
@@ -1149,6 +1236,58 @@ mod tests {
             ),
             "busy (you) 7m"
         );
+    }
+
+    #[test]
+    fn a_pending_resume_shows_its_attempt_and_when_it_is_due() {
+        use crate::recovery::LostCause;
+        let now = Utc::now();
+        let todo = crate::registry::tests_support::linear_event("NEX-9", &[]);
+        let mut g = Group {
+            key: GroupKey::Named("g".into()),
+            session_id: uuid::Uuid::nil(),
+            session_started: true,
+            state: GroupState::NoSession,
+            worktree: Default::default(),
+            worktree_ref: None,
+            branches: Default::default(),
+            issues: vec![],
+            pending: Default::default(),
+            model: None,
+            model_from_set: false,
+            last_active: now,
+            last_run: None,
+            created_at: now,
+            close_requested_at: None,
+            close_blocked: None,
+            delivery_blocked: None,
+        };
+        assert_eq!(describe_resume(&g, &[], now), "-");
+        g.pending.push_back(QueuedEvent {
+            id: 3,
+            event: InboundEvent::ResumeLost {
+                original: Box::new(todo),
+                issue: Some("NEX-9".into()),
+                cause: LostCause::PodRestart,
+                attempt: 1,
+                max: 2,
+                lost_at: now,
+                not_before: now + chrono::Duration::seconds(90),
+                checked: false,
+                fresh_fallback: false,
+            },
+            received_at: now,
+        });
+        assert_eq!(describe_resume(&g, &[], now), "NEX-9 1/2 in 1m");
+        g.pending.clear();
+        let lost = [LostResumes {
+            group: "g".into(),
+            issue: "NEX-9".into(),
+            attempts: 3,
+            last_cause: LostCause::SessionVanished,
+            given_up: true,
+        }];
+        assert_eq!(describe_resume(&g, &lost, now), "NEX-9 gave up (3 lost)");
     }
 
     #[test]

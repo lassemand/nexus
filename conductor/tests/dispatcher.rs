@@ -760,3 +760,59 @@ async fn a_webhook_posted_to_the_router_reaches_a_run(pool: PgPool) {
         "the prompt should carry the issue"
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_turn_whose_session_vanished_is_resumed_in_the_same_conversation(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(60_000, 0, None, false);
+    let resume = conductor::recovery::ResumeSettings {
+        delay: Duration::from_millis(300),
+        max: 2,
+    };
+    h.config.resume = resume;
+    h.registry = h.registry.clone().with_resume(resume);
+    let (_d, sink) = h.start();
+    let key = group("vanish");
+
+    sink.submit(linear_event("NEX-1", "vanish", Some("d1")));
+    assert!(
+        h.wait_for_state(&key, PATIENCE, |s| matches!(s, GroupState::Busy { .. }))
+            .await,
+        "the task never started"
+    );
+    let first = h.fake.session_argv("vanish").expect("session");
+    h.fake.crash("vanish");
+
+    assert!(
+        h.wait_for(PATIENCE, |h| h.fake.delivered.lock().unwrap().len() >= 2)
+            .await,
+        "the lost turn was never resumed"
+    );
+    let delivered = h.fake.delivered.lock().unwrap().clone();
+    let (_, prompt) = &delivered[1];
+    assert!(
+        prompt.starts_with("<conductor-resume issue=\"NEX-1\""),
+        "{prompt}"
+    );
+    assert!(prompt.contains("session vanished"), "{prompt}");
+    assert!(
+        prompt.contains(&delivered[0].1),
+        "the original task follows the preamble"
+    );
+
+    let second = h.fake.session_argv("vanish").expect("restarted session");
+    let id = |argv: &[String]| {
+        let i = argv
+            .iter()
+            .position(|a| a == "--session-id" || a == "--resume")
+            .expect("session flag");
+        (argv[i].clone(), argv[i + 1].clone())
+    };
+    assert_eq!(first.iter().filter(|a| *a == "--resume").count(), 0);
+    assert_eq!(id(&second), ("--resume".to_string(), id(&first).1));
+    assert!(
+        second.contains(&"sonnet".to_string()),
+        "the set's model again"
+    );
+    let g = h.group(&key).await.expect("group");
+    assert_eq!(g.last_run.expect("outcome").result, RunResult::Lost);
+}

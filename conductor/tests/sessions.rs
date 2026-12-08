@@ -415,9 +415,13 @@ async fn attach_rereads_when_the_group_is_reset_under_it(pool: PgPool) {
             // What reconcile_tmux does when it finds the session missing.
             fake.crash(&hook_key.slug());
             let mut txn = registry.begin().await.expect("begin");
-            txn.mark_session_gone(&hook_key, chrono::Duration::seconds(60))
-                .await
-                .expect("reset");
+            txn.mark_session_gone(
+                &hook_key,
+                conductor::recovery::LostCause::SessionVanished,
+                chrono::Duration::seconds(60),
+            )
+            .await
+            .expect("reset");
             txn.commit().await.expect("commit");
         })
     }));

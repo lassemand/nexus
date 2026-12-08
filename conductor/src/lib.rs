@@ -21,6 +21,7 @@ pub mod http;
 pub mod linear;
 pub mod linear_api;
 pub mod linear_oauth;
+pub mod recovery;
 pub mod registry;
 pub mod resolve;
 pub mod review;
@@ -130,6 +131,30 @@ pub enum InboundEvent {
     },
     /// A review to run, queued in a review set. Never comes from a webhook.
     ReviewRequested { request: ReviewRequest },
+    /// A turn lost to a pod restart or a vanished session, queued again by
+    /// conductor at the front of its set's queue (NEX-323). Never comes from a
+    /// webhook.
+    ResumeLost {
+        /// The event the lost turn was working on (never itself a resume).
+        original: Box<InboundEvent>,
+        /// The Linear issue checked before delivery and commented on; `None`
+        /// for a pull request comment.
+        issue: Option<String>,
+        cause: recovery::LostCause,
+        /// Which resume this is, from 1.
+        attempt: u32,
+        /// The limit when it was queued.
+        max: u32,
+        lost_at: chrono::DateTime<chrono::Utc>,
+        /// Not delivered before this instant.
+        not_before: chrono::DateTime<chrono::Utc>,
+        /// Whether Linear said the issue may still be resumed.
+        #[serde(default)]
+        checked: bool,
+        /// Whether a fresh session was already tried after `--resume` failed.
+        #[serde(default)]
+        fresh_fallback: bool,
+    },
 }
 
 /// Destination for accepted events.
@@ -251,6 +276,9 @@ impl EventSink for LogSink {
             }
             InboundEvent::ReviewRequested { request } => {
                 tracing::info!(identifier = %request.identifier, "review queued");
+            }
+            InboundEvent::ResumeLost { issue, attempt, .. } => {
+                tracing::info!(issue = ?issue, attempt, "lost turn queued to resume");
             }
         }
     }
