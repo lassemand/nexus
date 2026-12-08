@@ -381,8 +381,10 @@ async fn linear_error_never_closes_and_the_next_sweep_recovers(pool: PgPool) {
     wait_gone(&h, &key).await;
 }
 
+/// Without a GitHub client the sweep cannot tell whether a pull request is
+/// finished, and Linear is never asked about a PR set.
 #[sqlx::test(migrations = "./migrations")]
-async fn pull_request_groups_are_never_auto_closed(pool: PgPool) {
+async fn pull_request_groups_are_not_closed_without_a_github_client(pool: PgPool) {
     let h = harness(pool, 20);
     let source = FakeSource::new(&[("NEX-1", "completed")]);
     let (d, _sink) = h.start_with_source(source.clone());
@@ -839,4 +841,304 @@ async fn list_shows_closing_and_the_audit_trail_newest_first(pool: PgPool) {
         })
         .await;
     assert!(listing.contains("closing"), "{listing}");
+}
+
+// ── per-pull-request sets (NEX-325) ──────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+enum PrAnswer {
+    Open,
+    Finished,
+    Fail,
+}
+
+/// GitHub stand-in for the pull request state the sweep reads.
+struct FakePrStates {
+    answer: Mutex<PrAnswer>,
+    asked: Mutex<Vec<(String, u64)>>,
+}
+
+impl FakePrStates {
+    fn new(answer: PrAnswer) -> Arc<Self> {
+        Arc::new(FakePrStates {
+            answer: Mutex::new(answer),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn set(&self, answer: PrAnswer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    fn asked(&self) -> Vec<(String, u64)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl conductor::pr_sets::PullRequestState for FakePrStates {
+    async fn is_open(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<bool, conductor::github_api::GithubApiError> {
+        self.asked.lock().unwrap().push((repo.to_string(), number));
+        match *self.answer.lock().unwrap() {
+            PrAnswer::Open => Ok(true),
+            PrAnswer::Finished => Ok(false),
+            PrAnswer::Fail => Err(conductor::github_api::GithubApiError::Status(502)),
+        }
+    }
+}
+
+fn pr_comment(repo: &str, number: u64, delivery: &str) -> InboundEvent {
+    InboundEvent::GithubPrComment {
+        comment: conductor::github::GithubPrComment {
+            repo: repo.into(),
+            pr_number: number,
+            comment_id: 1,
+            body: "please fix".into(),
+            file_path: None,
+            head_ref: None,
+            head_repo: None,
+            base_repo: None,
+        },
+        kind: conductor::github::PrCommentKind::Comment,
+        delivery_id: Some(delivery.into()),
+    }
+}
+
+/// A PR set as ingest leaves it, last active `idle_hours` ago; `record`
+/// false makes it look like one from before the pull request was recorded.
+async fn pr_set(h: &Harness, repo: &str, number: u64, idle_hours: i64, record: bool) -> GroupKey {
+    let key = fallback_key(repo, number);
+    h.registry
+        .session_for_dispatch(&key)
+        .await
+        .expect("create group");
+    sqlx::query(
+        "UPDATE session_groups SET last_active = now() - make_interval(hours => $2), \
+         pr_repo = CASE WHEN $5 THEN $3 END, pr_number = CASE WHEN $5 THEN $4 END \
+         WHERE slug = $1",
+    )
+    .bind(key.slug())
+    .bind(idle_hours as i32)
+    .bind(repo)
+    .bind(number as i64)
+    .bind(record)
+    .execute(&h.pool)
+    .await
+    .expect("age the group");
+    key
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_merged_pull_requests_idle_set_is_closed_after_the_grace_period(pool: PgPool) {
+    let h = harness(pool, 20);
+    let (d, _sink) = h.start();
+    let github = FakePrStates::new(PrAnswer::Finished);
+    d.set_pr_states(github.clone());
+    let key = pr_set(&h, "lassemand/nexus", 7, 25, true).await;
+
+    d.close_pass(true).await;
+
+    assert!(h.group(&key).await.is_none(), "the set should be closed");
+    assert_eq!(github.asked(), vec![("lassemand/nexus".to_string(), 7)]);
+    let rows = audit(&h).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].slug, key.slug());
+    assert_eq!(rows[0].mode, "auto");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_pr_set_inside_the_grace_period_is_not_closed(pool: PgPool) {
+    let h = harness(pool, 20);
+    let (d, _sink) = h.start();
+    let github = FakePrStates::new(PrAnswer::Finished);
+    d.set_pr_states(github.clone());
+    let key = pr_set(&h, "lassemand/nexus", 7, 23, true).await;
+
+    d.close_pass(true).await;
+
+    assert!(h.group(&key).await.is_some());
+    assert!(
+        github.asked().is_empty(),
+        "not even asked: {:?}",
+        github.asked()
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_open_pull_requests_set_is_not_closed(pool: PgPool) {
+    let h = harness(pool, 20);
+    let (d, _sink) = h.start();
+    let github = FakePrStates::new(PrAnswer::Open);
+    d.set_pr_states(github.clone());
+    let key = pr_set(&h, "lassemand/nexus", 7, 48, true).await;
+
+    d.close_pass(true).await;
+
+    assert!(h.group(&key).await.is_some());
+    assert_eq!(github.asked().len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_github_error_never_closes_and_the_next_sweep_retries(pool: PgPool) {
+    let h = harness(pool, 20);
+    let (d, _sink) = h.start();
+    let github = FakePrStates::new(PrAnswer::Fail);
+    d.set_pr_states(github.clone());
+    let key = pr_set(&h, "lassemand/nexus", 7, 48, true).await;
+
+    d.close_pass(true).await;
+    assert!(h.group(&key).await.is_some());
+    assert!(
+        h.group(&key).await.unwrap().close_blocked.is_none(),
+        "an error must not block the set"
+    );
+
+    github.set(PrAnswer::Finished);
+    d.close_pass(true).await;
+    assert!(h.group(&key).await.is_none());
+    assert_eq!(github.asked().len(), 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_pr_set_with_queued_events_is_not_closed(pool: PgPool) {
+    let h = harness(pool, 20);
+    let (d, _sink) = h.start();
+    let github = FakePrStates::new(PrAnswer::Finished);
+    d.set_pr_states(github.clone());
+    let key = pr_set(&h, "lassemand/nexus", 7, 48, true).await;
+    {
+        let mut txn = h.registry.begin().await.expect("begin");
+        txn.enqueue(&key, &pr_comment("lassemand/nexus", 7, "queued"))
+            .await
+            .expect("enqueue");
+        txn.commit().await.expect("commit");
+    }
+
+    d.close_pass(true).await;
+
+    let group = h.group(&key).await.expect("the set must stay");
+    assert_eq!(group.pending.len(), 1, "queued events are never discarded");
+    assert!(github.asked().is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_pr_set_with_an_attached_client_is_not_closed(pool: PgPool) {
+    let h = harness(pool, 20);
+    let (d, sink) = h.start();
+    let github = FakePrStates::new(PrAnswer::Finished);
+    d.set_pr_states(github.clone());
+    let key = fallback_key("lassemand/nexus", 9);
+    sink.submit(pr_comment("lassemand/nexus", 9, "a1"));
+    assert!(
+        h.wait_for_group(&key, PATIENCE, |g| matches!(
+            g.state,
+            GroupState::Ready { .. }
+        ) && g.pending.is_empty())
+            .await,
+        "the comment never ran"
+    );
+    h.fake.set_clients(&key.slug(), &["/dev/pts/1"]);
+    sqlx::query(
+        "UPDATE session_groups SET last_active = now() - interval '2 days' WHERE slug = $1",
+    )
+    .bind(key.slug())
+    .execute(&h.pool)
+    .await
+    .expect("age");
+
+    d.close_pass(true).await;
+    assert!(
+        h.group(&key).await.is_some(),
+        "an attached client keeps the set"
+    );
+    assert!(github.asked().is_empty());
+
+    h.fake.set_clients(&key.slug(), &[]);
+    d.close_pass(true).await;
+    assert!(
+        h.group(&key).await.is_none(),
+        "closed once the client is gone"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_older_pr_set_is_closed_when_its_slug_matches_the_known_repo(pool: PgPool) {
+    let mut h = harness(pool, 20);
+    h.config.review.repo = Some("lassemand/nexus".into());
+    let (d, _sink) = h.start();
+    let github = FakePrStates::new(PrAnswer::Finished);
+    d.set_pr_states(github.clone());
+    let ours = pr_set(&h, "lassemand/nexus", 153, 48, false).await;
+    let other = pr_set(&h, "someone/else", 9, 48, false).await;
+
+    d.close_pass(true).await;
+
+    assert!(h.group(&ours).await.is_none());
+    assert!(
+        h.group(&other).await.is_some(),
+        "an unknown repo is never guessed"
+    );
+    assert_eq!(github.asked(), vec![("lassemand/nexus".to_string(), 153)]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_dirty_pr_set_worktree_gives_close_blocked(pool: PgPool) {
+    let h = harness(pool, 20);
+    let (d, sink) = h.start();
+    let github = FakePrStates::new(PrAnswer::Finished);
+    d.set_pr_states(github.clone());
+    let key = fallback_key("lassemand/nexus", 8);
+
+    sink.submit(pr_comment("lassemand/nexus", 8, "p1"));
+    assert!(
+        h.wait_for_group(&key, PATIENCE, |g| matches!(
+            g.state,
+            GroupState::Ready { .. }
+        ) && g.pending.is_empty())
+            .await,
+        "the comment never ran"
+    );
+    let (repo, number): (Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT pr_repo, pr_number FROM session_groups WHERE slug = $1")
+            .bind(key.slug())
+            .fetch_one(&h.pool)
+            .await
+            .expect("row");
+    assert_eq!(
+        (repo.as_deref(), number),
+        (Some("lassemand/nexus"), Some(8)),
+        "ingest records the pull request"
+    );
+
+    let worktree = h.group(&key).await.expect("group").worktree;
+    let stray = worktree.join("uncommitted.txt");
+    std::fs::write(&stray, "work in progress").unwrap();
+    sqlx::query(
+        "UPDATE session_groups SET last_active = now() - interval '2 days' WHERE slug = $1",
+    )
+    .bind(key.slug())
+    .execute(&h.pool)
+    .await
+    .expect("age");
+
+    d.close_pass(true).await;
+
+    let group = h.group(&key).await.expect("the set must stay");
+    assert!(group.close_blocked.is_some(), "close should be blocked");
+    assert!(stray.exists(), "the file must survive");
+    let (_, listing) = h
+        .sessions(SessionsCommand::List {
+            json: false,
+            closed: false,
+            limit: 20,
+        })
+        .await;
+    assert!(listing.contains("close blocked:"), "{listing}");
+
+    d.close_pass(true).await;
+    assert_eq!(github.asked().len(), 1, "a blocked set is not re-checked");
 }

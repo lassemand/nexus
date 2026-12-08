@@ -844,6 +844,34 @@ Set `cargoTargetDir: ""` to go back to one `target/` per worktree. To reclaim
 space, delete `/data/target` while no session is building. Old `target/`
 folders in existing worktrees are not used any more and can be deleted.
 
+## Closing finished sets
+
+The close sweep (`closeSweepMins`, `CONDUCTOR_CLOSE_SWEEP_MINS`, every 30
+minutes) closes a set once its work is over. It always goes through the same
+automatic close: never forced, queued events never discarded, and a dirty
+worktree left alone and shown as `close blocked`. A set with a Linear label
+closes when every issue in it is Done or Canceled.
+
+A per-pull-request set (`gh-<repo>-pr-<n>`, made for a comment on a pull
+request no set owns) has no Linear issues. The sweep closes it (NEX-325) once
+all three of these hold:
+
+* GitHub (`GET /repos/{owner}/{repo}/pulls/{n}` as the author app) says the
+  pull request is merged or closed;
+* the set has been idle (no turn, nothing queued) for
+  `CONDUCTOR_PR_SET_CLOSE_GRACE` (default `24h`; also `90m`, `3600s` or plain
+  minutes);
+* no tmux client is attached.
+
+A GitHub error never closes, and the next sweep tries again. The repo and
+number are stored on the set (`session_groups.pr_repo`, `pr_number`) when its
+first comment is queued. A set made before that column existed is matched only
+if its slug is exactly `fallback_key(<CONDUCTOR_REVIEW_REPO>, n)`. Any other
+set stays until `scripts/conductor sessions close <set>`. A new comment, or a
+reopened pull request, after the close starts a fresh set. Review sets
+(`review-*`) are closed by the review flow, as before. Outcomes are counted in
+`conductor_set_closes_total{kind="linear"|"pr",outcome}`.
+
 ## Single replica is a correctness requirement
 
 `replicas: 1` with `strategy: Recreate`, and both matter.
