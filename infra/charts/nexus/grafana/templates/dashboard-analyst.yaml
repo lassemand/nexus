@@ -758,7 +758,7 @@ data:
           "id": 19,
           "type": "stat",
           "title": "Claude token: days left",
-          "description": "Days until the Claude subscription token of the preparation, test and profile Jobs expires (CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT in the Secret analyst-credential-meta). Orange under 7 days, red under 1. No data means the analyst runs no Jobs (PREP_IMAGE unset) or the date was never readable (AnalystClaudeCredentialExpiryUnknown).",
+          "description": "Days until the Claude subscription token of the preparation, test and profile Jobs expires (CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT in the Secret analyst-credential-meta). Orange under 7 days, red under 1. No data means the analyst runs no Jobs (PREP_IMAGE unset) or the date could not be read on the last refresh (AnalystClaudeCredentialExpiryUnknown): a stale value is never shown.",
           "gridPos": {
             "x": 0,
             "y": 72,
@@ -812,7 +812,7 @@ data:
                 "type": "prometheus",
                 "uid": "nexus-prometheus"
               },
-              "expr": "(analyst_claude_credential_expiry_timestamp_seconds{job=\"analyst\"} - time()) / 86400"
+              "expr": "(analyst_claude_credential_expiry_timestamp_seconds{job=\"analyst\"} - time()) / 86400 and on() analyst_claude_credential_expiry_known{job=\"analyst\"} == 1"
             }
           ]
         },

@@ -229,7 +229,7 @@ startup and every 10 minutes (`analyst/src/credential.rs`):
 
 Alerts `AnalystClaudeCredentialExpiring` (under 7 days, for 1 h), `AnalystClaudeCredentialExpired` and
 `AnalystClaudeCredentialExpiryUnknown` (known 0 for 1 h); stat panel "Claude token: days left" on the "Analyst"
-dashboard, next to "Jobs stopped by the Claude usage limit (24h)". Without `PREP_IMAGE` neither gauge exists and
+dashboard (No data while the date is unknown), next to "Jobs stopped by the Claude usage limit (24h)". Without `PREP_IMAGE` neither gauge exists and
 no alert fires.
 
 ## analyst preparation Jobs
