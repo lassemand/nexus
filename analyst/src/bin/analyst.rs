@@ -83,7 +83,7 @@ async fn wait_for_signal() {
 async fn main() -> Result<()> {
     let _tracing = telemetry::trace::init("analyst").context("cannot start tracing")?;
     let config = Config::from_env().context("invalid configuration")?;
-    for warning in config.warnings() {
+    for warning in analyst::config::retired_settings(|name| std::env::var(name).ok()) {
         warn!("{warning}");
     }
     let profiles_enabled = config.profiles_enabled();

@@ -144,9 +144,6 @@ pub struct Config {
     pub api_port: u16,
     /// How long the code of a finished kernel is kept (`KERNEL_CODE_RETENTION`).
     pub kernel_code_retention: Duration,
-    /// Whether the retired `PROFILE_ENABLED` is still set, to any value. It has
-    /// no effect: profile runs are on whenever [`Config::profiles_enabled`].
-    pub profile_enabled_ignored: bool,
     /// The most profile Jobs at once, apart from the preparations
     /// (`PROFILE_MAX_CONCURRENT`).
     pub profile_max_concurrent: u32,
@@ -218,6 +215,19 @@ pub struct Config {
     pub profile_catchup_spread: Duration,
 }
 
+/// The warnings to log once at startup about retired settings that are still
+/// set (read through `lookup`) and no longer have an effect.
+pub fn retired_settings(lookup: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    let set = |name: &str| lookup(name).is_some_and(|value| !value.trim().is_empty());
+    let mut warnings = Vec::new();
+    if set("PROFILE_ENABLED") {
+        warnings.push(
+            "PROFILE_ENABLED no longer has an effect and is ignored: profile runs are on whenever PREP_IMAGE is set",
+        );
+    }
+    warnings
+}
+
 /// When, after entry, the bid is observed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Horizon {
@@ -272,17 +282,6 @@ impl Config {
     /// start Jobs (`PREP_IMAGE`) and profile Jobs have an upload URL.
     pub fn profiles_enabled(&self) -> bool {
         self.prep_image.is_some() && self.profile_upload_url.is_some()
-    }
-
-    /// The warnings to log once at startup about settings that have no effect.
-    pub fn warnings(&self) -> Vec<&'static str> {
-        let mut warnings = Vec::new();
-        if self.profile_enabled_ignored {
-            warnings.push(
-                "PROFILE_ENABLED no longer has an effect and is ignored: profile runs are on whenever PREP_IMAGE is set",
-            );
-        }
-        warnings
     }
 
     /// Reads the settings from the process environment.
@@ -424,7 +423,6 @@ impl Config {
                 duration("KERNEL_CODE_RETENTION", "30d")?,
             )?,
             api_port,
-            profile_enabled_ignored: text("PROFILE_ENABLED").is_some(),
             profile_max_concurrent: number("PROFILE_MAX_CONCURRENT", 1)?,
             profile_static_max_age: positive(
                 "PROFILE_STATIC_MAX_AGE",
@@ -573,7 +571,7 @@ mod tests {
         assert_eq!(config.prep_memory_limit, "4Gi");
         assert_eq!(config.api_port, 8081);
         assert!(!config.profiles_enabled());
-        assert!(config.warnings().is_empty());
+        assert!(retired_settings(lookup(&REQUIRED)).is_empty());
         assert_eq!(config.profile_max_concurrent, 1);
         assert_eq!(
             config.profile_static_max_age,
@@ -649,7 +647,7 @@ mod tests {
         ]);
         let config = Config::from_lookup(lookup(&pairs)).expect("valid");
         assert!(config.profiles_enabled());
-        assert!(config.warnings().is_empty());
+        assert!(retired_settings(lookup(&pairs)).is_empty());
     }
 
     #[test]
@@ -663,14 +661,15 @@ mod tests {
             ]);
             let config = Config::from_lookup(lookup(&pairs)).expect("starts normally");
             assert!(config.profiles_enabled(), "PROFILE_ENABLED={value}");
-            assert_eq!(config.warnings().len(), 1, "PROFILE_ENABLED={value}");
-            assert!(config.warnings()[0].contains("PROFILE_ENABLED"));
+            let warnings = retired_settings(lookup(&pairs));
+            assert_eq!(warnings.len(), 1, "PROFILE_ENABLED={value}");
+            assert!(warnings[0].contains("PROFILE_ENABLED"));
         }
         let mut pairs = REQUIRED.to_vec();
         pairs.push(("PROFILE_ENABLED", "true"));
         let config = Config::from_lookup(lookup(&pairs)).expect("valid");
         assert!(!config.profiles_enabled(), "no PREP_IMAGE, no profiles");
-        assert_eq!(config.warnings().len(), 1);
+        assert_eq!(retired_settings(lookup(&pairs)).len(), 1);
     }
 
     #[test]
