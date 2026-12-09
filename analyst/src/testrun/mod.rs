@@ -286,18 +286,28 @@ impl TestRuns {
     }
 
     async fn conclude(&self, test_run_id: i64, status: TestStatus, error: &str) {
+        let outcome = if status == TestStatus::Rejected {
+            "rejected"
+        } else {
+            "failed"
+        };
+        self.conclude_as(test_run_id, status, error, outcome).await;
+    }
+
+    async fn conclude_as(
+        &self,
+        test_run_id: i64,
+        status: TestStatus,
+        error: &str,
+        outcome: &'static str,
+    ) {
         match self
             .store
             .end_test_run(test_run_id, status, error, self.clock.now())
             .await
         {
             Ok(true) => {
-                warn!(test_run_id, status = status.as_str(), %error, "test run ended");
-                let outcome = if status == TestStatus::Rejected {
-                    "rejected"
-                } else {
-                    "failed"
-                };
+                warn!(test_run_id, status = status.as_str(), outcome, %error, "test run ended");
                 self.record_end(test_run_id, outcome).await;
             }
             Ok(false) => {}
@@ -440,7 +450,13 @@ impl TestRuns {
             "the preparation was aborted{}",
             detail.map(|d| format!(": {d}")).unwrap_or_default()
         );
-        self.conclude(test_run_id, TestStatus::Failed, &why).await;
+        let outcome = if result == RunResult::RateLimited {
+            "rate_limited"
+        } else {
+            "failed"
+        };
+        self.conclude_as(test_run_id, TestStatus::Failed, &why, outcome)
+            .await;
         Ok(closed)
     }
 

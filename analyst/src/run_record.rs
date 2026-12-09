@@ -5,7 +5,7 @@
 
 use serde_json::Value;
 
-use crate::store::{RunRecord, RunStats, Transcript};
+use crate::store::{FailureReason, RunRecord, RunStats, Transcript};
 
 /// The largest transcript stored, gzip-compressed, in bytes.
 pub const MAX_TRANSCRIPT_BYTES: usize = 8 * 1024 * 1024;
@@ -88,11 +88,25 @@ pub fn job_transcript(transcript: Option<&Value>) -> Option<Transcript> {
     })
 }
 
+/// Reads the Job's `failure_reason`, the machine-readable reason it gives for
+/// a run that ended without a result (`rate_limited`). An unknown value is
+/// logged and ignored: the run is then an ordinary failure.
+pub fn job_failure_reason(value: Option<&Value>) -> Option<FailureReason> {
+    let raw = value?.as_str()?;
+    let reason = FailureReason::parse(raw);
+    if reason.is_none() {
+        let shown: String = raw.chars().take(MAX_TEXT_CHARS).collect();
+        tracing::warn!(failure_reason = %shown, "an unknown failure_reason was ignored");
+    }
+    reason
+}
+
 /// What a Job sent about its run, from the body of an upload or an abort.
 pub fn from_body(body: &Value) -> RunRecord {
     RunRecord {
         stats: job_stats(body.get("stats")),
         transcript: job_transcript(body.get("transcript")),
+        failure_reason: job_failure_reason(body.get("failure_reason")),
     }
 }
 
@@ -128,6 +142,24 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn only_a_known_failure_reason_is_kept() {
+        let body =
+            json!({"abort": "Claude Code hit a usage limit", "failure_reason": "rate_limited"});
+        assert_eq!(
+            from_body(&body).failure_reason,
+            Some(FailureReason::RateLimited)
+        );
+        for other in [
+            json!({"failure_reason": "tired"}),
+            json!({"failure_reason": 429}),
+            json!({"failure_reason": null}),
+            json!({}),
+        ] {
+            assert_eq!(from_body(&other).failure_reason, None, "{other}");
+        }
+    }
 
     #[test]
     fn the_jobs_numbers_are_read() {

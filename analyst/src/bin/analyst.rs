@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use analyst::api::ApiState;
+use analyst::credential;
 use analyst::launcher::{JOB_TTL, PREP_SECRET};
 use analyst::metrics::{
     ACCEPT_BUCKETS, ENTRY_DELAY_BUCKETS, ENTRY_DELAY_SECONDS, KERNEL_ACCEPT_SECONDS,
@@ -169,6 +170,9 @@ async fn main() -> Result<()> {
         }
         _ => None,
     };
+    let credential_source = kube.as_ref().map(|(client, _)| {
+        credential::KubeMetaSource::new(client.clone(), client.default_namespace())
+    });
     let profile_launcher: Arc<dyn ProfileLauncher> = match (&kube, &config.profile_upload_url) {
         (Some((client, settings)), Some(upload_url)) if profiles_enabled => {
             Arc::new(KubeProfileLauncher::new(
@@ -329,6 +333,18 @@ async fn main() -> Result<()> {
         wait_for_signal().await;
         let _ = stop_tx.send(true);
     });
+
+    if let Some(source) = credential_source {
+        metrics::describe_gauge!(
+            credential::EXPIRY_GAUGE,
+            "Unix seconds at which the Claude subscription token of the Jobs expires"
+        );
+        metrics::describe_gauge!(
+            credential::KNOWN_GAUGE,
+            "1 when the Claude token's expiry date was read on the last refresh, 0 when not"
+        );
+        tokio::spawn(credential::run(Box::new(source), stop_rx.clone()));
+    }
 
     let registry = Arc::new(KernelRegistry::new());
     let ready = Arc::new(AtomicBool::new(false));

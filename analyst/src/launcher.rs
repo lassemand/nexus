@@ -38,10 +38,12 @@ pub const APP_NAME: &str = "analyst-prep";
 pub const RUN_ID_LABEL: &str = "analyst-prep/run-id";
 /// The label selector of preparation Jobs.
 pub const JOB_SELECTOR: &str = "app.kubernetes.io/name=analyst-prep";
-/// The secret holding `ANTHROPIC_API_KEY`, the only secret a Job sees.
+/// The secret holding `CLAUDE_CODE_OAUTH_TOKEN`, the only secret a Job sees.
 pub const PREP_SECRET: &str = "analyst-prep-secret";
-/// The key of the API key in [`PREP_SECRET`].
-pub const API_KEY_KEY: &str = "ANTHROPIC_API_KEY";
+/// The key of the Claude subscription token in [`PREP_SECRET`], and the
+/// variable a Job gets it in. A Job never gets `ANTHROPIC_API_KEY`: Claude Code
+/// prefers it over the token, so a leftover key would bill the API.
+pub const OAUTH_TOKEN_KEY: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// How long a finished Job is kept, so its logs can be read.
 pub const JOB_TTL: Duration = Duration::from_secs(24 * 3600);
 /// How long reading the profile may take before the preparation goes ahead
@@ -69,7 +71,7 @@ pub struct JobSettings {
     pub timeout: Duration,
     /// Where the Job uploads its kernel (`PREP_UPLOAD_URL`).
     pub upload_url: String,
-    /// The secret with the API key.
+    /// The secret with the Claude subscription token.
     pub secret_name: String,
     /// The Job's `ttlSecondsAfterFinished`.
     pub ttl: Duration,
@@ -301,13 +303,13 @@ pub(crate) fn env(name: &str, value: &str) -> EnvVar {
 }
 
 /// What differs between the Jobs of the preparation and of a profile: labels,
-/// annotations, the environment (without the API key) and the deadline.
+/// annotations, the environment (without the Claude token) and the deadline.
 pub(crate) struct JobPlan {
     /// Labels on the Job and its pod, besides [`APP_LABEL`].
     pub labels: BTreeMap<String, String>,
     /// Annotations on the Job.
     pub annotations: BTreeMap<String, String>,
-    /// The container's environment, besides the API key.
+    /// The container's environment, besides the Claude token.
     pub env: Vec<EnvVar>,
     /// The Job's `activeDeadlineSeconds`.
     pub timeout: Duration,
@@ -315,26 +317,26 @@ pub(crate) struct JobPlan {
 
 /// The Job for a plan: one pod, never retried by Kubernetes, killed after the
 /// timeout, no service account token, a read-only root filesystem, and no
-/// secret but the API key. Preparation and profile Jobs are both built here, so
+/// secret but the Claude subscription token. Preparation and profile Jobs are both built here, so
 /// they share one sandbox and the `analyst-prep` NetworkPolicy.
 pub(crate) fn assemble_job(settings: &JobSettings, name: &str, plan: JobPlan) -> Job {
     let mut labels = plan.labels;
     labels.insert(APP_LABEL.to_owned(), APP_NAME.to_owned());
     let annotations = plan.annotations;
-    let api_key = EnvVar {
-        name: API_KEY_KEY.to_owned(),
+    let oauth_token = EnvVar {
+        name: OAUTH_TOKEN_KEY.to_owned(),
         value: None,
         value_from: Some(EnvVarSource {
             secret_key_ref: Some(SecretKeySelector {
                 name: settings.secret_name.clone(),
-                key: API_KEY_KEY.to_owned(),
+                key: OAUTH_TOKEN_KEY.to_owned(),
                 optional: Some(false),
             }),
             ..EnvVarSource::default()
         }),
     };
     let mut env = plan.env;
-    env.push(api_key);
+    env.push(oauth_token);
     let container = Container {
         name: "prep".to_owned(),
         image: Some(settings.image.clone()),
@@ -922,48 +924,87 @@ mod tests {
             .filter_map(|from| from.secret_key_ref.as_ref())
             .map(|r| (r.name.as_str(), r.key.as_str()))
             .collect();
-        assert_eq!(secrets, [(PREP_SECRET, API_KEY_KEY)]);
+        assert_eq!(secrets, [(PREP_SECRET, OAUTH_TOKEN_KEY)]);
         assert_eq!(env.len(), 4);
     }
 
+    /// A live preparation and a test run's preparation: the exact environment,
+    /// the Claude subscription token from the secret, never `ANTHROPIC_API_KEY`
+    /// (Claude Code would prefer it and bill the API), no Linear key or setting,
+    /// and no whole secret mounted as environment.
     #[test]
-    fn a_preparation_job_never_gets_a_linear_key() {
+    fn every_preparation_job_gets_the_subscription_token_and_never_an_api_key() {
         let token = UploadToken::generate().expect("token");
-        let job = build_job(
-            &settings(),
-            &request(),
-            "analyst-prep-42-abcdef",
-            "{}",
-            &token,
-        );
-        let json = serde_json::to_string(&job).expect("json").to_lowercase();
-        assert!(!json.contains("linear"), "{json}");
-        let container = &job
-            .spec
-            .as_ref()
-            .expect("spec")
-            .template
-            .spec
-            .as_ref()
-            .expect("pod")
-            .containers[0];
-        assert!(container.env_from.is_none());
-        let mut names: Vec<&str> = container
-            .env
-            .iter()
-            .flatten()
-            .map(|var| var.name.as_str())
-            .collect();
-        names.sort_unstable();
-        assert_eq!(
-            names,
-            [
-                "ANTHROPIC_API_KEY",
-                "PREP_INPUT",
-                "PREP_UPLOAD_TOKEN",
-                "PREP_UPLOAD_URL"
-            ]
-        );
+        let mut test_request = request();
+        test_request.test = Some(crate::scheduler::TestMode {
+            test_run_id: 3,
+            cutoff: at("2027-01-27T18:30:00Z"),
+        });
+        let live = [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "PREP_INPUT",
+            "PREP_UPLOAD_TOKEN",
+            "PREP_UPLOAD_URL",
+        ];
+        let test = [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "PREP_INPUT",
+            "PREP_TEST_CUTOFF",
+            "PREP_UPLOAD_TOKEN",
+            "PREP_UPLOAD_URL",
+        ];
+        let cases: [(&str, PrepRequest, &[&str]); 2] =
+            [("live", request(), &live), ("test", test_request, &test)];
+        for (kind, request, expected) in cases {
+            let job = build_job(
+                &settings(),
+                &request,
+                "analyst-prep-42-abcdef",
+                "{}",
+                &token,
+            );
+            let json = serde_json::to_string(&job).expect("json").to_lowercase();
+            assert!(!json.contains("linear"), "{kind}: {json}");
+            assert!(!json.contains("anthropic_api_key"), "{kind}: {json}");
+            let container = &job
+                .spec
+                .as_ref()
+                .expect("spec")
+                .template
+                .spec
+                .as_ref()
+                .expect("pod")
+                .containers[0];
+            assert!(container.env_from.is_none(), "{kind}");
+            let mut names: Vec<&str> = container
+                .env
+                .iter()
+                .flatten()
+                .map(|var| var.name.as_str())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "{kind}");
+            let oauth = container
+                .env
+                .iter()
+                .flatten()
+                .find(|var| var.name == OAUTH_TOKEN_KEY)
+                .expect("the token variable");
+            assert_eq!(
+                oauth.value, None,
+                "{kind}: the token never sits in the spec"
+            );
+            let secret = oauth
+                .value_from
+                .as_ref()
+                .and_then(|from| from.secret_key_ref.as_ref())
+                .expect("a secretKeyRef");
+            assert_eq!(
+                (secret.name.as_str(), secret.key.as_str()),
+                (PREP_SECRET, OAUTH_TOKEN_KEY),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

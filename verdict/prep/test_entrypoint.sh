@@ -78,6 +78,28 @@ cat > "$tmp/fake-claude" <<'SH'
 # writes a kernel.json, aborts, or fails, as FAKE_MODE says.
 if [[ "${1:-}" == "--version" ]]; then echo "2.1.285 (Claude Code)"; exit 0; fi
 if [[ "${1:-}" == "-p" ]]; then printf '%s' "$2" > "$WORK/prompt-seen.txt"; fi
+[[ "$CLAUDE_CODE_OAUTH_TOKEN" == sk-ant-oat01-test ]] || { echo "fake claude: no subscription token" >&2; exit 64; }
+[[ -z "${ANTHROPIC_API_KEY+set}" ]] || { echo "fake claude: an API key reached the Job" >&2; exit 64; }
+# A run that ends on a usage limit, as Claude Code reports it: the API's 429 on
+# the assistant message and on the result. A run whose model merely writes
+# about limits (text_only) is an ordinary failure.
+limited() {
+  echo '{"type":"system","subtype":"init","model":"claude-opus-5-5-fake","claude_code_version":"2.1.285","session_id":"s1"}'
+  case "$1" in
+    rate_limit) echo '{"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"x"}]}}'
+      echo '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"num_turns":3,"result":"x","usage":{"input_tokens":10,"output_tokens":5}}' ;;
+    event) echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"}}'
+      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":3,"usage":{"input_tokens":10,"output_tokens":5}}' ;;
+    text_only) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"rate limit usage limit 429"}]}}'
+      echo '{"type":"result","subtype":"success","is_error":true,"api_error_status":500,"num_turns":3,"result":"rate limit reached","usage":{"input_tokens":10,"output_tokens":5}}' ;;
+  esac
+  exit 1
+}
+case "${FAKE_MODE:-}" in
+  rate_limited|profile_rate_limited) limited rate_limit ;;
+  rate_limit_event) limited event ;;
+  text_only_limit) limited text_only ;;
+esac
 args=" $* "
 if [[ "$args" == *" --agent profiler "* ]]; then
   n="$(ls "$FAKE_ARGS_DIR" 2>/dev/null | wc -l)"
@@ -172,7 +194,7 @@ run_entrypoint() {
     CGROUP_DIR="${CGROUP_FOR_TEST:-$tmp/cg-full}" \
     ${TRANSCRIPT_CAP:+PREP_TRANSCRIPT_MAX_BYTES="$TRANSCRIPT_CAP"} \
     ${TEST_CUTOFF_FOR_TEST:+PREP_TEST_CUTOFF="$TEST_CUTOFF_FOR_TEST"} \
-    ANTHROPIC_API_KEY=unused PREP_UPLOAD_URL="http://127.0.0.1:$port/upload" PREP_UPLOAD_TOKEN="secret-token" \
+    CLAUDE_CODE_OAUTH_TOKEN="${TOKEN_FOR_TEST-sk-ant-oat01-test}" PREP_UPLOAD_URL="http://127.0.0.1:$port/upload" PREP_UPLOAD_TOKEN="secret-token" \
     PREP_INPUT="$input" bash "$repo/verdict/prep/entrypoint.sh" > "$tmp/out-$mode.log" 2>&1
 }
 
@@ -273,6 +295,25 @@ echo "== a failing Claude Code fails the Job and uploads nothing"
 if run_entrypoint fail; then fail "expected a failure"; fi
 [[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded after a failure"
 
+echo "== a missing subscription token fails the Job before anything runs"
+if TOKEN_FOR_TEST= run_entrypoint ok; then fail "expected a failure without CLAUDE_CODE_OAUTH_TOKEN"; fi
+grep -q "CLAUDE_CODE_OAUTH_TOKEN is not set" "$tmp/out-ok.log" || fail "the missing token was not explained: $(cat "$tmp/out-ok.log")"
+[[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded without a token"
+grep -q "starting Claude Code" "$tmp/out-ok.log" && fail "Claude Code ran without a token"
+
+echo "== a run that ends on a usage limit is reported as rate_limited, then fails the Job"
+for mode in rate_limited rate_limit_event; do
+  if run_entrypoint "$mode"; then fail "$mode: expected the Job to fail"; fi
+  up="$tmp/uploads/0.json"
+  [[ -f "$up" ]] || { cat "$tmp/out-$mode.log" >&2; fail "$mode: nothing was reported"; }
+  jq -e '.failure_reason == "rate_limited" and (.abort | length > 0) and .stats.turns == 3' "$up" >/dev/null || fail "$mode: wrong report: $(jq -c 'del(.transcript)' "$up")"
+  jq -e '.transcript.gzip_base64 | length > 10' "$up" >/dev/null || fail "$mode: no transcript"
+done
+
+echo "== a failure whose model text only mentions a limit is an ordinary failure"
+if run_entrypoint text_only_limit; then fail "expected a failure"; fi
+[[ -z "$(ls "$tmp/uploads")" ]] || fail "a failure without Claude Code's error fields was reported as rate_limited"
+
 echo "== a run with no kernel.json fails the Job"
 if run_entrypoint nokernel; then fail "expected a failure"; fi
 [[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded without a kernel"
@@ -300,7 +341,7 @@ run_profile() {
     PROFILE_SCHEMA_SRC="$repo/analyst/profile/schema.json" \
     MFN_BASE="http://127.0.0.1:$port" CLAUDE_BIN="$tmp/fake-claude" FAKE_MODE="$mode" FAKE_ARGS_DIR="$tmp/fake-args" \
     CGROUP_DIR="$tmp/cg-full" ${PROFILE_ENV:-} \
-    ANTHROPIC_API_KEY=unused PREP_UPLOAD_URL="http://127.0.0.1:$port/profiles" PREP_UPLOAD_TOKEN="secret-token" \
+    CLAUDE_CODE_OAUTH_TOKEN="${TOKEN_FOR_TEST-sk-ant-oat01-test}" PREP_UPLOAD_URL="http://127.0.0.1:$port/profiles" PREP_UPLOAD_TOKEN="secret-token" \
     PROFILE_MODE="${PROFILE_MODE_FOR_TEST:-static}" PROFILE_INPUT="${PROFILE_INPUT_FOR_TEST:-$profile_input}" \
     bash "$repo/verdict/prep/entrypoint.sh" > "$tmp/out-p-$mode.log" 2>&1
 }
@@ -387,6 +428,15 @@ if run_profile profile_nofacts; then fail "expected a failure without facts.json
 [[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded without facts"
 if PROFILE_MODE_FOR_TEST=weekly run_profile profile_ok; then fail "expected a failure for PROFILE_MODE=weekly"; fi
 [[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded for an unsupported mode"
+
+echo "== a profile run without the token fails before anything runs"
+if TOKEN_FOR_TEST= run_profile profile_ok; then fail "expected a failure without CLAUDE_CODE_OAUTH_TOKEN"; fi
+grep -q "CLAUDE_CODE_OAUTH_TOKEN is not set" "$tmp/out-p-profile_ok.log" || fail "the missing token was not explained"
+[[ -z "$(ls "$tmp/fake-args")" && -z "$(ls "$tmp/uploads")" ]] || fail "a profile run went ahead without a token"
+
+echo "== a profile run that ends on a usage limit is reported as rate_limited"
+if run_profile profile_rate_limited; then fail "expected the profile Job to fail"; fi
+jq -e '.failure_reason == "rate_limited" and (.abort | length > 0)' "$tmp/uploads/0.json" >/dev/null || fail "profile rate limit not reported: $(cat "$tmp/uploads/0.json" 2>/dev/null | jq -c 'del(.transcript)')"
 
 dynamic_input="$(jq -n '{mode: "dynamic",
    company: {ticker: "ACM", exchange_mic: "XSTO", name: "Acme", isin: null, mfn_slug: "acme", currency: "SEK",

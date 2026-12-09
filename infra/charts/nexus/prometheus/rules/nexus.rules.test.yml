@@ -1728,7 +1728,98 @@ tests:
               severity: warning
             exp_annotations:
               summary: "10 kernel preparations failed in 6 hours"
-              description: "Preparations fail by reason (launch, failed, timed_out, rejected). Read the Job logs in namespace analyst and the Anthropic key in analyst-prep-secret."
+              description: "Preparations fail by reason (launch, failed, timed_out, rejected, rate_limited). rate_limited means the Claude subscription's usage limit was reached: the runs retry by the usual rules and there is no fallback credential. Otherwise read the Job logs in namespace analyst and the token in analyst-prep-secret."
+
+  - name: AnalystPrepFailing counts rate-limited preparations
+    input_series:
+      - series: 'analyst_prep_failed_total{job="analyst",reason="rate_limited"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AnalystPrepFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "10 kernel preparations failed in 6 hours"
+              description: "Preparations fail by reason (launch, failed, timed_out, rejected, rate_limited). rate_limited means the Claude subscription's usage limit was reached: the runs retry by the usual rules and there is no fallback credential. Otherwise read the Job logs in namespace analyst and the token in analyst-prep-secret."
+
+  - name: AnalystClaudeCredentialExpiring is quiet with 8 days left
+    input_series:
+      - series: 'analyst_claude_credential_expiry_timestamp_seconds{job="analyst"}'
+        values: '691200x200'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: AnalystClaudeCredentialExpiring
+        exp_alerts: []
+
+  - name: AnalystClaudeCredentialExpiring fires after 1h with 6 days left
+    input_series:
+      - series: 'analyst_claude_credential_expiry_timestamp_seconds{job="analyst"}'
+        values: '518400x200'
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: AnalystClaudeCredentialExpiring
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: AnalystClaudeCredentialExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: analyst
+            exp_annotations:
+              summary: "The analyst's Claude token expires in 5d 22h 59m 0s"
+              description: "Every preparation, test and profile Job fails once the token expires. Create a new one with `claude setup-token` and store it with its date in Vault nexus/analyst-prep (analyst chart README, \"Claude subscription token\"); no restart is needed."
+
+  - name: AnalystClaudeCredentialExpired fires when the date has passed
+    input_series:
+      - series: 'analyst_claude_credential_expiry_timestamp_seconds{job="analyst"}'
+        values: '100x200'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: AnalystClaudeCredentialExpired
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: AnalystClaudeCredentialExpired
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: analyst
+            exp_annotations:
+              summary: "The analyst's Claude token has expired"
+              description: "Every preparation, test and profile Job fails until the token is replaced. Store a new `claude setup-token` token and its date in Vault nexus/analyst-prep (analyst chart README, \"Claude subscription token\")."
+
+  - name: AnalystClaudeCredentialExpiryUnknown fires after 1h unknown and is quiet while known
+    input_series:
+      - series: 'analyst_claude_credential_expiry_timestamp_seconds{job="analyst"}'
+        values: '5184000x200'
+      - series: 'analyst_claude_credential_expiry_known{job="analyst"}'
+        values: '1x30 0x170'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: AnalystClaudeCredentialExpiryUnknown
+        exp_alerts: []
+      - eval_time: 89m
+        alertname: AnalystClaudeCredentialExpiryUnknown
+        exp_alerts: []
+      - eval_time: 95m
+        alertname: AnalystClaudeCredentialExpiryUnknown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: analyst
+            exp_annotations:
+              summary: "The expiry date of the analyst's Claude token is unknown"
+              description: "The analyst cannot read CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT from the Secret analyst-credential-meta (missing, not an RFC 3339 date, or no RBAC). Store the date with the token in Vault nexus/analyst-prep. The analyst log has the reason (\"Claude credential expiry unknown\")."
+
+  - name: AnalystClaudeCredentialExpiryUnknown is quiet without the gauges (no PREP_IMAGE)
+    input_series:
+      - series: 'up{job="analyst"}'
+        values: '1x200'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: AnalystClaudeCredentialExpiryUnknown
+        exp_alerts: []
 
   - name: AnalystPrepFailing is silent below 3
     input_series:
@@ -2172,7 +2263,7 @@ tests:
               exchange_mic: XSTO
             exp_annotations:
               summary: "The dynamic profile of OLD:XSTO is 4d 3h 58m 20s old"
-              description: "No dynamic profile refresh of this company has succeeded for more than twice PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old). See analyst_profile_runs_total{kind=\"dynamic\"} by outcome, the profile Jobs analyst-profile-* in namespace analyst and the Anthropic key in analyst-prep-secret."
+              description: "No dynamic profile refresh of this company has succeeded for more than twice PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old). See analyst_profile_runs_total{kind=\"dynamic\"} by outcome (rate_limited: the Claude subscription's usage limit), the profile Jobs analyst-profile-* in namespace analyst and the token in analyst-prep-secret."
 
   - name: AnalystProfileStale counts from the static profile when no dynamic refresh ever succeeded
     interval: 1h
@@ -2193,7 +2284,7 @@ tests:
               exchange_mic: XSTO
             exp_annotations:
               summary: "The dynamic profile of STAT:XSTO is 4d 3h 58m 20s old"
-              description: "No dynamic profile refresh of this company has succeeded for more than twice PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old). See analyst_profile_runs_total{kind=\"dynamic\"} by outcome, the profile Jobs analyst-profile-* in namespace analyst and the Anthropic key in analyst-prep-secret."
+              description: "No dynamic profile refresh of this company has succeeded for more than twice PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old). See analyst_profile_runs_total{kind=\"dynamic\"} by outcome (rate_limited: the Claude subscription's usage limit), the profile Jobs analyst-profile-* in namespace analyst and the token in analyst-prep-secret."
 
   - name: AnalystProfileStale is silent when the dynamic profile is fresh, even if the static one is old
     interval: 1h

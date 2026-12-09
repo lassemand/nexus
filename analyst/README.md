@@ -66,7 +66,7 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PROFILE_MAX_CONCURRENT` | `1` | Most profile Jobs at once, apart from the preparation slots. |
 | `PROFILE_STATIC_MAX_AGE` | `365d` | A static profile older than this is rebuilt when its company is registered again. |
 | `PROFILE_STATIC_MODEL` | `opus` | The model of a static profile Job. |
-| `PROFILE_STATIC_BUDGET_USD` | `10` | The Claude Code budget of a static profile Job (per Claude Code run; a corrected upload runs it a second time). |
+| `PROFILE_STATIC_BUDGET_USD` | `10` | The Claude Code budget of a static profile Job (per Claude Code run; a corrected upload runs it a second time). A cap on the size of one run in Claude Code's cost estimate; nothing is billed on the subscription ("Claude subscription and usage limits"). |
 | `PROFILE_STATIC_MAX_TURNS` | `80` | The turn limit of a static profile Job. |
 | `PROFILE_STATIC_TIMEOUT` | `45m` | The Job's `activeDeadlineSeconds` for a static profile. |
 | `PROFILE_UPLOAD_URL` | `PREP_UPLOAD_URL` with `/kernels` replaced by `/profiles` | Where a profile Job uploads its facts. |
@@ -83,7 +83,7 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PROFILE_DAILY_WINDOW` | `00:00-24:00` | The hours of the Europe/Stockholm day scheduled refreshes are placed in (`HH:MM-HH:MM`, `24:00` allowed as the end; it must end after it starts). |
 | `PROFILE_EVENT_REFRESH` | `true` | An announcement that reads like a board or management change queues a refresh of that section (with `PROFILE_DYNAMIC_ENABLED`). |
 | `PROFILE_DYNAMIC_MODEL` | `sonnet` | The model of a dynamic or section Job. |
-| `PROFILE_DYNAMIC_BUDGET_USD` | `3` | The Claude Code budget of a dynamic or section Job (per Claude Code run; a corrected upload runs it twice). |
+| `PROFILE_DYNAMIC_BUDGET_USD` | `3` | The Claude Code budget of a dynamic or section Job (per Claude Code run; a corrected upload runs it twice). A cap on the size of one run, like `PROFILE_STATIC_BUDGET_USD`. |
 | `PROFILE_DYNAMIC_MAX_TURNS` | `60` | The turn limit of a dynamic or section Job. |
 | `PROFILE_DYNAMIC_TIMEOUT` | `30m` | The `activeDeadlineSeconds` of a dynamic or section Job. |
 | `PROFILE_CATCHUP_SPREAD` | `4h` | Over how long the refreshes missed while the analyst was down are spread. |
@@ -122,6 +122,41 @@ Every tick, and right after a note is stored, one pass:
    soonest report first. A `PrepLauncher` starts each, with the notes that apply to the report:
    `KubeLauncher` when `PREP_IMAGE` is set, else `NoopLauncher`, which starts nothing.
 
+## Claude subscription and usage limits
+
+Every Job the analyst starts (preparation, test run, static, dynamic and section profile) runs
+Claude Code on the analyst's own Claude subscription token (`CLAUDE_CODE_OAUTH_TOKEN`, from
+`claude setup-token`), never on an API key, and there is no fallback credential (NEX-330; how to
+store and rotate it, and the rollout: the chart README, "Claude subscription token").
+
+**Expiry.** The token is valid for about a year and cannot renew itself. `src/credential.rs`
+reads its date (`CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT`, RFC 3339 date or date-time, a date alone
+meaning 00:00 UTC, as conductor reads its own) from the Secret `analyst-credential-meta` through
+the Kubernetes API, at startup and every 10 minutes, so a rotation needs no restart. It runs only
+with `PREP_IMAGE` set (no Jobs, no token) and exports
+`analyst_claude_credential_expiry_timestamp_seconds` and `analyst_claude_credential_expiry_known`
+(0, and a warning in the log, when the Secret, the key or a valid date is missing; the expiry
+gauge then keeps its last value, as a gauge cannot be removed).
+
+**Usage limits.** A Job whose Claude Code run fails on a usage or rate limit says so in a
+machine-readable way: the entrypoint reads Claude Code's own error fields (the result's
+`api_error_status` 429, an assistant message with `error: "rate_limit"` or `api_error_status`
+429, or a `rate_limit_event` with status `rejected`; never the model's text) and posts an abort
+with `failure_reason: "rate_limited"`, its stats and transcript (`verdict/prep/README.md`). The
+analyst stores the run as `failed` with `failure_reason = 'rate_limited'` (`prep_runs`,
+`profile_runs`; NULL for every other run; an unknown value is logged and ignored) and counts it
+under outcome `rate_limited` in `analyst_prep_runs_total`, `analyst_profile_runs_total` and
+`analyst_test_runs_total`, and under reason `rate_limited` in `analyst_prep_failed_total`. The
+retries are the existing ones: a preparation is retried after the usual backoff while attempts and
+lead time allow, so a live preparation can miss its report while the subscription is exhausted.
+
+**Budgets** (`--max-budget-usd`: `PREP_MAX_BUDGET_USD` in the image, `PROFILE_STATIC_BUDGET_USD`,
+`PROFILE_DYNAMIC_BUDGET_USD`) keep their settings and defaults. Nothing is billed on a
+subscription; they cap the size of one run in Claude Code's cost estimate. Claude Code 2.1.285,
+which the image pins, checks the budget against that estimate whatever the credential; this was
+read from the client and is still to be confirmed by a live run on the token. Should it not hold,
+the turn limit and the Job's deadline are the cap.
+
 ## The launcher and the Job watcher
 
 `KubeLauncher` (`src/launcher.rs`) creates one Job per run in `PREP_NAMESPACE`, named
@@ -131,9 +166,11 @@ Every tick, and right after a note is stored, one pass:
   `analyst-prep` selects it) and `analyst-prep/run-id: <run id>`;
 * `backoffLimit: 0` (a failure is retried by the scheduler, never by Kubernetes),
   `activeDeadlineSeconds = PREP_TIMEOUT`, `ttlSecondsAfterFinished` one day so the logs can be read;
-* env `PREP_UPLOAD_URL`, `PREP_UPLOAD_TOKEN`, `PREP_INPUT`, and `ANTHROPIC_API_KEY` from the
-  secret `analyst-prep-secret` (Vault key `nexus/analyst-prep`); no service account token, no
-  other secret, non-root (uid 1000), no capabilities, a read-only root filesystem with `emptyDir`
+* env `PREP_UPLOAD_URL`, `PREP_UPLOAD_TOKEN`, `PREP_INPUT` (and `PREP_TEST_CUTOFF` for a test
+  run), and `CLAUDE_CODE_OAUTH_TOKEN`, the analyst's Claude subscription token, from the secret
+  `analyst-prep-secret` (`secretKeyRef`, Vault key `nexus/analyst-prep`); **never**
+  `ANTHROPIC_API_KEY`, which Claude Code would prefer and bill on the API (tests check the exact
+  environment of every kind of Job); no service account token, no other secret, non-root (uid 1000), no capabilities, a read-only root filesystem with `emptyDir`
   volumes at `/work` and `/tmp` (the only writable paths, as the image expects);
 * requests `PREP_CPU_REQUEST` / `PREP_MEMORY_REQUEST`, a `PREP_MEMORY_LIMIT` memory limit.
 
@@ -380,7 +417,7 @@ one warning at startup.
   without an accepted upload (`failed`, `no_upload`) or is gone (`job_missing`, `launch_lost` when it
   never got a Job). A run whose upload was accepted is already `succeeded`.
 * **Metrics**: `analyst_profile_runs_total{kind,trigger,outcome}` (`succeeded`, `failed`,
-  `timed_out`, `cancelled`, `launch_failed`, `no_upload`, `job_missing`),
+  `rate_limited` (an abort with `failure_reason: "rate_limited"`), `timed_out`, `cancelled`, `launch_failed`, `no_upload`, `job_missing`),
   `analyst_profile_run_seconds{kind}` (launch to end), `analyst_profile_queue_depth`,
   `analyst_profile_jobs_started_total`, and the upload counter above. Logs carry `ticker`,
   `exchange_mic` and `run_id`.
@@ -619,7 +656,8 @@ kernels follow the 30-day code retention. The tick (`TestRuns::run`) starts queu
 and simulates the rest, so a restart resumes where a run was; a run's Job ending without an upload is
 reported by the Job watcher like any other and fails the run.
 
-Metrics: `analyst_test_runs_total{outcome}` (`done`, `rejected`, `failed`) and `analyst_test_run_seconds`.
+Metrics: `analyst_test_runs_total{outcome}` (`done`, `rejected`, `failed`, `rate_limited` for a
+preparation that hit the Claude usage limit) and `analyst_test_run_seconds`.
 Every step runs in its own root span with `nexus.test_run_id`, never linked to a live release's trace; a
 test upload is not counted in the live `analyst_kernel_*` metrics.
 

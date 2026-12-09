@@ -201,14 +201,36 @@ bounds (`RUN_BUCKETS` from 1 µs to 100 ms, `LOAD_BUCKETS` from 0.1 ms to 2.5 s)
 The scheduler (`analyst/src/scheduler.rs`) decides, per upcoming report, when to start preparing
 a kernel (`PREP_LEAD` before it, 12 h by default), and records `analyst_targets{status}` (gauge, every
 status every pass, 0 when empty), `analyst_prep_started_total`, `analyst_prep_failed_total{reason}`
-(`launch`, `failed`, `timed_out`, `rejected`) and `analyst_next_report_seconds` (gauge: seconds until the
-soonest report that has no ready kernel, -1 when there is none). The notes consumer records
-`analyst_test_runs_total{outcome}` (`done`, `rejected`, `failed`) counts the test runs that ended and
+(`launch`, `failed`, `timed_out`, `rejected`, `rate_limited`), `analyst_prep_runs_total{outcome}` (every live
+preparation run that ended: `succeeded`, `failed`, `timed_out`, `rejected`, `rate_limited`, `launch`,
+`already_released`; each outcome exported as 0 from startup) and `analyst_next_report_seconds` (gauge: seconds
+until the soonest report that has no ready kernel, -1 when there is none). The notes consumer records
+`analyst_notes_total{outcome}` (`stored`, `duplicate`, `rejected_unregistered`, `rejected_too_large`,
+`rejected_invalid`). Settings and behaviour: `analyst/README.md`.
+
+`analyst_test_runs_total{outcome}` (`done`, `rejected`, `failed`, `rate_limited`) counts the test runs that ended and
 `analyst_test_run_seconds{outcome}` (histogram, 30 s to 90 min) their time from queued to ended; a test run's
 uploads are not counted in the `analyst_kernel_*` metrics, which stay live (`analyst/README.md`, "Test runs").
 
-`analyst_notes_total{outcome}` (`stored`, `duplicate`, `rejected_unregistered`, `rejected_too_large`,
-`rejected_invalid`). Settings and behaviour: `analyst/README.md`.
+`rate_limited` (NEX-330) is a run whose Job reported, from Claude Code's own error fields, that it ended on a usage
+or rate limit of the analyst's Claude subscription (`failure_reason` in `prep_runs` and `profile_runs`); it is a
+failure apart from the others and is retried like one. `analyst_profile_runs_total` has the same outcome.
+
+## analyst Claude credential
+
+With `PREP_IMAGE` set the analyst reads the expiry date of its Jobs' Claude subscription token
+(`CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT` in the Secret `analyst-credential-meta`, through the Kubernetes API) at
+startup and every 10 minutes (`analyst/src/credential.rs`):
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `analyst_claude_credential_expiry_timestamp_seconds` | none | Unix seconds at which the token expires (an RFC 3339 date-time, or a date alone as 00:00 UTC). **Never set** while no date was ever readable. A gauge cannot be removed, so once set it keeps its last value if the date later becomes unreadable; `analyst_claude_credential_expiry_known` shows that. |
+| `analyst_claude_credential_expiry_known` | none | 1 when the date was read on the last refresh, 0 when not (Secret or key missing, not a date, no RBAC; logged at warn). |
+
+Alerts `AnalystClaudeCredentialExpiring` (under 7 days, for 1 h), `AnalystClaudeCredentialExpired` and
+`AnalystClaudeCredentialExpiryUnknown` (known 0 for 1 h); stat panel "Claude token: days left" on the "Analyst"
+dashboard (No data while the date is unknown), next to "Jobs stopped by the Claude usage limit (24h)". Without `PREP_IMAGE` neither gauge exists and
+no alert fires.
 
 ## analyst preparation Jobs
 

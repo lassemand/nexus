@@ -275,7 +275,7 @@ async fn write_record(
              status = $2, detail = $3, finished_at = $4, claude_code_version = $5, model = $6,
              cpu_seconds = $7, memory_peak_bytes = $8, wall_seconds = $9, claude_seconds = $10,
              turns = $11, input_tokens = $12, output_tokens = $13,
-             facts_stored = $14, facts_unchanged = $15
+             facts_stored = $14, facts_unchanged = $15, failure_reason = $16
          WHERE id = $1",
     )
     .bind(run_id)
@@ -293,6 +293,11 @@ async fn write_record(
     .bind(stats.output_tokens)
     .bind(stored.map(|s| i32::try_from(s.stored).unwrap_or(i32::MAX)))
     .bind(stored.map(|s| i32::try_from(s.unchanged).unwrap_or(i32::MAX)))
+    .bind(
+        record
+            .failure_reason
+            .map(crate::store::FailureReason::as_str),
+    )
     .execute(&mut *conn)
     .await?;
     if let Some(transcript) = &record.transcript {

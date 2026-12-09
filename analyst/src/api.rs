@@ -33,7 +33,7 @@ use crate::metrics;
 use crate::registry::KernelRegistry;
 use crate::runtime::{KernelRuntime, LoadedKernel};
 use crate::scheduler::{RunResult, Scheduler, SchedulerError};
-use crate::store::{ClosedRun, NewKernel, RunRecord, Store, UploadRun};
+use crate::store::{ClosedRun, FailureReason, NewKernel, RunRecord, Store, UploadRun};
 
 /// The largest upload body accepted: a module and a transcript of up to 8 MiB
 /// each, base64 encoded, and the source, tests and fixtures.
@@ -199,6 +199,10 @@ async fn abort(state: &ApiState, run: &UploadRun, reason: &str, record: &RunReco
     let run_id = run.id;
     let live = run.test_run_id.is_none();
     let reason = clipped(reason.trim());
+    let result = match record.failure_reason {
+        Some(FailureReason::RateLimited) => RunResult::RateLimited,
+        None => RunResult::Failed,
+    };
     let closed = if reason == ALREADY_RELEASED {
         state
             .scheduler
@@ -207,16 +211,16 @@ async fn abort(state: &ApiState, run: &UploadRun, reason: &str, record: &RunReco
     } else {
         state
             .scheduler
-            .finish_recorded(run_id, RunResult::Failed, Some(&reason), record)
+            .finish_recorded(run_id, result, Some(&reason), record)
             .await
     };
     match closed {
         Ok(closed) => {
             if live {
                 metrics::kernel_upload("aborted");
-                metrics::prep_run_stats(closed.image.as_deref(), "failed", &record.stats);
+                metrics::prep_run_stats(closed.image.as_deref(), result.reason(), &record.stats);
             }
-            info!(run_id, %reason, "the preparation was aborted");
+            info!(run_id, %reason, outcome = result.reason(), "the preparation was aborted");
             (StatusCode::OK, Json(json!({ "status": "aborted" }))).into_response()
         }
         Err(SchedulerError::NotRunning(_)) => conflict(),

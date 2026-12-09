@@ -988,6 +988,31 @@ async fn an_abort_fails_the_run_and_cancels_nothing(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn a_rate_limited_preparation_fails_the_run_with_its_reason(pool: PgPool) {
+    let lab = Lab::start(pool, Ok(good_bars()), 1).await;
+    lab.history().await;
+    let id = lab.start_run().await;
+    lab.tests.tick().await;
+    let (status, body) = lab
+        .post_upload(
+            &lab.token(),
+            &json!({"abort": "Claude Code hit a usage limit", "failure_reason": "rate_limited"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (_, run) = lab.get_admin(&format!("/tests/{id}")).await;
+    assert_eq!(run["status"], "failed");
+    let (outcome, reason): (String, Option<String>) =
+        sqlx::query_as("SELECT outcome, failure_reason FROM prep_runs WHERE test_run_id = $1")
+            .bind(id)
+            .fetch_one(&lab.w.analyst)
+            .await
+            .expect("the test run's preparation");
+    assert_eq!(outcome, "failed");
+    assert_eq!(reason.as_deref(), Some("rate_limited"));
+}
+
+#[sqlx::test]
 async fn a_preparation_job_that_fails_fails_the_run(pool: PgPool) {
     let lab = Lab::start(pool, Ok(good_bars()), 1).await;
     lab.history().await;

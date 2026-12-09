@@ -16,6 +16,7 @@ use crate::api::{
     bearer, clipped, constant_time_eq, error, payload_too_large, ApiState, MAX_UPLOAD_BYTES,
 };
 use crate::metrics;
+use crate::store::FailureReason;
 
 fn outcome(label: &'static str) {
     metrics::profile_upload(label);
@@ -143,8 +144,12 @@ pub(crate) async fn post_profile_facts(
         {
             Ok(()) => {
                 outcome("aborted");
-                metrics::profile_run_ended(&run, "failed", now);
-                info!(run_id = run.id, %reason, "the profile run was aborted");
+                let ended = match record.failure_reason {
+                    Some(FailureReason::RateLimited) => "rate_limited",
+                    None => "failed",
+                };
+                metrics::profile_run_ended(&run, ended, now);
+                info!(run_id = run.id, %reason, outcome = ended, "the profile run was aborted");
                 let (recorded, dropped) = record_data_requests(&state, &run, &body, now).await;
                 let mut answer = json!({ "status": "aborted" });
                 if recorded + dropped > 0 {

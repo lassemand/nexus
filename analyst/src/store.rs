@@ -244,6 +244,33 @@ pub struct RunRecord {
     pub stats: RunStats,
     /// The transcript, when the Job sent one.
     pub transcript: Option<Transcript>,
+    /// Why the run failed, when the Job said so in a machine-readable way.
+    pub failure_reason: Option<FailureReason>,
+}
+
+/// Why a run failed, as the Job reports it in `failure_reason` and as
+/// `prep_runs.failure_reason` and `profile_runs.failure_reason` store it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureReason {
+    /// Claude Code ended on a usage or rate limit of the Claude subscription.
+    RateLimited,
+}
+
+impl FailureReason {
+    /// The stored and reported value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailureReason::RateLimited => "rate_limited",
+        }
+    }
+
+    /// The reason for a reported value; `None` for anything unknown.
+    pub fn parse(value: &str) -> Option<FailureReason> {
+        match value.trim() {
+            "rate_limited" => Some(FailureReason::RateLimited),
+            _ => None,
+        }
+    }
 }
 
 /// A run that was closed, and what closing it stored.
@@ -276,7 +303,7 @@ pub(crate) async fn write_record(
              wall_seconds = $6, fetch_seconds = $7, claude_seconds = $8, build_seconds = $9,
              turns = $10, input_tokens = $11, output_tokens = $12, wasm_bytes = $13,
              source_lines = $14, source_bytes = $15, declared_metrics = $16, fixtures = $17,
-             decision_cases = $18, kernel_id = $19, checks = $20
+             decision_cases = $18, kernel_id = $19, checks = $20, failure_reason = $21
          WHERE id = $1",
     )
     .bind(run_id)
@@ -299,6 +326,7 @@ pub(crate) async fn write_record(
     .bind(stats.decision_cases)
     .bind(kernel_id)
     .bind(&stats.checks)
+    .bind(record.failure_reason.map(FailureReason::as_str))
     .execute(&mut *conn)
     .await?;
     if let Some(transcript) = &record.transcript {

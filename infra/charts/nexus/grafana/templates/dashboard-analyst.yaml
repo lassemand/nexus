@@ -753,6 +753,126 @@ data:
             "w": 24,
             "h": 8
           }
+        },
+        {
+          "id": 19,
+          "type": "stat",
+          "title": "Claude token: days left",
+          "description": "Days until the Claude subscription token of the preparation, test and profile Jobs expires (CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT in the Secret analyst-credential-meta). Orange under 7 days, red under 1. No data means the analyst runs no Jobs (PREP_IMAGE unset) or the date could not be read on the last refresh (AnalystClaudeCredentialExpiryUnknown): a stale value is never shown.",
+          "gridPos": {
+            "x": 0,
+            "y": 72,
+            "w": 6,
+            "h": 6
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "d",
+              "decimals": 1,
+              "color": {
+                "mode": "thresholds"
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "red",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  },
+                  {
+                    "color": "green",
+                    "value": 7
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "colorMode": "background",
+            "graphMode": "none",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "(analyst_claude_credential_expiry_timestamp_seconds{job=\"analyst\"} - time()) / 86400 and on() analyst_claude_credential_expiry_known{job=\"analyst\"} == 1"
+            }
+          ]
+        },
+        {
+          "id": 20,
+          "type": "stat",
+          "title": "Jobs stopped by the Claude usage limit (24h)",
+          "description": "Preparation, test and profile runs that ended with failure reason rate_limited in the last 24 hours: the Claude subscription's usage limit was reached. They retry by the usual rules; there is no fallback credential.",
+          "gridPos": {
+            "x": 6,
+            "y": 72,
+            "w": 6,
+            "h": 6
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "decimals": 0,
+              "color": {
+                "mode": "thresholds"
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 1
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "colorMode": "background",
+            "graphMode": "none",
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ]
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum(increase(analyst_prep_runs_total{job=\"analyst\",outcome=\"rate_limited\"}[24h])) + sum(increase(analyst_profile_runs_total{job=\"analyst\",outcome=\"rate_limited\"}[24h]) or vector(0)) + sum(increase(analyst_test_runs_total{job=\"analyst\",outcome=\"rate_limited\"}[24h]))"
+            }
+          ]
         }
       ]
     }

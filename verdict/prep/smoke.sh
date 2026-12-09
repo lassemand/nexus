@@ -66,12 +66,13 @@ else
 fi
 
 echo "--- the guide reaches the model"
-# With a dummy key the API refuses the request, so nothing is spent. Claude Code
+# With a dummy subscription token (the kind the Jobs run on) the API refuses the
+# request, so nothing is spent. Claude Code
 # still records the system prompt of the conversation in its session transcript,
 # which is what is checked: the analyst guide must be part of it.
 rm -rf "$HOME/.claude/projects"
 cd "$WORK"
-ANTHROPIC_API_KEY=sk-ant-smoke-test-not-a-real-key timeout 120 \
+CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-smoke-test-not-a-real-token timeout 120 \
   claude -p "say hi" --agent analyst --output-format json >/dev/null 2>&1 || true
 mapfile -t transcripts < <(find "$HOME/.claude/projects" -name '*.jsonl' 2>/dev/null)
 [[ "${#transcripts[@]}" -gt 0 ]] || fail "Claude Code wrote no session transcript"
@@ -82,7 +83,7 @@ hits="$(jq -s --arg m "$marker" '[.[] | .attachment.systemPrompt? // empty | .[]
 ok "the system prompt carries the guide ('$marker')"
 
 echo "--- an unknown agent is refused before any model call"
-unknown="$(ANTHROPIC_API_KEY=sk-ant-smoke-test-not-a-real-key timeout 60 claude -p x --agent no-such-agent 2>&1 || true)"
+unknown="$(CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-smoke-test-not-a-real-token timeout 60 claude -p x --agent no-such-agent 2>&1 || true)"
 grep -q "not found" <<<"$unknown" || fail "claude did not refuse an unknown agent: $unknown"
 ok "claude --agent checks the agent name"
 
