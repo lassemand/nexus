@@ -23,8 +23,8 @@ pub const TOKEN_PREFIX: &str = "sk-ant-oat01-";
 const NAMESPACE: &str = "conductor";
 const DEPLOYMENT: &str = "deploy/conductor";
 const EXTERNAL_SECRET: &str = "conductor-secret";
-const SECRET_KEY: &str = "CLAUDE_CODE_OAUTH_TOKEN";
-const EXPIRES_KEY: &str = "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT";
+pub(crate) const SECRET_KEY: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub(crate) const EXPIRES_KEY: &str = "CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT";
 
 /// Name of the expiry gauge conductor exports (`conductor/src/credential.rs`).
 pub const EXPIRY_GAUGE: &str = "conductor_claude_credential_expiry_timestamp_seconds";
@@ -96,7 +96,7 @@ pub struct Options {
 }
 
 /// A secret that cannot be printed by accident.
-struct Secret(String);
+pub(crate) struct Secret(pub(crate) String);
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -245,13 +245,14 @@ pub fn metric_value(metrics: &str, name: &str, label: Option<&str>) -> Option<f6
     })
 }
 
-struct Runner<'a> {
-    tools: &'a Tools,
-    context: &'a str,
+pub(crate) struct Runner<'a> {
+    pub(crate) tools: &'a Tools,
+    pub(crate) context: &'a str,
+    pub(crate) namespace: &'a str,
 }
 
 impl Runner<'_> {
-    fn exec(program: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output> {
+    pub(crate) fn exec(program: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output> {
         let mut child = Command::new(program)
             .args(args)
             .stdin(if stdin.is_some() {
@@ -269,13 +270,13 @@ impl Runner<'_> {
         Ok(child.wait_with_output()?)
     }
 
-    fn kubectl(&self, args: &[&str]) -> Result<Output> {
-        let mut full = vec!["--context", self.context, "-n", NAMESPACE];
+    pub(crate) fn kubectl(&self, args: &[&str]) -> Result<Output> {
+        let mut full = vec!["--context", self.context, "-n", self.namespace];
         full.extend_from_slice(args);
         Self::exec(&self.tools.kubectl, &full, None)
     }
 
-    fn kubectl_text(&self, args: &[&str]) -> Result<String> {
+    pub(crate) fn kubectl_text(&self, args: &[&str]) -> Result<String> {
         let out = self.kubectl(args)?;
         if !out.status.success() {
             bail!(
@@ -303,11 +304,66 @@ impl Runner<'_> {
     }
 }
 
-fn precheck(tools: &Tools, run: &Runner) -> Result<()> {
+/// Fails unless `vault token lookup` works.
+pub(crate) fn precheck_vault(tools: &Tools) -> Result<()> {
     let vault = Runner::exec(&tools.vault, &["token", "lookup"], None)?;
     if !vault.status.success() {
         bail!("`vault token lookup` failed: log in with `vault login` and check VAULT_ADDR");
     }
+    Ok(())
+}
+
+/// Runs `claude setup-token` (or asks for the token when its output has none)
+/// and checks the token's prefix. Nothing has been changed when this fails.
+pub(crate) fn obtain_token(tools: &Tools) -> Result<Secret> {
+    let token = match run_setup_token(tools)? {
+        Some(t) => t,
+        None => {
+            eprintln!("could not find a token in the output of `claude setup-token`");
+            prompt_hidden("paste the token (input is hidden): ")?
+        }
+    };
+    if !token.0.starts_with(TOKEN_PREFIX) {
+        bail!("the token does not start with {TOKEN_PREFIX}. Nothing was changed");
+    }
+    Ok(token)
+}
+
+/// Patches the token (on stdin) and its expiry into the Vault KV `path`.
+pub(crate) fn vault_patch(tools: &Tools, path: &str, token: &Secret, expiry: &str) -> Result<()> {
+    let kv_token = format!("{SECRET_KEY}=-");
+    let kv_expiry = format!("{EXPIRES_KEY}={expiry}");
+    let patch = Runner::exec(
+        &tools.vault,
+        &["kv", "patch", path, &kv_token, &kv_expiry],
+        Some(token.0.as_bytes()),
+    )?;
+    if !patch.status.success() {
+        bail!(
+            "`vault kv patch {path}` failed: {}. Nothing was changed in Vault or the cluster",
+            String::from_utf8_lossy(&patch.stderr).trim()
+        );
+    }
+    println!("vault updated: {path}");
+    Ok(())
+}
+
+/// Forces the External Secrets Operator to sync `name` now.
+pub(crate) fn force_sync(run: &Runner, name: &str) -> Result<()> {
+    let stamp = Utc::now().timestamp().to_string();
+    let annotation = format!("force-sync={stamp}");
+    run.kubectl_text(&[
+        "annotate",
+        "externalsecret",
+        name,
+        &annotation,
+        "--overwrite",
+    ])
+    .map(|_| ())
+}
+
+fn precheck(tools: &Tools, run: &Runner) -> Result<()> {
+    precheck_vault(tools)?;
     let reach = run.kubectl(&["get", "deployment", "conductor", "-o", "name"])?;
     if !reach.status.success() {
         bail!(
@@ -354,7 +410,7 @@ fn check_busy(run: &Runner, opts: &Options, state: &str) -> Result<()> {
     }
 }
 
-fn run_setup_token(tools: &Tools) -> Result<Option<Secret>> {
+pub(crate) fn run_setup_token(tools: &Tools) -> Result<Option<Secret>> {
     let mut child = Command::new(&tools.claude)
         .arg("setup-token")
         .stdin(Stdio::inherit())
@@ -382,7 +438,7 @@ fn run_setup_token(tools: &Tools) -> Result<Option<Secret>> {
     Ok(extract_token(&String::from_utf8_lossy(&captured)).map(Secret))
 }
 
-fn prompt_hidden(prompt: &str) -> Result<Secret> {
+pub(crate) fn prompt_hidden(prompt: &str) -> Result<Secret> {
     let tty_in = || std::fs::File::open("/dev/tty");
     let tty = tty_in().context("no terminal to ask for the token on")?;
     eprint!("{prompt}");
@@ -406,26 +462,34 @@ fn prompt_hidden(prompt: &str) -> Result<Secret> {
     Ok(Secret(token))
 }
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
 }
 
-fn wait_for_secret(run: &Runner, opts: &Options, want: &str) -> Result<()> {
+/// Waits until the Kubernetes Secret `secret` holds a token whose SHA-256 is
+/// `want`, polling every `poll` for at most `timeout`.
+pub(crate) fn wait_for_secret(
+    run: &Runner,
+    secret: &str,
+    want: &str,
+    poll: Duration,
+    timeout: Duration,
+) -> Result<()> {
     let template = format!("go-template={{{{index .data \"{SECRET_KEY}\" | base64decode}}}}");
     let started = Instant::now();
     loop {
-        if let Ok(text) = run.kubectl_text(&["get", "secret", EXTERNAL_SECRET, "-o", &template]) {
+        if let Ok(text) = run.kubectl_text(&["get", "secret", secret, "-o", &template]) {
             if sha256_hex(text.trim()) == want {
                 return Ok(());
             }
         }
-        if started.elapsed() >= opts.sync_timeout {
+        if started.elapsed() >= timeout {
             bail!("the Kubernetes Secret did not pick up the new token in time");
         }
-        std::thread::sleep(opts.poll_interval);
+        std::thread::sleep(poll);
     }
 }
 
@@ -473,6 +537,7 @@ pub fn rotate(tools: &Tools, opts: &Options) -> Result<()> {
     let run = Runner {
         tools,
         context: &opts.context,
+        namespace: NAMESPACE,
     };
 
     println!("checking vault and kube context `{}`", opts.context);
@@ -500,55 +565,30 @@ pub fn rotate(tools: &Tools, opts: &Options) -> Result<()> {
         return Ok(());
     }
 
-    let token = match run_setup_token(tools)? {
-        Some(t) => t,
-        None => {
-            eprintln!("could not find a token in the output of `claude setup-token`");
-            prompt_hidden("paste the token (input is hidden): ")?
-        }
-    };
-    if !token.0.starts_with(TOKEN_PREFIX) {
-        bail!("the token does not start with {TOKEN_PREFIX}. Nothing was changed");
-    }
+    let token = obtain_token(tools)?;
     let want_hash = sha256_hex(&token.0);
 
     println!(
         "estimated expiry: {expiry} (setup-token tokens last about a year; this is an estimate, not reported by Claude)"
     );
 
-    let kv_token = format!("{SECRET_KEY}=-");
-    let kv_expiry = format!("{EXPIRES_KEY}={expiry}");
-    let patch = Runner::exec(
-        &tools.vault,
-        &["kv", "patch", &opts.vault_path, &kv_token, &kv_expiry],
-        Some(token.0.as_bytes()),
-    )?;
-    if !patch.status.success() {
-        bail!(
-            "`vault kv patch {}` failed: {}. Nothing was changed in Vault or the cluster",
-            opts.vault_path,
-            String::from_utf8_lossy(&patch.stderr).trim()
-        );
-    }
-    println!("vault updated: {}", opts.vault_path);
+    vault_patch(tools, &opts.vault_path, &token, &expiry)?;
 
     let after_vault = |what: &str, e: anyhow::Error| {
         anyhow!("Vault updated, but {what}: {e:#}. Once fixed run `{restart_cmd}` and check that the pod becomes Ready")
     };
 
-    let stamp = Utc::now().timestamp().to_string();
-    let annotation = format!("force-sync={stamp}");
-    run.kubectl_text(&[
-        "annotate",
-        "externalsecret",
-        EXTERNAL_SECRET,
-        &annotation,
-        "--overwrite",
-    ])
-    .map_err(|e| after_vault("the ExternalSecret was not refreshed", e))?;
+    force_sync(&run, EXTERNAL_SECRET)
+        .map_err(|e| after_vault("the ExternalSecret was not refreshed", e))?;
     println!("waiting for the Kubernetes Secret to carry the new token");
-    wait_for_secret(&run, opts, &want_hash)
-        .map_err(|e| after_vault("the Secret is not synced, the pod was not restarted", e))?;
+    wait_for_secret(
+        &run,
+        EXTERNAL_SECRET,
+        &want_hash,
+        opts.poll_interval,
+        opts.sync_timeout,
+    )
+    .map_err(|e| after_vault("the Secret is not synced, the pod was not restarted", e))?;
 
     let recheck_state = format!(
         "Vault and the Secret are updated, pod not restarted: run `{restart_cmd}` when they finish"

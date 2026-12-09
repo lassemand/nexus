@@ -1,6 +1,7 @@
 mod analyst_profile;
 mod analyst_report;
 mod analyst_test;
+mod analyst_token;
 mod conductor_token;
 mod lookup;
 mod saxo_auth;
@@ -200,6 +201,37 @@ enum AnalystAction {
     /// deploy/analyst (namespace analyst) for its duration. Results emulate the
     /// past and are never live data.
     Test(AnalystTest),
+
+    /// Rotate the Claude token the analyst's Jobs run on and register its estimated expiry.
+    ///
+    /// Runs `claude setup-token` (complete the browser login), patches Vault
+    /// `secret/nexus/analyst-prep` with the token and its expiry, forces both
+    /// ExternalSecrets (`analyst-prep-secret`, `analyst-credential-meta`) to sync,
+    /// waits for the Secret to hold the token and checks the expiry the analyst
+    /// reports (it re-reads it every 10 minutes). Restarts nothing: each Job
+    /// reads the Secret when it starts. The token is never printed, logged or
+    /// written to disk.
+    ClaudeToken {
+        /// Kube context to use; no other context is touched.
+        #[arg(long, default_value = "orbstack")]
+        context: String,
+
+        /// How many days a new token is assumed to last (one day is subtracted).
+        #[arg(long, default_value_t = 365)]
+        valid_days: i64,
+
+        /// Register this expiry (RFC 3339 date) instead of the estimate.
+        #[arg(long)]
+        expires_at: Option<String>,
+
+        /// Vault KV path to patch.
+        #[arg(long, default_value = "secret/nexus/analyst-prep")]
+        vault_path: String,
+
+        /// Run the checks and print the steps; run and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 
     /// Company profiles: show one, queue a manual refresh, follow a run.
     ///
@@ -505,6 +537,11 @@ _nexus() {
           actions=('claude-token:Rotate conductor Claude token and register its expiry')
           _describe 'action' actions
           ;;
+        analyst)
+          local actions
+          actions=('test:Replay a report as a test run' 'profile:Company profiles' 'claude-token:Rotate the analyst Claude token and register its expiry')
+          _describe 'action' actions
+          ;;
         completions)
           local shells
           shells=('zsh:Generate zsh completions')
@@ -644,6 +681,31 @@ async fn main() -> Result<()> {
                 verify_timeout: Duration::from_secs(60),
             };
             tokio::task::spawn_blocking(move || conductor_token::rotate(&tools, &opts)).await?
+        }
+
+        Commands::Analyst {
+            action:
+                AnalystAction::ClaudeToken {
+                    context,
+                    valid_days,
+                    expires_at,
+                    vault_path,
+                    dry_run,
+                },
+        } => {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let tools = conductor_token::Tools::resolve(&path)?;
+            let opts = analyst_token::Options {
+                context,
+                vault_path,
+                valid_days,
+                expires_at,
+                dry_run,
+                poll_interval: Duration::from_secs(30),
+                sync_timeout: Duration::from_secs(120),
+                verify_timeout: Duration::from_secs(11 * 60),
+            };
+            tokio::task::spawn_blocking(move || analyst_token::rotate(&tools, &opts)).await?
         }
 
         Commands::Analyst {
