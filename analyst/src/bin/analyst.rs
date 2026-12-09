@@ -4,7 +4,7 @@
 //! with `/healthz` and `/readyz`), and decides on each report release with the
 //! prepared kernel. With
 //! `PREP_IMAGE` set, each preparation is a Kubernetes Job and a watcher reports
-//! how it ended; without it the launcher starts nothing. With `PROFILE_ENABLED`
+//! how it ended; without it the launcher starts nothing. With `PREP_IMAGE` set
 //! it also builds each registered company's static profile in a Job of the same
 //! image (`analyst/README.md`, "Company profiles").
 
@@ -47,7 +47,7 @@ use analyst::{
 use anyhow::{Context, Result};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::sync::{watch, Notify};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 const DEFAULT_METRICS_PORT: u16 = 9464;
 
@@ -83,6 +83,13 @@ async fn wait_for_signal() {
 async fn main() -> Result<()> {
     let _tracing = telemetry::trace::init("analyst").context("cannot start tracing")?;
     let config = Config::from_env().context("invalid configuration")?;
+    for warning in analyst::config::retired_settings(|name| std::env::var(name).ok()) {
+        warn!("{warning}");
+    }
+    let profiles_enabled = config.profiles_enabled();
+    if !profiles_enabled {
+        info!("PREP_IMAGE is not set: company profile runs are off");
+    }
     let port = std::env::var("METRICS_PORT")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -163,7 +170,7 @@ async fn main() -> Result<()> {
         _ => None,
     };
     let profile_launcher: Arc<dyn ProfileLauncher> = match (&kube, &config.profile_upload_url) {
-        (Some((client, settings)), Some(upload_url)) if config.profile_enabled => {
+        (Some((client, settings)), Some(upload_url)) if profiles_enabled => {
             Arc::new(KubeProfileLauncher::new(
                 client.clone(),
                 settings.clone(),
@@ -241,7 +248,7 @@ async fn main() -> Result<()> {
         None => None,
     };
     let profile_wake = Arc::new(Notify::new());
-    let profile_triggers = config.profile_enabled.then(|| {
+    let profile_triggers = profiles_enabled.then(|| {
         ProfileTriggers::new(
             store.clone(),
             signal.clone(),
@@ -422,7 +429,7 @@ async fn main() -> Result<()> {
         api_port = config.api_port,
         admin_port = config.admin_port,
         test_max_concurrent = config.test_max_concurrent,
-        profile_enabled = config.profile_enabled,
+        profiles_enabled,
         data_requests_filed = filing_worker.is_some(),
         profile_dynamic = dynamic_profiles,
         profile_dynamic_interval = ?config.profile_dynamic_interval,

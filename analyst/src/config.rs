@@ -144,9 +144,6 @@ pub struct Config {
     pub api_port: u16,
     /// How long the code of a finished kernel is kept (`KERNEL_CODE_RETENTION`).
     pub kernel_code_retention: Duration,
-    /// Whether profile runs are queued and started (`PROFILE_ENABLED`). Off
-    /// until the preparation image holds `PROFILE_MODE`, see the chart README.
-    pub profile_enabled: bool,
     /// The most profile Jobs at once, apart from the preparations
     /// (`PROFILE_MAX_CONCURRENT`).
     pub profile_max_concurrent: u32,
@@ -192,8 +189,8 @@ pub struct Config {
     /// The most new issues in 24 hours (`PROFILE_REQUEST_MAX_NEW_PER_DAY`).
     pub profile_request_max_new_per_day: u32,
     /// Whether the dynamic profile is refreshed (`PROFILE_DYNAMIC_ENABLED`):
-    /// the schedule and the event-driven refresh. Needs `PROFILE_ENABLED`, and,
-    /// like it, stays off until the preparation image holds `PROFILE_MODE=dynamic`.
+    /// the schedule and the event-driven refresh. Needs [`Config::profiles_enabled`],
+    /// and stays off until the preparation image holds `PROFILE_MODE=dynamic`.
     pub profile_dynamic_enabled: bool,
     /// How often every company's dynamic profile is refreshed, in whole days
     /// (`PROFILE_DYNAMIC_INTERVAL`).
@@ -216,6 +213,19 @@ pub struct Config {
     /// Over how long the refreshes missed during downtime are spread
     /// (`PROFILE_CATCHUP_SPREAD`).
     pub profile_catchup_spread: Duration,
+}
+
+/// The warnings to log once at startup about retired settings that are still
+/// set (read through `lookup`) and no longer have an effect.
+pub fn retired_settings(lookup: impl Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    let set = |name: &str| lookup(name).is_some_and(|value| !value.trim().is_empty());
+    let mut warnings = Vec::new();
+    if set("PROFILE_ENABLED") {
+        warnings.push(
+            "PROFILE_ENABLED no longer has an effect and is ignored: profile runs are on whenever PREP_IMAGE is set",
+        );
+    }
+    warnings
 }
 
 /// When, after entry, the bid is observed.
@@ -268,6 +278,12 @@ pub fn parse_horizons(text: &str) -> Result<Vec<Horizon>, ConfigError> {
 }
 
 impl Config {
+    /// Whether profile runs are queued and started: always when the analyst can
+    /// start Jobs (`PREP_IMAGE`) and profile Jobs have an upload URL.
+    pub fn profiles_enabled(&self) -> bool {
+        self.prep_image.is_some() && self.profile_upload_url.is_some()
+    }
+
     /// Reads the settings from the process environment.
     pub fn from_env() -> Result<Config, ConfigError> {
         Config::from_lookup(|name| std::env::var(name).ok())
@@ -407,8 +423,7 @@ impl Config {
                 duration("KERNEL_CODE_RETENTION", "30d")?,
             )?,
             api_port,
-            profile_enabled: flag("PROFILE_ENABLED", false)?,
-            profile_max_concurrent: number("PROFILE_MAX_CONCURRENT", 2)?,
+            profile_max_concurrent: number("PROFILE_MAX_CONCURRENT", 1)?,
             profile_static_max_age: positive(
                 "PROFILE_STATIC_MAX_AGE",
                 duration("PROFILE_STATIC_MAX_AGE", "365d")?,
@@ -555,8 +570,9 @@ mod tests {
         assert_eq!(config.prep_memory_request, "2Gi");
         assert_eq!(config.prep_memory_limit, "4Gi");
         assert_eq!(config.api_port, 8081);
-        assert!(!config.profile_enabled);
-        assert_eq!(config.profile_max_concurrent, 2);
+        assert!(!config.profiles_enabled());
+        assert!(retired_settings(lookup(&REQUIRED)).is_empty());
+        assert_eq!(config.profile_max_concurrent, 1);
         assert_eq!(
             config.profile_static_max_age,
             Duration::from_secs(365 * 24 * 3600)
@@ -593,7 +609,6 @@ mod tests {
             Config::from_lookup(lookup(&pairs))
         };
         let config = with(&[
-            ("PROFILE_ENABLED", "true"),
             ("PROFILE_MAX_CONCURRENT", "4"),
             ("PROFILE_STATIC_MAX_AGE", "90d"),
             ("PROFILE_STATIC_MODEL", "sonnet"),
@@ -602,7 +617,6 @@ mod tests {
             ("ADMIN_PORT", "9000"),
         ])
         .expect("valid");
-        assert!(config.profile_enabled);
         assert_eq!(config.profile_max_concurrent, 4);
         assert_eq!(
             config.profile_static_max_age,
@@ -613,7 +627,6 @@ mod tests {
         assert_eq!(config.profile_static_timeout, Duration::from_secs(3600));
         assert_eq!(config.admin_port, 9000);
         for bad in [
-            ("PROFILE_ENABLED", "maybe"),
             ("PROFILE_STATIC_BUDGET_USD", "free"),
             ("PROFILE_STATIC_BUDGET_USD", "0"),
             ("PROFILE_MAX_CONCURRENT", "0"),
@@ -623,6 +636,40 @@ mod tests {
             pairs.push(bad);
             assert!(Config::from_lookup(lookup(&pairs)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn profiles_are_on_with_a_prep_image() {
+        let mut pairs = REQUIRED.to_vec();
+        pairs.extend([
+            ("PREP_IMAGE", "nexus-analyst-prep:0.3.0"),
+            ("PREP_UPLOAD_URL", "http://analyst:8081/kernels"),
+        ]);
+        let config = Config::from_lookup(lookup(&pairs)).expect("valid");
+        assert!(config.profiles_enabled());
+        assert!(retired_settings(lookup(&pairs)).is_empty());
+    }
+
+    #[test]
+    fn a_leftover_profile_enabled_is_ignored_with_a_warning() {
+        for value in ["false", "true", "maybe"] {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.extend([
+                ("PREP_IMAGE", "nexus-analyst-prep:0.3.0"),
+                ("PREP_UPLOAD_URL", "http://analyst:8081/kernels"),
+                ("PROFILE_ENABLED", value),
+            ]);
+            let config = Config::from_lookup(lookup(&pairs)).expect("starts normally");
+            assert!(config.profiles_enabled(), "PROFILE_ENABLED={value}");
+            let warnings = retired_settings(lookup(&pairs));
+            assert_eq!(warnings.len(), 1, "PROFILE_ENABLED={value}");
+            assert!(warnings[0].contains("PROFILE_ENABLED"));
+        }
+        let mut pairs = REQUIRED.to_vec();
+        pairs.push(("PROFILE_ENABLED", "true"));
+        let config = Config::from_lookup(lookup(&pairs)).expect("valid");
+        assert!(!config.profiles_enabled(), "no PREP_IMAGE, no profiles");
+        assert_eq!(retired_settings(lookup(&pairs)).len(), 1);
     }
 
     #[test]

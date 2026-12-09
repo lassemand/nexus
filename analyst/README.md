@@ -63,8 +63,7 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PREP_MEMORY_REQUEST` | `2Gi` | A Job's memory request. |
 | `PREP_MEMORY_LIMIT` | `4Gi` | A Job's memory limit. |
 | `API_PORT` | `8081` | The HTTP API: `/healthz`, `/readyz`, `POST /kernels`, `POST /profiles`. |
-| `PROFILE_ENABLED` | `false` | Queue and start static profile Jobs ("Static profile runs"). Off until the preparation image holds `PROFILE_MODE` ("Enabling profiles"). |
-| `PROFILE_MAX_CONCURRENT` | `2` | Most profile Jobs at once, apart from the preparation slots. |
+| `PROFILE_MAX_CONCURRENT` | `1` | Most profile Jobs at once, apart from the preparation slots. |
 | `PROFILE_STATIC_MAX_AGE` | `365d` | A static profile older than this is rebuilt when its company is registered again. |
 | `PROFILE_STATIC_MODEL` | `opus` | The model of a static profile Job. |
 | `PROFILE_STATIC_BUDGET_USD` | `10` | The Claude Code budget of a static profile Job (per Claude Code run; a corrected upload runs it a second time). |
@@ -73,13 +72,13 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PROFILE_UPLOAD_URL` | `PREP_UPLOAD_URL` with `/kernels` replaced by `/profiles` | Where a profile Job uploads its facts. |
 | `PROFILE_TICK` | `10s` | How often the profile scheduler looks for a free slot, besides when a run is queued. |
 | `TICKERS_TOPIC` | `company.tickers` | Kafka topic of company registrations (consumer group `analyst-profiles`, starting from the latest offset). |
-| `ADMIN_PORT` | `8082` | The admin API, bound to `127.0.0.1` only and in no Service, must differ from `API_PORT`: the test runs (always, "Test runs") and the profile triggers (with `PROFILE_ENABLED`). |
+| `ADMIN_PORT` | `8082` | The admin API, bound to `127.0.0.1` only and in no Service, must differ from `API_PORT`: the test runs (always, "Test runs") and the profile triggers (with `PREP_IMAGE`). |
 | `LINEAR_API_KEY` | unset | The Linear key the service files data requests with ("Data requests"). Unset: requests are stored and not filed. Held by the analyst process only, never passed to a Job. A personal API key is sent as it is, an OAuth token (`lin_oauth_...`) as a bearer token. |
 | `LINEAR_API_URL` | `https://api.linear.app/graphql` | Linear's GraphQL endpoint (a test points it at a fake). |
 | `PROFILE_REQUEST_TEAM` | `NexusBoard` | The Linear team data request issues are filed in. |
 | `PROFILE_REQUEST_ASSIGNEE` | `Lasse Alm` | Who the issues are assigned to: a display name or a user id. Never the backend agent. |
 | `PROFILE_REQUEST_MAX_NEW_PER_DAY` | `3` | The most new issues in any 24 hours; further requests wait. |
-| `PROFILE_DYNAMIC_ENABLED` | `false` | Refresh the dynamic profile ("Dynamic profile refreshes"): the schedule and the event-driven refresh. Needs `PROFILE_ENABLED`; stays off until the preparation image holds `PROFILE_MODE=dynamic`. |
+| `PROFILE_DYNAMIC_ENABLED` | `false` | Refresh the dynamic profile ("Dynamic profile refreshes"): the schedule and the event-driven refresh. Needs `PREP_IMAGE` (like every profile run); stays off until the preparation image holds `PROFILE_MODE=dynamic`. |
 | `PROFILE_DYNAMIC_INTERVAL` | `21d` | How often each company's dynamic profile is refreshed: a whole number of days. |
 | `PROFILE_DAILY_WINDOW` | `00:00-24:00` | The hours of the Europe/Stockholm day scheduled refreshes are placed in (`HH:MM-HH:MM`, `24:00` allowed as the end; it must end after it starts). |
 | `PROFILE_EVENT_REFRESH` | `true` | An announcement that reads like a board or management change queues a refresh of that section (with `PROFILE_DYNAMIC_ENABLED`). |
@@ -314,8 +313,10 @@ a test run that emulates an old report may only see what was known then.
 
 A company's **static profile** (`identity`, `classification`, `business`, `competitors`,
 `dependencies`, `watched_kpis`) is built before its first kernel is prepared, by a Kubernetes Job
-running Claude Code in the preparation image with `PROFILE_MODE=static`. Everything below runs only
-with `PROFILE_ENABLED=true` and `PREP_IMAGE` set.
+running Claude Code in the preparation image with `PROFILE_MODE=static`. Everything below always runs
+when `PREP_IMAGE` is set (and with it the profile upload URL); without it nothing here starts a Job and
+the analyst logs once at startup that profiles are off. The retired `PROFILE_ENABLED` is ignored, with
+one warning at startup.
 
 * **The queue** is `profile_runs`: a trigger inserts a run as `queued`, the scheduler claims the oldest
   (`running`), the Job ends it. Statuses: `queued`, `running`, `succeeded`, `failed`, `timed_out`,
@@ -440,7 +441,7 @@ and the analyst service, which alone holds `LINEAR_API_KEY`, files them.
 The dynamic part of a profile (`board`, `management`, `shareholders`, `guidance`,
 `announcements_summary`, `short_positions`) is refreshed by a Job every `PROFILE_DYNAMIC_INTERVAL`, and
 `board` and `management` also when an announcement says they changed. Upcoming events and insider
-transactions are not stored; they are read live from signal. Everything here needs `PROFILE_ENABLED` and
+transactions are not stored; they are read live from signal. Everything here needs `PREP_IMAGE` and
 `PROFILE_DYNAMIC_ENABLED`.
 
 * **Phases** (`profile/phase.rs`, table `profile_phases`). A company's runs are at `phase + k * interval`:
@@ -520,24 +521,21 @@ transactions are not stored; they are read live from signal. Everything here nee
 
 ### Enabling profiles
 
-Profile Jobs run the **preparation image**, whose entrypoint only knows `PROFILE_MODE` from the release
-that ships this change. The chart pins both images, and a chart only runs against the image it pins now
-(`docs/guides/ci.md`), so profiles go live in two steps:
+Static profile runs have no switch: they are on wherever the analyst can start Jobs, that is with
+`PREP_IMAGE` set. The preparation image must support `PROFILE_MODE=static` (`verdict/prep/profile.sh`,
+`analyst-prep-v0.2.0` and later); the chart pins such a release. Without `PREP_IMAGE` the launcher is a
+`NoopLauncher`: no consumer, no backfill, no profile routes on the admin listener, no Job. The upload
+route `POST /profiles` is always served.
 
-1. Merge this change and let `nexus` and `nexus-analyst-prep` be released (`docs/guides/releases.md`).
-2. In a second pull request, bump the chart's analyst and `PREP_IMAGE` tags to those releases and set
-   `PROFILE_ENABLED=true` (and, if wanted, the other `PROFILE_*` settings). With `PROFILE_ENABLED` unset
-   nothing here runs: no consumer, no backfill, no profile routes on the admin listener, no Job. The upload route
-   `POST /profiles` is always served.
+Dynamic refreshes keep their own switch, `PROFILE_DYNAMIC_ENABLED`: the preparation image must know
+`PROFILE_MODE=dynamic` and `section` (`analyst-prep-v0.3.0` and later) before the analyst starts such a
+Job. Set it in the chart (and, if wanted, the `PROFILE_DYNAMIC_*` settings, the interval and the
+window). Until then no planner runs and no announcement is read.
 
-Dynamic refreshes are the third step, for the same reason: the preparation image must know
-`PROFILE_MODE=dynamic` and `section` before the analyst starts such a Job. After that release, set
-`PROFILE_DYNAMIC_ENABLED=true` in the chart (and, if wanted, the `PROFILE_DYNAMIC_*` settings, the
-interval and the window). Until then no planner runs and no announcement is read.
-
-On the first start with profiles enabled the backfill queues every registered company without a static
-profile; `ANALYST_TICKERS` limits it for a trial, and `PROFILE_MAX_CONCURRENT` paces it. The cost of a
-run is bounded by `PROFILE_STATIC_BUDGET_USD` per Claude Code run (two runs at most).
+On the first start with `PREP_IMAGE` set the backfill queues every registered company without a
+successful static run, once; `ANALYST_TICKERS` limits it for a trial, and `PROFILE_MAX_CONCURRENT` (1)
+paces it, one Job at a time. The cost of a run is bounded by `PROFILE_STATIC_BUDGET_USD` per Claude Code
+run (two runs at most).
 
 ### The profile in `PREP_INPUT`
 

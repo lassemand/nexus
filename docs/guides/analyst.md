@@ -89,8 +89,8 @@ the trades are kept for ever (`analyst/README.md`, "Code retention"). Decisions 
 (append-only, never deleted; a newer version supersedes, so a read at an old instant sees only what was known
 then) and `profile_runs` in the `analyst` database, the profile run transcripts in `profile_transcripts`
 for 30 days after the run (`analyst/README.md`, "Company profiles"). The runs that build the static
-profiles queue in `profile_runs` and run as Jobs `analyst-profile-*` (`analyst/README.md`, "Static
-profile runs"); so do the dynamic refreshes, which each company runs at its stored phase in
+profiles queue in `profile_runs` and run as Jobs `analyst-profile-*`, always when `PREP_IMAGE` is set,
+one at a time by default (`PROFILE_MAX_CONCURRENT`, 1; `analyst/README.md`, "Static profile runs"); so do the dynamic refreshes, which each company runs at its stored phase in
 `profile_phases` every `PROFILE_DYNAMIC_INTERVAL` (`analyst/README.md`, "Dynamic profile refreshes").
 
 ## The backtest
