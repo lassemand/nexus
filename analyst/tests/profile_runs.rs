@@ -1119,13 +1119,16 @@ async fn the_admin_api_answers_whenever_the_prep_image_is_set(pool: PgPool) {
     let rig = Rig::new(pool).await;
     rig.company("ACM").await;
     let triggers = |config: &analyst::Config| {
-        ProfileTriggers::from_config(
-            config,
-            rig.world.store.clone(),
-            rig.world.signal.clone(),
-            rig.world.clock.clone(),
-            rig.wake.clone(),
-        )
+        config.profiles_enabled().then(|| {
+            ProfileTriggers::new(
+                rig.world.store.clone(),
+                rig.world.signal.clone(),
+                rig.world.clock.clone(),
+                rig.wake.clone(),
+                config.profile_static_max_age,
+            )
+            .with_dynamic_enabled(config.profile_dynamic_enabled)
+        })
     };
     assert!(
         triggers(&config(&[])).is_none(),

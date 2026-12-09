@@ -248,13 +248,16 @@ async fn main() -> Result<()> {
         None => None,
     };
     let profile_wake = Arc::new(Notify::new());
-    let profile_triggers = ProfileTriggers::from_config(
-        &config,
-        store.clone(),
-        signal.clone(),
-        clock.clone(),
-        profile_wake.clone(),
-    );
+    let profile_triggers = profiles_enabled.then(|| {
+        ProfileTriggers::new(
+            store.clone(),
+            signal.clone(),
+            clock.clone(),
+            profile_wake.clone(),
+            config.profile_static_max_age,
+        )
+        .with_dynamic_enabled(config.profile_dynamic_enabled)
+    });
     let dynamic_profiles = profile_triggers.is_some() && config.profile_dynamic_enabled;
     let profile_planner = if dynamic_profiles {
         let schedule = Schedule::new(config.profile_dynamic_interval, config.profile_daily_window)

@@ -19,7 +19,6 @@ use super::consumer::{consume, PayloadHandler};
 use super::queue::Enqueued;
 use super::runs::{ProfileKind, Trigger};
 use crate::clock::Clock;
-use crate::config::Config;
 use crate::release::ReleaseInput;
 use crate::schedule::SignalSchedule;
 use crate::store::Store;
@@ -123,22 +122,6 @@ impl ProfileTriggers {
             static_max_age,
             dynamic_enabled: false,
         }
-    }
-
-    /// The triggers the service runs with `config`: `None` unless profiles are
-    /// on ([`Config::profiles_enabled`], `PREP_IMAGE` set), with the static
-    /// max age and the dynamic switch from `config`.
-    pub fn from_config(
-        config: &Config,
-        store: Store,
-        signal: SignalSchedule,
-        clock: Arc<dyn Clock>,
-        wake: Arc<Notify>,
-    ) -> Option<ProfileTriggers> {
-        config.profiles_enabled().then(|| {
-            ProfileTriggers::new(store, signal, clock, wake, config.profile_static_max_age)
-                .with_dynamic_enabled(config.profile_dynamic_enabled)
-        })
     }
 
     /// Whether dynamic profiles are on (`PROFILE_DYNAMIC_ENABLED`). Off by
