@@ -1148,6 +1148,275 @@ data:
             }
           ],
           "description": "Label calls (review removal, needs-human add and remove) made as the author app because the reviewer identity was not ready. Should stay at zero."
+        },
+        {
+          "id": 28,
+          "type": "row",
+          "title": "Disk",
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 79,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "id": 29,
+          "type": "timeseries",
+          "title": "Cache size per path, before and after each sweep",
+          "gridPos": {
+            "x": 0,
+            "y": 80,
+            "w": 12,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "stepAfter"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "conductor_cache_bytes{job=~\"conductor-cache-sweep-(author|review)\"}",
+              "legendFormat": "{{ "{{" }}path{{ "}}" }} {{ "{{" }}phase{{ "}}" }}"
+            }
+          ],
+          "description": "Disk usage of each swept path as the nightly conductor-cache-sweep measured it before and after its run (Pushgateway, so the value holds until the next run). /data/worktrees is the sum of the leftover worktree target/ dirs. Budgets: cacheSweep.budgetGiB in the conductor chart."
+        },
+        {
+          "id": 30,
+          "type": "timeseries",
+          "title": "Bytes removed per rule, last sweep",
+          "gridPos": {
+            "x": 12,
+            "y": 80,
+            "w": 12,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "bytes",
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "stepAfter"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (path, rule) (conductor_cache_removed_bytes_total{job=~\"conductor-cache-sweep-(author|review)\"})",
+              "legendFormat": "{{ "{{" }}path{{ "}}" }} {{ "{{" }}rule{{ "}}" }}"
+            }
+          ],
+          "description": "What the last run removed, per path and rule: old_toolchain (built by a rustc no longer installed), unused (not rebuilt for cacheSweep.unusedDays on the noatime volume), budget (least recently used, incremental first, until under budget), stale_worktree (a worktree target/ not modified for 3 days). Each run pushes its own totals."
+        },
+        {
+          "id": 31,
+          "type": "timeseries",
+          "title": "Target dirs skipped (locked), last sweep",
+          "gridPos": {
+            "x": 0,
+            "y": 87,
+            "w": 8,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0,
+              "custom": {
+                "drawStyle": "line",
+                "lineInterpolation": "stepAfter"
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (path, reason) (conductor_cache_sweep_skipped_total{job=~\"conductor-cache-sweep-(author|review)\"})",
+              "legendFormat": "{{ "{{" }}path{{ "}}" }} {{ "{{" }}reason{{ "}}" }}"
+            }
+          ],
+          "description": "1 when a build held the target dir's cargo locks for the whole cacheSweep.lockWaitMinutes, so the dir was not swept that night."
+        },
+        {
+          "id": 32,
+          "type": "stat",
+          "title": "Hours since the last successful sweep",
+          "gridPos": {
+            "x": 8,
+            "y": 87,
+            "w": 8,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "h",
+              "decimals": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 30
+                  },
+                  {
+                    "color": "red",
+                    "value": 72
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "colorMode": "value",
+            "graphMode": "none",
+            "textMode": "value_and_name"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "(time() - conductor_cache_sweep_last_success_timestamp{job=~\"conductor-cache-sweep-(author|review)\"}) / 3600",
+              "legendFormat": "{{ "{{" }}job{{ "}}" }}"
+            }
+          ],
+          "description": "Per container. ConductorCacheSweepStale fires at 72 hours."
+        },
+        {
+          "id": 33,
+          "type": "stat",
+          "title": "VM disk behind local-path used",
+          "gridPos": {
+            "x": 16,
+            "y": 87,
+            "w": 8,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "percentunit",
+              "decimals": 1,
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "orange",
+                    "value": 0.75
+                  },
+                  {
+                    "color": "red",
+                    "value": 0.85
+                  }
+                ]
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "colorMode": "value",
+            "graphMode": "none",
+            "textMode": "value_and_name"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "1 - node_filesystem_avail_bytes{mountpoint=\"/var/lib/rancher/k3s\",fstype=\"btrfs\"} / node_filesystem_size_bytes{mountpoint=\"/var/lib/rancher/k3s\",fstype=\"btrfs\"}",
+              "legendFormat": "used"
+            }
+          ],
+          "description": "The OrbStack VM filesystem holding every local-path volume, conductor's /data among them (node-exporter; local-path has no kubelet volume stats). ConductorDataDiskFull fires above 85 %."
         }
       ]
     }
