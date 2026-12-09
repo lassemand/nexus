@@ -57,6 +57,17 @@ const HOOK_POLL: Duration = Duration::from_millis(250);
 /// checked again.
 const RESUME_CHECK_RETRY: Duration = Duration::from_secs(30);
 
+/// Longest wait between two Linear checks of one resume; the wait doubles per
+/// failure from [`RESUME_CHECK_RETRY`] up to this.
+const RESUME_CHECK_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// The wait after `failures` failed checks in a row (at least one).
+fn resume_check_backoff(failures: u32) -> Duration {
+    RESUME_CHECK_RETRY
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(8))
+        .min(RESUME_CHECK_RETRY_MAX)
+}
+
 /// How long a Linear comment about a lost run is retried before it is dropped.
 const NOTICE_MAX_AGE_HOURS: i64 = 24;
 
@@ -632,7 +643,7 @@ pub struct Dispatcher {
     recovery_linear: std::sync::OnceLock<Arc<dyn ReviewLinear>>,
     /// Queued resumes being checked against Linear, or waiting to be checked
     /// again after an error, by event id: not checked before the instant.
-    resume_checks: StdMutex<HashMap<i64, Instant>>,
+    resume_checks: StdMutex<HashMap<i64, (Instant, u32)>>,
     /// Set while the recovery comments are being posted.
     posting_notices: AtomicBool,
     /// Pull request states for closing per-pull-request sets; unset (no GitHub
@@ -1345,10 +1356,15 @@ impl Dispatcher {
         }
         {
             let mut checks = self.resume_checks.lock().unwrap_or_else(|e| e.into_inner());
-            if checks.get(&head.id).is_some_and(|t| Instant::now() < *t) {
-                return false;
-            }
-            checks.insert(head.id, Instant::now() + Duration::from_secs(3600));
+            let failures = match checks.get(&head.id) {
+                Some((until, _)) if Instant::now() < *until => return false,
+                Some((_, failures)) => *failures,
+                None => 0,
+            };
+            checks.insert(
+                head.id,
+                (Instant::now() + Duration::from_secs(3600), failures),
+            );
         }
         let me = Arc::clone(self);
         let (key, id, issue) = (g.key.clone(), head.id, issue.clone());
@@ -1364,14 +1380,22 @@ impl Dispatcher {
             let mut checks = me.resume_checks.lock().unwrap_or_else(|e| e.into_inner());
             match checked {
                 Ok(ResumeCheck::Retry(_)) => {
-                    checks.insert(id, Instant::now() + RESUME_CHECK_RETRY);
+                    let failures = checks.get(&id).map_or(0, |(_, f)| *f).saturating_add(1);
+                    checks.insert(
+                        id,
+                        (Instant::now() + resume_check_backoff(failures), failures),
+                    );
                 }
                 Ok(_) => {
                     checks.remove(&id);
                 }
                 Err(e) => {
                     tracing::error!(group = %key.slug(), error = %e, "cannot record the resume check");
-                    checks.insert(id, Instant::now() + RESUME_CHECK_RETRY);
+                    let failures = checks.get(&id).map_or(0, |(_, f)| *f).saturating_add(1);
+                    checks.insert(
+                        id,
+                        (Instant::now() + resume_check_backoff(failures), failures),
+                    );
                 }
             }
             drop(checks);
@@ -3660,6 +3684,14 @@ mod resume_tests {
             .1
             .starts_with("Run interrupted (pod restart) at "));
         assert!(reg.recovery_notices(10).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failing_linear_check_backs_off_to_a_cap() {
+        let waits: Vec<u64> = (1..=8).map(|n| resume_check_backoff(n).as_secs()).collect();
+        assert_eq!(waits, [30, 60, 120, 240, 300, 300, 300, 300]);
+        assert_eq!(resume_check_backoff(0).as_secs(), 30);
+        assert_eq!(resume_check_backoff(u32::MAX).as_secs(), 300);
     }
 
     #[test]

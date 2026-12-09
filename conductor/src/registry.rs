@@ -1308,7 +1308,10 @@ impl RegistryTxn<'_> {
         event: &InboundEvent,
     ) -> Result<(), sqlx::Error> {
         if let InboundEvent::LinearIssueTodo { issue, .. } = event {
-            self.reset_resumes(&key.slug(), &issue.identifier).await?;
+            let slug = key.slug();
+            self.reset_resumes(&slug, &issue.identifier).await?;
+            self.drop_queued_resumes_for(&slug, &issue.identifier)
+                .await?;
         }
         sqlx::query(
             "INSERT INTO pending_events (group_slug, event, received_at) VALUES ($1, $2, $3)",
@@ -1792,6 +1795,51 @@ impl RegistryTxn<'_> {
             self.add_notice(issue, &body).await?;
         }
         Ok(())
+    }
+
+    /// Removes the undelivered resumes of one issue: a new task for it makes
+    /// them a duplicate. One a turn is already working on stays.
+    async fn drop_queued_resumes_for(
+        &mut self,
+        slug: &str,
+        issue: &str,
+    ) -> Result<(), sqlx::Error> {
+        let working = match self.state_locked_opt(slug).await? {
+            Some(GroupState::Delivering { event_id, .. }) => Some(event_id),
+            Some(GroupState::Busy {
+                delivered_event, ..
+            }) => delivered_event,
+            _ => None,
+        };
+        let rows = sqlx::query(
+            "SELECT id, event FROM pending_events WHERE group_slug = $1 AND event ? 'ResumeLost'",
+        )
+        .bind(slug)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let event = row.try_get::<Json<InboundEvent>, _>("event")?.0;
+            let same = recovery::resume_target(&event).is_some_and(|t| t.key == issue);
+            if same && working != Some(id) {
+                sqlx::query("DELETE FROM pending_events WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *self.tx)
+                    .await?;
+                tracing::info!(group = %slug, %issue, "a new task replaces the queued resume");
+            }
+        }
+        Ok(())
+    }
+
+    async fn state_locked_opt(&mut self, slug: &str) -> Result<Option<GroupState>, sqlx::Error> {
+        Ok(sqlx::query_scalar::<_, Json<GroupState>>(
+            "SELECT state FROM session_groups WHERE slug = $1",
+        )
+        .bind(slug)
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|j| j.0))
     }
 
     /// Forgets the resume count of one issue in a set.
@@ -3597,6 +3645,41 @@ mod tmux_model {
             None,
             "moving the issue to Todo again starts a fresh count"
         );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_new_todo_replaces_the_queued_resume_for_its_issue(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let task = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        let other = enqueue_event(&reg, &key, &linear_event("NEX-2", &["set"])).await;
+        set_state(&reg, &key, &busy(task)).await;
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+        assert_eq!(resumes(&state_of(&reg, &key).await).len(), 1);
+
+        let todo = linear_event("NEX-1", &["set"]);
+        enqueue_event(&reg, &key, &todo).await;
+        let g = state_of(&reg, &key).await;
+        assert!(resumes(&g).is_empty(), "{:?}", g.pending);
+        let ids: Vec<_> = g.pending.iter().map(|q| q.event.clone()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(g.pending.iter().any(|q| q.id == other));
+        assert_eq!(attempts(&reg, &key, "NEX-1").await, None);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_new_todo_leaves_a_resume_being_worked_on(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let task = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        set_state(&reg, &key, &busy(task)).await;
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+        let resume = resumes(&state_of(&reg, &key).await)[0].id;
+        set_state(&reg, &key, &busy(resume)).await;
+
+        enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        let g = state_of(&reg, &key).await;
+        assert_eq!(resumes(&g).len(), 1, "the running resume is not deleted");
     }
 
     #[sqlx::test(migrations = "./migrations")]
