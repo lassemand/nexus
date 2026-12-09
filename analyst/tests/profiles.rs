@@ -643,6 +643,26 @@ async fn a_valid_upload_is_stored_and_closes_the_run(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn a_rate_limited_abort_fails_the_run_with_its_reason(pool: PgPool) {
+    let (api, run_id) = Api::start(pool, ProfileKind::Static).await;
+    let (status, _) = api
+        .post(
+            TOKEN,
+            &json!({"abort": "Claude Code hit a usage limit", "failure_reason": "rate_limited"}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, reason): (String, Option<String>) =
+        sqlx::query_as("SELECT status, failure_reason FROM profile_runs WHERE id = $1")
+            .bind(run_id)
+            .fetch_one(&api.world.analyst)
+            .await
+            .expect("run");
+    assert_eq!(status, "failed");
+    assert_eq!(reason.as_deref(), Some("rate_limited"));
+}
+
+#[sqlx::test]
 async fn an_abort_fails_the_run(pool: PgPool) {
     let (api, run_id) = Api::start(pool, ProfileKind::Static).await;
     let (status, _) = api

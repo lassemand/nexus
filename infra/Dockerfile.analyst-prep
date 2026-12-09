@@ -6,7 +6,7 @@
 #
 # Building AI-written Rust runs code at compile time (build scripts, proc
 # macros). The template forbids both, but the real boundary is the Job: an
-# isolated pod with no secrets but the Claude API key, a read-only root
+# isolated pod with no secret but the Claude subscription token, a read-only root
 # filesystem, outbound HTTPS only. So this image carries everything the build
 # needs and the build never touches the network:
 #

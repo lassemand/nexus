@@ -20,6 +20,7 @@ pub mod calendar;
 pub mod claims;
 pub mod clock;
 pub mod config;
+pub mod credential;
 pub mod decision;
 mod error;
 pub mod gunzip;

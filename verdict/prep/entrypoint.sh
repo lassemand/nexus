@@ -4,7 +4,10 @@
 # PROFILE_MODE set it runs the profile flow instead (profile.sh).
 #
 # Environment (set by the analyst's launcher):
-#   ANTHROPIC_API_KEY   the Claude API key
+#   CLAUDE_CODE_OAUTH_TOKEN  the analyst's Claude subscription token (from
+#                       `claude setup-token`, Secret analyst-prep-secret); the
+#                       Job fails early without it. A Job never gets
+#                       ANTHROPIC_API_KEY, which Claude Code would prefer.
 #   PREP_UPLOAD_URL     where to POST the result
 #   PREP_UPLOAD_TOKEN   bearer token for that POST
 #   PREP_INPUT          the JSON document described in verdict/prep/README.md
@@ -26,6 +29,8 @@ source "$here/common.sh"
 # shellcheck source=workspace.sh
 source "$here/workspace.sh"
 started="$(now)"
+
+[[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]] || die "CLAUDE_CODE_OAUTH_TOKEN is not set: the Job runs Claude Code on the analyst's Claude subscription token (Secret analyst-prep-secret, Vault nexus/analyst-prep)"
 
 CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 MFN_BASE="${MFN_BASE:-https://mfn.se}"
@@ -254,6 +259,7 @@ if [[ -f "$WORK/abort.json" ]]; then
   exit 0
 fi
 
+[[ "$(claude_failure_reason "$claude_status")" != rate_limited ]] || upload_rate_limited
 [[ "$claude_status" -eq 0 ]] || { tail -c 2000 "$WORK/claude-stderr.log" >&2; die "Claude Code failed"; }
 [[ -f "$WORK/kernel.json" ]] || die "the agent wrote no /work/kernel.json"
 jq -e . "$WORK/kernel.json" >/dev/null || die "/work/kernel.json is not valid JSON"

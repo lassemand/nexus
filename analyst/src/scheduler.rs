@@ -103,6 +103,9 @@ pub enum RunResult {
     TimedOut,
     /// The kernel it uploaded was rejected.
     Rejected,
+    /// The Job failed because Claude Code hit a usage or rate limit. Stored as
+    /// `failed` with `failure_reason = 'rate_limited'`, retried like a failure.
+    RateLimited,
 }
 
 impl RunResult {
@@ -110,18 +113,21 @@ impl RunResult {
     pub fn outcome(self) -> &'static str {
         match self {
             RunResult::Succeeded => "succeeded",
-            RunResult::Failed => "failed",
+            RunResult::Failed | RunResult::RateLimited => "failed",
             RunResult::TimedOut => "timed_out",
             RunResult::Rejected => "rejected",
         }
     }
 
-    fn reason(self) -> &'static str {
+    /// The outcome as the metrics count it: `rate_limited` apart from other
+    /// failures.
+    pub fn reason(self) -> &'static str {
         match self {
             RunResult::Succeeded => "succeeded",
             RunResult::Failed => "failed",
             RunResult::TimedOut => "timed_out",
             RunResult::Rejected => "rejected",
+            RunResult::RateLimited => "rate_limited",
         }
     }
 }
@@ -520,6 +526,7 @@ impl Scheduler {
                     self.store
                         .close_run(run.id, "failed", Some(&error.0), now)
                         .await?;
+                    metrics::prep_run_ended("launch");
                     self.fail(&run, "launch", now).await?;
                 }
             }
@@ -636,6 +643,7 @@ impl Scheduler {
         result: RunResult,
         now: DateTime<Utc>,
     ) -> Result<(), SchedulerError> {
+        metrics::prep_run_ended(result.reason());
         match result {
             RunResult::Succeeded => {
                 self.store
@@ -681,6 +689,7 @@ impl Scheduler {
             .close_run_recorded(run_id, "failed", Some(detail), now, record, None)
             .await?
             .ok_or(SchedulerError::NotRunning(run_id))?;
+        metrics::prep_run_ended("already_released");
         if self.store.cancel_target(run.target_id, now).await? {
             info!(
                 target_id = run.target_id,

@@ -532,8 +532,9 @@ mod tests {
 
     /// Every kind of profile Job: its exact environment (what differs is the
     /// mode, the model, the budget, the turns and, for a section, the section),
-    /// its deadline, and that no Linear key or setting and no whole secret
-    /// reaches it.
+    /// its deadline, that it gets the Claude subscription token from the secret
+    /// and never `ANTHROPIC_API_KEY`, and that no Linear key or setting and no
+    /// whole secret reaches it.
     #[test]
     fn every_profile_job_gets_only_its_own_environment_and_never_a_linear_key() {
         let token = UploadToken::generate().expect("token");
@@ -545,7 +546,7 @@ mod tests {
         section.section = Some("board".into());
         section.trigger = "event".into();
         let always = [
-            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
             "PREP_UPLOAD_TOKEN",
             "PREP_UPLOAD_URL",
             "PROFILE_INPUT",
@@ -593,6 +594,7 @@ mod tests {
             );
             let json = serde_json::to_string(&job).expect("json").to_lowercase();
             assert!(!json.contains("linear"), "{mode}: {json}");
+            assert!(!json.contains("anthropic_api_key"), "{mode}: {json}");
             let container = &job
                 .spec
                 .as_ref()
@@ -615,7 +617,10 @@ mod tests {
                 .collect();
             assert_eq!(
                 secrets,
-                [(crate::launcher::PREP_SECRET, crate::launcher::API_KEY_KEY)],
+                [(
+                    crate::launcher::PREP_SECRET,
+                    crate::launcher::OAUTH_TOKEN_KEY
+                )],
                 "{mode}"
             );
         }

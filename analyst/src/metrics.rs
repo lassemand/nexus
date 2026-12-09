@@ -47,8 +47,22 @@ pub(crate) fn loaded(delta: f64) {
 pub const TARGETS: &str = "analyst_targets";
 /// Counter: preparations started.
 pub const PREP_STARTED_TOTAL: &str = "analyst_prep_started_total";
-/// Counter: failed preparations, labelled `reason` (`launch`, `failed`, `timed_out`, `rejected`).
+/// Counter: failed preparations, labelled `reason` (`launch`, `failed`, `timed_out`, `rejected`,
+/// `rate_limited`).
 pub const PREP_FAILED_TOTAL: &str = "analyst_prep_failed_total";
+/// Counter: live preparation runs that ended, labelled `outcome` (`succeeded`, `failed`,
+/// `timed_out`, `rejected`, `rate_limited`, `launch`, `already_released`).
+pub const PREP_RUNS_TOTAL: &str = "analyst_prep_runs_total";
+/// The values of the `outcome` label of [`PREP_RUNS_TOTAL`].
+pub const PREP_RUN_OUTCOMES: [&str; 7] = [
+    "succeeded",
+    "failed",
+    "timed_out",
+    "rejected",
+    "rate_limited",
+    "launch",
+    "already_released",
+];
 /// Gauge: seconds until the soonest report that has no ready kernel; -1 when there is none.
 pub const NEXT_REPORT_SECONDS: &str = "analyst_next_report_seconds";
 
@@ -66,8 +80,8 @@ pub const KERNEL_UPLOADS_TOTAL: &str = "analyst_kernel_uploads_total";
 pub const PROFILE_UPLOADS_TOTAL: &str = "analyst_profile_uploads_total";
 /// Counter: profile runs that ended, labelled `kind` (`static`, `dynamic`, `section`),
 /// `trigger` (`registered`, `backfill`, `schedule`, `event`, `manual`, `annual_report`) and
-/// `outcome` (`succeeded`, `failed`, `timed_out`, `cancelled`, `launch_failed`, `no_upload`,
-/// `job_missing`).
+/// `outcome` (`succeeded`, `failed`, `rate_limited`, `timed_out`, `cancelled`, `launch_failed`,
+/// `no_upload`, `job_missing`).
 pub const PROFILE_RUNS_TOTAL: &str = "analyst_profile_runs_total";
 /// Histogram: seconds from a profile run's launch to its end, labelled `kind`.
 pub const PROFILE_RUN_SECONDS: &str = "analyst_profile_run_seconds";
@@ -103,7 +117,8 @@ pub const KERNEL_ACCEPT_SECONDS: &str = "analyst_kernel_accept_seconds";
 /// Bucket bounds (seconds) for [`KERNEL_ACCEPT_SECONDS`]; the target is under 1 s.
 pub const ACCEPT_BUCKETS: &[f64] = &[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
 
-/// Counter: test runs that ended, labelled `outcome` (`done`, `rejected`, `failed`).
+/// Counter: test runs that ended, labelled `outcome` (`done`, `rejected`, `failed`,
+/// `rate_limited`).
 pub const TEST_RUNS_TOTAL: &str = "analyst_test_runs_total";
 /// Histogram: seconds from a test run being queued to its end, labelled `outcome`.
 pub const TEST_RUN_SECONDS: &str = "analyst_test_run_seconds";
@@ -152,6 +167,13 @@ pub fn describe() {
         PREP_FAILED_TOTAL,
         "Kernel preparations that failed, by reason"
     );
+    metrics::describe_counter!(
+        PREP_RUNS_TOTAL,
+        "Live kernel preparation runs that ended, by outcome"
+    );
+    for outcome in PREP_RUN_OUTCOMES {
+        metrics::counter!(PREP_RUNS_TOTAL, "outcome" => outcome).absolute(0);
+    }
     metrics::describe_gauge!(
         NEXT_REPORT_SECONDS,
         "Seconds until the soonest report with no ready kernel (-1 when none)"
@@ -225,7 +247,7 @@ pub fn describe() {
         TEST_RUN_SECONDS,
         "Seconds from a test run being queued to its end, by outcome"
     );
-    for outcome in ["done", "rejected", "failed"] {
+    for outcome in ["done", "rejected", "failed", "rate_limited"] {
         metrics::counter!(TEST_RUNS_TOTAL, "outcome" => outcome).absolute(0);
     }
     metrics::describe_counter!(
@@ -291,7 +313,10 @@ pub(crate) fn profile_run_ended(
         "outcome" => outcome
     )
     .increment(1);
-    if matches!(outcome, "succeeded" | "failed" | "timed_out" | "no_upload") {
+    if matches!(
+        outcome,
+        "succeeded" | "failed" | "rate_limited" | "timed_out" | "no_upload"
+    ) {
         let seconds = (now - run.started_at).num_milliseconds() as f64 / 1000.0;
         if seconds >= 0.0 {
             metrics::histogram!(PROFILE_RUN_SECONDS, "kind" => run.kind.clone()).record(seconds);
@@ -360,6 +385,10 @@ pub(crate) fn prep_job_finished(outcome: &'static str) {
 
 pub(crate) fn prep_started() {
     metrics::counter!(PREP_STARTED_TOTAL).increment(1);
+}
+
+pub(crate) fn prep_run_ended(outcome: &'static str) {
+    metrics::counter!(PREP_RUNS_TOTAL, "outcome" => outcome).increment(1);
 }
 
 pub(crate) fn prep_failed(reason: &'static str) {

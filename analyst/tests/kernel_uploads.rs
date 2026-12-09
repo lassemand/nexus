@@ -484,6 +484,50 @@ async fn an_abort_fails_the_run_and_the_target_retries(pool: PgPool) {
     assert_eq!(status, 409);
 }
 
+async fn failure_reason(api: &Api) -> Option<String> {
+    sqlx::query_scalar("SELECT failure_reason FROM prep_runs WHERE id = $1")
+        .bind(api.run_id)
+        .fetch_one(&api.world.analyst)
+        .await
+        .expect("the run")
+}
+
+#[sqlx::test]
+async fn a_rate_limited_abort_is_a_failure_with_its_reason_and_the_target_retries(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let body = json!({
+        "abort": "Claude Code hit a usage limit",
+        "failure_reason": "rate_limited",
+        "stats": job_stats(),
+    });
+    let (status, answer) = api.post_json(&body).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        api.run_row().await,
+        (
+            "failed".to_owned(),
+            Some("Claude Code hit a usage limit".to_owned())
+        )
+    );
+    assert_eq!(failure_reason(&api).await.as_deref(), Some("rate_limited"));
+    assert_eq!(api.run_stats().await.turns, Some(61));
+    assert_eq!(
+        api.target_status().await,
+        TargetStatus::Waiting,
+        "the existing retry rules apply"
+    );
+}
+
+#[sqlx::test]
+async fn an_ordinary_or_unknown_failure_reason_is_stored_as_none(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let body = json!({"abort": "no_figures", "failure_reason": "tired"});
+    let (status, _) = api.post_json(&body).await;
+    assert_eq!(status, 200);
+    assert_eq!(api.run_row().await.0, "failed");
+    assert_eq!(failure_reason(&api).await, None);
+}
+
 #[sqlx::test]
 async fn an_already_released_abort_cancels_the_target(pool: PgPool) {
     let api = Api::start(pool).await;

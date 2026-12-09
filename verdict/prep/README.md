@@ -14,8 +14,37 @@ uploads is `analyst` (`analyst/`).
 | `PROFILE_DYNAMIC.md` | The task of a dynamic or section run (`PROFILE_MODE=dynamic` or `section`). |
 | `PROFILE.md` | The task of a static profile run. Its system prompt is the profiler agent guide (`infra/agents/profiler.md`, installed as agent `profiler`). |
 | `PROMPT.md` | The task Claude Code is given. Its system prompt is the analyst agent guide (`infra/agents/analyst.md`, installed as agent `analyst`). |
-| `smoke.sh` | Checks the image from the inside, no API key needed. |
+| `smoke.sh` | Checks the image from the inside, no real token needed (a fake one is refused by the API, so nothing is spent). |
 | `test_entrypoint.sh` | Tests `entrypoint.sh` with a fake `claude` and a local MFN/upload server. Runs in CI. |
+
+## Credential: the Claude subscription token
+
+The Job runs Claude Code on the analyst's Claude subscription: the launcher gives it
+`CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` token, from the Secret `analyst-prep-secret`) and never
+`ANTHROPIC_API_KEY`, which Claude Code would prefer and bill on the API. Claude Code reads the variable
+itself; the entrypoint only checks that it is set and fails at once with a clear message when it is not,
+before anything is downloaded or run (static, dynamic and section profile runs too). Storing and rotating
+the token: the analyst chart README, "Claude subscription token".
+
+**Usage limits.** When Claude Code fails (non-zero exit, or `is_error` in its result) on a usage or rate
+limit, the Job posts an abort with a machine-readable reason instead of failing silently:
+
+```json
+{"abort": "Claude Code hit a usage or rate limit of the Claude subscription",
+ "failure_reason": "rate_limited", "stats": {...}, "transcript": {...}}
+```
+
+and then exits non-zero. Only Claude Code's own error fields count, never the model's text: the `result`
+line's `api_error_status` 429, an `assistant` line with `error: "rate_limit"` (or `api_error_status` 429),
+or a `rate_limit_event` line whose `rate_limit_info.status` is `rejected` (`claude_failure_reason` in
+`common.sh`). The analyst records the run as failed with `failure_reason = 'rate_limited'` and retries it by
+the usual rules; there is no fallback credential.
+
+**Budgets.** `--max-budget-usd` stays (`PREP_MAX_BUDGET_USD`, 15; `PROFILE_MAX_BUDGET_USD`, 10, set per kind
+by the analyst): nothing is billed on a subscription, so it caps how much work one run may do, in Claude
+Code's own cost estimate. Claude Code 2.1.285 checks it against that estimate whatever the credential (read
+from the client; a live run on the token is still to confirm it). Should it not hold, `--max-turns` and the
+Job's deadline are the cap.
 
 ## What the entrypoint does
 
@@ -29,7 +58,7 @@ uploads is `analyst` (`analyst/`).
    copies a fixture (a page fetched by `WebFetch` is a summary, not the text).
 4. Runs Claude Code non-interactively (flags below) with the prompt in `PROMPT.md`.
 5. Builds the kernel once more, and POSTs the result to `PREP_UPLOAD_URL`, or POSTs `{"abort": "..."}`
-   when the agent wrote `/work/abort.json`. Both carry `stats` and `transcript` (below). It exits non-zero when Claude Code failed, wrote no
+   when the agent wrote `/work/abort.json`, or the rate-limited abort ("Credential") when Claude Code ended on a usage limit. All carry `stats` and `transcript` (below). It exits non-zero when Claude Code failed (also after the rate-limited abort), wrote no
    `kernel.json`, the kernel does not build or the upload is not answered with 2xx.
 
 ## Claude Code flags (pinned version 2.1.285)
@@ -49,7 +78,8 @@ claude -p "$(cat PROMPT.md)" --agent analyst --model opus --output-format stream
   `total_cost_usd`). `-p` with `stream-json` is refused without `--verbose` (checked on 2.1.285). The
   entrypoint keeps the whole stream as the transcript and reads the summary fields from the `result` line.
 * `--max-turns` is not in `claude --help` for this version but is accepted (the run starts and the
-  limit is not rejected). `--max-budget-usd` is documented; it is added as a hard cost limit.
+  limit is not rejected). `--max-budget-usd` is documented; it caps the size of one run (see
+  "Credential": on the subscription nothing is billed).
 * `--permission-mode dontAsk` denies every tool that is not in `--allowedTools` instead of waiting for
   an answer nobody can give. `Bash(cargo *)` is the only command allowed.
 
@@ -124,7 +154,8 @@ The agent records the profile facts it relied on in `kernel.json` as `profile_fa
 }
 ```
 
-or `{"abort": "<reason>", "stats": {...}, "transcript": {...}}`.
+or `{"abort": "<reason>", "stats": {...}, "transcript": {...}}`, with `"failure_reason": "rate_limited"`
+when Claude Code ended on a usage limit ("Credential").
 
 `stats` is measured by the Job itself at the end of the run: CPU from its cgroup (v2) `cpu.stat`
 `usage_usec`, peak memory from `memory.peak` (`null` when the file is absent), the wall time of the whole

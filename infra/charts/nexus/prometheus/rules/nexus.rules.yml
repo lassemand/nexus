@@ -916,8 +916,53 @@ groups:
         annotations:
           summary: "{{ $value | humanize }} kernel preparations failed in 6 hours"
           description: >-
-            Preparations fail by reason (launch, failed, timed_out, rejected). Read the
-            Job logs in namespace analyst and the Anthropic key in analyst-prep-secret.
+            Preparations fail by reason (launch, failed, timed_out, rejected, rate_limited).
+            rate_limited means the Claude subscription's usage limit was reached: the runs
+            retry by the usual rules and there is no fallback credential. Otherwise read the
+            Job logs in namespace analyst and the token in analyst-prep-secret.
+
+      # The Jobs' Claude subscription token (NEX-330) cannot renew itself. The
+      # analyst reads its date from the Secret analyst-credential-meta every 10
+      # minutes; the gauges exist only with PREP_IMAGE set (no Jobs, no token).
+      - alert: AnalystClaudeCredentialExpiring
+        expr: analyst_claude_credential_expiry_timestamp_seconds{job="analyst"} - time() < 7 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The analyst's Claude token expires in {{ $value | humanizeDuration }}"
+          description: >-
+            Every preparation, test and profile Job fails once the token expires. Create a new one
+            with `claude setup-token` and store it with its date in Vault nexus/analyst-prep (analyst
+            chart README, "Claude subscription token"); no restart is needed.
+
+      - alert: AnalystClaudeCredentialExpired
+        expr: analyst_claude_credential_expiry_timestamp_seconds{job="analyst"} - time() <= 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The analyst's Claude token has expired"
+          description: >-
+            Every preparation, test and profile Job fails until the token is replaced. Store a new
+            `claude setup-token` token and its date in Vault nexus/analyst-prep (analyst chart README,
+            "Claude subscription token").
+
+      # A gauge cannot be removed, so a date that can no longer be read keeps
+      # its old value; expiry_known is 0 then, and without this the 7-day alert
+      # would stay quiet for good.
+      - alert: AnalystClaudeCredentialExpiryUnknown
+        expr: analyst_claude_credential_expiry_known{job="analyst"} == 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The expiry date of the analyst's Claude token is unknown"
+          description: >-
+            The analyst cannot read CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT from the Secret
+            analyst-credential-meta (missing, not an RFC 3339 date, or no RBAC). Store the date
+            with the token in Vault nexus/analyst-prep. The analyst log has the reason
+            ("Claude credential expiry unknown").
 
       # A registered company's dynamic profile is refreshed every
       # PROFILE_DYNAMIC_INTERVAL (21d by default); stale is twice that. A company
@@ -947,9 +992,9 @@ groups:
           description: >-
             No dynamic profile refresh of this company has succeeded for more than twice
             PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old).
-            See analyst_profile_runs_total{kind="dynamic"} by outcome, the profile Jobs
-            analyst-profile-* in namespace analyst and the Anthropic key in
-            analyst-prep-secret.
+            See analyst_profile_runs_total{kind="dynamic"} by outcome (rate_limited: the
+            Claude subscription's usage limit), the profile Jobs analyst-profile-* in
+            namespace analyst and the token in analyst-prep-secret.
 
       - alert: AnalystDecisionSlow
         expr: >

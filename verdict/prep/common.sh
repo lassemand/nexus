@@ -4,7 +4,9 @@
 # transcript and the upload. Sourced, never run. The functions read the
 # globals the flows set (WORK, stream, CLAUDE_BIN, CGROUP_DIR,
 # TRANSCRIPT_MAX_BYTES, started, fetch_seconds, claude_seconds,
-# PREP_UPLOAD_URL, PREP_UPLOAD_TOKEN) when they are called.
+# PREP_UPLOAD_URL, PREP_UPLOAD_TOKEN) when they are called. Claude Code runs on
+# the analyst's Claude subscription: it reads CLAUDE_CODE_OAUTH_TOKEN itself
+# (checked by entrypoint.sh), and a Job never has ANTHROPIC_API_KEY.
 
 # EPOCHREALTIME, with a dot whatever the locale.
 now() { local t="$EPOCHREALTIME"; printf '%s' "${t/,/.}"; }
@@ -131,4 +133,40 @@ post_json() {
 upload() {
   post_json "$1"
   [[ "$upload_code" =~ ^2 ]] || exit 1
+}
+
+# Prints rate_limited when the Claude Code run failed (exit status $1 not 0, or
+# its result says is_error) on a usage or rate limit of the subscription, and
+# nothing otherwise. Only Claude Code's own error fields count, never the
+# model's text: the result's api_error_status 429, an assistant message whose
+# error is rate_limit (or whose api_error_status is 429), or a rate_limit_event
+# with status rejected.
+claude_failure_reason() {
+  local status="$1"
+  [[ -s "$stream" ]] || return 0
+  jq -cR 'fromjson? | select(type == "object")' "$stream" 2>/dev/null | jq -nr --argjson status "$status" '
+    [inputs] as $lines
+    | (($lines | map(select(.type == "result")) | last) // {}) as $r
+    | if ($status != 0 or $r.is_error == true) and (
+          $r.api_error_status == 429
+          or any($lines[]; .type == "assistant" and (.error == "rate_limit" or .api_error_status == 429))
+          or any($lines[]; .type == "rate_limit_event" and .rate_limit_info.status == "rejected")
+        )
+      then "rate_limited" else empty end' || true
+}
+
+# Reports a run that hit a usage or rate limit: an abort with the machine-
+# readable failure_reason rate_limited, the stats and the transcript, so the
+# analyst records it apart from other failures. Then fails the Job.
+upload_rate_limited() {
+  log "Claude Code hit a usage or rate limit of the Claude subscription"
+  tail -c 2000 "$WORK/claude-stderr.log" >&2 || true
+  write_stats ""
+  write_transcript
+  jq -n -c --slurpfile stats "$WORK/stats.json" --slurpfile transcript "$WORK/transcript.json" \
+    '{abort: "Claude Code hit a usage or rate limit of the Claude subscription",
+      failure_reason: "rate_limited", stats: $stats[0]}
+     + (if $transcript[0] then {transcript: $transcript[0]} else {} end)' > "$WORK/abort-upload.json"
+  post_json "$WORK/abort-upload.json"
+  exit 1
 }

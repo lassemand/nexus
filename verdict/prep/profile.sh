@@ -8,7 +8,8 @@
 # workspace.sh.
 #
 # Environment (set by the analyst's launcher):
-#   ANTHROPIC_API_KEY   the Claude API key
+#   CLAUDE_CODE_OAUTH_TOKEN  the analyst's Claude subscription token, checked
+#                       by entrypoint.sh before this flow starts
 #   PREP_UPLOAD_URL     where to POST the facts (the analyst's /profiles)
 #   PREP_UPLOAD_TOKEN   bearer token for that POST
 #   PROFILE_MODE        static, dynamic or section
@@ -179,6 +180,7 @@ profile_main() {
       return 0
     fi
 
+    [[ "$(claude_failure_reason "$claude_status")" != rate_limited ]] || upload_rate_limited
     [[ "$claude_status" -eq 0 ]] || { tail -c 2000 "$WORK/claude-stderr.log" >&2; die "Claude Code failed"; }
     [[ -f "$WORK/profile/facts.json" ]] || die "the agent wrote no facts.json"
     jq -e '.facts | arrays | length > 0' "$WORK/profile/facts.json" >/dev/null || die "facts.json has no facts array"
