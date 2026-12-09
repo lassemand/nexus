@@ -1097,3 +1097,56 @@ async fn the_database_allows_one_active_static_run_and_one_annual_trigger_per_ye
     .await;
     assert!(closed.is_err(), "a closed run needs a finish time");
 }
+
+fn config(extra: &[(&'static str, &'static str)]) -> analyst::Config {
+    let mut pairs = vec![
+        ("DATABASE_URL", "postgres://a"),
+        ("SIGNAL_DATABASE_URL", "postgres://b"),
+        ("KAFKA_BROKERS", "kafka:9092"),
+    ];
+    pairs.extend_from_slice(extra);
+    analyst::Config::from_lookup(|name| {
+        pairs
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| (*value).to_owned())
+    })
+    .expect("valid")
+}
+
+#[sqlx::test]
+async fn the_admin_api_answers_whenever_the_prep_image_is_set(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    rig.company("ACM").await;
+    let triggers = |config: &analyst::Config| {
+        ProfileTriggers::from_config(
+            config,
+            rig.world.store.clone(),
+            rig.world.signal.clone(),
+            rig.world.clock.clone(),
+            rig.wake.clone(),
+        )
+    };
+    assert!(
+        triggers(&config(&[])).is_none(),
+        "without PREP_IMAGE nothing profile-related runs"
+    );
+    for extra in [
+        vec![
+            ("PREP_IMAGE", "nexus-analyst-prep:0.3.0"),
+            ("PREP_UPLOAD_URL", "http://analyst:8081/kernels"),
+        ],
+        vec![
+            ("PREP_IMAGE", "nexus-analyst-prep:0.3.0"),
+            ("PREP_UPLOAD_URL", "http://analyst:8081/kernels"),
+            ("PROFILE_ENABLED", "false"),
+        ],
+    ] {
+        let config = config(&extra);
+        let triggers = triggers(&config).expect("profiles are on with a PREP_IMAGE");
+        let admin = Admin::start(triggers).await;
+        let (status, body) = admin.post("/profiles/ACM/XSTO/static").await;
+        assert!(status == 202 || status == 200, "{extra:?}: {status} {body}");
+        assert!(body["run_id"].as_i64().is_some(), "{body}");
+    }
+}
