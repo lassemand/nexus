@@ -24,9 +24,10 @@ use crate::closing::{close_group, CloseMode, CloseOutcome};
 use crate::hooks::HookState;
 use crate::linear_api::{IssueSetSource, LinearApiError};
 use crate::pr_sets::{PrSetCandidate, PullRequestState};
+use crate::recovery::{LostCause, ResumeArgs, ResumeSettings};
 use crate::registry::{Group, GroupKey, GroupState, QueuedEvent, Registry, RunResult};
 use crate::resolve::{fallback_key, GroupResolver};
-use crate::review::{ReviewArgs, ReviewConfig, ReviewDeps, Reviews};
+use crate::review::{ReviewArgs, ReviewConfig, ReviewDeps, ReviewLinear, Reviews};
 use crate::tmux::SessionRuntime;
 use crate::{EventSink, InboundEvent};
 
@@ -51,6 +52,27 @@ const SUBMIT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How often tasks waiting on a hook re-read the registry even without a signal.
 const HOOK_POLL: Duration = Duration::from_millis(250);
+
+/// How long a resume waits after Linear could not be read before it is
+/// checked again.
+const RESUME_CHECK_RETRY: Duration = Duration::from_secs(30);
+
+/// Longest wait between two Linear checks of one resume; the wait doubles per
+/// failure from [`RESUME_CHECK_RETRY`] up to this.
+const RESUME_CHECK_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// The wait after `failures` failed checks in a row (at least one).
+fn resume_check_backoff(failures: u32) -> Duration {
+    RESUME_CHECK_RETRY
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(8))
+        .min(RESUME_CHECK_RETRY_MAX)
+}
+
+/// How long a Linear comment about a lost run is retried before it is dropped.
+const NOTICE_MAX_AGE_HOURS: i64 = 24;
+
+/// Linear states a lost turn's issue may be in for its resume to go ahead.
+const RESUMABLE_STATES: [&str; 2] = ["In Progress", "Todo"];
 
 /// Settings shared by `conductor serve` and `conductor sessions`.
 ///
@@ -328,6 +350,9 @@ pub struct DispatchArgs {
 
     #[command(flatten)]
     pub review: ReviewArgs,
+
+    #[command(flatten)]
+    pub resume: ResumeArgs,
 }
 
 impl DispatchArgs {
@@ -361,6 +386,7 @@ impl DispatchArgs {
                 .then(|| Duration::from_secs(self.close_sweep_mins.saturating_mul(60))),
             pr_set_close_grace: self.pr_set_close_grace,
             review: self.review.into_config(env.review_agent, env.review_model),
+            resume: self.resume.settings(),
         }
     }
 }
@@ -543,6 +569,8 @@ pub struct DispatchConfig {
     pub pr_set_close_grace: Duration,
     /// Automatic review settings.
     pub review: ReviewConfig,
+    /// How lost turns are resumed (NEX-323).
+    pub resume: ResumeSettings,
 }
 
 /// Stub resolver giving every pull request its own group.
@@ -610,6 +638,14 @@ pub struct Dispatcher {
     repo_lock: Mutex<()>,
     /// Automatic reviews; `None` when they are off or cannot work.
     reviews: Option<Arc<Reviews>>,
+    /// Reads an issue before a lost turn is resumed and posts the recovery
+    /// comments. Unset without `LINEAR_API_KEY`: resumes go ahead unchecked.
+    recovery_linear: std::sync::OnceLock<Arc<dyn ReviewLinear>>,
+    /// Queued resumes being checked against Linear, or waiting to be checked
+    /// again after an error, by event id: not checked before the instant.
+    resume_checks: StdMutex<HashMap<i64, (Instant, u32)>>,
+    /// Set while the recovery comments are being posted.
+    posting_notices: AtomicBool,
     /// Pull request states for closing per-pull-request sets; unset (no GitHub
     /// client) leaves them to a manual close.
     pr_states: OnceLock<Arc<dyn PullRequestState>>,
@@ -680,6 +716,9 @@ impl Dispatcher {
             issue_source,
             closing: AtomicBool::new(false),
             reviews,
+            recovery_linear: std::sync::OnceLock::new(),
+            resume_checks: StdMutex::new(HashMap::new()),
+            posting_notices: AtomicBool::new(false),
             pr_states: OnceLock::new(),
         });
         (dispatcher, DispatchSink { tx }, rx)
@@ -701,9 +740,21 @@ impl Dispatcher {
         }
     }
 
-    /// Reconciles tmux-model groups with the tmux server.
-    pub async fn reconcile_tmux(&self) {
-        match self.registry.reconcile_tmux(self.runtime.as_ref()).await {
+    /// Sets the Linear client lost-turn recovery reads issues and comments
+    /// with. Only the first call counts.
+    pub fn set_recovery_linear(&self, linear: Arc<dyn ReviewLinear>) {
+        let _ = self.recovery_linear.set(linear);
+    }
+
+    /// Reconciles tmux-model groups with the tmux server. `cause` is what a
+    /// turn found lost is resumed for: [`LostCause::PodRestart`] at startup,
+    /// [`LostCause::SessionVanished`] on every scheduler pass.
+    pub async fn reconcile_tmux(&self, cause: LostCause) {
+        match self
+            .registry
+            .reconcile_tmux(self.runtime.as_ref(), cause)
+            .await
+        {
             Ok((0, 0)) => {}
             Ok((reset, killed)) => {
                 tracing::warn!(reset, killed, "tmux reconciliation changed state")
@@ -883,6 +934,12 @@ impl Dispatcher {
                 "LINEAR_API_KEY not set; automatic closing of finished sets is disabled"
             );
         }
+        if self.recovery_linear.get().is_none() && self.config.resume.max > 0 {
+            tracing::warn!(
+                "LINEAR_API_KEY not set; lost turns are resumed without checking the issue in Linear, \
+                 and no recovery comments are posted"
+            );
+        }
         if self.pr_states.get().is_none() {
             tracing::info!(
                 "no GitHub client; per-pull-request sets (gh-*) are only closed by hand"
@@ -900,7 +957,8 @@ impl Dispatcher {
                 return;
             }
 
-            self.reconcile_tmux().await;
+            self.reconcile_tmux(LostCause::SessionVanished).await;
+            self.spawn_notice_pass();
 
             if let Err(e) = self.start_runnable().await {
                 tracing::error!(error = %e, "scheduling pass failed");
@@ -1203,6 +1261,9 @@ impl Dispatcher {
             }
             let key = &g.key;
             let review = key.is_review();
+            if !self.resume_may_go(g) {
+                continue;
+            }
             let full = if review {
                 active_reviews >= self.config.review.max_sessions
             } else {
@@ -1268,6 +1329,108 @@ impl Dispatcher {
             }
             None => false,
         }
+    }
+
+    /// Whether a set may be started or delivered to, as far as a resume at the
+    /// head of its queue goes: not before its delay has passed, and only once
+    /// Linear said the issue may still be resumed. Starts that check in the
+    /// background when it is due; other sets are never held up by it.
+    fn resume_may_go(self: &Arc<Self>, g: &Group) -> bool {
+        let Some(head) = g.pending.front() else {
+            return true;
+        };
+        let InboundEvent::ResumeLost {
+            not_before,
+            checked,
+            issue,
+            ..
+        } = &head.event
+        else {
+            return true;
+        };
+        if *checked {
+            return true;
+        }
+        if chrono::Utc::now() < *not_before {
+            return false;
+        }
+        {
+            let mut checks = self.resume_checks.lock().unwrap_or_else(|e| e.into_inner());
+            let failures = match checks.get(&head.id) {
+                Some((until, _)) if Instant::now() < *until => return false,
+                Some((_, failures)) => *failures,
+                None => 0,
+            };
+            checks.insert(
+                head.id,
+                (Instant::now() + Duration::from_secs(3600), failures),
+            );
+        }
+        let me = Arc::clone(self);
+        let (key, id, issue) = (g.key.clone(), head.id, issue.clone());
+        tokio::spawn(async move {
+            let checked = verify_resume(
+                &me.registry,
+                me.recovery_linear.get().map(|l| l.as_ref()),
+                &key,
+                id,
+                issue.as_deref(),
+            )
+            .await;
+            let mut checks = me.resume_checks.lock().unwrap_or_else(|e| e.into_inner());
+            match checked {
+                Ok(ResumeCheck::Retry(_)) => {
+                    let failures = checks.get(&id).map_or(0, |(_, f)| *f).saturating_add(1);
+                    checks.insert(
+                        id,
+                        (Instant::now() + resume_check_backoff(failures), failures),
+                    );
+                }
+                Ok(_) => {
+                    checks.remove(&id);
+                }
+                Err(e) => {
+                    tracing::error!(group = %key.slug(), error = %e, "cannot record the resume check");
+                    let failures = checks.get(&id).map_or(0, |(_, f)| *f).saturating_add(1);
+                    checks.insert(
+                        id,
+                        (Instant::now() + resume_check_backoff(failures), failures),
+                    );
+                }
+            }
+            drop(checks);
+            me.wake.notify_one();
+        });
+        false
+    }
+
+    /// Posts the queued recovery comments in the background, unless a pass is
+    /// still going.
+    fn spawn_notice_pass(self: &Arc<Self>) {
+        if self
+            .posting_notices
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let posted =
+                post_notices(&me.registry, me.recovery_linear.get().map(|l| l.as_ref())).await;
+            match posted {
+                Ok(true) => me.posting_notices.store(false, Ordering::SeqCst),
+                Ok(false) => {
+                    tokio::time::sleep(RESUME_CHECK_RETRY).await;
+                    me.posting_notices.store(false, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot read the recovery comments to post");
+                    tokio::time::sleep(RESUME_CHECK_RETRY).await;
+                    me.posting_notices.store(false, Ordering::SeqCst);
+                }
+            }
+        });
     }
 
     /// Frees one live-session slot by ending the least-recently-active `Ready`
@@ -1344,12 +1507,24 @@ impl Dispatcher {
                 let recorded = async {
                     let mut txn = self.registry.begin().await?;
                     let changed = txn.fail_start(&key).await?;
+                    let fresh = !key.is_review() && txn.fall_back_to_fresh_session(&key).await?;
                     txn.commit().await?;
-                    Ok::<_, sqlx::Error>(changed)
+                    Ok::<_, sqlx::Error>((changed, fresh))
                 }
                 .await;
-                if let Err(e) = recorded {
-                    tracing::error!(group = %slug, error = %e, "cannot record the failed start");
+                match recorded {
+                    Err(e) => {
+                        tracing::error!(group = %slug, error = %e, "cannot record the failed start")
+                    }
+                    Ok((_, true)) => {
+                        tracing::warn!(
+                            group = %slug,
+                            "resuming the lost turn's session failed; starting a fresh session once with the same resume prompt"
+                        );
+                        self.wake.notify_one();
+                        return;
+                    }
+                    Ok(_) => {}
                 }
                 // The event stays queued; the set is left alone for a while
                 // rather than retried in a loop.
@@ -1392,10 +1567,16 @@ impl Dispatcher {
         let id = queued.id;
         tracing::info!(group = %slug, issue = ?issue_identifier(&queued.event), "delivering");
 
+        let branch = match &queued.event {
+            InboundEvent::ResumeLost { .. } => {
+                current_branch(&self.config.worktree_root, &slug).await
+            }
+            _ => None,
+        };
         let pasted_at = Instant::now();
         let pasted = self
             .runtime
-            .deliver(&slug, &prompt_for(&queued.event))
+            .deliver(&slug, &prompt_for(&queued.event, branch.as_deref()))
             .await;
         let failure = match pasted {
             Err(e) => Some(format!("paste failed: {e}")),
@@ -1669,6 +1850,120 @@ impl Dispatcher {
             }
         }
     }
+}
+
+/// What the Linear check before a resume decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeCheck {
+    /// The issue may be resumed; the resume is marked checked.
+    Resume,
+    /// The issue moved on (or is gone); the resume was dropped.
+    Dropped(String),
+    /// Linear could not be read; the resume stays queued and is checked again.
+    Retry(String),
+}
+
+/// Checks a queued resume against Linear and records the result.
+///
+/// The issue must still be In Progress or Todo: Done, Canceled, In Review or
+/// any other state a person moved it to since the loss drops the resume (a log
+/// line, no comment), and so does an issue that no longer exists. A failed
+/// read keeps the resume queued; it is never delivered unchecked. Without a
+/// Linear client, or for a pull request comment (no issue), it goes ahead.
+pub async fn verify_resume(
+    registry: &Registry,
+    linear: Option<&dyn ReviewLinear>,
+    key: &GroupKey,
+    event_id: i64,
+    issue: Option<&str>,
+) -> Result<ResumeCheck, sqlx::Error> {
+    let slug = key.slug();
+    let check = match (linear, issue) {
+        (Some(linear), Some(issue)) => match linear.issue(issue).await {
+            Ok(Some(found))
+                if RESUMABLE_STATES
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(found.state_name.trim())) =>
+            {
+                ResumeCheck::Resume
+            }
+            Ok(Some(found)) => ResumeCheck::Dropped(format!("the issue is {}", found.state_name)),
+            Ok(None) => ResumeCheck::Dropped("the issue no longer exists".into()),
+            Err(e) => ResumeCheck::Retry(e.to_string()),
+        },
+        _ => ResumeCheck::Resume,
+    };
+    match &check {
+        ResumeCheck::Resume => {
+            let mut txn = registry.begin().await?;
+            let still = txn.mark_resume_checked(event_id).await?;
+            txn.commit().await?;
+            if still {
+                metrics::counter!("conductor_lost_resume_total", "outcome" => "resumed")
+                    .increment(1);
+                tracing::info!(group = %slug, issue = ?issue, "resuming the lost turn");
+            }
+        }
+        ResumeCheck::Dropped(reason) => {
+            let mut txn = registry.begin().await?;
+            let dropped = txn.drop_resume(key, event_id).await?;
+            txn.commit().await?;
+            if dropped {
+                metrics::counter!("conductor_lost_resume_total", "outcome" => "dropped_issue_moved")
+                    .increment(1);
+                tracing::info!(group = %slug, issue = ?issue, %reason, "lost turn not resumed: the issue moved on");
+            }
+        }
+        ResumeCheck::Retry(error) => {
+            metrics::counter!("conductor_lost_resume_total", "outcome" => "linear_error")
+                .increment(1);
+            tracing::warn!(group = %slug, issue = ?issue, %error, "cannot read the issue in Linear; the resume stays queued");
+        }
+    }
+    Ok(check)
+}
+
+/// Posts the queued recovery comments to Linear, oldest first, deleting each
+/// once posted. Returns `false` when Linear failed, which stops the pass; the
+/// rest are tried on a later one. Without a Linear client the comments are
+/// dropped; one older than a day is dropped with a warning.
+pub async fn post_notices(
+    registry: &Registry,
+    linear: Option<&dyn ReviewLinear>,
+) -> Result<bool, sqlx::Error> {
+    let notices = registry.recovery_notices(20).await?;
+    let now = chrono::Utc::now();
+    for notice in notices {
+        let Some(linear) = linear else {
+            registry.delete_recovery_notice(notice.id).await?;
+            continue;
+        };
+        if now - notice.created_at > chrono::Duration::hours(NOTICE_MAX_AGE_HOURS) {
+            tracing::warn!(issue = %notice.issue, "recovery comment could not be posted for a day; dropped");
+            registry.delete_recovery_notice(notice.id).await?;
+            continue;
+        }
+        let posted = match linear.issue(&notice.issue).await {
+            Ok(Some(found)) => linear.comment(&found.id, &notice.body).await.map(|_| true),
+            Ok(None) => Ok(false),
+            Err(e) => Err(e),
+        };
+        match posted {
+            Ok(true) => {
+                tracing::info!(issue = %notice.issue, "recovery comment posted");
+                registry.delete_recovery_notice(notice.id).await?;
+            }
+            Ok(false) => {
+                tracing::warn!(issue = %notice.issue, "issue no longer exists; recovery comment dropped");
+                registry.delete_recovery_notice(notice.id).await?;
+            }
+            Err(e) => {
+                tracing::warn!(issue = %notice.issue, error = %e, "cannot post the recovery comment; will retry");
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// What starting a set's tmux session needs.
@@ -2330,6 +2625,7 @@ fn event_name(event: &InboundEvent) -> &'static str {
         InboundEvent::PrChecksFailed { .. } => "pr_checks_failed",
         InboundEvent::PrChecksPassed { .. } => "pr_checks_passed",
         InboundEvent::ReviewFeedback { .. } => "review_feedback",
+        InboundEvent::ResumeLost { .. } => "resume_lost",
     }
 }
 
@@ -2337,9 +2633,23 @@ fn event_name(event: &InboundEvent) -> &'static str {
 ///
 /// Event content is placed inside the channel envelope verbatim. It never
 /// contributes to the command line, the working directory or the environment.
-fn prompt_for(event: &InboundEvent) -> String {
+fn prompt_for(event: &InboundEvent, branch: Option<&str>) -> String {
     let body = match event {
         InboundEvent::ReviewRequested { request } => return request.prompt(),
+        InboundEvent::ResumeLost {
+            original,
+            issue,
+            cause,
+            attempt,
+            max,
+            ..
+        } => {
+            return format!(
+                "{}{}",
+                crate::recovery::resume_preamble(issue.as_deref(), *cause, *attempt, *max, branch),
+                prompt_for(original, branch)
+            )
+        }
         InboundEvent::LinearIssueTodo { issue, .. } => serde_json::to_string(issue),
         InboundEvent::LinearIssueClosed { issue, .. } => serde_json::to_string(issue),
         InboundEvent::GithubPrComment { comment, .. } => serde_json::to_string(comment),
@@ -2442,6 +2752,7 @@ fn issue_identifier(event: &InboundEvent) -> Option<String> {
         InboundEvent::PrChecksFailed { issue, .. }
         | InboundEvent::PrChecksPassed { issue, .. }
         | InboundEvent::ReviewFeedback { issue, .. } => Some(issue.clone()),
+        InboundEvent::ResumeLost { issue, .. } => issue.clone(),
         InboundEvent::GithubPrComment { .. }
         | InboundEvent::ReviewCommand { .. }
         | InboundEvent::GithubChecksCompleted { .. }
@@ -2464,7 +2775,8 @@ fn delivery_id(event: &InboundEvent) -> Option<&str> {
         InboundEvent::ReviewRequested { .. }
         | InboundEvent::PrChecksFailed { .. }
         | InboundEvent::PrChecksPassed { .. }
-        | InboundEvent::ReviewFeedback { .. } => None,
+        | InboundEvent::ReviewFeedback { .. }
+        | InboundEvent::ResumeLost { .. } => None,
     }
 }
 
@@ -2931,7 +3243,7 @@ mod tests {
 
     #[test]
     fn prompt_wraps_the_event_in_the_channel_envelope() {
-        let prompt = prompt_for(&linear("NEX-42"));
+        let prompt = prompt_for(&linear("NEX-42"), None);
         assert!(prompt.starts_with("<channel source=\"webhook\" event=\"issue_todo\">"));
         assert!(prompt.ends_with("</channel>"));
         assert!(prompt.contains("NEX-42"));
@@ -2951,7 +3263,7 @@ mod tests {
             },
             delivery_id: None,
         };
-        let prompt = prompt_for(&hostile);
+        let prompt = prompt_for(&hostile, None);
         // Serialised as JSON inside the envelope, not concatenated as arguments.
         assert!(prompt.contains("\\u002d\\u002ddangerously") || prompt.contains("--dangerously"));
         assert!(prompt.starts_with("<channel "));
@@ -3059,6 +3371,48 @@ mod config_tests {
                 ci_poll_interval: Duration::from_secs(60),
                 ci_max_wait: Duration::from_secs(2 * 3600),
             },
+            resume: ResumeArgs {
+                lost_resume_delay: Duration::from_secs(120),
+                lost_resume_max: 2,
+            },
+        }
+    }
+
+    #[derive(clap::Parser)]
+    struct ResumeProbe {
+        #[command(flatten)]
+        resume: ResumeArgs,
+    }
+
+    #[test]
+    fn resume_settings_default_to_the_ticket_and_reject_bad_values() {
+        use clap::Parser;
+        let d = ResumeProbe::try_parse_from(["p"])
+            .unwrap()
+            .resume
+            .settings();
+        assert_eq!(d, ResumeSettings::default());
+        assert_eq!(d.delay, Duration::from_secs(120));
+        assert_eq!(d.max, 2);
+        let s = ResumeProbe::try_parse_from([
+            "p",
+            "--lost-resume-delay",
+            "30s",
+            "--lost-resume-max",
+            "0",
+        ])
+        .unwrap()
+        .resume
+        .settings();
+        assert_eq!(s.delay, Duration::from_secs(30));
+        assert_eq!(s.max, 0);
+        for bad in [
+            ["p", "--lost-resume-delay", "0s"],
+            ["p", "--lost-resume-delay", "soon"],
+            ["p", "--lost-resume-max", "-1"],
+            ["p", "--lost-resume-max", "101"],
+        ] {
+            assert!(ResumeProbe::try_parse_from(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -3143,5 +3497,225 @@ mod config_tests {
         a.run_timeout_min = u64::MAX;
         // Would panic in debug on a plain multiply.
         let _ = a.into_config().run_timeout;
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+    use crate::linear_api::LinearApiError;
+    use crate::recovery::LostCause;
+    use crate::registry::tests_support::{epoch, linear_event, FakeClock};
+    use crate::review::ReviewIssue;
+    use sqlx::PgPool;
+
+    /// Linear answering with one state for every issue, or an error.
+    struct FakeLinear {
+        state: Option<&'static str>,
+        comments: StdMutex<Vec<(String, String)>>,
+    }
+
+    impl FakeLinear {
+        fn new(state: Option<&'static str>) -> Self {
+            FakeLinear {
+                state,
+                comments: StdMutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReviewLinear for FakeLinear {
+        async fn issue(&self, id: &str) -> Result<Option<ReviewIssue>, LinearApiError> {
+            let state = self.state.ok_or(LinearApiError::Status(503))?;
+            Ok(Some(ReviewIssue {
+                id: format!("uuid-{id}"),
+                identifier: id.to_string(),
+                url: String::new(),
+                state_name: state.to_string(),
+                team_id: "team".into(),
+                attachment_urls: vec![],
+                updated_at: None,
+            }))
+        }
+        async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError> {
+            self.comments
+                .lock()
+                .unwrap()
+                .push((issue_id.to_string(), body.to_string()));
+            Ok(())
+        }
+        async fn move_to_todo(&self, _: &ReviewIssue) -> Result<(), LinearApiError> {
+            Ok(())
+        }
+        async fn move_to_state(&self, _: &ReviewIssue, _: &str) -> Result<(), LinearApiError> {
+            Ok(())
+        }
+    }
+
+    /// A set whose task was lost, leaving one queued resume; returns its id.
+    async fn lost_set(reg: &Registry, key: &GroupKey) -> i64 {
+        let mut txn = reg.begin().await.unwrap();
+        txn.session_for_dispatch(key).await.unwrap();
+        txn.enqueue(key, &linear_event("NEX-1", &["set"]))
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let task: i64 = sqlx::query_scalar("SELECT MAX(id) FROM pending_events")
+            .fetch_one(reg.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE session_groups SET state = $2 WHERE slug = $1")
+            .bind(key.slug())
+            .bind(sqlx::types::Json(GroupState::Busy {
+                since: epoch(),
+                delivered_event: Some(task),
+            }))
+            .execute(reg.pool())
+            .await
+            .unwrap();
+        let mut txn = reg.begin().await.unwrap();
+        txn.mark_session_gone(key, LostCause::PodRestart, chrono::Duration::zero())
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let g = reg.group_by_slug(&key.slug()).await.unwrap().unwrap();
+        assert_eq!(g.pending.len(), 1);
+        g.pending[0].id
+    }
+
+    async fn queued(reg: &Registry, key: &GroupKey) -> Vec<QueuedEvent> {
+        reg.group_by_slug(&key.slug())
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+            .into()
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_issue_that_moved_on_drops_the_resume(pool: PgPool) {
+        for state in ["Done", "Canceled", "In Review", "Backlog"] {
+            let reg = Registry::new(pool.clone(), FakeClock::new(epoch()), 7);
+            let key = GroupKey::Named(format!("set-{}", state.to_lowercase().replace(' ', "-")));
+            let id = lost_set(&reg, &key).await;
+            let linear = FakeLinear::new(Some(state));
+            let check = verify_resume(&reg, Some(&linear), &key, id, Some("NEX-1"))
+                .await
+                .unwrap();
+            assert!(
+                matches!(check, ResumeCheck::Dropped(_)),
+                "{state}: {check:?}"
+            );
+            assert!(queued(&reg, &key).await.is_empty(), "{state}");
+            assert!(linear.comments.lock().unwrap().is_empty(), "{state}");
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_issue_still_in_progress_or_todo_is_resumed(pool: PgPool) {
+        for state in ["In Progress", "Todo"] {
+            let reg = Registry::new(pool.clone(), FakeClock::new(epoch()), 7);
+            let key = GroupKey::Named(format!("set-{}", state.to_lowercase().replace(' ', "-")));
+            let id = lost_set(&reg, &key).await;
+            let check = verify_resume(
+                &reg,
+                Some(&FakeLinear::new(Some(state))),
+                &key,
+                id,
+                Some("NEX-1"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(check, ResumeCheck::Resume, "{state}");
+            assert!(matches!(
+                queued(&reg, &key).await[0].event,
+                InboundEvent::ResumeLost { checked: true, .. }
+            ));
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_linear_error_keeps_the_resume_queued_and_unchecked(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), 7);
+        let key = GroupKey::Named("set".into());
+        let id = lost_set(&reg, &key).await;
+        let check = verify_resume(&reg, Some(&FakeLinear::new(None)), &key, id, Some("NEX-1"))
+            .await
+            .unwrap();
+        assert!(matches!(check, ResumeCheck::Retry(_)), "{check:?}");
+        let q = queued(&reg, &key).await;
+        assert_eq!(q.len(), 1);
+        assert!(matches!(
+            q[0].event,
+            InboundEvent::ResumeLost { checked: false, .. }
+        ));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn without_linear_the_resume_goes_ahead(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), 7);
+        let key = GroupKey::Named("set".into());
+        let id = lost_set(&reg, &key).await;
+        assert_eq!(
+            verify_resume(&reg, None, &key, id, Some("NEX-1"))
+                .await
+                .unwrap(),
+            ResumeCheck::Resume
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn recovery_comments_are_posted_once_and_kept_on_failure(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(chrono::Utc::now()), 7);
+        lost_set(&reg, &GroupKey::Named("set".into())).await;
+        assert!(!post_notices(&reg, Some(&FakeLinear::new(None)))
+            .await
+            .unwrap());
+        assert_eq!(reg.recovery_notices(10).await.unwrap().len(), 1);
+
+        let linear = FakeLinear::new(Some("In Progress"));
+        assert!(post_notices(&reg, Some(&linear)).await.unwrap());
+        assert!(post_notices(&reg, Some(&linear)).await.unwrap());
+        let comments = linear.comments.lock().unwrap().clone();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].0, "uuid-NEX-1");
+        assert!(comments[0]
+            .1
+            .starts_with("Run interrupted (pod restart) at "));
+        assert!(reg.recovery_notices(10).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failing_linear_check_backs_off_to_a_cap() {
+        let waits: Vec<u64> = (1..=8).map(|n| resume_check_backoff(n).as_secs()).collect();
+        assert_eq!(waits, [30, 60, 120, 240, 300, 300, 300, 300]);
+        assert_eq!(resume_check_backoff(0).as_secs(), 30);
+        assert_eq!(resume_check_backoff(u32::MAX).as_secs(), 300);
+    }
+
+    #[test]
+    fn a_resume_prompt_puts_the_preamble_before_the_original_task() {
+        let todo = linear_event("NEX-4", &[]);
+        let resume = InboundEvent::ResumeLost {
+            original: Box::new(todo.clone()),
+            issue: Some("NEX-4".into()),
+            cause: LostCause::SessionVanished,
+            attempt: 1,
+            max: 2,
+            lost_at: epoch(),
+            not_before: epoch(),
+            checked: true,
+            fresh_fallback: false,
+        };
+        let prompt = prompt_for(&resume, Some("feature/NEX-4-x"));
+        let original = prompt_for(&todo, None);
+        assert!(
+            prompt.starts_with("<conductor-resume issue=\"NEX-4\""),
+            "{prompt}"
+        );
+        assert!(prompt.ends_with(&original), "{prompt}");
+        assert!(prompt.contains("gh pr list --head feature/NEX-4-x"));
+        assert!(original.starts_with("<channel source=\"webhook\" event=\"issue_todo\">"));
     }
 }

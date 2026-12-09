@@ -831,6 +831,65 @@ If both do not hold, lower `maxSessions`. Raising the limit past what the VM
 actually has just moves the failure from a cargo OOM to the pod being
 OOMKilled — which takes every running agent session with it.
 
+## Lost turns are resumed (NEX-323)
+
+A turn whose Claude session dies before `Stop` is recorded `Lost`. That
+happens when the container is OOMKilled or restarted without a clean shutdown,
+or when the kernel OOM killer takes the Claude process and its tmux pane
+disappears. Conductor no longer drops the task: it resumes the same
+conversation in the same worktree.
+
+- **Detection.** At startup every tmux session has died with the previous
+  container, so a turn still recorded `Busy` or `Delivering` was lost to a
+  **pod restart**. While conductor runs, the tmux reconciliation on every
+  scheduler pass finds a set whose session is gone: **session vanished**.
+  Metric `conductor_lost_turns_total{path="startup|tmux"}`.
+- **What is resumed.** A task (`issue_todo`) or an author follow-up
+  (`review_feedback`, `pr_checks_failed`, `pr_checks_passed`, a pull request
+  comment). In the same transaction that records `Lost`, a `resume_lost` event
+  wrapping the original is queued at the **front** of the set's queue
+  (`pending_events.priority`), not to be delivered before
+  `CONDUCTOR_LOST_RESUME_DELAY` (default `2m`). Review sets (`review-*`) are
+  not resumed. A clean shutdown (`Interrupted`), a timeout, `SessionEnd`, and
+  `sessions interrupt`/`kill`/`release`/`reset` are not resumed either.
+- **Before delivery** conductor reads the issue in Linear (`LINEAR_API_KEY`).
+  Done, Canceled, In Review, or any state other than In Progress or Todo drops
+  the resume with a log line and no comment; a Linear error keeps it queued
+  and checks again after 30 s. Without `LINEAR_API_KEY` resumes go ahead
+  unchecked (one warning at startup). A pull request comment has no issue and
+  is not checked.
+- **The resumed turn** starts with `--resume` on the set's session id, in the
+  same worktree (uncommitted changes kept) with the set's effective model. If
+  that fails to start, conductor starts a fresh session once with the same
+  prompt. The prompt is a fixed preamble (issue, cause, attempt; run
+  `git status` and `git log`; find the existing PR with
+  `gh pr list --head <branch>`; continue; push to that PR; never open a second
+  one) followed by the original task.
+- **Attempt limit.** At most `CONDUCTOR_LOST_RESUME_MAX` (default 2, `0` turns
+  resuming off) resumes per issue in a row (table `lost_resumes`). The count
+  resets when a turn for the issue completes, or when the issue enters Todo
+  again. Past the limit conductor posts one comment, `Run lost N times in a
+  row (last cause: …); not restarted automatically. Likely out of memory —
+  move the issue to Todo to retry.`, and starts nothing.
+- **Comments.** Each loss posts `Run interrupted (<cause>) at <time>; resuming
+  in <delay> (attempt k of N).` as `LINEAR_API_KEY`. Comments go through an
+  outbox (`recovery_notices`) written with the loss, so a crash neither loses
+  nor repeats one.
+- **Seeing it.** `scripts/conductor sessions list` has a `RESUME` column
+  (`NEX-1 1/2 in 1m`, `checking`, `ready`, or `NEX-1 gave up (3 lost)`);
+  `--json` adds `resume` and `lost_resumes`. Metric
+  `conductor_lost_resume_total{outcome="resumed|dropped_issue_moved|limit|linear_error"}`;
+  row "Lost turns" on the Conductor dashboard.
+
+Latency: a resumed turn starts within `CONDUCTOR_LOST_RESUME_DELAY` plus one
+scheduler pass (5 s) after conductor is back up or the session is found gone.
+
+The chart does not set `CONDUCTOR_LOST_RESUME_DELAY` or
+`CONDUCTOR_LOST_RESUME_MAX` yet; the binary's defaults apply. Values for them
+follow in a separate change, after the image that understands them is
+released (`docs/guides/ci.md`, "Chart and image: two steps"). A bad value is a
+startup error.
+
 ## One shared cargo build directory
 
 Every session gets `CARGO_TARGET_DIR=/data/target` (`cargoTargetDir`), so the

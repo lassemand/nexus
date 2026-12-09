@@ -158,6 +158,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None => None,
                 };
             let mut config = dispatch.into_config();
+            let registry = registry.with_resume(config.resume);
+            tracing::info!(
+                delay_secs = config.resume.delay.as_secs(),
+                max = config.resume.max,
+                "lost turns are resumed"
+            );
+            let recovery_linear = recovery_linear()?;
             let github: Option<Arc<GithubRest>> = GithubToken::from_env(github_token)
                 .map(|token| GithubRest::new(&github_api_url, token))
                 .transpose()?
@@ -264,13 +271,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 reviews,
             );
 
+            if let Some(linear) = recovery_linear {
+                dispatcher.set_recovery_linear(linear);
+            }
             if let Some(states) = pr_states {
                 dispatcher.set_pr_states(states);
             }
 
             // Hooks drive the tmux-model states; the listener is loopback only,
             // so it is never reachable through the public webhook address.
-            dispatcher.reconcile_tmux().await;
+            dispatcher
+                .reconcile_tmux(conductor::recovery::LostCause::PodRestart)
+                .await;
             let hook_addr = format!("127.0.0.1:{}", hooks::hook_port());
             let hook_state = dispatcher.hook_state();
             tokio::spawn(async move {
@@ -359,6 +371,24 @@ fn review_deps(
         reviewer_labels,
         threads,
     }))
+}
+
+/// The Linear client lost-turn recovery reads issues and posts its comments
+/// with, as `LINEAR_API_KEY` (never the reviewer app); `None` without the key.
+fn recovery_linear(
+) -> Result<Option<Arc<dyn conductor::review::ReviewLinear>>, Box<dyn std::error::Error>> {
+    let Some(api_key) = std::env::var("LINEAR_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+    else {
+        return Ok(None);
+    };
+    let api_url = std::env::var("CONDUCTOR_LINEAR_API_URL").ok();
+    let linear = LinearReviewApi::new(
+        LinearGraphql::new(api_key.clone(), api_url.clone())?,
+        LinearWriter::new(LinearIdentity::ApiKey(api_key), api_url)?,
+    );
+    Ok(Some(Arc::new(linear)))
 }
 
 /// The client that labels as the reviewer app, from the identity the

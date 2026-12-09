@@ -324,8 +324,14 @@ async fn a_timed_out_turn_that_ignores_escape_loses_its_session(pool: PgPool) {
 // ── a session that dies ──────────────────────────────────────────────────────
 
 #[sqlx::test(migrations = "./migrations")]
-async fn a_session_killed_mid_turn_is_lost_and_the_next_event_resumes(pool: PgPool) {
-    let t = TtyHarness::new(pool).await;
+async fn a_session_killed_mid_turn_is_lost_and_resumed_in_the_same_conversation(pool: PgPool) {
+    let mut t = TtyHarness::new(pool).await;
+    let resume = conductor::recovery::ResumeSettings {
+        delay: std::time::Duration::from_millis(500),
+        max: 2,
+    };
+    t.h.config.resume = resume;
+    t.h.registry = t.h.registry.clone().with_resume(resume);
     t.set_knob("FAKE_CLAUDE_TURN_MS", "60000");
     let (_d, sink) = t.start().await;
     let key = named("fragile");
@@ -334,22 +340,25 @@ async fn a_session_killed_mid_turn_is_lost_and_the_next_event_resumes(pool: PgPo
         .await;
 
     let first = t.of("started")[0].clone();
+    t.set_knob("FAKE_CLAUDE_TURN_MS", "100");
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(first.pid() as i32),
         nix::sys::signal::Signal::SIGKILL,
     )
     .expect("kill the fake claude");
 
-    t.wait_state(&key, "no session", |s| *s == GroupState::NoSession)
-        .await;
-    let group = t.group(&key).await;
-    assert_eq!(group.last_run.expect("outcome").result, RunResult::Lost);
-    assert!(group.pending.is_empty(), "a lost turn is not re-queued");
-
-    // The next event starts a new tmux session that resumes the conversation.
-    t.set_knob("FAKE_CLAUDE_TURN_MS", "100");
-    t.submit(&sink, "NEX-2", "fragile");
-    t.wait_done(&key, "NEX-2").await;
+    assert!(
+        t.h.wait_for_group(&key, PATIENCE_TTY, |g| {
+            matches!(g.state, GroupState::Ready { .. })
+                && g.pending.is_empty()
+                && g.last_run
+                    .as_ref()
+                    .is_some_and(|o| o.result == RunResult::Completed)
+        })
+        .await,
+        "the lost turn was never resumed: {:?}",
+        t.h.group(&key).await
+    );
     let started = t.of("started");
     assert_eq!(started.len(), 2);
     let argv = started[1].argv();
@@ -358,6 +367,13 @@ async fn a_session_killed_mid_turn_is_lost_and_the_next_event_resumes(pool: PgPo
         .position(|a| a == "--resume")
         .unwrap_or_else(|| panic!("the new session must --resume: {argv:?}"));
     assert_eq!(argv[at + 1], first.session_id(), "the same conversation");
+    let prompts = t.prompts();
+    let resumed = prompts.last().expect("a resumed turn");
+    assert!(
+        resumed.contains("<conductor-resume issue=\"NEX-1\""),
+        "{resumed}"
+    );
+    assert!(resumed.contains("NEX-1"), "{resumed}");
 }
 
 // ── the live-session limit ───────────────────────────────────────────────────

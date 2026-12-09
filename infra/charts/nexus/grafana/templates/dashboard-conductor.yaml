@@ -1417,6 +1417,99 @@ data:
             }
           ],
           "description": "The OrbStack VM filesystem holding every local-path volume, conductor's /data among them (node-exporter; local-path has no kubelet volume stats). ConductorDataDiskFull fires above 85 %."
+        },
+        {
+          "id": 34,
+          "type": "row",
+          "title": "Lost turns",
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 94,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "id": 35,
+          "type": "timeseries",
+          "title": "Lost turns by detection path (per hour)",
+          "gridPos": {
+            "x": 0,
+            "y": 95,
+            "w": 12,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (path) (increase(conductor_lost_turns_total{job=\"conductor\"}[1h]))",
+              "legendFormat": "{{ "{{" }}path{{ "}}" }}"
+            }
+          ],
+          "description": "Turns whose session died before Stop: startup = found when conductor came back up (pod restart, OOMKilled container); tmux = the tmux session vanished while conductor kept running (the kernel OOM killer took Claude). Each one with a task or an author follow-up is queued to resume (NEX-323)."
+        },
+        {
+          "id": 36,
+          "type": "timeseries",
+          "title": "Lost-turn resumes by outcome (per hour)",
+          "gridPos": {
+            "x": 12,
+            "y": 95,
+            "w": 12,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (outcome) (increase(conductor_lost_resume_total{job=\"conductor\"}[1h]))",
+              "legendFormat": "{{ "{{" }}outcome{{ "}}" }}"
+            }
+          ],
+          "description": "What happened to a queued resume: resumed = Linear said the issue is still In Progress or Todo and it was delivered; dropped_issue_moved = the issue is Done, Canceled, In Review or moved elsewhere; linear_error = Linear could not be read, the resume stays queued and is checked again; limit = lost CONDUCTOR_LOST_RESUME_MAX times in a row, not restarted (likely out of memory)."
         }
       ]
     }

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{postgres::PgRow, types::Json, PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use crate::recovery::{self, LostCause, ResumeSettings};
 use crate::tmux::SessionRuntime;
 use crate::InboundEvent;
 
@@ -151,7 +152,8 @@ pub fn group_key_for(event: &InboundEvent) -> GroupKey {
         | InboundEvent::GithubPrReady { .. }
         | InboundEvent::PrChecksFailed { .. }
         | InboundEvent::PrChecksPassed { .. }
-        | InboundEvent::ReviewFeedback { .. } => GroupKey::Unresolved,
+        | InboundEvent::ReviewFeedback { .. }
+        | InboundEvent::ResumeLost { .. } => GroupKey::Unresolved,
         InboundEvent::ReviewRequested { request } => GroupKey::Review(request.identifier.clone()),
     }
 }
@@ -433,6 +435,30 @@ pub struct Group {
     pub delivery_blocked: Option<String>,
 }
 
+/// A Linear comment about a lost run, waiting to be posted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryNotice {
+    pub id: i64,
+    /// The Linear identifier.
+    pub issue: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// How often one issue's turns were lost and resumed in a row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LostResumes {
+    /// The set's slug.
+    pub group: String,
+    /// The Linear identifier, or `<repo>#<pr>` for a pull request comment.
+    pub issue: String,
+    /// Losses in a row, the last one included.
+    pub attempts: u32,
+    pub last_cause: LostCause,
+    /// Whether the limit was reached and the issue is no longer resumed.
+    pub given_up: bool,
+}
+
 /// An audit row for a group that has been closed.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClosedGroup {
@@ -572,12 +598,28 @@ fn parse_idle_days(raw: Option<&str>) -> i64 {
         .unwrap_or(DEFAULT_IDLE_DAYS)
 }
 
+/// Resume settings from the environment, each falling back to its default.
+fn resume_from_env() -> ResumeSettings {
+    let default = ResumeSettings::default();
+    ResumeSettings {
+        delay: std::env::var("CONDUCTOR_LOST_RESUME_DELAY")
+            .ok()
+            .and_then(|v| crate::review::parse_duration(&v).ok())
+            .unwrap_or(default.delay),
+        max: std::env::var("CONDUCTOR_LOST_RESUME_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default.max),
+    }
+}
+
 /// Handle to the Postgres-backed registry.
 #[derive(Clone)]
 pub struct Registry {
     pool: PgPool,
     clock: Arc<dyn Clock>,
     idle_days: i64,
+    resume: ResumeSettings,
 }
 
 impl Registry {
@@ -587,18 +629,33 @@ impl Registry {
             pool,
             clock,
             idle_days,
+            resume: ResumeSettings::default(),
         }
     }
 
+    /// Sets how lost turns are resumed (NEX-323).
+    pub fn with_resume(mut self, resume: ResumeSettings) -> Self {
+        self.resume = resume;
+        self
+    }
+
+    /// How lost turns are resumed.
+    pub fn resume_settings(&self) -> ResumeSettings {
+        self.resume
+    }
+
     /// Connects using `DATABASE_URL`, with the idle window from
-    /// `CONDUCTOR_IDLE_DAYS`.
+    /// `CONDUCTOR_IDLE_DAYS` and the resume settings from
+    /// `CONDUCTOR_LOST_RESUME_DELAY`/`_MAX` (a bad value falls back to the
+    /// default here; `conductor serve` validates them at startup and sets them
+    /// with [`Registry::with_resume`]).
     pub async fn from_env(clock: Arc<dyn Clock>) -> Result<Self, sqlx::Error> {
         let url = std::env::var(DATABASE_URL_ENV).map_err(|_| {
             sqlx::Error::Configuration(format!("{DATABASE_URL_ENV} is not set").into())
         })?;
         let idle_days = parse_idle_days(std::env::var(IDLE_DAYS_ENV).ok().as_deref());
         let pool = PgPool::connect(&url).await?;
-        Ok(Registry::new(pool, clock, idle_days))
+        Ok(Registry::new(pool, clock, idle_days).with_resume(resume_from_env()))
     }
 
     /// The connection pool, for tables that live beside the registry's own.
@@ -625,6 +682,7 @@ impl Registry {
             tx,
             now: self.clock.now(),
             idle_days: self.idle_days,
+            resume: self.resume,
         })
     }
 
@@ -755,7 +813,7 @@ impl Registry {
         // One query for every queue rather than one per group: the scheduler
         // snapshots on every pass, and a query per group multiplies that.
         let pending_rows = sqlx::query(
-            "SELECT id, group_slug, event, received_at FROM pending_events ORDER BY id",
+            "SELECT id, group_slug, event, received_at FROM pending_events ORDER BY priority DESC, id",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -839,6 +897,56 @@ impl Registry {
         Ok(n)
     }
 
+    /// Recovery comments waiting to be posted, oldest first.
+    pub async fn recovery_notices(&self, limit: i64) -> Result<Vec<RecoveryNotice>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, issue, body, created_at FROM recovery_notices ORDER BY id LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(RecoveryNotice {
+                    id: r.try_get("id")?,
+                    issue: r.try_get("issue")?,
+                    body: r.try_get("body")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Removes a recovery comment once posted (or given up on).
+    pub async fn delete_recovery_notice(&self, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM recovery_notices WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The resume count of every issue that has one, for `sessions list`.
+    pub async fn lost_resumes(&self) -> Result<Vec<LostResumes>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT group_slug, issue, attempts, last_cause, limit_notified \
+             FROM lost_resumes ORDER BY group_slug, issue",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(LostResumes {
+                    group: r.try_get("group_slug")?,
+                    issue: r.try_get("issue")?,
+                    attempts: u32::try_from(r.try_get::<i32, _>("attempts")?).unwrap_or(0),
+                    last_cause: LostCause::from_str_lossy(&r.try_get::<String, _>("last_cause")?),
+                    given_up: r.try_get("limit_notified")?,
+                })
+            })
+            .collect()
+    }
+
     /// The slug of the group that owns a Claude session id, if any.
     pub async fn slug_for_session(&self, session_id: Uuid) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_scalar("SELECT slug FROM session_groups WHERE session_id = $1")
@@ -868,11 +976,14 @@ impl Registry {
     ///   `NoSession` (its turn is recorded `Lost` if one was running).
     /// * A tmux session with no group is killed.
     ///
-    /// Returns `(groups reset, sessions killed)`. Called at startup and on each
-    /// scheduler pass.
+    /// Returns `(groups reset, sessions killed)`. Called at startup, with
+    /// [`LostCause::PodRestart`], and on each scheduler pass, with
+    /// [`LostCause::SessionVanished`]; a lost turn is queued to resume with
+    /// that cause (see [`RegistryTxn::finish_turn`]).
     pub async fn reconcile_tmux(
         &self,
         runtime: &dyn SessionRuntime,
+        cause: LostCause,
     ) -> Result<(usize, usize), sqlx::Error> {
         let groups = self.snapshot().await?;
 
@@ -887,7 +998,11 @@ impl Registry {
                 continue;
             }
             if txn
-                .mark_session_gone(&g.key, chrono::Duration::seconds(STARTING_GRACE_SECS))
+                .mark_session_gone(
+                    &g.key,
+                    cause,
+                    chrono::Duration::seconds(STARTING_GRACE_SECS),
+                )
                 .await?
             {
                 tracing::warn!(group = %g.key.slug(), state = ?g.state, "tmux session is gone; group reset");
@@ -939,7 +1054,7 @@ impl Registry {
         };
         let pending = sqlx::query(
             "SELECT id, event, received_at FROM pending_events \
-             WHERE group_slug = $1 ORDER BY id",
+             WHERE group_slug = $1 ORDER BY priority DESC, id",
         )
         .bind(slug)
         .fetch_all(&mut *tx)
@@ -1000,6 +1115,7 @@ pub struct RegistryTxn<'a> {
     tx: Transaction<'a, Postgres>,
     now: DateTime<Utc>,
     idle_days: i64,
+    resume: ResumeSettings,
 }
 
 impl RegistryTxn<'_> {
@@ -1183,11 +1299,20 @@ impl RegistryTxn<'_> {
     }
 
     /// Queues an accepted event for later dispatch.
+    ///
+    /// A new task for an issue (`LinearIssueTodo`, a person or a send-back
+    /// moving it to Todo) resets that issue's count of resumed lost turns.
     pub async fn enqueue(
         &mut self,
         key: &GroupKey,
         event: &InboundEvent,
     ) -> Result<(), sqlx::Error> {
+        if let InboundEvent::LinearIssueTodo { issue, .. } = event {
+            let slug = key.slug();
+            self.reset_resumes(&slug, &issue.identifier).await?;
+            self.drop_queued_resumes_for(&slug, &issue.identifier)
+                .await?;
+        }
         sqlx::query(
             "INSERT INTO pending_events (group_slug, event, received_at) VALUES ($1, $2, $3)",
         )
@@ -1420,10 +1545,12 @@ impl RegistryTxn<'_> {
                 .await?;
             }
             HookEvent::Stop => {
-                self.finish_turn(&slug, &from, RunResult::Completed).await?;
+                self.finish_turn(&slug, &from, RunResult::Completed, None)
+                    .await?;
             }
             HookEvent::SessionEnd => {
-                self.finish_turn(&slug, &from, RunResult::Lost).await?;
+                self.finish_turn(&slug, &from, RunResult::Lost, None)
+                    .await?;
             }
             HookEvent::SessionStart => {}
         }
@@ -1451,14 +1578,24 @@ impl RegistryTxn<'_> {
     ///
     /// A turn that already has an outcome recorded (a timeout records `TimedOut`
     /// before interrupting) keeps it: any `last_run` finished at or after the
-    /// turn's start means the turn is already accounted for. The queue row is
-    /// removed rather than re-queued — re-running half-finished work can open a
-    /// duplicate pull request.
+    /// turn's start means the turn is already accounted for.
+    ///
+    /// The delivered event is never re-queued as it was: re-running
+    /// half-finished work from scratch can open a duplicate pull request.
+    /// Instead, a turn lost to a pod restart or a vanished session (`lost` is
+    /// its cause) is **resumed** (NEX-323): when the event was a task or an
+    /// author follow-up, a [`InboundEvent::ResumeLost`] wrapping it is queued at
+    /// the front of the set, in this same transaction, not before the resume
+    /// delay, and the agent is told to continue the work it already has. Review
+    /// sets are never resumed. A `Lost` turn without a cause (`SessionEnd`, an
+    /// operator's release) is dropped as before. A turn that completes resets
+    /// its issue's resume count.
     async fn finish_turn(
         &mut self,
         slug: &str,
         state: &GroupState,
         result: RunResult,
+        lost: Option<LostCause>,
     ) -> Result<(), sqlx::Error> {
         let (since, event_id) = match state {
             GroupState::Busy {
@@ -1468,6 +1605,9 @@ impl RegistryTxn<'_> {
             GroupState::Delivering { since, event_id } => (*since, Some(*event_id)),
             _ => return Ok(()),
         };
+        if let Some(cause) = lost {
+            metrics::counter!("conductor_lost_turns_total", "path" => cause.path()).increment(1);
+        }
 
         if let Some(id) = event_id {
             let row = sqlx::query(
@@ -1479,7 +1619,7 @@ impl RegistryTxn<'_> {
             .await?;
             if let Some(row) = row {
                 let event = row.try_get::<Json<InboundEvent>, _>("event")?.0;
-                let issue = match &event {
+                let issue = match recovery::original_event(&event) {
                     InboundEvent::LinearIssueTodo { issue, .. } => Some(issue.identifier.clone()),
                     InboundEvent::LinearIssueClosed { issue, .. } => Some(issue.identifier.clone()),
                     InboundEvent::ReviewRequested { request } => Some(request.identifier.clone()),
@@ -1491,10 +1631,20 @@ impl RegistryTxn<'_> {
                     | InboundEvent::GithubPrReady { .. }
                     | InboundEvent::PrChecksFailed { .. }
                     | InboundEvent::PrChecksPassed { .. }
-                    | InboundEvent::ReviewFeedback { .. } => None,
+                    | InboundEvent::ReviewFeedback { .. }
+                    | InboundEvent::ResumeLost { .. } => None,
                 };
                 if let Some(issue) = issue {
                     self.append_issue_to(slug, &issue).await?;
+                }
+                match (lost, &result) {
+                    (Some(cause), _) => self.queue_resume(slug, &event, cause).await?,
+                    (None, RunResult::Completed) => {
+                        if let Some(target) = recovery::resume_target(&event) {
+                            self.reset_resumes(slug, &target.key).await?;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1522,6 +1672,279 @@ impl RegistryTxn<'_> {
         Ok(())
     }
 
+    /// Queues the resume of a lost turn's event, counting the attempt, or,
+    /// past the limit, records that the issue is given up on. Writes the
+    /// Linear comment to the notice outbox in the same transaction.
+    async fn queue_resume(
+        &mut self,
+        slug: &str,
+        event: &InboundEvent,
+        cause: LostCause,
+    ) -> Result<(), sqlx::Error> {
+        let key = sqlx::query_scalar::<_, Json<GroupKey>>(
+            "SELECT key FROM session_groups WHERE slug = $1",
+        )
+        .bind(slug)
+        .fetch_one(&mut *self.tx)
+        .await?
+        .0;
+        if key.is_review() || self.resume.max == 0 {
+            return Ok(());
+        }
+        let Some(target) = recovery::resume_target(event) else {
+            return Ok(());
+        };
+        let queued: Vec<Json<InboundEvent>> = sqlx::query_scalar(
+            "SELECT event FROM pending_events WHERE group_slug = $1 AND event ? 'ResumeLost'",
+        )
+        .bind(slug)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        if queued
+            .iter()
+            .any(|e| recovery::resume_target(&e.0).is_some_and(|t| t.key == target.key))
+        {
+            tracing::info!(group = %slug, issue = %target.key, "a resume is already queued for this issue");
+            return Ok(());
+        }
+
+        let row = sqlx::query(
+            "SELECT attempts, limit_notified FROM lost_resumes \
+             WHERE group_slug = $1 AND issue = $2 FOR UPDATE",
+        )
+        .bind(slug)
+        .bind(&target.key)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let (previous, notified) = match &row {
+            Some(r) => (
+                r.try_get::<i32, _>("attempts")?,
+                r.try_get::<bool, _>("limit_notified")?,
+            ),
+            None => (0, false),
+        };
+        let attempt = u32::try_from(previous).unwrap_or(0).saturating_add(1);
+        let over = attempt > self.resume.max;
+        sqlx::query(
+            "INSERT INTO lost_resumes \
+               (group_slug, issue, attempts, last_cause, limit_notified, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (group_slug, issue) DO UPDATE SET \
+               attempts = EXCLUDED.attempts, last_cause = EXCLUDED.last_cause, \
+               limit_notified = EXCLUDED.limit_notified, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(slug)
+        .bind(&target.key)
+        .bind(i32::try_from(attempt).unwrap_or(i32::MAX))
+        .bind(cause.as_str())
+        .bind(notified || over)
+        .bind(self.now)
+        .execute(&mut *self.tx)
+        .await?;
+
+        if over {
+            tracing::warn!(
+                group = %slug, issue = %target.key, lost = attempt, cause = cause.as_str(),
+                "turn lost too many times in a row; not resuming it"
+            );
+            if !notified {
+                metrics::counter!("conductor_lost_resume_total", "outcome" => "limit").increment(1);
+                if let Some(issue) = &target.issue {
+                    self.add_notice(issue, &recovery::limit_comment(attempt, cause))
+                        .await?;
+                }
+            }
+            return Ok(());
+        }
+
+        let delay = chrono::Duration::from_std(self.resume.delay)
+            .unwrap_or_else(|_| chrono::Duration::seconds(120));
+        let resume = InboundEvent::ResumeLost {
+            original: Box::new(recovery::original_event(event).clone()),
+            issue: target.issue.clone(),
+            cause,
+            attempt,
+            max: self.resume.max,
+            lost_at: self.now,
+            not_before: self.now + delay,
+            checked: false,
+            fresh_fallback: false,
+        };
+        sqlx::query(
+            "INSERT INTO pending_events (group_slug, event, received_at, priority) \
+             VALUES ($1, $2, $3, 1)",
+        )
+        .bind(slug)
+        .bind(Json(&resume))
+        .bind(self.now)
+        .execute(&mut *self.tx)
+        .await?;
+        tracing::warn!(
+            group = %slug, issue = %target.key, attempt, max = self.resume.max,
+            cause = cause.as_str(), delay_secs = self.resume.delay.as_secs(),
+            "turn lost; queued to resume"
+        );
+        if let Some(issue) = &target.issue {
+            let body = recovery::interrupted_comment(
+                cause,
+                self.now,
+                self.resume.delay,
+                attempt,
+                self.resume.max,
+            );
+            self.add_notice(issue, &body).await?;
+        }
+        Ok(())
+    }
+
+    /// Removes the undelivered resumes of one issue: a new task for it makes
+    /// them a duplicate. One a turn is already working on stays.
+    async fn drop_queued_resumes_for(
+        &mut self,
+        slug: &str,
+        issue: &str,
+    ) -> Result<(), sqlx::Error> {
+        let working = match self.state_locked_opt(slug).await? {
+            Some(GroupState::Delivering { event_id, .. }) => Some(event_id),
+            Some(GroupState::Busy {
+                delivered_event, ..
+            }) => delivered_event,
+            _ => None,
+        };
+        let rows = sqlx::query(
+            "SELECT id, event FROM pending_events WHERE group_slug = $1 AND event ? 'ResumeLost'",
+        )
+        .bind(slug)
+        .fetch_all(&mut *self.tx)
+        .await?;
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let event = row.try_get::<Json<InboundEvent>, _>("event")?.0;
+            let same = recovery::resume_target(&event).is_some_and(|t| t.key == issue);
+            if same && working != Some(id) {
+                sqlx::query("DELETE FROM pending_events WHERE id = $1")
+                    .bind(id)
+                    .execute(&mut *self.tx)
+                    .await?;
+                tracing::info!(group = %slug, %issue, "a new task replaces the queued resume");
+            }
+        }
+        Ok(())
+    }
+
+    async fn state_locked_opt(&mut self, slug: &str) -> Result<Option<GroupState>, sqlx::Error> {
+        Ok(sqlx::query_scalar::<_, Json<GroupState>>(
+            "SELECT state FROM session_groups WHERE slug = $1",
+        )
+        .bind(slug)
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|j| j.0))
+    }
+
+    /// Forgets the resume count of one issue in a set.
+    async fn reset_resumes(&mut self, slug: &str, key: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM lost_resumes WHERE group_slug = $1 AND issue = $2")
+            .bind(slug)
+            .bind(key)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Writes a Linear comment to the outbox; the dispatcher posts it.
+    async fn add_notice(&mut self, issue: &str, body: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("INSERT INTO recovery_notices (issue, body, created_at) VALUES ($1, $2, $3)")
+            .bind(issue)
+            .bind(body)
+            .bind(self.now)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Marks a queued resume as checked against Linear, so it may be delivered.
+    /// Returns whether the resume was still queued.
+    pub async fn mark_resume_checked(&mut self, event_id: i64) -> Result<bool, sqlx::Error> {
+        let done = sqlx::query(
+            "UPDATE pending_events \
+             SET event = jsonb_set(event, '{ResumeLost,checked}', 'true'::jsonb) \
+             WHERE id = $1 AND event ? 'ResumeLost'",
+        )
+        .bind(event_id)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Drops a queued resume that was never delivered. Returns whether it was
+    /// removed; one that a turn is already working on is left alone.
+    pub async fn drop_resume(
+        &mut self,
+        key: &GroupKey,
+        event_id: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let slug = key.slug();
+        match self.state_for_update(&slug).await? {
+            Some(GroupState::Delivering { event_id: id, .. })
+            | Some(GroupState::Busy {
+                delivered_event: Some(id),
+                ..
+            }) if id == event_id => return Ok(false),
+            _ => {}
+        }
+        let done = sqlx::query(
+            "DELETE FROM pending_events WHERE id = $1 AND group_slug = $2 AND event ? 'ResumeLost'",
+        )
+        .bind(event_id)
+        .bind(&slug)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// After `--resume` failed to start a set whose next event is a resume
+    /// that has not tried a fresh session yet: mints a fresh session for the
+    /// set and marks the resume, so the next start is a fresh session with the
+    /// same resume prompt. Returns whether it did.
+    pub async fn fall_back_to_fresh_session(
+        &mut self,
+        key: &GroupKey,
+    ) -> Result<bool, sqlx::Error> {
+        let slug = key.slug();
+        let head = sqlx::query(
+            "SELECT id, event FROM pending_events WHERE group_slug = $1 \
+             ORDER BY priority DESC, id LIMIT 1",
+        )
+        .bind(&slug)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(head) = head else {
+            return Ok(false);
+        };
+        let id: i64 = head.try_get("id")?;
+        let event = head.try_get::<Json<InboundEvent>, _>("event")?.0;
+        if !matches!(
+            event,
+            InboundEvent::ResumeLost {
+                fresh_fallback: false,
+                ..
+            }
+        ) {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE pending_events \
+             SET event = jsonb_set(event, '{ResumeLost,fresh_fallback}', 'true'::jsonb) \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&mut *self.tx)
+        .await?;
+        self.reset_session(key).await?;
+        Ok(true)
+    }
+
     /// Records a turn's outcome without ending the session or the turn's state.
     ///
     /// Used by the turn timeout, which records `TimedOut` first and only then
@@ -1538,7 +1961,8 @@ impl RegistryTxn<'_> {
         };
         match &state {
             GroupState::Busy { since: s, .. } if *s == since => {
-                self.finish_turn(&slug, &state, RunResult::TimedOut).await?;
+                self.finish_turn(&slug, &state, RunResult::TimedOut, None)
+                    .await?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -1557,7 +1981,8 @@ impl RegistryTxn<'_> {
 
     /// Moves a group whose tmux session is going or gone to `NoSession`.
     ///
-    /// A turn in progress is finished with `turn_result` and not re-queued.
+    /// A turn in progress is finished with `turn_result` and not re-queued
+    /// (only [`Self::mark_session_gone`] resumes a lost turn).
     /// `only_if` narrows the change to one state (compared as-is), so a
     /// concurrent transition is never overwritten; `None` accepts any tmux
     /// state. A `Starting` group younger than `starting_grace` is left alone,
@@ -1566,6 +1991,18 @@ impl RegistryTxn<'_> {
         &mut self,
         key: &GroupKey,
         turn_result: RunResult,
+        only_if: Option<&GroupState>,
+        starting_grace: chrono::Duration,
+    ) -> Result<bool, sqlx::Error> {
+        self.end_session_with(key, turn_result, None, only_if, starting_grace)
+            .await
+    }
+
+    async fn end_session_with(
+        &mut self,
+        key: &GroupKey,
+        turn_result: RunResult,
+        lost: Option<LostCause>,
         only_if: Option<&GroupState>,
         starting_grace: chrono::Duration,
     ) -> Result<bool, sqlx::Error> {
@@ -1584,7 +2021,7 @@ impl RegistryTxn<'_> {
                 return Ok(false);
             }
         }
-        self.finish_turn(&slug, &state, turn_result).await?;
+        self.finish_turn(&slug, &state, turn_result, lost).await?;
         sqlx::query("UPDATE session_groups SET state = $2 WHERE slug = $1")
             .bind(&slug)
             .bind(Json(GroupState::NoSession))
@@ -1597,12 +2034,16 @@ impl RegistryTxn<'_> {
     ///
     /// Re-checks the state under the row lock, since it may have changed since
     /// the caller looked. Returns whether anything changed.
+    ///
+    /// A turn in progress is recorded `Lost` and, when it was a task or an
+    /// author follow-up, queued to resume with `cause`.
     pub async fn mark_session_gone(
         &mut self,
         key: &GroupKey,
+        cause: LostCause,
         starting_grace: chrono::Duration,
     ) -> Result<bool, sqlx::Error> {
-        self.end_session(key, RunResult::Lost, None, starting_grace)
+        self.end_session_with(key, RunResult::Lost, Some(cause), None, starting_grace)
             .await
     }
 
@@ -1666,7 +2107,7 @@ impl RegistryTxn<'_> {
         }
         let row = sqlx::query(
             "SELECT id, event, received_at FROM pending_events \
-             WHERE group_slug = $1 ORDER BY id LIMIT 1",
+             WHERE group_slug = $1 ORDER BY priority DESC, id LIMIT 1",
         )
         .bind(&slug)
         .fetch_optional(&mut *self.tx)
@@ -1732,7 +2173,8 @@ impl RegistryTxn<'_> {
             return Ok(changes);
         }
         if matches!(state, GroupState::Busy { .. }) {
-            self.finish_turn(&slug, &state, RunResult::Lost).await?;
+            self.finish_turn(&slug, &state, RunResult::Lost, None)
+                .await?;
         }
         let (to, word) = if alive {
             (
@@ -1793,7 +2235,7 @@ impl RegistryTxn<'_> {
         };
         let pending = sqlx::query(
             "SELECT id, event, received_at FROM pending_events \
-             WHERE group_slug = $1 ORDER BY id",
+             WHERE group_slug = $1 ORDER BY priority DESC, id",
         )
         .bind(slug)
         .fetch_all(&mut *self.tx)
@@ -2875,7 +3317,12 @@ mod tmux_model {
         clock.advance(chrono::Duration::seconds(60));
 
         let rt = FakeRuntime::with(&["alive"]);
-        assert_eq!(reg.reconcile_tmux(&rt).await.unwrap(), (2, 0));
+        assert_eq!(
+            reg.reconcile_tmux(&rt, LostCause::SessionVanished)
+                .await
+                .unwrap(),
+            (2, 0)
+        );
 
         let g = state_of(&reg, &busy).await;
         assert_eq!(g.state, GroupState::NoSession);
@@ -2936,7 +3383,9 @@ mod tmux_model {
         let key = GroupKey::Named("new".into());
         seed(&reg, &key, &GroupState::Starting { since: epoch() }).await;
         assert_eq!(
-            reg.reconcile_tmux(&FakeRuntime::default()).await.unwrap(),
+            reg.reconcile_tmux(&FakeRuntime::default(), LostCause::SessionVanished)
+                .await
+                .unwrap(),
             (0, 0)
         );
         assert!(matches!(
@@ -2959,7 +3408,463 @@ mod tmux_model {
         )
         .await;
         let rt = FakeRuntime::with(&["known", "stray"]);
-        assert_eq!(reg.reconcile_tmux(&rt).await.unwrap(), (0, 1));
+        assert_eq!(
+            reg.reconcile_tmux(&rt, LostCause::SessionVanished)
+                .await
+                .unwrap(),
+            (0, 1)
+        );
         assert_eq!(*rt.killed.lock().unwrap(), vec!["stray".to_string()]);
+    }
+
+    async fn enqueue_event(reg: &Registry, key: &GroupKey, event: &InboundEvent) -> i64 {
+        let mut txn = reg.begin().await.expect("begin");
+        txn.session_for_dispatch(key).await.expect("group");
+        txn.enqueue(key, event).await.expect("enqueue");
+        txn.commit().await.expect("commit");
+        sqlx::query_scalar("SELECT MAX(id) FROM pending_events WHERE group_slug = $1")
+            .bind(key.slug())
+            .fetch_one(&reg.pool)
+            .await
+            .expect("id")
+    }
+
+    fn busy(event_id: i64) -> GroupState {
+        GroupState::Busy {
+            since: epoch(),
+            delivered_event: Some(event_id),
+        }
+    }
+
+    fn checks_failed(issue: &str) -> InboundEvent {
+        InboundEvent::PrChecksFailed {
+            repo: "o/r".into(),
+            pr_number: 7,
+            head_ref: "feature/x".into(),
+            head_sha: "abc".into(),
+            issue: issue.into(),
+            failed: vec![],
+        }
+    }
+
+    async fn notices(reg: &Registry) -> Vec<String> {
+        reg.recovery_notices(100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| format!("{}: {}", n.issue, n.body))
+            .collect()
+    }
+
+    async fn attempts(reg: &Registry, key: &GroupKey, issue: &str) -> Option<u32> {
+        reg.lost_resumes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|l| l.group == key.slug() && l.issue == issue)
+            .map(|l| l.attempts)
+    }
+
+    fn resumes(g: &Group) -> Vec<&QueuedEvent> {
+        g.pending
+            .iter()
+            .filter(|q| matches!(q.event, InboundEvent::ResumeLost { .. }))
+            .collect()
+    }
+
+    /// Loses whatever turn the group is in, the way the tmux path does.
+    async fn lose(reg: &Registry, key: &GroupKey, cause: LostCause) -> bool {
+        let mut txn = reg.begin().await.expect("begin");
+        let changed = txn
+            .mark_session_gone(key, cause, chrono::Duration::zero())
+            .await
+            .expect("gone");
+        txn.commit().await.expect("commit");
+        changed
+    }
+
+    async fn check_startup_or_tmux_loss(pool: PgPool, cause: LostCause) {
+        let clock = FakeClock::new(epoch());
+        let reg = Registry::new(pool, clock.clone(), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let todo = linear_event("NEX-1", &["set"]);
+        let task = enqueue_event(&reg, &key, &todo).await;
+        let later = linear_event("NEX-2", &["set"]);
+        enqueue_event(&reg, &key, &later).await;
+        set_state(&reg, &key, &busy(task)).await;
+        clock.advance(chrono::Duration::seconds(60));
+
+        assert_eq!(
+            reg.reconcile_tmux(&FakeRuntime::default(), cause)
+                .await
+                .unwrap(),
+            (1, 0)
+        );
+
+        let g = state_of(&reg, &key).await;
+        assert_eq!(g.state, GroupState::NoSession);
+        assert_eq!(
+            g.last_run.as_ref().expect("outcome").result,
+            RunResult::Lost
+        );
+        assert_eq!(g.pending.len(), 2, "{:?}", g.pending);
+        match &g.pending[0].event {
+            InboundEvent::ResumeLost {
+                original,
+                issue,
+                cause: c,
+                attempt,
+                max,
+                not_before,
+                checked,
+                ..
+            } => {
+                assert_eq!(**original, todo);
+                assert_eq!(issue.as_deref(), Some("NEX-1"));
+                assert_eq!(*c, cause);
+                assert_eq!((*attempt, *max), (1, 2));
+                assert_eq!(*not_before, epoch() + chrono::Duration::seconds(180));
+                assert!(!checked);
+            }
+            other => panic!("the resume must be first, got {other:?}"),
+        }
+        assert_eq!(g.pending[1].event, later);
+        assert_eq!(attempts(&reg, &key, "NEX-1").await, Some(1));
+        assert_eq!(
+            notices(&reg).await,
+            vec![format!(
+                "NEX-1: Run interrupted ({}) at 2026-01-01T00:01:00Z; resuming in 2 minutes (attempt 1 of 2).",
+                cause.as_str()
+            )]
+        );
+
+        set_state(
+            &reg,
+            &key,
+            &GroupState::Ready {
+                pane_pid: 1,
+                since: epoch(),
+            },
+        )
+        .await;
+        let mut txn = reg.begin().await.unwrap();
+        let next = txn.begin_delivery(&key).await.unwrap().expect("claimed");
+        txn.commit().await.unwrap();
+        assert!(
+            matches!(next.event, InboundEvent::ResumeLost { .. }),
+            "delivery takes the resume before older work"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_busy_group_found_at_startup_queues_one_resume_at_the_front(pool: PgPool) {
+        check_startup_or_tmux_loss(pool, LostCause::PodRestart).await;
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_vanished_tmux_session_queues_one_resume_at_the_front(pool: PgPool) {
+        check_startup_or_tmux_loss(pool, LostCause::SessionVanished).await;
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_crash_before_delivery_still_leaves_exactly_one_resume(pool: PgPool) {
+        let clock = FakeClock::new(epoch());
+        let reg = Registry::new(pool.clone(), clock.clone(), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let task = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        set_state(&reg, &key, &busy(task)).await;
+
+        {
+            let mut txn = reg.begin().await.unwrap();
+            assert!(txn
+                .mark_session_gone(&key, LostCause::PodRestart, chrono::Duration::zero())
+                .await
+                .unwrap());
+        }
+        let g = state_of(&reg, &key).await;
+        assert_eq!(g.state, busy(task), "an uncommitted loss changes nothing");
+        assert!(resumes(&g).is_empty());
+        assert!(notices(&reg).await.is_empty());
+
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+        let restarted = Registry::new(pool, clock.clone(), DEFAULT_IDLE_DAYS);
+        clock.advance(chrono::Duration::minutes(5));
+        restarted
+            .reconcile_tmux(&FakeRuntime::default(), LostCause::PodRestart)
+            .await
+            .unwrap();
+        assert!(!lose(&restarted, &key, LostCause::PodRestart).await);
+        let g = state_of(&restarted, &key).await;
+        assert_eq!(resumes(&g).len(), 1, "{:?}", g.pending);
+        assert_eq!(g.pending.len(), 1, "the lost task itself is gone");
+        assert_eq!(notices(&restarted).await.len(), 1);
+        assert_eq!(attempts(&restarted, &key, "NEX-1").await, Some(1));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn the_attempt_limit_comments_once_and_queues_nothing_more(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Issue("NEX-5".into());
+        let mut delivered = enqueue_event(&reg, &key, &linear_event("NEX-5", &[])).await;
+        for attempt in 1..=2 {
+            set_state(&reg, &key, &busy(delivered)).await;
+            assert!(lose(&reg, &key, LostCause::SessionVanished).await);
+            let g = state_of(&reg, &key).await;
+            let queued = resumes(&g);
+            assert_eq!(queued.len(), 1, "attempt {attempt}");
+            assert!(
+                matches!(&queued[0].event, InboundEvent::ResumeLost { attempt: a, .. } if *a == attempt)
+            );
+            delivered = queued[0].id;
+        }
+        set_state(&reg, &key, &busy(delivered)).await;
+        assert!(lose(&reg, &key, LostCause::SessionVanished).await);
+        let g = state_of(&reg, &key).await;
+        assert!(g.pending.is_empty(), "nothing is queued past the limit");
+        assert_eq!(attempts(&reg, &key, "NEX-5").await, Some(3));
+
+        let follow_up = enqueue_event(&reg, &key, &checks_failed("NEX-5")).await;
+        set_state(&reg, &key, &busy(follow_up)).await;
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+        assert!(state_of(&reg, &key).await.pending.is_empty());
+
+        let all = notices(&reg).await;
+        assert_eq!(all.len(), 3, "{all:?}");
+        assert!(all[1].contains("attempt 2 of 2"), "{all:?}");
+        assert_eq!(
+            all[2],
+            "NEX-5: Run lost 3 times in a row (last cause: session vanished); not restarted \
+             automatically. Likely out of memory — move the issue to Todo to retry."
+        );
+        let given_up = reg.lost_resumes().await.unwrap();
+        assert!(given_up[0].given_up);
+
+        enqueue_event(&reg, &key, &linear_event("NEX-5", &[])).await;
+        assert_eq!(
+            attempts(&reg, &key, "NEX-5").await,
+            None,
+            "moving the issue to Todo again starts a fresh count"
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_new_todo_replaces_the_queued_resume_for_its_issue(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let task = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        let other = enqueue_event(&reg, &key, &linear_event("NEX-2", &["set"])).await;
+        set_state(&reg, &key, &busy(task)).await;
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+        assert_eq!(resumes(&state_of(&reg, &key).await).len(), 1);
+
+        let todo = linear_event("NEX-1", &["set"]);
+        enqueue_event(&reg, &key, &todo).await;
+        let g = state_of(&reg, &key).await;
+        assert!(resumes(&g).is_empty(), "{:?}", g.pending);
+        let ids: Vec<_> = g.pending.iter().map(|q| q.event.clone()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(g.pending.iter().any(|q| q.id == other));
+        assert_eq!(attempts(&reg, &key, "NEX-1").await, None);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_new_todo_leaves_a_resume_being_worked_on(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let task = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        set_state(&reg, &key, &busy(task)).await;
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+        let resume = resumes(&state_of(&reg, &key).await)[0].id;
+        set_state(&reg, &key, &busy(resume)).await;
+
+        enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        let g = state_of(&reg, &key).await;
+        assert_eq!(resumes(&g).len(), 1, "the running resume is not deleted");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_turn_that_completes_resets_the_count(pool: PgPool) {
+        let clock = FakeClock::new(epoch());
+        let reg = Registry::new(pool, clock.clone(), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let task = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        set_state(&reg, &key, &busy(task)).await;
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+        assert_eq!(attempts(&reg, &key, "NEX-1").await, Some(1));
+
+        let resume = resumes(&state_of(&reg, &key).await)[0].id;
+        clock.advance(chrono::Duration::minutes(3));
+        set_state(
+            &reg,
+            &key,
+            &GroupState::Busy {
+                since: epoch() + chrono::Duration::minutes(3),
+                delivered_event: Some(resume),
+            },
+        )
+        .await;
+        clock.advance(chrono::Duration::minutes(1));
+        let session = state_of(&reg, &key).await.session_id;
+        reg.apply_hook(session, HookEvent::Stop, 1)
+            .await
+            .unwrap()
+            .expect("applied");
+        let g = state_of(&reg, &key).await;
+        assert!(g.pending.is_empty());
+        assert_eq!(g.last_run.expect("outcome").result, RunResult::Completed);
+        assert_eq!(attempts(&reg, &key, "NEX-1").await, None);
+        assert_eq!(g.issues, vec!["NEX-1".to_string(), "NEX-1".to_string()]);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_delivering_loss_also_resumes(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let feedback = InboundEvent::ReviewFeedback {
+            repo: "o/r".into(),
+            pr_number: 3,
+            head_sha: "abc".into(),
+            review_id: 9,
+            review_url: "u".into(),
+            blocking: 0,
+            non_blocking: 1,
+            verdict: "approve".into(),
+            issue: "NEX-3".into(),
+            discarded: None,
+        };
+        let id = enqueue_event(&reg, &key, &feedback).await;
+        set_state(
+            &reg,
+            &key,
+            &GroupState::Delivering {
+                since: epoch(),
+                event_id: id,
+            },
+        )
+        .await;
+        assert!(lose(&reg, &key, LostCause::SessionVanished).await);
+        let g = state_of(&reg, &key).await;
+        let queued = resumes(&g);
+        assert_eq!(queued.len(), 1);
+        assert!(
+            matches!(&queued[0].event, InboundEvent::ResumeLost { original, issue, .. }
+                if **original == feedback && issue.as_deref() == Some("NEX-3"))
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn two_losses_in_a_row_never_queue_two_resumes_for_one_issue(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let task = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        set_state(&reg, &key, &busy(task)).await;
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+
+        let follow_up = enqueue_event(&reg, &key, &checks_failed("NEX-1")).await;
+        set_state(&reg, &key, &busy(follow_up)).await;
+        assert!(lose(&reg, &key, LostCause::SessionVanished).await);
+
+        let g = state_of(&reg, &key).await;
+        assert_eq!(resumes(&g).len(), 1, "{:?}", g.pending);
+        assert_eq!(attempts(&reg, &key, "NEX-1").await, Some(1));
+        assert_eq!(notices(&reg).await.len(), 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn review_sets_and_a_session_end_are_not_resumed(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS);
+        let review = GroupKey::review("NEX-8").expect("key");
+        let id = enqueue_event(&reg, &review, &linear_event("NEX-8", &[])).await;
+        set_state(&reg, &review, &busy(id)).await;
+        assert!(lose(&reg, &review, LostCause::PodRestart).await);
+        assert!(state_of(&reg, &review).await.pending.is_empty());
+
+        let key = GroupKey::Named("set".into());
+        let id = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        set_state(&reg, &key, &busy(id)).await;
+        let session = state_of(&reg, &key).await.session_id;
+        reg.apply_hook(session, HookEvent::SessionEnd, 0)
+            .await
+            .unwrap()
+            .expect("applied");
+        assert!(state_of(&reg, &key).await.pending.is_empty());
+        assert!(notices(&reg).await.is_empty());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn resuming_can_be_turned_off(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS).with_resume(
+            ResumeSettings {
+                delay: Duration::from_secs(60),
+                max: 0,
+            },
+        );
+        let key = GroupKey::Named("set".into());
+        let id = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        set_state(&reg, &key, &busy(id)).await;
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+        assert!(state_of(&reg, &key).await.pending.is_empty());
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_failed_resume_start_falls_back_to_one_fresh_session(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let id = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        set_state(&reg, &key, &busy(id)).await;
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+        let before = state_of(&reg, &key).await.session_id;
+
+        let mut txn = reg.begin().await.unwrap();
+        assert!(txn.fall_back_to_fresh_session(&key).await.unwrap());
+        txn.commit().await.unwrap();
+        let g = state_of(&reg, &key).await;
+        assert_ne!(g.session_id, before);
+        assert!(!g.session_started);
+        assert!(matches!(
+            &g.pending[0].event,
+            InboundEvent::ResumeLost {
+                fresh_fallback: true,
+                ..
+            }
+        ));
+
+        let mut txn = reg.begin().await.unwrap();
+        assert!(
+            !txn.fall_back_to_fresh_session(&key).await.unwrap(),
+            "only once"
+        );
+        txn.commit().await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_checked_resume_is_marked_and_a_dropped_one_removed(pool: PgPool) {
+        let reg = Registry::new(pool, FakeClock::new(epoch()), DEFAULT_IDLE_DAYS);
+        let key = GroupKey::Named("set".into());
+        let id = enqueue_event(&reg, &key, &linear_event("NEX-1", &["set"])).await;
+        set_state(&reg, &key, &busy(id)).await;
+        assert!(lose(&reg, &key, LostCause::PodRestart).await);
+        let resume = resumes(&state_of(&reg, &key).await)[0].id;
+
+        let mut txn = reg.begin().await.unwrap();
+        assert!(txn.mark_resume_checked(resume).await.unwrap());
+        txn.commit().await.unwrap();
+        assert!(matches!(
+            &state_of(&reg, &key).await.pending[0].event,
+            InboundEvent::ResumeLost { checked: true, .. }
+        ));
+
+        set_state(&reg, &key, &busy(resume)).await;
+        let mut txn = reg.begin().await.unwrap();
+        assert!(
+            !txn.drop_resume(&key, resume).await.unwrap(),
+            "a resume being worked on stays"
+        );
+        txn.commit().await.unwrap();
+        set_state(&reg, &key, &GroupState::NoSession).await;
+        let mut txn = reg.begin().await.unwrap();
+        assert!(txn.drop_resume(&key, resume).await.unwrap());
+        txn.commit().await.unwrap();
+        assert!(state_of(&reg, &key).await.pending.is_empty());
     }
 }
