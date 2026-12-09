@@ -688,6 +688,7 @@ esac
             // Short so tests observe outside changes quickly.
             rescan_interval: Duration::from_millis(100),
             close_sweep: None,
+            pr_set_close_grace: Duration::from_secs(24 * 3600),
             max_live_sessions: 10,
             start_timeout: Duration::from_secs(10),
             deliver_timeout: Duration::from_secs(10),

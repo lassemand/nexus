@@ -274,6 +274,13 @@ impl GithubRest {
 }
 
 #[async_trait::async_trait]
+impl crate::pr_sets::PullRequestState for GithubRest {
+    async fn is_open(&self, repo: &str, number: u64) -> Result<bool, GithubApiError> {
+        Ok(ReviewGithub::pull_request(self, repo, number).await?.open)
+    }
+}
+
+#[async_trait::async_trait]
 impl ReviewGithub for GithubRest {
     async fn pull_request(&self, repo: &str, number: u64) -> Result<PullRequest, GithubApiError> {
         let response = self

@@ -110,6 +110,10 @@ forced error still pushes a failed run. `Ok(_)` of any value counts as a success
 failure (some companies failed, exit code non-zero) still updates `last_success` and shows up in
 `*_companies_total{outcome="failed"}` instead.
 
+### Conductor cache sweep
+
+The nightly `conductor-cache-sweep` CronJob (NEX-324) pushes one job per container: `conductor-cache-sweep-author` and `conductor-cache-sweep-review`. Two jobs because a POST replaces every series of a metric name within its group. Each pushes `conductor_cache_bytes{path,phase}` (`before`, `after`), `conductor_cache_removed_bytes_total{path,rule}` (`old_toolchain`, `unused`, `budget`, `stale_worktree`; this run's bytes, zero included), `conductor_cache_sweep_skipped_total{path,reason="locked"}` and `conductor_cache_sweep_last_success_timestamp` (only when every removal succeeded), plus the usual `nexus_job_*`. Rules and alerts are in the conductor chart README, "Disk".
+
 ### Chronicle jobs
 
 | Job | Run metrics (last run) |
@@ -316,6 +320,7 @@ dashboard and its "Quote stream" panels.
 
 | Metric | Labels | Meaning |
 |---|---|---|
+| `conductor_set_closes_total` | `kind` = `linear`, `pr`; `outcome` | Automatic closes by the close sweep. `kind`: `linear` for a set whose Linear issues are all Done or Canceled, `pr` for a per-pull-request set (`gh-*`) whose pull request is merged or closed (NEX-325). `outcome`: `closed`, `blocked_dirty` (worktree not removable, shown as `close blocked`), `skipped_linear_error`, `skipped_github_error` (not closed, retried on the next sweep). |
 | `conductor_claude_credential_expiry_timestamp_seconds` | `source` = `oauth_token`, `credentials_file` | Unix seconds at which the credential in use expires. `oauth_token` (a set `CLAUDE_CODE_OAUTH_TOKEN`, which wins) reads `CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT` from the environment; `credentials_file` reads `claudeAiOauth.refreshTokenExpiresAt` from `$HOME/.claude/.credentials.json`, again every 5 minutes. **Never set** when no date was ever usable and in `api_key` mode: no date is invented. A gauge cannot be removed, so once set it keeps its last value if the date later becomes unreadable; `conductor_claude_credential_expiry_known` is what shows that. |
 | `conductor_claude_credential_expiry_known` | none | 1 when the date was read on the last refresh (and in `api_key` mode, where none applies), 0 when it could not be. `ConductorClaudeCredentialExpiryUnknown` fires on 0, and on the expiry gauge being absent. |
 | `conductor_claude_auth_mode` | `mode` = `subscription`, `api_key` | 1 for the mode in use, 0 for the other. Lets `ConductorClaudeCredentialExpiryUnknown` stay quiet in `api_key` mode. |

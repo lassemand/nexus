@@ -899,9 +899,153 @@ the build directory, so two sessions building at the same moment run one
 after the other ("Blocking waiting for file lock on build directory"). Branches
 that differ only in workspace crates reuse every dependency artifact.
 
-Set `cargoTargetDir: ""` to go back to one `target/` per worktree. To reclaim
-space, delete `/data/target` while no session is building. Old `target/`
-folders in existing worktrees are not used any more and can be deleted.
+Set `cargoTargetDir: ""` to go back to one `target/` per worktree. Space is
+reclaimed by the nightly cache sweep (below, "Disk"); deleting `/data/target`
+by hand while no session is building still works, but every set then
+rebuilds from scratch.
+
+## Disk
+
+`/data` is declared at 100Gi (`persistence.size`), but local-path does not
+enforce the size, so a full volume fills the OrbStack VM's disk instead.
+Conductor's build caches are the bulk of it and nothing else ever removes
+anything from them, so a CronJob, `conductor-cache-sweep`
+(`templates/cronjob-cache-sweep.yaml`, NEX-324), sweeps them every night at
+03:30 Europe/Copenhagen (`cacheSweep.schedule`, `cacheSweep.timeZone`).
+`cacheSweep.enabled: false` turns it off. `concurrencyPolicy: Forbid`, a
+missed run is dropped after `startingDeadlineSeconds` (1 h), and a run is
+killed after `activeDeadlineSeconds` (30 min).
+
+| Path | Container | Budget (`cacheSweep.budgetGiB`) |
+| -- | -- | -- |
+| `/data/target`, the authors' shared `CARGO_TARGET_DIR` | `sweep-author`, uid 1000 | `author`: 60 |
+| `/data/worktrees/*/target`, leftovers from before the shared target dir | `sweep-author`, uid 1000 | none: the stale rule below |
+| `/data/review/target`, the reviewer's builds (`conductor-review-cargo`) | `sweep-review`, uid 1001 | `review`: 15 |
+
+**Least privilege.** One container per uid, matching the reviewer boundary.
+Each mounts only its own area of the PVC through `subPath`: `sweep-author`
+gets `target` and `worktrees`, `sweep-review` gets `review/target`. Neither
+sees `/data/home`, `/data/state`, `/data/review/identity` or the other's area.
+Neither has root, an added capability, a secret or a service-account token,
+and both have a read-only root filesystem with an `emptyDir` on `/tmp` for the
+toolchain probe. The pod uses the conductor image at the chart's pinned tag.
+On an image without the bin (`conductor-v0.6.0` and older), the command logs
+that and exits 0.
+
+**Never under a running build.** Before touching a target dir, the sweep takes
+cargo's own exclusive `flock` locks: every lock file in every profile dir
+(`target/debug`, `target/release`, `target/<triple>/debug`, nested target
+dirs). Cargo 1.100 has three lock files per profile dir: `.cargo-lock`,
+`.cargo-build-lock` and `.cargo-artifact-lock`. `cargo build` holds all three
+for the whole build, and `cargo check` and `clippy` hold the first two.
+`flock` locks live in the node's kernel, so they exclude builds in the
+conductor pod. The sweep takes all the locks or none, tries again every 5 s
+and waits at most `cacheSweep.lockWaitMinutes` (20). If it still can't get
+them, the dir is skipped for the night and counted
+(`conductor_cache_sweep_skipped_total`). It never deletes without the locks.
+A build that starts while the sweep holds them waits ("Blocking waiting for
+file lock").
+
+**Rules, in order.** Before each step the sweep checks the target dir's size,
+and stops as soon as it is under budget. A dir already under budget is not
+touched.
+
+1. `old_toolchain`: units whose fingerprint `rustc` hash belongs to no
+   installed toolchain. The hashes come from building a one-line crate with
+   each toolchain in `$RUSTUP_HOME/toolchains`. If units built within the
+   unused window carry a rustc hash and none of them is installed, the probe
+   is assumed wrong and this step is skipped.
+2. `unused`: units not used for `cacheSweep.unusedDays` (14).
+3. `budget`: the least recently used units until under budget, every
+   `incremental/` dir before any other unit.
+
+A unit is removed whole: a `build/<package>/<hash>/` dir (cargo 1.100's layout:
+fingerprint, outputs and build script run together), or every
+`.fingerprint/`, `deps/` and `build/` entry of one hash in the older layout.
+So cargo never sees half a unit; it just rebuilds it. Lock files, the profile
+dirs and `CACHEDIR.TAG` are never removed. Files uplifted into the profile dir
+(`target/debug/<bin>`) are hard links to a unit's output. Each is a unit of its
+own, and only the bytes of inodes with no other link count as freed.
+
+**"Last used" (`cacheSweep.timeRule`, `auto`).** `/data` is btrfs mounted
+`noatime`, so read times never change. On a `noatime` mount (read from
+`/proc/self/mountinfo`) the **fingerprint rule** is in use: a unit's last use
+is the newest modification time of its `fingerprint/` files, which cargo
+rewrites whenever it (re)builds the unit. "Unused" therefore means "not rebuilt
+for 14 days": a dependency reused unchanged for longer than that can be removed
+while the dir is over budget, and then rebuilds once. On a mount with access
+times, the newest access or modification time of the unit's files is used.
+The sweep reads fingerprints with `O_NOATIME`, so it never makes a unit look
+used itself.
+
+**Worktree `target/` dirs (`stale_worktree`).** With `CARGO_TARGET_DIR` set,
+nothing should build inside a worktree. A `worktrees/<set>/target` whose
+newest file or dir was modified more than `cacheSweep.staleWorktreeDays` (3)
+ago is deleted whole, under its locks taken without waiting. A more recent one
+is left alone and logged at `warn` ("something builds inside a worktree despite
+CARGO_TARGET_DIR"), because that is a bug worth seeing.
+
+**Metrics.** Pushed to the Pushgateway at the end of each run with
+`telemetry::run_batch`, one job per container (`conductor-cache-sweep-author`,
+`conductor-cache-sweep-review`), so neither push replaces the other's series:
+
+* `conductor_cache_bytes{path,phase="before|after"}`;
+* `conductor_cache_removed_bytes_total{path,rule="old_toolchain|unused|budget|stale_worktree"}` (this run's bytes);
+* `conductor_cache_sweep_skipped_total{path,reason="locked"}`;
+* `conductor_cache_sweep_last_success_timestamp`, set only when every removal
+  succeeded.
+
+The "Disk" row on the Conductor dashboard shows them, with the VM disk usage.
+Alerts: `ConductorCacheSweepStale` fires once the CronJob is 3 days old, on
+any of: no success for 3 days, never a push, or a target dir skipped as locked
+on every run for 3 days. A skip is not a failure, so the run still sets its
+last success; the alert reads the skip gauge,
+`min_over_time(conductor_cache_sweep_skipped_total[3d]) >= 1`. The other alert
+is `ConductorDataDiskFull` (node-exporter's
+`node_filesystem_avail_bytes` for `/var/lib/rancher/k3s`, the btrfs filesystem
+behind local-path, over 85 % for 15 minutes; local-path has no kubelet volume
+stats). The conductor namespace has no NetworkPolicy, so the Pushgateway in
+`nexus` is reachable.
+
+**By hand.**
+
+```bash
+kubectl --context orbstack -n conductor create job --from=cronjob/conductor-cache-sweep cache-sweep-manual
+kubectl --context orbstack -n conductor logs job/cache-sweep-manual -c sweep-author
+kubectl --context orbstack -n conductor logs job/cache-sweep-manual -c sweep-review
+```
+
+A dry run deletes nothing and pushes nothing. Run it in the conductor pod as
+the agent:
+`conductor-cache-sweep --role author --target /data/target --worktrees /data/worktrees --probe-dir /tmp --dry-run`.
+
+## Closing finished sets
+
+The close sweep (`closeSweepMins`, `CONDUCTOR_CLOSE_SWEEP_MINS`, every 30
+minutes) closes a set once its work is over. It always goes through the same
+automatic close: never forced, queued events never discarded, and a dirty
+worktree left alone and shown as `close blocked`. A set with a Linear label
+closes when every issue in it is Done or Canceled.
+
+A per-pull-request set (`gh-<repo>-pr-<n>`, made for a comment on a pull
+request no set owns) has no Linear issues. The sweep closes it (NEX-325) once
+all three of these hold:
+
+* GitHub (`GET /repos/{owner}/{repo}/pulls/{n}` as the author app) says the
+  pull request is merged or closed;
+* the set has been idle (no turn, nothing queued) for
+  `CONDUCTOR_PR_SET_CLOSE_GRACE` (default `24h`; also `90m`, `3600s` or plain
+  minutes);
+* no tmux client is attached.
+
+A GitHub error never closes, and the next sweep tries again. The repo and
+number are stored on the set (`session_groups.pr_repo`, `pr_number`) when its
+first comment is queued. A set made before that column existed is matched only
+if its slug is exactly `fallback_key(<CONDUCTOR_REVIEW_REPO>, n)`. Any other
+set stays until `scripts/conductor sessions close <set>`. A new comment, or a
+reopened pull request, after the close starts a fresh set. Review sets
+(`review-*`) are closed by the review flow, as before. Outcomes are counted in
+`conductor_set_closes_total{kind="linear"|"pr",outcome}`.
 
 ## Single replica is a correctness requirement
 

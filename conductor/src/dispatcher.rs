@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::process::Command;
@@ -23,6 +23,7 @@ use crate::review::app::ReviewerApp;
 use crate::closing::{close_group, CloseMode, CloseOutcome};
 use crate::hooks::HookState;
 use crate::linear_api::{IssueSetSource, LinearApiError};
+use crate::pr_sets::{PrSetCandidate, PullRequestState};
 use crate::recovery::{LostCause, ResumeArgs, ResumeSettings};
 use crate::registry::{Group, GroupKey, GroupState, QueuedEvent, Registry, RunResult};
 use crate::resolve::{fallback_key, GroupResolver};
@@ -315,6 +316,12 @@ pub struct DispatchArgs {
     #[arg(long, env = "CONDUCTOR_CLOSE_SWEEP_MINS", default_value_t = 30)]
     pub close_sweep_mins: u64,
 
+    /// How long a per-pull-request set (`gh-*`) must be idle, with its pull
+    /// request merged or closed, before the close sweep closes it: `24h`,
+    /// `90m`, `3600s`, or plain minutes.
+    #[arg(long, env = "CONDUCTOR_PR_SET_CLOSE_GRACE", default_value = "24h", value_parser = crate::review::parse_duration)]
+    pub pr_set_close_grace: Duration,
+
     /// GitHub API base URL. Overridable so tests can point at a mock.
     #[arg(
         long,
@@ -366,6 +373,7 @@ impl DispatchArgs {
             rescan_interval: DEFAULT_RESCAN_INTERVAL,
             close_sweep: (self.close_sweep_mins > 0)
                 .then(|| Duration::from_secs(self.close_sweep_mins.saturating_mul(60))),
+            pr_set_close_grace: self.pr_set_close_grace,
             review: self.review.into_config(env.review_agent, env.review_model),
             resume: self.resume.settings(),
         }
@@ -545,6 +553,9 @@ pub struct DispatchConfig {
     /// How often every idle group is checked for a completed set; `None`
     /// disables the sweep.
     pub close_sweep: Option<Duration>,
+    /// How long a per-pull-request set must be idle, with its pull request
+    /// merged or closed, before the sweep closes it.
+    pub pr_set_close_grace: Duration,
     /// Automatic review settings.
     pub review: ReviewConfig,
     /// How lost turns are resumed (NEX-323).
@@ -624,6 +635,9 @@ pub struct Dispatcher {
     resume_checks: StdMutex<HashMap<i64, Instant>>,
     /// Set while the recovery comments are being posted.
     posting_notices: AtomicBool,
+    /// Pull request states for closing per-pull-request sets; unset (no GitHub
+    /// client) leaves them to a manual close.
+    pr_states: OnceLock<Arc<dyn PullRequestState>>,
 }
 
 impl Dispatcher {
@@ -694,8 +708,15 @@ impl Dispatcher {
             recovery_linear: std::sync::OnceLock::new(),
             resume_checks: StdMutex::new(HashMap::new()),
             posting_notices: AtomicBool::new(false),
+            pr_states: OnceLock::new(),
         });
         (dispatcher, DispatchSink { tx }, rx)
+    }
+
+    /// Lets the close sweep close per-pull-request sets whose pull request
+    /// `states` reports merged or closed. Only the first call counts.
+    pub fn set_pr_states(&self, states: Arc<dyn PullRequestState>) {
+        let _ = self.pr_states.set(states);
     }
 
     /// State for the hook listener, sharing this dispatcher's wake-ups.
@@ -813,6 +834,12 @@ impl Dispatcher {
             if let Some(base) = &base_ref {
                 txn.set_worktree_ref_if_absent(&key, base).await?;
             }
+            if let InboundEvent::GithubPrComment { comment, .. } = &event {
+                if key == fallback_key(&comment.repo, comment.pr_number) {
+                    txn.set_pr_ref_if_absent(&key, &comment.repo, comment.pr_number)
+                        .await?;
+                }
+            }
             txn.enqueue(&key, &event).await?;
             Ok::<_, sqlx::Error>(true)
         }
@@ -902,6 +929,11 @@ impl Dispatcher {
                  and no recovery comments are posted"
             );
         }
+        if self.pr_states.get().is_none() {
+            tracing::info!(
+                "no GitHub client; per-pull-request sets (gh-*) are only closed by hand"
+            );
+        }
         if let Some(reviews) = &self.reviews {
             tokio::spawn(Arc::clone(reviews).run_ci_poll());
         }
@@ -945,7 +977,8 @@ impl Dispatcher {
     /// Detached because each check calls Linear, which must not hold up
     /// scheduling.
     fn spawn_close_pass(self: &Arc<Self>, sweep: bool) {
-        if self.issue_source.is_none()
+        let pr_sets = sweep && self.pr_states.get().is_some();
+        if (self.issue_source.is_none() && !pr_sets)
             || self
                 .closing
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -964,22 +997,91 @@ impl Dispatcher {
     ///
     /// `sweep` widens the scope from groups a webhook flagged to every
     /// eligible group. One group failing never stops the others.
+    ///
+    /// A sweep also checks the per-pull-request sets ([`Self::pr_close_pass`]).
     pub async fn close_pass(&self, sweep: bool) {
-        let keys = match self.registry.close_candidates(!sweep).await {
-            Ok(k) => k,
+        if self.issue_source.is_some() {
+            match self.registry.close_candidates(!sweep).await {
+                Ok(keys) => {
+                    for key in keys {
+                        if self.shutting_down.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Err(e) = self.check_and_close(&key).await {
+                            tracing::error!(group = %key.slug(), error = %e, "close check failed");
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot list groups to check for closing")
+                }
+            }
+        }
+        if sweep {
+            self.pr_close_pass().await;
+        }
+    }
+
+    /// Closes per-pull-request sets (`gh-*`) whose pull request is merged or
+    /// closed and that have been idle for `pr_set_close_grace`, one GitHub
+    /// request per candidate. Nothing happens without a GitHub client.
+    pub async fn pr_close_pass(&self) {
+        let Some(states) = self.pr_states.get() else {
+            return;
+        };
+        let grace = chrono::Duration::from_std(self.config.pr_set_close_grace)
+            .unwrap_or(chrono::Duration::MAX);
+        let candidates = match self.registry.pr_set_close_candidates(grace).await {
+            Ok(c) => c,
             Err(e) => {
-                tracing::error!(error = %e, "cannot list groups to check for closing");
+                tracing::error!(error = %e, "cannot list pull request sets to check for closing");
                 return;
             }
         };
-        for key in keys {
+        for candidate in candidates {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            if let Err(e) = self.check_and_close(&key).await {
-                tracing::error!(group = %key.slug(), error = %e, "close check failed");
+            if let Err(e) = self.check_and_close_pr(states.as_ref(), &candidate).await {
+                tracing::error!(group = %candidate.key.slug(), error = %e, "pull request set close check failed");
             }
         }
+    }
+
+    /// Closes one per-pull-request set if GitHub says its pull request is
+    /// merged or closed. A GitHub error, an unknown pull request or an attached
+    /// client leaves it for the next sweep.
+    async fn check_and_close_pr(
+        &self,
+        states: &dyn PullRequestState,
+        candidate: &PrSetCandidate,
+    ) -> Result<(), sqlx::Error> {
+        let key = &candidate.key;
+        let slug = key.slug();
+        if !self.runtime.clients(&slug).await.is_empty() {
+            tracing::debug!(group = %slug, "pull request set has tmux clients attached; will retry");
+            return Ok(());
+        }
+        let Some((repo, number)) = candidate.pull_request(self.config.review.repo.as_deref())
+        else {
+            tracing::debug!(group = %slug, "pull request of this set is unknown; left for a manual close");
+            return Ok(());
+        };
+        match states.is_open(&repo, number).await {
+            Ok(true) => {
+                tracing::debug!(group = %slug, %repo, pr = number, "pull request still open");
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(group = %slug, %repo, pr = number, error = %e, "cannot read the pull request from GitHub; not closing");
+                metrics::counter!("conductor_set_closes_total", "kind" => "pr", "outcome" => "skipped_github_error")
+                    .increment(1);
+                return Ok(());
+            }
+        }
+        tracing::info!(group = %slug, %repo, pr = number, "pull request merged or closed; closing its set");
+        self.close_finished(key, "pr").await
     }
 
     /// Closes the group if Linear says every issue in its set is complete.
@@ -1007,7 +1109,7 @@ impl Dispatcher {
             }
             Err(e) => {
                 tracing::warn!(group = %slug, error = %e, "cannot read the set from Linear; not closing");
-                metrics::counter!("conductor_set_closes_total", "outcome" => "skipped_linear_error").increment(1);
+                metrics::counter!("conductor_set_closes_total", "kind" => "linear", "outcome" => "skipped_linear_error").increment(1);
                 return self.registry.clear_close_request(key).await;
             }
         };
@@ -1027,6 +1129,13 @@ impl Dispatcher {
             return self.registry.clear_close_request(key).await;
         }
 
+        self.close_finished(key, "linear").await
+    }
+
+    /// Closes a finished set through [`close_group`] (automatic, never
+    /// forced) and records the outcome; `kind` is `linear` or `pr`.
+    async fn close_finished(&self, key: &GroupKey, kind: &'static str) -> Result<(), sqlx::Error> {
+        let slug = key.slug();
         match close_group(
             &self.registry,
             &self.config.repo_root,
@@ -1038,7 +1147,7 @@ impl Dispatcher {
         .await?
         {
             CloseOutcome::Closed { .. } => {
-                metrics::counter!("conductor_set_closes_total", "outcome" => "closed").increment(1);
+                metrics::counter!("conductor_set_closes_total", "kind" => kind, "outcome" => "closed").increment(1);
             }
             CloseOutcome::Gone => {}
             CloseOutcome::Busy => {
@@ -1049,7 +1158,7 @@ impl Dispatcher {
             }
             CloseOutcome::WorktreeDirty(reason) => {
                 tracing::warn!(group = %slug, reason = %reason, "worktree could not be removed; not closing");
-                metrics::counter!("conductor_set_closes_total", "outcome" => "blocked_dirty")
+                metrics::counter!("conductor_set_closes_total", "kind" => kind, "outcome" => "blocked_dirty")
                     .increment(1);
                 self.registry.block_close(key, &reason).await?;
             }
@@ -3223,6 +3332,7 @@ mod config_tests {
             shutdown_grace_secs: 600,
             github_api_url: "https://api.github.com".into(),
             close_sweep_mins: 30,
+            pr_set_close_grace: Duration::from_secs(24 * 3600),
             github_token: None,
             review: ReviewArgs {
                 review_enabled: true,

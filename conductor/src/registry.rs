@@ -704,8 +704,8 @@ impl Registry {
 
     /// Groups eligible for a completeness check: idle, nothing queued, not
     /// blocked, not a GitHub pull request group (`gh-*`), which has no Linear
-    /// set and stays manual, and not a review set, which the review
-    /// orchestration closes itself.
+    /// set (see [`Registry::pr_set_close_candidates`]), and not a review set,
+    /// which the review orchestration closes itself.
     ///
     /// With `requested_only`, only groups a webhook flagged; otherwise all of
     /// them, which is what the periodic sweep wants.
@@ -728,6 +728,38 @@ impl Registry {
         .await?;
         rows.iter()
             .map(|r| Ok(r.try_get::<Json<GroupKey>, _>("key")?.0))
+            .collect()
+    }
+
+    /// Per-pull-request sets (`gh-*`) the close sweep may check: idle (no
+    /// turn), nothing queued, not blocked, not a review set, and last active
+    /// at least `idle_for` ago. Whether the pull request is finished is up to
+    /// the caller, which asks GitHub.
+    pub async fn pr_set_close_candidates(
+        &self,
+        idle_for: chrono::Duration,
+    ) -> Result<Vec<crate::pr_sets::PrSetCandidate>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT g.key AS key, g.pr_repo, g.pr_number FROM session_groups g \
+             WHERE g.state->>'state' IN ('idle', 'no_session', 'ready') \
+               AND g.close_blocked IS NULL \
+               AND g.slug LIKE 'gh-%' \
+               AND NOT (g.key ? 'Review') \
+               AND g.last_active <= $1 \
+               AND NOT EXISTS (SELECT 1 FROM pending_events p WHERE p.group_slug = g.slug) \
+             ORDER BY g.slug",
+        )
+        .bind(self.clock.now() - idle_for)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(crate::pr_sets::PrSetCandidate {
+                    key: r.try_get::<Json<GroupKey>, _>("key")?.0,
+                    pr_repo: r.try_get("pr_repo")?,
+                    pr_number: r.try_get("pr_number")?,
+                })
+            })
             .collect()
     }
 
@@ -1380,6 +1412,26 @@ impl RegistryTxn<'_> {
         )
         .bind(key.slug())
         .bind(worktree_ref)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Records the pull request a per-pull-request set was made for, unless
+    /// one is already recorded.
+    pub async fn set_pr_ref_if_absent(
+        &mut self,
+        key: &GroupKey,
+        repo: &str,
+        number: u64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE session_groups SET pr_repo = $2, pr_number = $3 \
+             WHERE slug = $1 AND pr_repo IS NULL",
+        )
+        .bind(key.slug())
+        .bind(repo)
+        .bind(i64::try_from(number).unwrap_or(i64::MAX))
         .execute(&mut *self.tx)
         .await?;
         Ok(())

@@ -11,6 +11,7 @@
 //! of those sessions.
 
 pub mod agents;
+pub mod cache_sweep;
 pub mod closing;
 pub mod credential;
 pub mod dispatcher;
@@ -21,6 +22,7 @@ pub mod http;
 pub mod linear;
 pub mod linear_api;
 pub mod linear_oauth;
+pub mod pr_sets;
 pub mod recovery;
 pub mod registry;
 pub mod resolve;
