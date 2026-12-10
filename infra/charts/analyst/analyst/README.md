@@ -131,6 +131,26 @@ none. The chart wiring (the ExternalSecret key and the environment variable) com
 check in Linear: the issue lands in team `NexusBoard`'s Backlog, assigned to the owner, with label `data-request`
 and no `session:` label.
 
+## Rotating the Claude token
+
+The analyst's Jobs run on their own Claude subscription token (`CLAUDE_CODE_OAUTH_TOKEN` and
+`CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT` in `nexus/analyst-prep`, NEX-330). A token from `claude setup-token`
+lasts about a year and cannot renew itself. When `AnalystClaudeCredentialExpiring` fires, run on your own
+machine (your `claude`, `vault` and `kubectl` logins):
+
+```bash
+nexus analyst claude-token            # --dry-run first to see the steps; --expires-at 2027-11-14 to set the date
+```
+
+It runs `claude setup-token`, patches `secret/nexus/analyst-prep` (token on stdin, never an argument, log or
+file), force-syncs the ExternalSecrets `analyst-prep-secret` and `analyst-credential-meta`, waits until the
+Secret `analyst-prep-secret` holds the token (compared by SHA-256) and checks
+`analyst_claude_credential_expiry_timestamp_seconds` on the analyst's `/metrics` through a `kubectl port-forward` (the image has no `curl`). **Nothing is restarted**: each
+Job reads the Secret when it starts, and restarting the analyst would drop its in-process trade timers. The new
+token is used by the next Job as soon as the Secret has synced (about a minute). The analyst re-reads the expiry
+date every 10 minutes; if the metric still shows the old date, the command says so and how long to wait (up to 11
+minutes). Every failure says what state things are in and the command that finishes the job.
+
 ## Quote stream settings
 
 `analyst.quoteStreamUrl` (`QUOTE_STREAM_URL`, the `saxo-quotes` WebSocket `/quotes/stream`), `analyst.quoteStreamHeartbeatTimeout`
