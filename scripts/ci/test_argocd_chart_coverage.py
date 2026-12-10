@@ -216,6 +216,13 @@ class CoverageTest(unittest.TestCase):
         with self.assertRaises(coverage.ParseError):
             coverage.parse_appsets(text)
 
+    def test_second_directories_generator_is_an_error(self):
+        text = appset("x", [("infra/charts/*/*", False)])
+        second = text[text.index("    - git:"):text.index("\n  template:")]
+        text = text.replace("\n  template:", "\n" + second + "\n  template:", 1)
+        with self.assertRaisesRegex(coverage.ParseError, "more than one git directories generator"):
+            coverage.parse_appsets(text)
+
     def test_go_path_match(self):
         rx = coverage.go_path_match_regex
         self.assertTrue(rx("infra/charts/*/*").match("infra/charts/nexus/kafka"))

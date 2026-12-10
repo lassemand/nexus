@@ -30,8 +30,10 @@ It fails when:
 
 Only the subset of YAML the ApplicationSets use is read (no PyYAML on the CI
 runner): documents split by `---`, `kind`, `metadata.name`, and the block-style
-`directories` lists of git generators with `path` and `exclude`. Anything else
-inside a `directories` list is an error, not a guess.
+`directories` list of the git generator with `path` and `exclude`. Anything
+else inside a `directories` list, or a second git directories generator in one
+ApplicationSet (ArgoCD evaluates each generator on its own and takes the
+union), is an error, not a guess.
 
 Usage: scripts/ci/check-argocd-chart-coverage.py [repo-root]
 """
@@ -132,6 +134,11 @@ def parse_appsets(text, source="<appset>"):
             if m:
                 if strip_scalar(m.group(2)):
                     raise ParseError(f"{source}: only block-style `directories` lists are supported")
+                if found_directories:
+                    raise ParseError(
+                        f"{source}: ApplicationSet {name or '?'} has more than one git directories generator; "
+                        "ArgoCD evaluates each on its own, which this check does not model"
+                    )
                 found_directories = True
                 base = len(m.group(1))
                 i += 1
