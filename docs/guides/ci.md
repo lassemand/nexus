@@ -206,12 +206,17 @@ crate) still have to be declared by hand.
 | `scripts/ci/test-affected.sh` | `moon ci`, through `moon-ci.sh`, runs other tasks than expected for a fixed list of touched files (given on stdin, no commits), or does not run everything when the base is unknown, the diff is empty or the clone is shallow; or the release selection (`scripts/release/release.py affected`) picks other images than expected (cases `release, ...`) |
 | `scripts/ci/check-release-projects.py` | a Dockerfile copies a binary or a file that its release project does not cover (`docs/guides/releases.md`) |
 | `scripts/ci/check-chart-image-compat.py` (tests: `test_chart_image_compat.py`) | a chart template under `infra/charts/` refers to an absolute path (`/usr/local/bin`, `/usr/local/libexec`, `/usr/local/share`, `/app`) that the image the chart **pins** does not provide (see "Chart and image: two steps") |
+| `scripts/ci/check-argocd-chart-coverage.py` (tests: `test_argocd_chart_coverage.py`; moon task `infra/argocd:coverage`) | a chart folder `infra/charts/<ns>/<chart>/` is deployed by no ArgoCD ApplicationSet (and is not on the script's `ALLOWLIST` with a reason) or by both, a generator `directories` entry matches no folder, a generated folder has no `Chart.yaml`, or two folders give the same Application name (`infra/argocd/README.md`) |
 | `scripts/release/test_release.py` | the release planner's version rules, base or ordering are wrong |
 
 `test-affected.sh` works in the scratch copy of `stub-workspace.sh`, where the
 moon configuration, `Cargo.toml`s and `Cargo.lock` are real, every other file
 is empty, and `cargo`, `docker` and `shellcheck` are stubs, so it builds
-nothing (about 10 s). CI runs all of these in the `moon config checks` job.
+nothing (about 10 s). CI runs all of these in the `moon config checks` job, except
+`infra/argocd:coverage`, a moon task (inputs `infra/argocd/**` and
+`infra/charts/**`) that `moon ci` runs when an ApplicationSet, a chart or the
+script changes; `stub-workspace.sh` keeps `infra/argocd/apps/` real so it runs
+there too.
 Update its expected sets when a project or a dependency changes on purpose.
 
 ## Chart and image: two steps

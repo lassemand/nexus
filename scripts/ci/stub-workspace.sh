@@ -5,7 +5,9 @@
 #
 #   <dest>/repo        a git repository (one commit) where the moon
 #                      configuration, every Cargo.toml, Cargo.lock,
-#                      .gitignore, scripts/ci/ and scripts/release/ are real, and every other
+#                      .gitignore, scripts/ci/, scripts/release/ and the ArgoCD
+#                      ApplicationSets (infra/argocd/apps/, read by
+#                      infra/argocd:coverage) are real, and every other
 #                      tracked (or untracked, not ignored) file is empty;
 #   <dest>/cargo-home  CARGO_HOME, whose bin/cargo is a stub (moon puts
 #                      $CARGO_HOME/bin first on the PATH of Rust tasks);
@@ -26,7 +28,7 @@ mkdir -p "$copy" "$dest/cargo-home/bin" "$dest/bin"
     [[ -e "$repo/$f" ]] || continue
     mkdir -p "$copy/$(dirname "$f")"
     case "$f" in
-      .gitignore | .prototools | rust-toolchain.toml | .moon/* | moon.yml | */moon.yml | Cargo.toml | */Cargo.toml | Cargo.lock | scripts/ci/* | scripts/release/*)
+      .gitignore | .prototools | rust-toolchain.toml | .moon/* | moon.yml | */moon.yml | Cargo.toml | */Cargo.toml | Cargo.lock | scripts/ci/* | scripts/release/* | infra/argocd/apps/*)
         cp -p "$repo/$f" "$copy/$f" ;;
       *) : > "$copy/$f" ;;
     esac
