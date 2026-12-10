@@ -91,6 +91,7 @@ wasm="verdict/kernels/sample:wasm verdict/kernels/test-kernel:wasm"
 deploy="conductor/deploy:shellcheck conductor/deploy:test"
 prep="verdict/prep:syntax verdict/prep:test"
 promtool="infra/charts/nexus/prometheus:rules"
+argocd="infra/argocd:coverage"
 rust_crates="model alpha chronicle signal insight cli conductor telemetry analyst verdict/sdk verdict/kernels/sample verdict/kernels/test-kernel"
 
 # verdict/bench depends on model only through analyst: deep dependents.
@@ -116,7 +117,13 @@ for global in Cargo.toml rust-toolchain.toml .cargo/config.toml .moon/workspace.
     "$fmt $(crate $rust_crates) $telemetry_extra $bench $template $wasm verdict/prep:test" -- "$global"
 done
 
-check "alert rules: only promtool" "$fmt $promtool" -- infra/charts/nexus/prometheus/rules/nexus.rules.yml
+check "alert rules: promtool and the ArgoCD chart coverage" "$fmt $promtool $argocd" -- infra/charts/nexus/prometheus/rules/nexus.rules.yml
+
+check "chart values: only the ArgoCD chart coverage" "$fmt $argocd" -- infra/charts/signal/signal/values.yaml
+
+check "ApplicationSet: only the ArgoCD chart coverage" "$fmt $argocd" -- infra/argocd/apps/nexus-appset.yaml
+
+check "coverage check script: only the ArgoCD chart coverage" "$fmt $argocd" -- scripts/ci/check-argocd-chart-coverage.py
 
 check "conductor/deploy script: deploy tasks, not conductor's Rust tests" \
   "$fmt $deploy" -- conductor/deploy/entrypoint.sh
@@ -165,7 +172,7 @@ check_git "git diff against main, on GitHub Actions: only fmt" "$copy" "$fmt" \
   MOON_BASE=main CI=true GITHUB_ACTIONS=true GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=main GITHUB_HEAD_REF=docs-change
 
 # When in doubt, everything (`moon ci --force`), never nothing.
-all="$fmt $(crate $rust_crates) $telemetry_extra $bench $template $wasm $deploy $prep $promtool"
+all="$fmt $(crate $rust_crates) $telemetry_extra $bench $template $wasm $deploy $prep $promtool $argocd"
 
 check ".github/workflows/ci.yml: every task" "$all" -- .github/workflows/ci.yml
 

@@ -45,22 +45,64 @@ infra/charts/                        — layout: infra/charts/<namespace>/<chart
   insight/insight/     — MCP server exposing derived results
 ```
 
-Adding `infra/charts/<namespace>/<chart>/` is all that is needed for ArgoCD to
-deploy a chart into `<namespace>` — no manual Application CR required. Both
-ApplicationSets derive the app name (`<namespace>-<chart>`) and target namespace
-(`<namespace>`) from the directory path.
+Adding `infra/charts/<namespace>/<chart>/` (with a `Chart.yaml`) is all that
+is needed for ArgoCD to deploy a chart into `<namespace>` — no manual
+Application CR and no list to edit. Both ApplicationSets derive the app name
+(`<namespace>-<chart>`) and target namespace (`<namespace>`) from the directory
+path.
 
-`apps/nexus-appset.yaml` defines **two** ApplicationSets, which differ only in
-whether Image Updater tracks them:
+`apps/nexus-appset.yaml` defines **two** ApplicationSets:
 
 | ApplicationSet | Generates from | Image Updater |
 |---|---|---|
-| `nexus-infra-charts` | `infra/charts/nexus/*`, `infra/charts/argocd/*`, `infra/charts/scanner/*` | no |
-| `nexus-app-charts` | `infra/charts/signal/*`, `chronicle/*`, `market/*`, `insight/*` | yes — tracks `lmapwns/nexus`, semver, writes tags back to `main` |
+| `nexus-infra-charts` | the wildcard `infra/charts/*/*`, minus `exclude: true` entries for `signal/*`, `chronicle/*`, `market/*`, `insight/*` (owned by `nexus-app-charts`) and, for now, `analyst/*` | no |
+| `nexus-app-charts` | `infra/charts/signal/*`, `chronicle/*`, `market/*`, `insight/*`, listed one by one | through the `ImageUpdater` CR (see below) |
 
-> `infra/charts/scanner/` does not currently exist. The generator entry is
-> harmless — a Git directory generator simply produces nothing for a missing
-> path — but it is dead configuration.
+How a folder is picked up (ArgoCD v3.4.2, [Git generator, exclude
+directories](https://argo-cd.readthedocs.io/en/v3.4.2/operator-manual/applicationset/Generators-Git/#exclude-directories)):
+each `directories` entry is matched with Go's `path.Match` against every
+non-hidden directory of the checkout, so `*` never crosses a `/`
+(`infra/charts/*/*` matches `infra/charts/nexus/kafka`, not its `charts/`
+subfolder), and an `exclude: true` entry wins over any include, whatever the
+order. ArgoCD notices a new folder on its next git poll (default 3 minutes).
+
+So a **new namespace lands in `nexus-infra-charts`, without image tracking**.
+An application whose image Image Updater should bump needs, deliberately:
+
+1. its namespace in `nexus-app-charts` and an `exclude: true` entry for it in
+   `nexus-infra-charts` (in the same PR, before its first sync: never move an
+   existing Application between the two sets, since an Application that changes
+   owner can be deleted and recreated, which with prune deletes its
+   resources);
+2. an `applicationRefs` entry in the `ImageUpdater` CR
+   (`infra/charts/argocd/argocd-image-updater/templates/image-updater-cr.yaml`).
+
+`conductor` stays in `nexus-infra-charts`; its image is tracked by the CR.
+
+**Image Updater annotations.** `nexus-app-charts` still carries
+`argocd-image-updater.argoproj.io/*` annotations. Image Updater v1.x (the chart
+pins app `v1.2.1`) reads its configuration from the `ImageUpdater` CR and reads
+an Application's annotations only for an `applicationRefs` entry with
+`useAnnotations: true`, which ours never set. The annotations are therefore
+inert; every bump comes from the CR. Without them the two ApplicationSets
+would differ only in name.
+
+**The analyst is excluded on purpose.** `infra/charts/analyst/analyst/` was
+installed by hand and the chart in git (`replicaCount: 0`) does not match the
+cluster; the first sync of an `analyst-analyst` Application (prune, selfHeal)
+would scale it to zero. The task that adopts it removes the exclusion and its
+allowlist entry in the coverage check.
+
+### Coverage check
+
+`scripts/ci/check-argocd-chart-coverage.py` (tests:
+`test_argocd_chart_coverage.py`, moon task `infra/argocd:coverage`, run on any
+change under `infra/argocd/` or `infra/charts/`) evaluates both generators the
+way ArgoCD does and fails when a chart folder is deployed by no ApplicationSet
+(unless it is on the script's `ALLOWLIST` with a reason; today only
+`analyst/analyst`), by both, when a generator entry matches no folder, when a
+generated folder has no `Chart.yaml`, or when two folders give the same
+Application name.
 
 ## Target namespace
 

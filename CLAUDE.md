@@ -117,7 +117,7 @@ The cluster is managed via ArgoCD (GitOps). All manifests live under `infra/`. T
 infra/
   argocd/
     apps/
-      nexus-appset.yaml      # ApplicationSet — Git directory generator over infra/charts/*/*
+      nexus-appset.yaml      # ApplicationSets — nexus-infra-charts (wildcard infra/charts/*/*, minus app namespaces and analyst) and nexus-app-charts (signal, chronicle, market, insight)
     overlays/orbstack/
       argocd-server-service.yaml  # argocd-server as a LoadBalancer, pinned to 192.168.139.11
     root-app.yaml            # Bootstrap: apply once, then ArgoCD self-manages
@@ -154,7 +154,7 @@ infra/
 
 ### Adding a new infrastructure component
 
-Drop a Helm chart directory under `infra/charts/<namespace>/<chart>/` containing at minimum `Chart.yaml` and `values.yaml`. The ApplicationSet picks it up automatically on the next ArgoCD sync — no Application CR required. The namespace is derived from the directory path (`infra/charts/<namespace>/`).
+Drop a Helm chart directory under `infra/charts/<namespace>/<chart>/` containing at minimum `Chart.yaml` and `values.yaml`. The ApplicationSet `nexus-infra-charts` picks it up through its wildcard `infra/charts/*/*` on ArgoCD's next git poll, **without image tracking** — no Application CR and no list to edit. The namespace is derived from the directory path (`infra/charts/<namespace>/`). An application whose image Image Updater should bump also needs its namespace in `nexus-app-charts` (and an `exclude: true` entry in `nexus-infra-charts`) and an `applicationRefs` entry in the `ImageUpdater` CR (`infra/charts/argocd/argocd-image-updater/templates/image-updater-cr.yaml`); never move an existing Application between the two sets (a new owner can delete and recreate it). `infra/charts/analyst/` is excluded until it is adopted (it was installed by hand). `scripts/ci/check-argocd-chart-coverage.py` (moon task `infra/argocd:coverage`) fails when a chart folder is deployed by no ApplicationSet or by both, or a generator path matches no folder; see `infra/argocd/README.md`.
 
 Node metrics (`node_*` from node-exporter) describe the OrbStack Linux VM that hosts the cluster, not the Mac mini's macOS.
 

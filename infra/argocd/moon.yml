@@ -1,0 +1,16 @@
+$schema: '../../.moon/cache/schemas/project.json'
+
+# The ArgoCD ApplicationSets: every chart folder under infra/charts/<ns>/<chart>/
+# is deployed by exactly one of them (scripts/ci/check-argocd-chart-coverage.py,
+# docs/guides/ci.md). Runs on any change to an ApplicationSet or a chart.
+tasks:
+  coverage:
+    description: 'every chart folder is deployed by exactly one ApplicationSet'
+    script: 'python3 ../../scripts/ci/test_argocd_chart_coverage.py && python3 ../../scripts/ci/check-argocd-chart-coverage.py ../..'
+    inputs:
+      - '/infra/argocd/**/*'
+      - '/infra/charts/**/*'
+      - '/scripts/ci/check-argocd-chart-coverage.py'
+      - '/scripts/ci/test_argocd_chart_coverage.py'
+    options:
+      cache: false
