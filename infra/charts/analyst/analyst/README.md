@@ -66,7 +66,7 @@ nexus analyst claude-token            # --dry-run first to see the steps; --expi
 It runs `claude setup-token`, patches `secret/nexus/analyst-prep` (token on stdin, never an argument, log or
 file), force-syncs the ExternalSecrets `analyst-prep-secret` and `analyst-credential-meta`, waits until the
 Secret `analyst-prep-secret` holds the token (compared by SHA-256) and checks
-`analyst_claude_credential_expiry_timestamp_seconds` on the analyst's `/metrics`. **Nothing is restarted**: each
+`analyst_claude_credential_expiry_timestamp_seconds` on the analyst's `/metrics` through a `kubectl port-forward` (the image has no `curl`). **Nothing is restarted**: each
 Job reads the Secret when it starts, and restarting the analyst would drop its in-process trade timers. The new
 token is used by the next Job as soon as the Secret has synced (about a minute). The analyst re-reads the expiry
 date every 10 minutes; if the metric still shows the old date, the command says so and how long to wait (up to 11

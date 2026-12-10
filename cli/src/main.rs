@@ -5,6 +5,14 @@ mod analyst_token;
 mod conductor_token;
 mod lookup;
 mod saxo_auth;
+#[cfg(test)]
+mod test_support {
+    use std::sync::RwLock;
+
+    /// Held for writing while a test writes an executable script, for reading
+    /// around every process spawn, so a child never inherits a file open for writing.
+    pub static SPAWN: RwLock<()> = RwLock::new(());
+}
 
 use alpha::CalendarProvider;
 use anyhow::{Context, Result};

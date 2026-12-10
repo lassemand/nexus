@@ -95,6 +95,17 @@ pub struct Options {
     pub verify_timeout: Duration,
 }
 
+/// Spawns `cmd`. In tests this holds the crate-wide spawn lock for reading, so
+/// no child is forked while a test is writing a fake script (the NEX-328 race:
+/// a child that inherits a file open for writing makes its `exec` fail).
+pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    #[cfg(test)]
+    let _guard = crate::test_support::SPAWN
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    cmd.spawn()
+}
+
 /// A secret that cannot be printed by accident.
 pub(crate) struct Secret(pub(crate) String);
 
@@ -253,17 +264,18 @@ pub(crate) struct Runner<'a> {
 
 impl Runner<'_> {
     pub(crate) fn exec(program: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("could not start {}", program.display()))?;
+        let mut child = spawn(
+            Command::new(program)
+                .args(args)
+                .stdin(if stdin.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .with_context(|| format!("could not start {}", program.display()))?;
         if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
             pipe.write_all(data)?;
         }
@@ -411,13 +423,14 @@ fn check_busy(run: &Runner, opts: &Options, state: &str) -> Result<()> {
 }
 
 pub(crate) fn run_setup_token(tools: &Tools) -> Result<Option<Secret>> {
-    let mut child = Command::new(&tools.claude)
-        .arg("setup-token")
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("could not start {}", tools.claude.display()))?;
+    let mut child = spawn(
+        Command::new(&tools.claude)
+            .arg("setup-token")
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .stdout(Stdio::piped()),
+    )
+    .with_context(|| format!("could not start {}", tools.claude.display()))?;
     let mut pipe = child.stdout.take().expect("stdout was piped");
     let mut captured = Vec::new();
     let mut buf = [0u8; 4096];
@@ -751,6 +764,9 @@ mod tests {
             )
             .unwrap();
             std::fs::write(dir.join("secret"), TOKEN).unwrap();
+            let _guard = crate::test_support::SPAWN
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let script = |name: &str, body: &str| {
                 let p = dir.join(name);
                 std::fs::write(

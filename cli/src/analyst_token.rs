@@ -7,11 +7,15 @@
 //! The token is never printed, logged, passed as an argument or written to disk.
 
 use crate::conductor_token::{
-    compute_expiry, force_sync, metric_value, obtain_token, precheck_vault, sha256_hex,
+    compute_expiry, force_sync, metric_value, obtain_token, precheck_vault, sha256_hex, spawn,
     vault_patch, wait_for_secret, Runner, Tools, EXPIRES_KEY, SECRET_KEY,
 };
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const NAMESPACE: &str = "analyst";
@@ -42,32 +46,116 @@ pub struct Options {
     pub verify_timeout: Duration,
 }
 
-fn read_metric(run: &Runner, want_ts: i64) -> Result<f64, String> {
-    let metrics = run
-        .kubectl_text(&[
-            "exec",
-            DEPLOYMENT,
-            "--",
-            "curl",
-            "-s",
-            "localhost:9464/metrics",
-        ])
-        .map_err(|e| e.to_string())?;
-    match metric_value(&metrics, EXPIRY_GAUGE, None) {
-        Some(v) if v == want_ts as f64 => Ok(v),
-        Some(v) => Err(format!("{EXPIRY_GAUGE} is {v}, expected {want_ts}")),
-        None => Err(format!("{EXPIRY_GAUGE} is not exported")),
+const METRICS_PORT: u16 = 9464;
+
+enum VerifyError {
+    Unreachable(String),
+    Stale(String),
+}
+
+struct Forward {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-fn verify(run: &Runner, opts: &Options, want_ts: i64) -> Result<f64, String> {
+fn forwarded_port(line: &str) -> Option<u16> {
+    line.strip_prefix("Forwarding from ")?
+        .split(" -> ")
+        .next()?
+        .rsplit(':')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn open_forward(run: &Runner) -> Result<Forward, String> {
+    let port_arg = format!(":{METRICS_PORT}");
+    let mut child = spawn(
+        Command::new(&run.tools.kubectl)
+            .args([
+                "--context",
+                run.context,
+                "-n",
+                run.namespace,
+                "port-forward",
+                "--address",
+                "127.0.0.1",
+                DEPLOYMENT,
+                &port_arg,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|e| format!("could not start kubectl port-forward: {e}"))?;
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(port) = forwarded_port(&line) {
+                let _ = tx.send(port);
+            }
+        }
+    });
+    match rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(port) => Ok(Forward { child, port }),
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut err = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = pipe.read_to_string(&mut err);
+            }
+            Err(format!(
+                "kubectl could not port-forward {DEPLOYMENT} port {METRICS_PORT} ({})",
+                err.trim()
+            ))
+        }
+    }
+}
+
+fn fetch_metrics(port: u16) -> Result<String, String> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(b"GET /metrics HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        .map_err(|e| e.to_string())?;
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    if !raw.starts_with("HTTP/1.") || !raw.lines().next().is_some_and(|l| l.contains(" 200")) {
+        return Err(format!(
+            "unexpected answer: {}",
+            raw.lines().next().unwrap_or("empty")
+        ));
+    }
+    Ok(raw)
+}
+
+fn verify(run: &Runner, opts: &Options, want_ts: i64) -> Result<f64, VerifyError> {
+    let forward = open_forward(run).map_err(VerifyError::Unreachable)?;
     let started = Instant::now();
     loop {
-        match read_metric(run, want_ts) {
-            Ok(v) => return Ok(v),
-            Err(e) if started.elapsed() >= opts.verify_timeout => return Err(e),
-            Err(_) => std::thread::sleep(opts.poll_interval),
+        let body = fetch_metrics(forward.port).map_err(|e| {
+            VerifyError::Unreachable(format!("could not read the analyst's /metrics: {e}"))
+        })?;
+        let stale = match metric_value(&body, EXPIRY_GAUGE, None) {
+            Some(v) if v == want_ts as f64 => return Ok(v),
+            Some(v) => format!("{EXPIRY_GAUGE} is {v}, expected {want_ts}"),
+            None => format!("{EXPIRY_GAUGE} is not exported"),
+        };
+        if started.elapsed() >= opts.verify_timeout {
+            return Err(VerifyError::Stale(stale));
         }
+        std::thread::sleep(opts.poll_interval);
     }
 }
 
@@ -153,18 +241,23 @@ pub fn rotate(tools: &Tools, opts: &Options) -> Result<()> {
     })?;
     println!("Secret {TOKEN_SECRET} holds the new token: the next Job uses it");
 
-    let wait_min = 11;
+    let state = "Vault and the Secret are updated, so new Jobs use the new token, but the analyst's expiry was not confirmed";
+    let metrics_cmd = format!(
+        "kubectl --context {} -n {NAMESPACE} port-forward {DEPLOYMENT} 9464:{METRICS_PORT}` and read `localhost:9464/metrics",
+        opts.context
+    );
     match verify(&run, opts, expiry_ts) {
         Ok(value) => {
             let days = (value as i64 - Utc::now().timestamp()) / 86400;
             println!("analyst reports expiry {expiry} ({days} days left)");
             Ok(())
         }
-        Err(e) => bail!(
-            "Vault and the Secret are updated, so new Jobs use the new token, but the analyst does not show the new expiry yet: {e}. \
-             It re-reads {META_SECRET} every 10 minutes: wait up to {wait_min} minutes and check {EXPIRY_GAUGE} on deploy/analyst port 9464 (`kubectl --context {} -n {NAMESPACE} exec {DEPLOYMENT} -- curl -s localhost:9464/metrics`). \
+        Err(VerifyError::Unreachable(e)) => bail!(
+            "{state}: {e}. Nothing was restarted. Check {EXPIRY_GAUGE} yourself: run `{metrics_cmd}`; the analyst re-reads {META_SECRET} every 10 minutes"
+        ),
+        Err(VerifyError::Stale(e)) => bail!(
+            "{state}: {e}. The analyst re-reads {META_SECRET} every 10 minutes: wait up to 11 minutes and check again with `{metrics_cmd}`. \
              If it never changes, run `{}`. The analyst was not restarted",
-            opts.context,
             sync_cmd(META_SECRET)
         ),
     }
@@ -173,12 +266,11 @@ pub fn rotate(tools: &Tools, opts: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::sync::Mutex;
 
     const TOKEN: &str = "sk-ant-oat01-AbC_def-0123456789xyz";
-    static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
     struct Fakes {
         dir: PathBuf,
@@ -190,13 +282,21 @@ mod tests {
                 .join(format!("nexus-analyst-token-test-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let d = dir.display();
-            std::fs::write(
-                dir.join("metrics"),
-                format!("{EXPIRY_GAUGE} {metrics_ts}\n"),
-            )
-            .unwrap();
+            let body = format!("{EXPIRY_GAUGE} {metrics_ts}\n");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for mut conn in listener.incoming().map_while(Result::ok) {
+                    let mut buf = [0u8; 1024];
+                    let _ = conn.read(&mut buf);
+                    let _ = write!(conn, "HTTP/1.0 200 OK\r\n\r\n{body}");
+                }
+            });
+            std::fs::write(dir.join("port"), port.to_string()).unwrap();
             std::fs::write(dir.join("secret"), TOKEN).unwrap();
-            let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = crate::test_support::SPAWN
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let script = |name: &str, body: &str| {
                 let p = dir.join(name);
                 std::fs::write(
@@ -214,7 +314,7 @@ mod tests {
             script(
                 "kubectl",
                 &format!(
-                    "case \"$*\" in\n *'get secret'*) cat {d}/secret;;\n *curl*) cat {d}/metrics;;\n esac"
+                    "case \"$*\" in\n *'get secret'*) cat {d}/secret;;\n *port-forward*) if [ -f {d}/forward_fails ]; then echo 'error: pod not found' >&2; exit 1; fi; echo \"Forwarding from 127.0.0.1:$(cat {d}/port) -> 9464\"; sleep 30;;\n esac"
                 ),
             );
             Self { dir }
@@ -264,7 +364,7 @@ mod tests {
             "annotate externalsecret analyst-prep-secret force-sync=",
             "annotate externalsecret analyst-credential-meta force-sync=",
             "get secret analyst-prep-secret",
-            "exec deploy/analyst -- curl -s localhost:9464/metrics",
+            "port-forward --address 127.0.0.1 deploy/analyst :9464",
         ]
         .iter()
         .map(|s| log.find(s).unwrap_or_else(|| panic!("missing `{s}` in\n{log}")))
@@ -305,7 +405,26 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains(TOKEN) && !err.contains("sk-ant-oat01-old"));
-        assert!(!f.log().contains("curl"));
+        assert!(!f.log().contains("port-forward"));
+    }
+
+    #[test]
+    fn a_failed_port_forward_fails_at_once_with_the_state() {
+        let f = Fakes::new("1.7987616e+09");
+        std::fs::write(f.dir.join("forward_fails"), "").unwrap();
+        let mut o = options();
+        o.verify_timeout = Duration::from_secs(60);
+        let started = Instant::now();
+        let err = rotate(&f.tools(), &o).unwrap_err().to_string();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(
+            err.contains("Vault and the Secret are updated")
+                && err.contains("port-forward")
+                && err.contains("pod not found")
+                && err.contains("Nothing was restarted"),
+            "{err}"
+        );
+        assert!(!err.contains(TOKEN));
     }
 
     #[test]
@@ -315,6 +434,7 @@ mod tests {
         assert!(
             err.contains("new Jobs use the new token")
                 && err.contains("wait up to 11 minutes")
+                && err.contains("port-forward")
                 && err.contains("was not restarted"),
             "{err}"
         );
