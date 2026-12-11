@@ -17,10 +17,14 @@ deploys it.
 **completes successfully on a push to `main`** (`workflow_run`), for that exact
 commit. A red CI run releases nothing; the next green one catches up, because
 each image is compared with its last successful release, not with the previous
-commit. Pull requests never release, and neither does a manual CI run.
+commit. Pull requests never release, and neither does a manual CI run or the
+nightly full run (`schedule`): every job's `if:` requires
+`workflow_run.event == 'push'`.
 
-Latency from merge to running pod: CI on `main` (about 5 minutes, it runs
-every task), the image build (a few minutes; conductor's and analyst-prep's
+Latency from merge to running pod: CI on `main` (only the tasks affected since
+the last green main run, so about as long as the pull request's own CI;
+everything, 20 to 50 minutes, when the merge changes a run-everything file,
+`docs/guides/ci.md`, "What a push to main runs"), the image build (a few minutes; conductor's and analyst-prep's
 include smoke checks), argocd-image-updater's poll (about 2 minutes) and the
 ArgoCD sync. The target is under 20 minutes, with no human step. Releases go
 out at once, also during market hours, and every service in the `nexus` image

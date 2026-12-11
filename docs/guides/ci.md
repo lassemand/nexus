@@ -76,8 +76,8 @@ the same flags, as `moon ci` has no such option); the isolation job uses it.
 
 **When in doubt, everything.** The script runs `moon ci --force` (every task)
 when the base or head is missing, they have no merge base (a shallow clone or
-a missing fetch), the diff is empty (a push to main), or moon fails before it
-starts a task. It never runs nothing.
+a missing fetch), the diff is empty, or moon fails before it starts a task. It
+never runs nothing.
 
 Do not decide what runs from `moon query tasks --affected`: it can disagree
 with what `moon run --affected` executes in CI (moon issue 2706). The tests
@@ -87,35 +87,105 @@ and the workflow's plan read what moon actually ran from its report, which
 
 ## The workflow
 
-`.github/workflows/ci.yml`, on every pull request, every push to main and a
-manual run:
+`.github/workflows/ci.yml`, on every pull request, every push to main, a
+manual run and every night:
 
 | Job | What it does |
 |---|---|
-| `plan / fmt` | Light (no Postgres, no system packages, no Rust cache). `scripts/ci/moon-plan.sh` lets `moon-ci.sh` choose as the real run will, then runs it in the stubbed copy (`scripts/ci/stub-workspace.sh`, the selection test's copy) and reads moon's report: does anything beyond `root:fmt` run (`heavy`), does `conductor/deploy:isolation` (`isolation`)? When only fmt runs, it runs it here and the jobs below are skipped. Any error means both are true. |
-| `moon config checks` | `check-moon-graph.py`, `check-cross-crate-inputs.py`, `test-affected.sh`. |
-| `moon ci` | When `heavy`: Postgres, system packages, toolchain, `Swatinem/rust-cache`, then `scripts/ci/moon-ci.sh`. |
+| `plan / fmt` | Light (no Postgres, no system packages, no Rust cache). `scripts/ci/ci-range.py` decides the range for every job (`MOON_BASE`, or `MOON_CI_ALL` with the reason; passed on as job outputs, and shown in the summary under "range"). `scripts/ci/moon-plan.sh` lets `moon-ci.sh` choose as the real run will, then runs it in the stubbed copy (`scripts/ci/stub-workspace.sh`, the selection test's copy) and reads moon's report: does anything beyond the light tasks run (`heavy`), does `conductor/deploy:isolation` (`isolation`)? The light tasks are `root:fmt` and `infra/argocd:coverage` (rustfmt and python3 only); when only they run, they run here and the jobs below are skipped. Any error means both are true. |
+| `moon config checks` | `check-moon-graph.py`, `check-cross-crate-inputs.py`, `test-affected.sh`, `test_ci_range.py`, the release and chart checks. |
+| `moon ci` | When `heavy`: Postgres, system packages, toolchain, `Swatinem/rust-cache`, then `scripts/ci/moon-ci.sh` with the plan's range. |
 | `review session isolation` | When `isolation`: builds and installs the uid-switch helper (sudo, setcap), then `MOON_CI_IGNORE_CI_CHECKS=1 scripts/ci/moon-ci.sh conductor/deploy:isolation`. |
-| `ci-ok` | `needs:` all of the above, `if: always()`; passes only when each is `success` or `skipped`. The one check to look at, and the one to require if main gets branch protection. |
+| `ci-ok` | `needs:` all of the above, `if: always()`; passes only when each is `success` or `skipped`. The one check to look at, and the one to require in the `main` ruleset. |
 
 - **Pull request:** `MOON_BASE=origin/<base branch>` (checkout with
   `fetch-depth: 0`), so only the affected tasks run, with deep dependents.
-- **Push to main and manual runs:** `MOON_CI_ALL` is set, so every task runs
-  (`moon ci --force`), main stays fully verified and the Rust cache warm.
+- **Push to main:** only the tasks affected since the last successful main
+  run (next section).
+- **Every task** (`MOON_CI_ALL`, `moon ci --force`): a manual run
+  (`workflow_dispatch`), the nightly run (`schedule`, 02:00 UTC, on main), and
+  a push to main that changes a run-everything file or whose range is unknown.
 - **A full run of a pull request:** Actions → CI → "Run workflow" on the PR's
   branch (`workflow_dispatch`). Its check runs land on the same commit, so
   conductor's CI gate sees them.
 - `moon ci` runs one task at a time (`MOON_CONCURRENCY=1`): parallel cargo
   processes oversubscribe the 4-vCPU runner and break wall-clock tests, and
   cargo parallelises each build itself.
-- The Rust cache (`Swatinem/rust-cache`, prefix `v1-moon`) is saved only by
-  main. Per-crate `cargo test -p` builds dependencies in other feature sets
-  than `cargo test --all`, so the cache must come from a moon run; main runs
-  every task, so its cache holds every crate's dependencies, and it stays
-  valid until `Cargo.lock` changes (workspace crates are not cached).
 - Each job's summary lists the mode (affected, or everything and why), the
   touched files, the tasks moon ran with result and time, and the tasks it did
   not run (`scripts/ci/moon-summary.py`).
+
+## What a push to main runs
+
+Main CI is kept, although every change was tested in its pull request, for
+three reasons:
+
+1. **It gates releases.** `release-auto.yml` releases only after CI succeeded
+   on a push to main (`docs/guides/releases.md`). Until the `main` ruleset
+   requires `ci-ok`, a red pull request can be merged, and main CI is the only
+   gate.
+2. **It verifies merges.** Two pull requests that each pass can break `main`
+   together, because each was tested against the `main` of its own time.
+3. **It fills the Rust cache** for pull requests (below).
+
+But it no longer runs everything. `scripts/ci/ci-range.py` sets `MOON_BASE`
+to the commit of the **last successful CI run on main**, read from the Actions
+API (`GET /repos/<repo>/actions/workflows/ci.yml/runs?branch=main&status=success`,
+the workflow has `actions: read`): a run with conclusion `success`, from a
+push, the schedule or a manual run (never a pull request run), on main of this
+repository, not this run, whose commit is an ancestor of the pushed commit; the
+nearest one wins. `moon-ci.sh` then runs the affected tasks of
+`<that commit>..<pushed commit>` with deep dependents, as for a pull request.
+
+It does not use the push's own `before`, which is the previous push, not the
+last tested commit. The `ci-refs/heads/main-push` concurrency group runs one
+push at a time and never cancels a running one, but keeps only the newest
+pending run, so a quick series of merges drops runs (shown as cancelled).
+A dropped, cancelled or red run never becomes the base, so its commits are in
+the next run's range. Without that, a red run followed by a docs-only merge
+would pass on fmt alone and release the broken image.
+
+Every task runs instead, with the reason in `.moon/cache/moon-ci/mode` and the
+summaries, when:
+
+- `before` is all zeros (a new branch);
+- the Actions API cannot be read, or no successful main run's commit is in
+  this push's history (a force push, which the ruleset forbids; the first run);
+- the clone is shallow (every job checks out with `fetch-depth: 0`), or
+  `moon-ci.sh` finds no merge base;
+- the diff is empty;
+- moon fails before it starts a task;
+- the range touches a run-everything file of the workflow: `Cargo.lock`,
+  `rust-toolchain`, `rust-toolchain.toml`, `.prototools`, `.moon/**`,
+  `.github/workflows/**` (`FULL_RUN_FILES` in `ci-range.py`). A change there can
+  affect what every task does, or what the cache holds.
+
+An Image Updater commit (one `infra/charts/<ns>/<chart>/values.yaml`) runs only
+the light tasks, `root:fmt` and `infra/argocd:coverage`, in the `plan / fmt`
+job, plus the always-run `moon config checks`; `moon ci` is skipped.
+
+The selection checks (`check-moon-graph.py`, `check-cross-crate-inputs.py`,
+`test-affected.sh`) prove that affected selection is complete; the nightly
+full run is the backstop for anything they miss, and it shows as a red `ci-ok`
+on the `schedule` run, which never releases.
+
+## The Rust cache
+
+`Swatinem/rust-cache`, prefix `v1-moon`. Per-crate `cargo test -p` builds
+dependencies in other feature sets than `cargo test --all`, so the cache must
+come from a moon run of every crate. It is saved only on main by a run of
+**every** task (the nightly run, a manual run, a push that changes a
+run-everything file): the `moon ci` job's `Mode` step runs
+`MOON_CI_DECIDE_ONLY=1 moon-ci.sh` before the cache step, and `save-if`
+requires its mode to start with `everything`. An affected-only main run never
+saves, so it cannot store a partial cache.
+
+The key holds the rustc version, `Cargo.lock` and the job, and rust-cache never
+overwrites an exact key hit. A `Cargo.lock` change runs everything on its
+merge, which saves a complete cache under the new key at once. A new stable
+rustc (the toolchain step installs `stable`) changes the key without a commit;
+until the nightly run saves a new one, pull requests restore the previous key
+by prefix and build what changed. Workspace crates are not cached.
 
 **No `paths:` filter.** Conductor's CI gate (`conductor/src/review/ci_gate.rs`)
 treats a pull request with no check runs as pending and waits up to 2 h for
@@ -203,10 +273,11 @@ crate) still have to be declared by hand.
 |---|---|
 | `scripts/ci/check-moon-graph.py` | moon's project dependencies differ from the `path` dependencies in `cargo metadata` (root workspace, `verdict/bench`, `verdict/template`), or a workspace member is not a project |
 | `scripts/ci/check-cross-crate-inputs.py` | a file read from another project's folder is not a declared input |
-| `scripts/ci/test-affected.sh` | `moon ci`, through `moon-ci.sh`, runs other tasks than expected for a fixed list of touched files (given on stdin, no commits), or does not run everything when the base is unknown, the diff is empty or the clone is shallow; or the release selection (`scripts/release/release.py affected`) picks other images than expected (cases `release, ...`) |
+| `scripts/ci/test-affected.sh` | `moon ci`, through `moon-ci.sh`, runs other tasks than expected for a fixed list of touched files (given on stdin, no commits), or does not run everything when the base is unknown, the diff is empty or the clone is shallow; or a push to main, through `ci-range.py` with a canned Actions API answer, runs other tasks than expected (one crate, an Image Updater `values.yaml`, a dropped run, run-everything files, no green run); or the release selection (`scripts/release/release.py affected`) picks other images than expected (cases `release, ...`) |
 | `scripts/ci/check-release-projects.py` | a Dockerfile copies a binary or a file that its release project does not cover (`docs/guides/releases.md`) |
 | `scripts/ci/check-chart-image-compat.py` (tests: `test_chart_image_compat.py`) | a chart template under `infra/charts/` refers to an absolute path (`/usr/local/bin`, `/usr/local/libexec`, `/usr/local/share`, `/app`) that the image the chart **pins** does not provide (see "Chart and image: two steps") |
 | `scripts/ci/check-argocd-chart-coverage.py` (tests: `test_argocd_chart_coverage.py`; moon task `infra/argocd:coverage`) | a chart folder `infra/charts/<ns>/<chart>/` is deployed by no ArgoCD ApplicationSet (and is not on the script's `ALLOWLIST` with a reason) or by both, a generator `directories` entry matches no folder, a generated folder has no `Chart.yaml`, or two folders give the same Application name (`infra/argocd/README.md`) |
+| `scripts/ci/test_ci_range.py` | `ci-range.py` picks the wrong base for a push to main (not the nearest green ancestor; a failed, cancelled, pull request, fork or own run counted), or does not run everything when it should |
 | `scripts/release/test_release.py` | the release planner's version rules, base or ordering are wrong |
 
 `test-affected.sh` works in the scratch copy of `stub-workspace.sh`, where the

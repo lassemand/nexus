@@ -9,8 +9,10 @@
 # once as the main job does, once for `conductor/deploy:isolation`.
 #
 # Writes to $GITHUB_OUTPUT (and prints):
-#   heavy=true      something other than root:fmt runs, so the job with
-#                   Postgres, the system packages and the Rust cache is needed;
+#   heavy=true      something other than the light tasks (root:fmt and
+#                   infra/argocd:coverage, which need only rustfmt and
+#                   python3) runs, so the job with Postgres, the system
+#                   packages and the Rust cache is needed;
 #   isolation=true  conductor/deploy:isolation runs;
 #   mode=...        "affected" or "everything: <reason>".
 # When anything goes wrong, both are true.
@@ -76,7 +78,7 @@ fi
 echo "planned:" $main >&2
 
 heavy=false
-grep -qvx -e 'root:fmt' -e '' <<< "$main" && heavy=true
+grep -qvx -e 'root:fmt' -e 'infra/argocd:coverage' -e '' <<< "$main" && heavy=true
 isolation=false
 grep -qx 'conductor/deploy:isolation' <<< "$iso" && isolation=true
 emit "$heavy" "$isolation" "$mode"

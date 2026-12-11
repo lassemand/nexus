@@ -8,11 +8,14 @@
 #
 #   moon ci --stdin --include-relations --downstream deep --upstream none
 #
-# MOON_CI_ALL=<reason> runs every task (CI sets it on main and for a manual
-# run). When in doubt, every task runs too (`moon ci --force`), never none:
+# MOON_BASE and MOON_CI_ALL come, in CI, from scripts/ci/ci-range.py: a pull
+# request's base branch, a push to main's last green main commit, or
+# MOON_CI_ALL=<reason>, which runs every task (a manual run, the nightly run,
+# a push that changes a run-everything file or whose range is unknown). When
+# in doubt, every task runs too (`moon ci --force`), never none:
 #   * the base or head cannot be resolved, or has no merge base (a shallow
 #     clone, a missing fetch);
-#   * the diff is empty (a push to main compared with itself);
+#   * the diff is empty (a commit compared with itself);
 #   * moon fails before it starts any task.
 #
 # Usage: scripts/ci/moon-ci.sh [moon ci targets or options...]

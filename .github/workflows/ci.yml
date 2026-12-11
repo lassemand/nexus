@@ -1,9 +1,11 @@
 name: CI
 
-# A pull request runs only the tasks its changes can affect; main and a manual
-# run run every task. Selection is moon's (docs/guides/ci.md). There is no
-# `paths:` filter on purpose: conductor's CI gate needs finished check runs on
-# every pull request, and `ci-ok` always gives one.
+# A pull request runs only the tasks its changes can affect; a push to main
+# only the tasks affected since the last successful main run; a manual run, the
+# nightly run and a push that changes a run-everything file run every task
+# (scripts/ci/ci-range.py). Selection is moon's (docs/guides/ci.md). There is
+# no `paths:` filter on purpose: conductor's CI gate needs finished check runs
+# on every pull request, and `ci-ok` always gives one.
 
 on:
   push:
@@ -12,6 +14,16 @@ on:
     branches: [main]
   # "Run workflow" on a branch runs every task, for a full run of a PR's head.
   workflow_dispatch:
+  # The nightly full run on main: keeps the Rust cache complete and catches a
+  # dependency the affected selection missed. It never releases
+  # (release-auto.yml only follows push runs).
+  schedule:
+    - cron: '0 2 * * *'
+
+# actions: read lets scripts/ci/ci-range.py find the last successful main run.
+permissions:
+  contents: read
+  actions: read
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
@@ -24,21 +36,22 @@ env:
   # chronicle's integration tests (tests/common::TestDb, smoke_test) create their
   # own databases from this; without it they skip, and under CI that is a failure.
   TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
-  # A pull request is compared with its base branch; push and manual runs run
-  # everything (scripts/ci/moon-ci.sh).
-  MOON_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'origin/main' }}
-  MOON_CI_ALL: ${{ github.event_name == 'push' && format('push to {0}', github.ref_name) || github.event_name == 'workflow_dispatch' && 'manual run (workflow_dispatch)' || '' }}
 
 jobs:
-  # Light: no Postgres, no system packages, no Rust cache. Learns from moon what
-  # will run (scripts/ci/moon-plan.sh); when that is only fmt, runs it here
-  # and the jobs below are skipped.
+  # Light: no Postgres, no system packages, no Rust cache. Decides the range
+  # (scripts/ci/ci-range.py: MOON_BASE, or MOON_CI_ALL with the reason) for
+  # every job, learns from moon what will run (scripts/ci/moon-plan.sh); when
+  # that is only fmt and the ArgoCD chart coverage, runs them here and the
+  # jobs below are skipped.
   plan:
     name: plan / fmt
     runs-on: ubuntu-latest
     outputs:
       heavy: ${{ steps.plan.outputs.heavy }}
       isolation: ${{ steps.plan.outputs.isolation }}
+      mode: ${{ steps.plan.outputs.mode }}
+      base: ${{ steps.range.outputs.base }}
+      all: ${{ steps.range.outputs.all }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -56,17 +69,23 @@ jobs:
         with:
           auto-install: true
 
+      - name: Range
+        id: range
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/ci/ci-range.py
+
       - name: Plan
         id: plan
         run: scripts/ci/moon-plan.sh
 
-      - name: moon ci (fmt only)
+      - name: moon ci (light tasks only)
         if: steps.plan.outputs.heavy == 'false'
         run: scripts/ci/moon-ci.sh
 
       - name: Summary
         if: always() && steps.plan.outputs.heavy == 'false'
-        run: python3 scripts/ci/moon-summary.py "moon ci (fmt only)"
+        run: python3 scripts/ci/moon-summary.py "moon ci (light tasks only)"
 
       - name: Plan summary
         if: always() && steps.plan.outputs.heavy != 'false'
@@ -75,12 +94,13 @@ jobs:
             echo "## plan"
             echo
             echo "- mode: ${{ steps.plan.outputs.mode }}"
-            echo "- tasks beyond fmt: ${{ steps.plan.outputs.heavy }} (job \`moon ci\`)"
+            echo "- tasks beyond the light ones: ${{ steps.plan.outputs.heavy }} (job \`moon ci\`)"
             echo "- review isolation: ${{ steps.plan.outputs.isolation }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # The moon setup's own checks: graph against cargo metadata, declared
-  # cross-crate inputs, the selection test (docs/guides/ci.md), and the
+  # cross-crate inputs, the selection test and the range of a push to main
+  # (docs/guides/ci.md), and the
   # release projects and planner (docs/guides/releases.md).
   moon-config:
     name: moon config checks
@@ -108,6 +128,9 @@ jobs:
       - name: Affected selection
         run: bash scripts/ci/test-affected.sh
 
+      - name: Range of a push to main
+        run: python3 scripts/ci/test_ci_range.py
+
       # The automatic release (docs/guides/releases.md): the release projects
       # cover what their Dockerfiles copy, and the planner's version rules.
       - name: Release projects cover their images
@@ -126,6 +149,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.heavy == 'true'
     runs-on: ubuntu-latest
+    env:
+      MOON_BASE: ${{ needs.plan.outputs.base }}
+      MOON_CI_ALL: ${{ needs.plan.outputs.all }}
 
     services:
       postgres:
@@ -163,15 +189,28 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
+      # What moon-ci.sh will run, decided before the cache step so that only a
+      # run of every task saves the cache (below). moon-ci.sh only ever widens
+      # this choice later (a moon failure before any task runs everything).
+      - name: Mode
+        id: mode
+        run: |
+          MOON_CI_DECIDE_ONLY=1 scripts/ci/moon-ci.sh
+          echo "mode=$(cat .moon/cache/moon-ci/mode)" >> "$GITHUB_OUTPUT"
+
       # moon runs cargo per crate, which builds dependencies in other feature
       # sets than `cargo test --all` did, so the cache has its own prefix. It is
-      # saved only by main (which runs every task, so it holds every crate's
-      # dependencies) and stays valid until Cargo.lock changes.
+      # saved only by a run of every task on main (the nightly run, a manual
+      # run, a push that changes Cargo.lock or another run-everything file), so
+      # it holds every crate's dependencies; an affected-only run never saves a
+      # partial cache. rust-cache never overwrites an exact key hit, and the
+      # key changes with Cargo.lock and rustc, both of which run everything
+      # or wait for the nightly run.
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-moon
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && startsWith(steps.mode.outputs.mode, 'everything') }}
 
       - name: Install moon
         uses: moonrepo/setup-toolchain@261c62cb5b0f580c7be7c8cd0f023a2e96756095 # v0.6.4
@@ -201,6 +240,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.isolation == 'true'
     runs-on: ubuntu-latest
+    env:
+      MOON_BASE: ${{ needs.plan.outputs.base }}
+      MOON_CI_ALL: ${{ needs.plan.outputs.all }}
 
     steps:
       - name: Checkout

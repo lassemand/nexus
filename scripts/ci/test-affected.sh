@@ -211,6 +211,72 @@ else
   failures=$((failures + 1))
 fi
 
+# A push to main (scripts/ci/ci-range.py): the base is the commit of the last
+# successful main CI run, from a canned Actions API answer, never the push's
+# own `before`. Commits on a branch of the copy, one per push, left again
+# afterwards for the release cases.
+git -C "$copy" checkout -q -b pushes main
+# push_commit <file>...: commits a change (a comment line, valid in TOML and
+# YAML) to the files, prints the sha.
+push_commit() {
+  local f
+  for f in "$@"; do mkdir -p "$copy/$(dirname "$f")"; echo "# change" >> "$copy/$f"; done
+  git -C "$copy" add -A
+  git -C "$copy" -c user.name=test -c user.email=test@example.invalid commit -q -m push
+  git -C "$copy" rev-parse HEAD
+}
+# check_push <name> <green sha> <before sha> <expected targets>: ci-range.py
+# for a push of main's HEAD whose last green run was on <green sha>, then
+# moon-ci.sh with what it chose, as the workflow runs them.
+check_push() {
+  local name="$1" green="$2" before="$3" expected="$4" head chosen vars
+  head="$(git -C "$copy" rev-parse HEAD)"
+  printf '{"workflow_runs":[{"id":1,"run_number":1,"event":"push","conclusion":"success","head_branch":"main","head_sha":"%s","head_repository":{"full_name":"lassemand/nexus"}}]}' "$green" > "$work/runs.json"
+  printf '{"before":"%s"}' "$before" > "$work/push-event.json"
+  if ! chosen="$(cd "$copy" && env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+    GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main GITHUB_SHA="$head" GITHUB_REPOSITORY=lassemand/nexus \
+    GITHUB_RUN_ID=2 GITHUB_EVENT_PATH="$work/push-event.json" CI_RANGE_RUNS_FILE="$work/runs.json" \
+    python3 scripts/ci/ci-range.py 2> "$work/out")"; then
+    echo "FAIL $name: ci-range.py failed"
+    cat "$work/out"
+    failures=$((failures + 1))
+    return
+  fi
+  mapfile -t vars <<< "$chosen"
+  check_git "$name" "$copy" "$expected" "${vars[@]}" \
+    CI=true GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push GITHUB_REF=refs/heads/main GITHUB_SHA="$head"
+}
+
+green="$(git -C "$copy" rev-parse HEAD)"
+push_commit chronicle/src/nordic/live.rs > /dev/null
+check_push "push to main touching chronicle: chronicle and its dependents only" "$green" "$green" \
+  "$fmt $(crate chronicle)"
+
+green="$(git -C "$copy" rev-parse HEAD)"
+push_commit infra/charts/conductor/conductor/values.yaml > /dev/null
+check_push "push to main, Image Updater values.yaml: only the light chart checks" "$green" "$green" \
+  "$fmt $argocd"
+
+# Two pushes after the last green run, the first one's run dropped (or red):
+# the second covers both, although its `before` is the first.
+green="$(git -C "$copy" rev-parse HEAD)"
+dropped="$(push_commit model/src/lib.rs)"
+push_commit infra/charts/signal/signal/values.yaml > /dev/null
+check_push "push to main after a dropped run: the dropped run's commits too" "$green" "$dropped" \
+  "$fmt $(crate model alpha chronicle signal cli analyst) $bench $argocd"
+
+green="$(git -C "$copy" rev-parse HEAD)"
+push_commit Cargo.lock > /dev/null
+check_push "push to main touching Cargo.lock: every task" "$green" "$green" "$all"
+
+green="$(git -C "$copy" rev-parse HEAD)"
+push_commit .prototools > /dev/null
+check_push "push to main touching .prototools: every task" "$green" "$green" "$all"
+
+push_commit docs/guides/y.md > /dev/null
+check_push "push to main without a green run in its history: every task" "$(printf 'f%.0s' {1..40})" "$green" "$all"
+git -C "$copy" checkout -q docs-change
+
 # Release selection (docs/guides/releases.md): which images a list of touched
 # files releases, through `scripts/release/release.py affected`, the function
 # the release plan uses. Each image is asked alone, as the plan does (each has
