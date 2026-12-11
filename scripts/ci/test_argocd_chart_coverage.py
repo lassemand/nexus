@@ -6,6 +6,7 @@ import io
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
@@ -199,6 +200,10 @@ class CoverageTest(unittest.TestCase):
         self.assertIn("infra/charts/ignored/x/ is deployed by no ApplicationSet", problems[1])
 
     def test_main_exit_codes(self):
+        # main() reads the module's ALLOWLIST; the fixture still leaves analyst uncovered.
+        patcher = unittest.mock.patch.dict(coverage.ALLOWLIST, {"analyst/analyst": "test"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         repo = Repo()
         with redirect_stdout(io.StringIO()):
             self.assertEqual(coverage.main(["x", str(repo.root)]), 0)

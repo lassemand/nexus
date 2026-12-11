@@ -5,15 +5,14 @@
 #                         (kafka, postgres, vault, grafana, etc.), conductor, and
 #                         any new folder. No image tracking annotations.
 #   nexus-app-charts    — application services (signal, chronicle, market,
-#                         insight), listed one by one. Carries the legacy
+#                         insight, analyst), listed one by one. Carries the legacy
 #                         argocd-image-updater.argoproj.io/* annotations, which
 #                         Image Updater v1.x ignores (it reads only the
 #                         ImageUpdater CR); image bumps come from the CR in
 #                         infra/charts/argocd/argocd-image-updater/.
 #
 # How a folder is picked up: nexus-infra-charts includes the wildcard
-# infra/charts/*/* and excludes the namespaces nexus-app-charts owns, plus
-# infra/charts/analyst/* until it is adopted (see below). ArgoCD
+# infra/charts/*/* and excludes the namespaces nexus-app-charts owns. ArgoCD
 # matches each entry with Go's path.Match (`*` never crosses a `/`) against
 # every directory of the repo, and an `exclude: true` entry wins over any
 # include, whatever the order (ArgoCD v3.4.2, "Git Generator — Exclude
@@ -69,11 +68,6 @@ spec:
             exclude: true
           - path: infra/charts/insight/*
             exclude: true
-          # Temporary: the analyst was installed by hand and the chart in git
-          # (replicaCount: 0) would scale it to zero on the first sync.
-          # The task that adopts the analyst into ArgoCD (follow-up of NEX-332,
-          # not filed yet) removes this exclusion (and the allowlist
-          # entry in scripts/ci/check-argocd-chart-coverage.py).
           - path: infra/charts/analyst/*
             exclude: true
 
@@ -128,6 +122,7 @@ spec:
           - path: infra/charts/chronicle/*
           - path: infra/charts/market/*
           - path: infra/charts/insight/*
+          - path: infra/charts/analyst/*
 
   template:
     metadata:

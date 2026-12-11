@@ -46,9 +46,7 @@ from pathlib import Path, PurePosixPath
 APPSET_DIR = "infra/argocd/apps"
 CHARTS_DIR = "infra/charts"
 
-ALLOWLIST = {
-    "analyst/analyst": "hand-installed, adopted by the analyst ArgoCD task",
-}
+ALLOWLIST = {}
 
 
 class ParseError(Exception):

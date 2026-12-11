@@ -4,8 +4,9 @@ Namespace `analyst`, picked up by the ApplicationSet (`infra/charts/analyst/anal
 `analyst` Deployment, its Service, PodMonitor, ServiceAccount and Role, the ExternalSecrets and
 two NetworkPolicies. Architecture and settings: `docs/guides/analyst.md`.
 
-`replicaCount` is `0` until the preparation launcher, releases and trades (NEX-253 to NEX-255) are
-merged and the Vault keys below exist. Set it to `1` then; never more (the trade timers are in-process).
+`replicaCount` is `1` (NEX-334); never more (the trade timers are in-process), and `0` stops the analyst.
+ArgoCD deploys the chart through `nexus-app-charts`, and Image Updater keeps `image.tag` (`lmapwns/nexus`) and
+`analyst.prepImage` (`lmapwns/nexus-analyst-prep`) on the newest releases.
 
 ## Vault keys
 
@@ -74,7 +75,7 @@ gauge follows within 10 minutes.
 1. The code PR is merged, and `nexus` and `nexus-analyst-prep` are released.
 2. Store the token as above. Then a chart PR bumps both image tags and switches the chart: `analyst-prep-secret`
    reads `CLAUDE_CODE_OAUTH_TOKEN` instead of `ANTHROPIC_API_KEY`, the ExternalSecret `analyst-credential-meta` and
-   the Role rule are added. Until then the chart still passes the old key to the old images.
+   the Role rule are added. Done in NEX-334 (`nexus` 0.32.0, `analyst-prep` 0.4.0).
 
 **Remove the API key** after the first Job that succeeded on the subscription. `vault kv patch` cannot delete one
 key, so write the path again with only the keys that stay (`vault kv put` replaces the whole secret; the token
