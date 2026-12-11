@@ -67,6 +67,27 @@ spec:
           branch: main
           writeBackTarget: helmvalues:./values.yaml
           credentials: secret:argocd/git-creds#githubAppID,githubAppInstallationID,githubAppPrivateKey
+    - namePattern: "analyst-analyst"
+      images:
+        - alias: nexus
+          imageName: lmapwns/nexus
+          manifestTargets:
+            helm:
+              name: image.repository
+              tag: image.tag
+        # analyst.prepImage is one "repository:tag" string (PREP_IMAGE).
+        - alias: prep
+          imageName: lmapwns/nexus-analyst-prep
+          manifestTargets:
+            helm:
+              spec: analyst.prepImage
+      writeBackConfig:
+        method: git
+        gitConfig:
+          repository: https://github.com/lassemand/nexus.git
+          branch: main
+          writeBackTarget: helmvalues:./values.yaml
+          credentials: secret:argocd/git-creds#githubAppID,githubAppInstallationID,githubAppPrivateKey
     - namePattern: "insight-insight"
       images:
         - alias: nexus

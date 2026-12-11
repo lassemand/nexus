@@ -55,8 +55,8 @@ path.
 
 | ApplicationSet | Generates from | Image Updater |
 |---|---|---|
-| `nexus-infra-charts` | the wildcard `infra/charts/*/*`, minus `exclude: true` entries for `signal/*`, `chronicle/*`, `market/*`, `insight/*` (owned by `nexus-app-charts`) and, for now, `analyst/*` | no |
-| `nexus-app-charts` | `infra/charts/signal/*`, `chronicle/*`, `market/*`, `insight/*`, listed one by one | through the `ImageUpdater` CR (see below) |
+| `nexus-infra-charts` | the wildcard `infra/charts/*/*`, minus `exclude: true` entries for `signal/*`, `chronicle/*`, `market/*`, `insight/*`, `analyst/*` (owned by `nexus-app-charts`) | no |
+| `nexus-app-charts` | `infra/charts/signal/*`, `chronicle/*`, `market/*`, `insight/*`, `analyst/*`, listed one by one | through the `ImageUpdater` CR (see below) |
 
 How a folder is picked up (ArgoCD v3.4.2, [Git generator, exclude
 directories](https://argo-cd.readthedocs.io/en/v3.4.2/operator-manual/applicationset/Generators-Git/#exclude-directories)):
@@ -87,11 +87,11 @@ an Application's annotations only for an `applicationRefs` entry with
 inert; every bump comes from the CR. Without them the two ApplicationSets
 would differ only in name.
 
-**The analyst is excluded on purpose.** `infra/charts/analyst/analyst/` was
-installed by hand and the chart in git (`replicaCount: 0`) does not match the
-cluster; the first sync of an `analyst-analyst` Application (prune, selfHeal)
-would scale it to zero. The task that adopts it removes the exclusion and its
-allowlist entry in the coverage check.
+**The analyst** (`analyst-analyst`) joined `nexus-app-charts` in NEX-334, when its
+namespace was empty, so no existing Application changed owners. The `ImageUpdater`
+CR tracks two images for it: `lmapwns/nexus` into `image.tag`, and
+`lmapwns/nexus-analyst-prep` into `analyst.prepImage` (one `repository:tag`
+string, written through the helm target's `spec`).
 
 ### Coverage check
 
@@ -99,8 +99,7 @@ allowlist entry in the coverage check.
 `test_argocd_chart_coverage.py`, moon task `infra/argocd:coverage`, run on any
 change under `infra/argocd/` or `infra/charts/`) evaluates both generators the
 way ArgoCD does and fails when a chart folder is deployed by no ApplicationSet
-(unless it is on the script's `ALLOWLIST` with a reason; today only
-`analyst/analyst`), by both, when a generator entry matches no folder, when a
+(unless it is on the script's `ALLOWLIST` with a reason; today empty), by both, when a generator entry matches no folder, when a
 generated folder has no `Chart.yaml`, or when two folders give the same
 Application name.
 
