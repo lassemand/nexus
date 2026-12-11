@@ -49,7 +49,6 @@ jobs:
     outputs:
       heavy: ${{ steps.plan.outputs.heavy }}
       isolation: ${{ steps.plan.outputs.isolation }}
-      mode: ${{ steps.plan.outputs.mode }}
       base: ${{ steps.range.outputs.base }}
       all: ${{ steps.range.outputs.all }}
     steps:
