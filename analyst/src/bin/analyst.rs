@@ -25,6 +25,7 @@ use analyst::metrics::{
     RUN_BUCKETS, RUN_SECONDS, TEST_RUN_BUCKETS, TEST_RUN_SECONDS,
 };
 use analyst::notes::run_consumer;
+use analyst::pause::{ClaudePause, PauseSettings};
 use analyst::profile::admin as profile_admin;
 use analyst::profile::dynamic::DynamicPlanner;
 use analyst::profile::events::{run_event_consumer, EventRefresh};
@@ -213,17 +214,25 @@ async fn main() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("cannot create the MFN client: {error}"))?;
     let bars = HttpBarSource::new(&config.saxo_quotes_url)
         .map_err(|error| anyhow::anyhow!("cannot create the bars client: {error}"))?;
-    let test_runs = Arc::new(TestRuns::new(
+    let pause = Arc::new(ClaudePause::new(
         store.clone(),
-        signal.clone(),
-        launcher.clone(),
-        Arc::clone(&runtime),
-        Arc::new(reports),
-        Arc::new(bars),
-        sessions.clone(),
         clock.clone(),
-        TestConfig::from_config(&config),
+        PauseSettings::from_config(&config),
     ));
+    let test_runs = Arc::new(
+        TestRuns::new(
+            store.clone(),
+            signal.clone(),
+            launcher.clone(),
+            Arc::clone(&runtime),
+            Arc::new(reports),
+            Arc::new(bars),
+            sessions.clone(),
+            clock.clone(),
+            TestConfig::from_config(&config),
+        )
+        .with_pause(Arc::clone(&pause)),
+    );
     let scheduler = Arc::new(
         Scheduler::new(
             store.clone(),
@@ -233,7 +242,8 @@ async fn main() -> Result<()> {
             launcher,
         )
         .with_pass_notify(targets_changed.clone())
-        .with_test_runs(Arc::clone(&test_runs)),
+        .with_test_runs(Arc::clone(&test_runs))
+        .with_pause(Arc::clone(&pause)),
     );
     let prep_watcher = match kube {
         Some((client, settings)) => {
@@ -261,6 +271,7 @@ async fn main() -> Result<()> {
             config.profile_static_max_age,
         )
         .with_dynamic_enabled(config.profile_dynamic_enabled)
+        .with_pause(Arc::clone(&pause))
     });
     let dynamic_profiles = profile_triggers.is_some() && config.profile_dynamic_enabled;
     let profile_planner = if dynamic_profiles {
@@ -294,11 +305,13 @@ async fn main() -> Result<()> {
             config.profile_max_concurrent,
             config.profile_tick,
         )
+        .with_pause(Arc::clone(&pause))
     });
     let profile_watcher = match (&profile_client, profile_triggers.is_some()) {
         (Some((client, namespace)), true) => {
             let watcher =
-                ProfileWatcher::new(client.clone(), namespace, store.clone(), clock.clone());
+                ProfileWatcher::new(client.clone(), namespace, store.clone(), clock.clone())
+                    .with_pause(Arc::clone(&pause));
             if let Err(error) = watcher.reconcile().await {
                 error!(%error, "cannot reconcile the running profile runs at startup; the re-list will");
             }

@@ -26,6 +26,7 @@ pub struct ProfileWatcher {
     store: Store,
     clock: Arc<dyn Clock>,
     seen: Mutex<HashSet<String>>,
+    pause: Option<Arc<crate::pause::ClaudePause>>,
 }
 
 impl ProfileWatcher {
@@ -41,7 +42,14 @@ impl ProfileWatcher {
             store,
             clock,
             seen: Mutex::new(HashSet::new()),
+            pause: None,
         }
+    }
+
+    /// Gives the probe slot back when a run closes without an upload.
+    pub fn with_pause(mut self, pause: Arc<crate::pause::ClaudePause>) -> ProfileWatcher {
+        self.pause = Some(pause);
+        self
     }
 
     fn seen(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
@@ -63,6 +71,11 @@ impl ProfileWatcher {
         {
             Ok(()) => {
                 metrics::profile_run_ended(run, outcome, now);
+                if let Some(pause) = &self.pause {
+                    if let Err(error) = pause.release().await {
+                        warn!(%error, "cannot release the Claude probe slot");
+                    }
+                }
                 Ok(true)
             }
             Err(ProfileError::NotRunning(_) | ProfileError::NoSuchRun(_)) => Ok(false),

@@ -101,6 +101,7 @@ pub struct ProfileTriggers {
     wake: Arc<Notify>,
     static_max_age: Duration,
     dynamic_enabled: bool,
+    pause: Option<Arc<crate::pause::ClaudePause>>,
 }
 
 impl ProfileTriggers {
@@ -121,7 +122,19 @@ impl ProfileTriggers {
             wake,
             static_max_age,
             dynamic_enabled: false,
+            pause: None,
         }
+    }
+
+    /// Lets manual requests report when the Claude pause ends.
+    pub fn with_pause(mut self, pause: Arc<crate::pause::ClaudePause>) -> ProfileTriggers {
+        self.pause = Some(pause);
+        self
+    }
+
+    /// When the Claude pause ends, while one is running.
+    pub async fn paused_until(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.pause.as_ref()?.paused_until().await.ok().flatten()
     }
 
     /// Whether dynamic profiles are on (`PROFILE_DYNAMIC_ENABLED`). Off by

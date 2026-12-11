@@ -88,7 +88,7 @@ limited() {
   case "$1" in
     rate_limit) echo '{"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"x"}]}}'
       echo '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"num_turns":3,"result":"x","usage":{"input_tokens":10,"output_tokens":5}}' ;;
-    event) echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"}}'
+    event) echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1797000000}}'
       echo '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":3,"usage":{"input_tokens":10,"output_tokens":5}}' ;;
     text_only) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"rate limit usage limit 429"}]}}'
       echo '{"type":"result","subtype":"success","is_error":true,"api_error_status":500,"num_turns":3,"result":"rate limit reached","usage":{"input_tokens":10,"output_tokens":5}}' ;;
@@ -308,6 +308,11 @@ for mode in rate_limited rate_limit_event; do
   [[ -f "$up" ]] || { cat "$tmp/out-$mode.log" >&2; fail "$mode: nothing was reported"; }
   jq -e '.failure_reason == "rate_limited" and (.abort | length > 0) and .stats.turns == 3' "$up" >/dev/null || fail "$mode: wrong report: $(jq -c 'del(.transcript)' "$up")"
   jq -e '.transcript.gzip_base64 | length > 10' "$up" >/dev/null || fail "$mode: no transcript"
+  if [[ "$mode" == rate_limit_event ]]; then
+    jq -e '.rate_limit_resets_at == "2026-12-11T14:40:00Z"' "$up" >/dev/null || fail "$mode: the reset time was not reported: $(jq -c 'del(.transcript)' "$up")"
+  else
+    jq -e 'has("rate_limit_resets_at") | not' "$up" >/dev/null || fail "$mode: a reset time appeared from nowhere"
+  fi
 done
 
 echo "== a failure whose model text only mentions a limit is an ordinary failure"

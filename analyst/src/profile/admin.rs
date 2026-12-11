@@ -205,7 +205,8 @@ async fn request_static(
     Path((ticker, mic)): Path<(String, String)>,
 ) -> Response {
     let (ticker, mic) = (ticker.trim().to_uppercase(), mic.trim().to_uppercase());
-    manual_response(&ticker, &mic, triggers.request_static(&ticker, &mic).await)
+    let outcome = triggers.request_static(&ticker, &mic).await;
+    manual_response(&ticker, &mic, outcome, triggers.paused_until().await)
 }
 
 async fn request_dynamic(
@@ -213,23 +214,41 @@ async fn request_dynamic(
     Path((ticker, mic)): Path<(String, String)>,
 ) -> Response {
     let (ticker, mic) = (ticker.trim().to_uppercase(), mic.trim().to_uppercase());
-    manual_response(&ticker, &mic, triggers.request_dynamic(&ticker, &mic).await)
+    let outcome = triggers.request_dynamic(&ticker, &mic).await;
+    manual_response(&ticker, &mic, outcome, triggers.paused_until().await)
+}
+
+fn with_pause(
+    mut answer: serde_json::Value,
+    paused_until: Option<DateTime<Utc>>,
+) -> serde_json::Value {
+    if let Some(until) = paused_until {
+        answer["paused_until"] = json!(until);
+    }
+    answer
 }
 
 fn manual_response(
     ticker: &str,
     mic: &str,
     outcome: Result<ManualOutcome, sqlx::Error>,
+    paused_until: Option<DateTime<Utc>>,
 ) -> Response {
     match outcome {
         Ok(ManualOutcome::Queued(run_id)) => (
             StatusCode::ACCEPTED,
-            Json(json!({ "status": "queued", "run_id": run_id })),
+            Json(with_pause(
+                json!({ "status": "queued", "run_id": run_id }),
+                paused_until,
+            )),
         )
             .into_response(),
         Ok(ManualOutcome::AlreadyActive(run_id)) => (
             StatusCode::OK,
-            Json(json!({ "status": "already_active", "run_id": run_id })),
+            Json(with_pause(
+                json!({ "status": "already_active", "run_id": run_id }),
+                paused_until,
+            )),
         )
             .into_response(),
         Ok(ManualOutcome::NotRegistered) => (
