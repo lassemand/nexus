@@ -349,11 +349,11 @@ pub async fn refresh<A: Api>(
         Queued::AlreadyActive(id, paused) => (id, "already_active", paused),
     };
     if json {
-        writeln!(
-            out,
-            "{}",
-            serde_json::json!({"run_id": id, "status": state, "paused_until": paused})
-        )?;
+        let mut answer = serde_json::json!({"run_id": id, "status": state});
+        if let Some(until) = &paused {
+            answer["paused_until"] = serde_json::json!(until);
+        }
+        writeln!(out, "{answer}")?;
     } else if state == "queued" {
         writeln!(
             out,

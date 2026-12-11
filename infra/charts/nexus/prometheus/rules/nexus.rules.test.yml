@@ -2328,10 +2328,10 @@ tests:
 
   # ── AnalystClaudeRateLimited and AnalystPrepMissedRateLimited (NEX-335) ───
   - name: AnalystClaudeRateLimited fires after 2 hours of pause
-    interval: 10m
+    interval: 1m
     input_series:
       - series: 'analyst_claude_paused{job="analyst"}'
-        values: '1x20'
+        values: '1x200'
     alert_rule_test:
       - eval_time: 110m
         alertname: AnalystClaudeRateLimited
@@ -2347,10 +2347,10 @@ tests:
               description: "A Job ended on a usage or rate limit of the Claude subscription, so no preparation, test run or profile Job starts until analyst_claude_pause_until_timestamp_seconds. The subscription is shared with the conductor agents, which hit the same limit. Reports prepared in the meantime may be missed (AnalystPrepMissedRateLimited)."
 
   - name: AnalystClaudeRateLimited is silent for a short pause
-    interval: 10m
+    interval: 1m
     input_series:
       - series: 'analyst_claude_paused{job="analyst"}'
-        values: '1 1 1 1 0x16'
+        values: '1x40 0x160'
     alert_rule_test:
       - eval_time: 150m
         alertname: AnalystClaudeRateLimited
