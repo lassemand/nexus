@@ -1728,7 +1728,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: "10 kernel preparations failed in 6 hours"
-              description: "Preparations fail by reason (launch, failed, timed_out, rejected, rate_limited). rate_limited means the Claude subscription's usage limit was reached: the runs retry by the usual rules and there is no fallback credential. Otherwise read the Job logs in namespace analyst and the token in analyst-prep-secret."
+              description: "Preparations fail by reason (launch, failed, timed_out, rejected, rate_limited). rate_limited means the Claude subscription's usage limit was reached: the runs go back in the queue and every new Claude Job waits for the shared pause (analyst_claude_paused), and there is no fallback credential. Otherwise read the Job logs in namespace analyst and the token in analyst-prep-secret."
 
   - name: AnalystPrepFailing counts rate-limited preparations
     input_series:
@@ -1742,7 +1742,7 @@ tests:
               severity: warning
             exp_annotations:
               summary: "10 kernel preparations failed in 6 hours"
-              description: "Preparations fail by reason (launch, failed, timed_out, rejected, rate_limited). rate_limited means the Claude subscription's usage limit was reached: the runs retry by the usual rules and there is no fallback credential. Otherwise read the Job logs in namespace analyst and the token in analyst-prep-secret."
+              description: "Preparations fail by reason (launch, failed, timed_out, rejected, rate_limited). rate_limited means the Claude subscription's usage limit was reached: the runs go back in the queue and every new Claude Job waits for the shared pause (analyst_claude_paused), and there is no fallback credential. Otherwise read the Job logs in namespace analyst and the token in analyst-prep-secret."
 
   - name: AnalystClaudeCredentialExpiring is quiet with 8 days left
     input_series:
@@ -2326,3 +2326,58 @@ tests:
         alertname: AnalystProfileStale
         exp_alerts: []
 
+  # ── AnalystClaudeRateLimited and AnalystPrepMissedRateLimited (NEX-335) ───
+  - name: AnalystClaudeRateLimited fires after 2 hours of pause
+    interval: 10m
+    input_series:
+      - series: 'analyst_claude_paused{job="analyst"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 110m
+        alertname: AnalystClaudeRateLimited
+        exp_alerts: []
+      - eval_time: 150m
+        alertname: AnalystClaudeRateLimited
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: analyst
+            exp_annotations:
+              summary: "The analyst has paused all Claude Jobs for over 2 hours"
+              description: "A Job ended on a usage or rate limit of the Claude subscription, so no preparation, test run or profile Job starts until analyst_claude_pause_until_timestamp_seconds. The subscription is shared with the conductor agents, which hit the same limit. Reports prepared in the meantime may be missed (AnalystPrepMissedRateLimited)."
+
+  - name: AnalystClaudeRateLimited is silent for a short pause
+    interval: 10m
+    input_series:
+      - series: 'analyst_claude_paused{job="analyst"}'
+        values: '1 1 1 1 0x16'
+    alert_rule_test:
+      - eval_time: 150m
+        alertname: AnalystClaudeRateLimited
+        exp_alerts: []
+
+  - name: AnalystPrepMissedRateLimited fires when a preparation is lost to the pause
+    interval: 10m
+    input_series:
+      - series: 'analyst_prep_missed_rate_limited_total{job="analyst"}'
+        values: '0 0 0 0 1 1 1'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: AnalystPrepMissedRateLimited
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: analyst
+            exp_annotations:
+              summary: "A report lost its kernel preparation to the Claude usage limit"
+              description: "The pause of the Claude Jobs after a usage limit ended too late for a preparation to finish before its report (PREP_MIN_LEAD), so that report is decided without a new kernel, or not at all. See analyst_claude_pauses_total, the report targets in the analyst database and the limit of the Claude subscription, which the conductor agents share."
+
+  - name: AnalystPrepMissedRateLimited is silent without a missed preparation
+    interval: 10m
+    input_series:
+      - series: 'analyst_prep_missed_rate_limited_total{job="analyst"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: AnalystPrepMissedRateLimited
+        exp_alerts: []

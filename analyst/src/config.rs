@@ -88,6 +88,11 @@ pub struct Config {
     pub prep_max_concurrent: u32,
     /// The most preparations started for one report in one cycle.
     pub prep_max_attempts: u32,
+    /// The first pause of all Claude Jobs after a usage limit (`RATE_LIMIT_PAUSE`), doubled per
+    /// consecutive limit.
+    pub rate_limit_pause: Duration,
+    /// The longest backoff pause (`RATE_LIMIT_PAUSE_MAX`).
+    pub rate_limit_pause_max: Duration,
     /// How often the scheduler reads the schedule.
     pub scheduler_tick: Duration,
     /// When not empty, only these `(ticker, exchange_mic)` pairs are scheduled.
@@ -355,6 +360,8 @@ impl Config {
             prep_min_lead: duration("PREP_MIN_LEAD", "1h")?,
             prep_max_concurrent: number("PREP_MAX_CONCURRENT", 2)?,
             prep_max_attempts: number("PREP_MAX_ATTEMPTS", 3)?,
+            rate_limit_pause: duration("RATE_LIMIT_PAUSE", "30m")?,
+            rate_limit_pause_max: duration("RATE_LIMIT_PAUSE_MAX", "5h")?,
             scheduler_tick: duration("SCHEDULER_TICK", "60s")?,
             analyst_tickers: parse_tickers(&text("ANALYST_TICKERS").unwrap_or_default())?,
             kernel_deadline: duration("KERNEL_DEADLINE", "50ms")?,

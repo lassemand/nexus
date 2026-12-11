@@ -22,10 +22,10 @@ pub fn is_terminal(status: &str) -> bool {
 /// What a manual refresh request did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Queued {
-    /// A run was queued.
-    New(i64),
-    /// A run of that kind was already queued or running.
-    AlreadyActive(i64),
+    /// A run was queued; the second field is when the Claude pause ends, while one runs.
+    New(i64, Option<String>),
+    /// A run of that kind was already queued or running; the second field is as for `New`.
+    AlreadyActive(i64, Option<String>),
 }
 
 /// The profile routes of the admin API.
@@ -100,9 +100,13 @@ impl Api for HttpApi {
         let status = response.status();
         let body: Value = response.json().await.unwrap_or(Value::Null);
         let id = body.get("run_id").and_then(Value::as_i64);
+        let paused = body
+            .get("paused_until")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         match (status.as_u16(), id) {
-            (202, Some(id)) => Ok(Queued::New(id)),
-            (200, Some(id)) => Ok(Queued::AlreadyActive(id)),
+            (202, Some(id)) => Ok(Queued::New(id, paused)),
+            (200, Some(id)) => Ok(Queued::AlreadyActive(id, paused)),
             _ => Err(anyhow!(error_line(&body, status))),
         }
     }
@@ -340,15 +344,15 @@ pub async fn refresh<A: Api>(
     out: &mut dyn Write,
 ) -> Result<Outcome> {
     let queued = api.refresh(ticker, mic, kind).await?;
-    let (id, state) = match queued {
-        Queued::New(id) => (id, "queued"),
-        Queued::AlreadyActive(id) => (id, "already_active"),
+    let (id, state, paused) = match queued {
+        Queued::New(id, paused) => (id, "queued", paused),
+        Queued::AlreadyActive(id, paused) => (id, "already_active", paused),
     };
     if json {
         writeln!(
             out,
             "{}",
-            serde_json::json!({"run_id": id, "status": state})
+            serde_json::json!({"run_id": id, "status": state, "paused_until": paused})
         )?;
     } else if state == "queued" {
         writeln!(
@@ -357,6 +361,12 @@ pub async fn refresh<A: Api>(
         )?;
     } else {
         writeln!(out, "a {kind} profile run is already active (run {id}); follow it with: nexus analyst profile status {id}")?;
+    }
+    if let (Some(until), false) = (paused, json) {
+        writeln!(
+            out,
+            "Claude is paused until {until} (usage limit); the run starts after that"
+        )?;
     }
     Ok(Outcome::Ok)
 }
@@ -532,7 +542,7 @@ mod tests {
     fn fake(statuses: &[&str]) -> Fake {
         Fake {
             runs: RefCell::new(statuses.iter().map(|s| run(s)).collect()),
-            queued: RefCell::new(Some(Queued::New(9))),
+            queued: RefCell::new(Some(Queued::New(9, None))),
         }
     }
 
@@ -618,7 +628,7 @@ mod tests {
             "queued static profile run 9; follow it with: nexus analyst profile status 9\n"
         );
 
-        *api.queued.borrow_mut() = Some(Queued::AlreadyActive(4));
+        *api.queued.borrow_mut() = Some(Queued::AlreadyActive(4, None));
         let mut out = Vec::new();
         refresh(&api, "ABC", "XSTO", "dynamic", true, &mut out)
             .await
@@ -694,11 +704,11 @@ mod tests {
         );
         assert_eq!(
             api.refresh("ABC", "XSTO", "static").await.unwrap(),
-            Queued::New(3)
+            Queued::New(3, None)
         );
         assert_eq!(
             api.refresh("ABC", "XSTO", "dynamic").await.unwrap(),
-            Queued::AlreadyActive(8)
+            Queued::AlreadyActive(8, None)
         );
         assert_eq!(
             api.refresh("ZZZ", "XSTO", "static")

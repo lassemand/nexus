@@ -155,6 +155,17 @@ claude_failure_reason() {
       then "rate_limited" else empty end' || true
 }
 
+# Prints when the usage limit resets, as an RFC 3339 UTC instant, from the last
+# rate_limit_event that carries rate_limit_info.resetsAt (Unix seconds, or
+# milliseconds), and nothing when the stream has none.
+claude_rate_limit_resets_at() {
+  [[ -s "$stream" ]] || return 0
+  jq -cR 'fromjson? | select(type == "object")' "$stream" 2>/dev/null | jq -nr '
+    [inputs | select(.type == "rate_limit_event") | .rate_limit_info.resetsAt
+      | select(type == "number" and . > 0)] | last
+    | if . == null then empty else (if . > 100000000000 then ./1000 else . end | floor | todate) end' || true
+}
+
 # Reports a run that hit a usage or rate limit: an abort with the machine-
 # readable failure_reason rate_limited, the stats and the transcript, so the
 # analyst records it apart from other failures. Then fails the Job.
@@ -163,9 +174,12 @@ upload_rate_limited() {
   tail -c 2000 "$WORK/claude-stderr.log" >&2 || true
   write_stats ""
   write_transcript
-  jq -n -c --slurpfile stats "$WORK/stats.json" --slurpfile transcript "$WORK/transcript.json" \
+  local resets_at
+  resets_at="$(claude_rate_limit_resets_at)"
+  jq -n -c --arg resets_at "$resets_at" --slurpfile stats "$WORK/stats.json" --slurpfile transcript "$WORK/transcript.json" \
     '{abort: "Claude Code hit a usage or rate limit of the Claude subscription",
       failure_reason: "rate_limited", stats: $stats[0]}
+     + (if $resets_at != "" then {rate_limit_resets_at: $resets_at} else {} end)
      + (if $transcript[0] then {transcript: $transcript[0]} else {} end)' > "$WORK/abort-upload.json"
   post_json "$WORK/abort-upload.json"
   exit 1

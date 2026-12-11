@@ -37,6 +37,8 @@ crate: `12h`, `1h30m`, `50ms`.
 | `PREP_MIN_LEAD` | `1h` | A preparation that cannot finish this long before the report is not started, and a retry that would land inside it is not scheduled. |
 | `PREP_MAX_CONCURRENT` | `2` | Most preparations running at once. |
 | `PREP_MAX_ATTEMPTS` | `3` | Most preparations started for one report in one cycle. A failed run is retried after 5 minutes. |
+| `RATE_LIMIT_PAUSE` | `30m` | The first pause of all Claude Jobs after a usage limit with no reported reset time, doubled per consecutive limit. |
+| `RATE_LIMIT_PAUSE_MAX` | `5h` | The longest backoff pause (a reported reset time is not capped by it). |
 | `SCHEDULER_TICK` | `60s` | How often the schedule is read (also right after a note arrives). |
 | `ANALYST_TICKERS` | empty | Optional `TICKER:MIC,TICKER:MIC` allowlist for rollout; empty means every registered company. |
 | `KERNEL_DEADLINE` | `50ms` | How long a kernel may run on a release. |
@@ -143,12 +145,52 @@ machine-readable way: the entrypoint reads Claude Code's own error fields (the r
 `api_error_status` 429, an assistant message with `error: "rate_limit"` or `api_error_status`
 429, or a `rate_limit_event` with status `rejected`; never the model's text) and posts an abort
 with `failure_reason: "rate_limited"`, its stats and transcript (`verdict/prep/README.md`). The
-analyst stores the run as `failed` with `failure_reason = 'rate_limited'` (`prep_runs`,
-`profile_runs`; NULL for every other run; an unknown value is logged and ignored) and counts it
-under outcome `rate_limited` in `analyst_prep_runs_total`, `analyst_profile_runs_total` and
-`analyst_test_runs_total`, and under reason `rate_limited` in `analyst_prep_failed_total`. The
-retries are the existing ones: a preparation is retried after the usual backoff while attempts and
-lead time allow, so a live preparation can miss its report while the subscription is exhausted.
+analyst stores the attempt with `failure_reason = 'rate_limited'` (`prep_runs`, `profile_runs`; NULL
+for every other run; an unknown value is logged and ignored) and counts it under outcome
+`rate_limited` in `analyst_prep_runs_total`, `analyst_profile_runs_total` and
+`analyst_test_runs_total`, and under reason `rate_limited` in `analyst_prep_failed_total` (NEX-330).
+
+**The shared pause** (NEX-335, `src/pause.rs`, table `claude_pause`, one row). The conductor agents
+use the same subscription, so a limit is not a failure of the run but of the subscription. When any
+Job ends rate-limited the analyst starts **no new Claude Job of any kind** (preparation, test run,
+profile) until the pause ends; Jobs already running are left alone. The pause is persisted: a
+restart during it starts no burst.
+
+* *When it ends.* The reset time Claude Code reports (the last `rate_limit_event`'s
+  `rate_limit_info.resetsAt`, sent in the abort as `rate_limit_resets_at`) is used as it is, even
+  beyond `RATE_LIMIT_PAUSE_MAX` (a weekly limit resets days later; capped at 7 days). Without one:
+  `RATE_LIMIT_PAUSE` (30 min), doubling per consecutive limit (1 h, 2 h, 4 h), at most
+  `RATE_LIMIT_PAUSE_MAX` (5 h).
+* *The probe.* After the pause exactly one Job starts, claimed atomically across the three
+  schedulers (within one scheduler tick of the pause end). A Job that gets a result (a kernel
+  accepted or rejected, profile facts stored) resumes normal running and resets the backoff; a
+  rate-limited probe pauses again with the next step; any other end gives the probe slot back.
+* *Only the probe escalates.* A run that started before the current pause began and ends
+  rate-limited (several Jobs hit the limit together) is put back but takes no step.
+* *Not a failure.* A rate-limited **profile** run goes back to `queued` with `run_after` at the
+  pause end, keeping its queue time, and `profile_runs.rate_limited_count` counts how often (the
+  Job and token are forgotten, `failure_reason` stays `rate_limited`). A rate-limited
+  **preparation** goes back to `waiting` with `retry_after` at the pause end and gives its attempt
+  back, so `PREP_MAX_ATTEMPTS` is untouched; the attempt's own `prep_runs` row keeps
+  `failure_reason = 'rate_limited'`. If the pause ends after `expected_at - PREP_MIN_LEAD` the target
+  ends as when out of time (an accepted kernel stays `ready`, else `failed`) and
+  `analyst_prep_missed_rate_limited_total` counts it (alert `AnalystPrepMissedRateLimited`).
+* *Preparations first.* A profile never starts while a preparation is waiting to start (`waiting`,
+  start time reached, still able to finish before `PREP_MIN_LEAD`), paused or not; so the static
+  backfill cannot take a slot of the probe from a due preparation. While recovering a test run also
+  waits for it, and the probe order is preparation, test run, profile. This holds a profile only as
+  long as a preparation waits for a free slot or the next tick.
+* *Test runs.* A test run runs once: started while paused it fails at once with `Claude paused
+  until <time>` and starts no Job, as does one whose Job ends rate-limited (outcome `rate_limited`).
+  `nexus analyst test` shows that message.
+* *Manual profile requests* (`POST /profiles/<ticker>/<mic>/static|dynamic`, `nexus analyst
+  profile refresh`) during a pause are queued as usual; the answer has `paused_until` and the CLI
+  prints it.
+
+Metrics: `analyst_claude_paused`, `analyst_claude_pause_until_timestamp_seconds`,
+`analyst_claude_pauses_total`, `analyst_rate_limited_runs_total{kind}` and
+`analyst_prep_missed_rate_limited_total`; alerts `AnalystClaudeRateLimited` (paused over 2 h) and
+`AnalystPrepMissedRateLimited` (critical).
 
 **Budgets** (`--max-budget-usd`: `PREP_MAX_BUDGET_USD` in the image, `PROFILE_STATIC_BUDGET_USD`,
 `PROFILE_DYNAMIC_BUDGET_USD`) keep their settings and defaults. Nothing is billed on a

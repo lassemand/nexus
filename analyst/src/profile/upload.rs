@@ -91,6 +91,48 @@ fn requests_summary(recorded: usize, dropped: usize) -> Value {
     json!({ "recorded": recorded, "dropped": dropped })
 }
 
+async fn requeue_rate_limited(
+    state: &ApiState,
+    pause: &crate::pause::ClaudePause,
+    run: &ProfileRun,
+    reason: &str,
+    record: &crate::store::RunRecord,
+    body: &Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Response {
+    let until = match pause
+        .rate_limited(
+            crate::pause::JobKind::Profile,
+            run.id,
+            run.started_at,
+            record.rate_limit_resets_at,
+        )
+        .await
+    {
+        Ok(until) => until,
+        Err(err) => return database(run.id, &err),
+    };
+    match state
+        .store
+        .requeue_rate_limited_profile_run(run.id, until, reason)
+        .await
+    {
+        Ok(true) => {
+            outcome("aborted");
+            metrics::profile_run_ended(run, "rate_limited", now);
+            info!(run_id = run.id, ticker = %run.ticker, run_after = %until, "the profile run hit the Claude usage limit: put back in the queue");
+            let (recorded, dropped) = record_data_requests(state, run, body, now).await;
+            let mut answer = json!({ "status": "aborted", "requeued_until": until });
+            if recorded + dropped > 0 {
+                answer["data_requests"] = requests_summary(recorded, dropped);
+            }
+            (StatusCode::OK, Json(answer)).into_response()
+        }
+        Ok(false) => conflict(),
+        Err(err) => database(run.id, &err),
+    }
+}
+
 pub(crate) async fn post_profile_facts(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -137,6 +179,17 @@ pub(crate) async fn post_profile_facts(
             return error(StatusCode::BAD_REQUEST, "abort must be a non-empty string");
         };
         let reason = clipped(reason);
+        if record.failure_reason == Some(FailureReason::RateLimited) {
+            if let Some(pause) = state.scheduler.pause() {
+                return requeue_rate_limited(&state, pause, &run, &reason, &record, &body, now)
+                    .await;
+            }
+        }
+        if let Some(pause) = state.scheduler.pause() {
+            if let Err(err) = pause.release().await {
+                warn!(run_id = run.id, error = %err, "cannot release the Claude probe slot");
+            }
+        }
         return match state
             .store
             .finish_profile_run(run.id, ProfileRunEnd::Failed, Some(&reason), &record, now)
@@ -199,6 +252,11 @@ pub(crate) async fn post_profile_facts(
         Ok(stored) => {
             outcome("stored");
             metrics::profile_run_ended(&run, "succeeded", now);
+            if let Some(pause) = state.scheduler.pause() {
+                if let Err(err) = pause.resolved().await {
+                    warn!(run_id = run.id, error = %err, "cannot end the Claude pause recovery");
+                }
+            }
             info!(
                 run_id = run.id,
                 ticker = %run.ticker,

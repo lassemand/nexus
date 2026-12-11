@@ -11,6 +11,7 @@ use tracing::{debug, info, warn};
 use crate::clock::Clock;
 use crate::config::{Config, PREP_RETRY_BACKOFF};
 use crate::metrics;
+use crate::pause::{Admission, ClaudePause, JobKind};
 use crate::schedule::{match_reports, SignalSchedule};
 use crate::store::{ClosedRun, NewKernel, Note, PrepRun, RunRecord, Store, Target};
 use crate::testrun::TestRuns;
@@ -215,6 +216,7 @@ pub struct Scheduler {
     pass_lock: tokio::sync::Mutex<()>,
     after_pass: Option<Arc<Notify>>,
     tests: Option<Arc<TestRuns>>,
+    pause: Option<Arc<ClaudePause>>,
 }
 
 impl Scheduler {
@@ -236,7 +238,19 @@ impl Scheduler {
             pass_lock: tokio::sync::Mutex::new(()),
             after_pass: None,
             tests: None,
+            pause: None,
         }
+    }
+
+    /// Makes the scheduler start no preparation while the Claude Jobs are paused.
+    pub fn with_pause(mut self, pause: Arc<ClaudePause>) -> Scheduler {
+        self.pause = Some(pause);
+        self
+    }
+
+    /// The shared pause of the Claude Jobs, when the scheduler has one.
+    pub fn pause(&self) -> Option<&Arc<ClaudePause>> {
+        self.pause.as_ref()
     }
 
     /// Hands the end of every test run's preparation to `tests`: such a run
@@ -278,6 +292,9 @@ impl Scheduler {
         self.reprepare_on_notes(now, &mut report).await?;
         self.start_due(now, &mut report).await?;
         self.publish_metrics(now).await?;
+        if let Some(pause) = &self.pause {
+            pause.publish().await?;
+        }
         if let Some(notify) = &self.after_pass {
             notify.notify_one();
         }
@@ -494,7 +511,17 @@ impl Scheduler {
         }
         let min_lead_secs = self.config.prep_min_lead.as_secs_f64();
         for target in self.store.due_targets(now, min_lead_secs, free).await? {
+            if let Some(pause) = &self.pause {
+                match pause.admit(JobKind::Preparation).await? {
+                    Admission::Admitted => {}
+                    held => {
+                        debug!(?held, "preparations are held back: Claude Jobs are paused");
+                        break;
+                    }
+                }
+            }
             let Some(run) = self.store.start_preparation(target.id, now).await? else {
+                self.release_pause().await;
                 continue;
             };
             let notes = self.store.notes_for(&target).await?;
@@ -527,7 +554,8 @@ impl Scheduler {
                         .close_run(run.id, "failed", Some(&error.0), now)
                         .await?;
                     metrics::prep_run_ended("launch");
-                    self.fail(&run, "launch", now).await?;
+                    self.release_pause().await;
+                    self.fail(&run, "launch", now, None).await?;
                 }
             }
         }
@@ -560,7 +588,7 @@ impl Scheduler {
         {
             return Err(SchedulerError::NotRunning(run_id));
         }
-        self.after_close(&run, result, now).await
+        self.after_close(&run, result, None, now).await
     }
 
     /// Ends a run that reported on itself without a kernel (an abort): the run
@@ -631,19 +659,46 @@ impl Scheduler {
             .close_run_recorded(run_id, result.outcome(), detail, now, record, kernel)
             .await?
             .ok_or(SchedulerError::NotRunning(run_id))?;
-        if let Err(error) = self.after_close(&run, result, now).await {
+        if let Err(error) = self
+            .after_close(&run, result, record.rate_limit_resets_at, now)
+            .await
+        {
             warn!(run_id, target_id = run.target_id, %error, "the run is closed and stored, but the target could not be moved on");
         }
         Ok(closed)
+    }
+
+    async fn release_pause(&self) {
+        if let Some(pause) = &self.pause {
+            if let Err(error) = pause.release().await {
+                warn!(%error, "cannot release the Claude probe slot");
+            }
+        }
     }
 
     async fn after_close(
         &self,
         run: &PrepRun,
         result: RunResult,
+        resets_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), SchedulerError> {
         metrics::prep_run_ended(result.reason());
+        let mut paused_until = None;
+        if let Some(pause) = &self.pause {
+            match result {
+                RunResult::RateLimited => {
+                    let started_at = self.store.prep_run_started_at(run.id).await?;
+                    paused_until = Some(
+                        pause
+                            .rate_limited(JobKind::Preparation, run.id, started_at, resets_at)
+                            .await?,
+                    );
+                }
+                RunResult::Succeeded | RunResult::Rejected => pause.resolved().await?,
+                RunResult::Failed | RunResult::TimedOut => pause.release().await?,
+            }
+        }
         match result {
             RunResult::Succeeded => {
                 self.store
@@ -658,7 +713,7 @@ impl Scheduler {
                     .await?;
                 Ok(())
             }
-            other => self.fail(run, other.reason(), now).await,
+            other => self.fail(run, other.reason(), now, paused_until).await,
         }
     }
 
@@ -690,6 +745,7 @@ impl Scheduler {
             .await?
             .ok_or(SchedulerError::NotRunning(run_id))?;
         metrics::prep_run_ended("already_released");
+        self.release_pause().await;
         if self.store.cancel_target(run.target_id, now).await? {
             info!(
                 target_id = run.target_id,
@@ -704,6 +760,7 @@ impl Scheduler {
         run: &PrepRun,
         reason: &'static str,
         now: DateTime<Utc>,
+        paused_until: Option<DateTime<Utc>>,
     ) -> Result<(), SchedulerError> {
         metrics::prep_failed(reason);
         let Some(target) = self.store.target(run.target_id).await? else {
@@ -712,27 +769,41 @@ impl Scheduler {
         if target.status().map_err(SchedulerError::Data)? != TargetStatus::Preparing {
             return Ok(());
         }
-        let retry_at = now + lead(PREP_RETRY_BACKOFF);
-        let attempts_left =
-            u32::try_from(target.prep_attempts).unwrap_or(u32::MAX) < self.config.prep_max_attempts;
+        let retry_at = paused_until.unwrap_or(now + lead(PREP_RETRY_BACKOFF));
+        let attempts_left = paused_until.is_some()
+            || u32::try_from(target.prep_attempts).unwrap_or(u32::MAX)
+                < self.config.prep_max_attempts;
         let time_left = target.expected_at - retry_at >= lead(self.config.prep_min_lead);
         if attempts_left && time_left {
-            self.store
-                .set_target_state(
-                    target.id,
-                    TargetStatus::Waiting,
-                    Some(retry_at),
-                    false,
-                    None,
-                    now,
-                )
-                .await?;
+            if paused_until.is_some() {
+                self.store
+                    .requeue_rate_limited_target(target.id, retry_at, now)
+                    .await?;
+                info!(target_id = target.id, ticker = %target.ticker, retry_at = %retry_at, "preparation hit the Claude usage limit: put back to wait for the pause to end, the attempt does not count");
+            } else {
+                self.store
+                    .set_target_state(
+                        target.id,
+                        TargetStatus::Waiting,
+                        Some(retry_at),
+                        false,
+                        None,
+                        now,
+                    )
+                    .await?;
+            }
         } else if self.store.accepted_kernel(target.id).await?.is_some() {
+            if paused_until.is_some() {
+                metrics::prep_missed_rate_limited();
+            }
             warn!(target_id = target.id, ticker = %target.ticker, "preparing again failed: the accepted kernel stays");
             self.store
                 .set_target_state(target.id, TargetStatus::Ready, None, true, None, now)
                 .await?;
         } else {
+            if paused_until.is_some() {
+                metrics::prep_missed_rate_limited();
+            }
             warn!(target_id = target.id, ticker = %target.ticker, attempts = target.prep_attempts, "no kernel could be prepared: target failed");
             self.store
                 .set_target_state(target.id, TargetStatus::Failed, None, false, None, now)
