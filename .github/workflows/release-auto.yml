@@ -7,7 +7,9 @@ name: Release
 # skipped or duplicated version (the base is recomputed when the run starts).
 #
 # A red CI run releases nothing; the next green one includes its changes,
-# because each image is compared with its last successful release.
+# because each image is compared with its last successful release. Only a CI
+# run of a push to main releases (`workflow_run.event == 'push'`): the nightly
+# full run (schedule) and a manual CI run never do, whatever their result.
 #
 # "Run workflow" releases by hand: one image or all, a bump override, even if
 # unaffected, or only print the plan (dry_run; any branch).
