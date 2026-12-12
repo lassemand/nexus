@@ -261,6 +261,8 @@ Every `POST /profiles` (`analyst/src/profile/upload.rs`) is counted in
 `analyst_profile_uploads_total{outcome}` (`stored`, `rejected`, `aborted`, `unauthorized`,
 `conflict`; a 400 or 413 is not counted).
 
+The shared pause of the analyst's Claude Jobs after a usage limit (NEX-335, `analyst/README.md`, "Usage limits"): gauge `analyst_claude_paused` (1 while paused), gauge `analyst_claude_pause_until_timestamp_seconds` (when the last pause ends, 0 before the first), counter `analyst_claude_pauses_total`, counter `analyst_rate_limited_runs_total{kind}` (`preparation`, `test`, `profile`) and counter `analyst_prep_missed_rate_limited_total` (preparations that ran out of time because of a pause). Alerts `AnalystClaudeRateLimited` (paused for over 2 h, warning; the subscription is shared with the conductor agents) and `AnalystPrepMissedRateLimited` (critical).
+
 The profile runs (`analyst/README.md`, "Static profile runs") are counted when they end in
 `analyst_profile_runs_total{kind,trigger,outcome}` (`kind`: `static`, `dynamic`, `section`; `trigger`:
 `registered`, `backfill`, `schedule`, `event`, `manual`, `annual_report`; `outcome`: `succeeded`,

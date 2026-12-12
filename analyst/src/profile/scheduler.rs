@@ -19,6 +19,7 @@ use super::job::{current_profile, dynamic_input, profile_input, ProfileLauncher}
 use super::runs::ProfileRun;
 use crate::clock::Clock;
 use crate::metrics;
+use crate::pause::{ClaudePause, JobKind};
 use crate::schedule::SignalSchedule;
 use crate::store::Store;
 
@@ -62,6 +63,7 @@ pub struct ProfileScheduler {
     max_concurrent: u32,
     tick: Duration,
     grace: Duration,
+    pause: Option<Arc<ClaudePause>>,
 }
 
 impl ProfileScheduler {
@@ -82,6 +84,21 @@ impl ProfileScheduler {
             max_concurrent,
             tick,
             grace: REGISTRATION_GRACE,
+            pause: None,
+        }
+    }
+
+    /// Makes the scheduler start no profile Job while the Claude Jobs are paused.
+    pub fn with_pause(mut self, pause: Arc<ClaudePause>) -> ProfileScheduler {
+        self.pause = Some(pause);
+        self
+    }
+
+    async fn release_pause(&self) {
+        if let Some(pause) = &self.pause {
+            if let Err(error) = pause.release().await {
+                warn!(%error, "cannot release the Claude probe slot");
+            }
         }
     }
 
@@ -100,18 +117,39 @@ impl ProfileScheduler {
             if self.store.running_profile_count().await? >= i64::from(self.max_concurrent) {
                 break;
             }
+            if let Some(pause) = &self.pause {
+                let admission = pause.admit(JobKind::Profile).await?;
+                if !admission.admitted() {
+                    debug!(
+                        ?admission,
+                        "profile runs are held back: Claude Jobs are paused"
+                    );
+                    break;
+                }
+            }
             let Some(run) = self.store.claim_profile_run(now, &deferred).await? else {
+                self.release_pause().await;
                 break;
             };
             match self.start(&run).await? {
                 Started::Launched => report.started += 1,
                 Started::Deferred => {
+                    self.release_pause().await;
                     deferred.push(run.id);
                     report.deferred += 1;
                 }
-                Started::Cancelled => report.cancelled += 1,
-                Started::Failed => report.failed += 1,
+                Started::Cancelled => {
+                    self.release_pause().await;
+                    report.cancelled += 1;
+                }
+                Started::Failed => {
+                    self.release_pause().await;
+                    report.failed += 1;
+                }
             }
+        }
+        if let Some(pause) = &self.pause {
+            pause.publish().await?;
         }
         metrics::profile_queue_depth(self.store.profile_queue_depth(self.clock.now()).await?);
         Ok(report)

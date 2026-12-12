@@ -63,6 +63,18 @@ pub const PREP_RUN_OUTCOMES: [&str; 7] = [
     "launch",
     "already_released",
 ];
+/// Gauge: 1 while all Claude Jobs are paused after a usage or rate limit, else 0.
+pub const CLAUDE_PAUSED: &str = "analyst_claude_paused";
+/// Gauge: when the last pause ends (Unix time); 0 before the first pause.
+pub const CLAUDE_PAUSE_UNTIL_TIMESTAMP_SECONDS: &str =
+    "analyst_claude_pause_until_timestamp_seconds";
+/// Counter: pauses started.
+pub const CLAUDE_PAUSES_TOTAL: &str = "analyst_claude_pauses_total";
+/// Counter: preparations that ran out of time because a Claude pause held them back.
+pub const PREP_MISSED_RATE_LIMITED_TOTAL: &str = "analyst_prep_missed_rate_limited_total";
+/// Counter: runs that ended on a usage or rate limit, labelled `kind` (`preparation`, `test`,
+/// `profile`).
+pub const RATE_LIMITED_RUNS_TOTAL: &str = "analyst_rate_limited_runs_total";
 /// Gauge: seconds until the soonest report that has no ready kernel; -1 when there is none.
 pub const NEXT_REPORT_SECONDS: &str = "analyst_next_report_seconds";
 
@@ -173,6 +185,29 @@ pub fn describe() {
     );
     for outcome in PREP_RUN_OUTCOMES {
         metrics::counter!(PREP_RUNS_TOTAL, "outcome" => outcome).absolute(0);
+    }
+    metrics::describe_gauge!(
+        CLAUDE_PAUSED,
+        "1 while all Claude Jobs are paused after a usage or rate limit"
+    );
+    metrics::describe_gauge!(
+        CLAUDE_PAUSE_UNTIL_TIMESTAMP_SECONDS,
+        "When the last Claude pause ends (Unix time), 0 before the first"
+    );
+    metrics::describe_counter!(CLAUDE_PAUSES_TOTAL, "Claude pauses started");
+    metrics::describe_counter!(
+        RATE_LIMITED_RUNS_TOTAL,
+        "Runs that ended on a usage or rate limit, by kind"
+    );
+    metrics::gauge!(CLAUDE_PAUSED).set(0.0);
+    metrics::counter!(CLAUDE_PAUSES_TOTAL).absolute(0);
+    metrics::describe_counter!(
+        PREP_MISSED_RATE_LIMITED_TOTAL,
+        "Preparations that ran out of time because of a Claude pause"
+    );
+    metrics::counter!(PREP_MISSED_RATE_LIMITED_TOTAL).absolute(0);
+    for kind in ["preparation", "test", "profile"] {
+        metrics::counter!(RATE_LIMITED_RUNS_TOTAL, "kind" => kind).absolute(0);
     }
     metrics::describe_gauge!(
         NEXT_REPORT_SECONDS,
@@ -353,6 +388,23 @@ pub(crate) fn profile_event_trigger(result: &'static str) {
 
 pub(crate) fn profile_dynamic_interval(seconds: i64) {
     metrics::gauge!(PROFILE_DYNAMIC_INTERVAL_SECONDS).set(seconds as f64);
+}
+
+pub(crate) fn rate_limited_run(kind: &'static str) {
+    metrics::counter!(RATE_LIMITED_RUNS_TOTAL, "kind" => kind).increment(1);
+}
+
+pub(crate) fn prep_missed_rate_limited() {
+    metrics::counter!(PREP_MISSED_RATE_LIMITED_TOTAL).increment(1);
+}
+
+pub(crate) fn claude_pause_started() {
+    metrics::counter!(CLAUDE_PAUSES_TOTAL).increment(1);
+}
+
+pub(crate) fn claude_pause(paused: bool, until_timestamp: f64) {
+    metrics::gauge!(CLAUDE_PAUSED).set(if paused { 1.0 } else { 0.0 });
+    metrics::gauge!(CLAUDE_PAUSE_UNTIL_TIMESTAMP_SECONDS).set(until_timestamp);
 }
 
 pub(crate) fn profile_queue_depth(depth: i64) {

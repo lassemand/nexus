@@ -3,6 +3,7 @@
 //! the upload. A field that is missing or malformed is left empty: it never
 //! makes a kernel upload fail.
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::store::{FailureReason, RunRecord, RunStats, Transcript};
@@ -101,12 +102,25 @@ pub fn job_failure_reason(value: Option<&Value>) -> Option<FailureReason> {
     reason
 }
 
+/// Reads the instant the usage limit resets, `rate_limit_resets_at`: an RFC 3339
+/// text or Unix seconds. Anything else is ignored.
+pub fn job_rate_limit_resets_at(value: Option<&Value>) -> Option<DateTime<Utc>> {
+    let value = value?;
+    if let Some(text) = value.as_str() {
+        return DateTime::parse_from_rfc3339(text.trim())
+            .ok()
+            .map(|at| at.with_timezone(&Utc));
+    }
+    DateTime::from_timestamp(integer(Some(value))?, 0)
+}
+
 /// What a Job sent about its run, from the body of an upload or an abort.
 pub fn from_body(body: &Value) -> RunRecord {
     RunRecord {
         stats: job_stats(body.get("stats")),
         transcript: job_transcript(body.get("transcript")),
         failure_reason: job_failure_reason(body.get("failure_reason")),
+        rate_limit_resets_at: job_rate_limit_resets_at(body.get("rate_limit_resets_at")),
     }
 }
 
@@ -159,6 +173,20 @@ mod tests {
         ] {
             assert_eq!(from_body(&other).failure_reason, None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_reset_time_is_read_as_text_or_unix_seconds() {
+        let at = DateTime::from_timestamp(1_797_000_000, 0);
+        assert_eq!(
+            job_rate_limit_resets_at(Some(&json!("2026-12-11T14:40:00Z"))),
+            at
+        );
+        assert_eq!(job_rate_limit_resets_at(Some(&json!(1_797_000_000))), at);
+        for bad in [json!("soon"), json!(-5), json!(null), json!({})] {
+            assert_eq!(job_rate_limit_resets_at(Some(&bad)), None, "{bad}");
+        }
+        assert_eq!(job_rate_limit_resets_at(None), None);
     }
 
     #[test]

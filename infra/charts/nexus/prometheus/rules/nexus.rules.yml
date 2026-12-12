@@ -918,7 +918,8 @@ groups:
           description: >-
             Preparations fail by reason (launch, failed, timed_out, rejected, rate_limited).
             rate_limited means the Claude subscription's usage limit was reached: the runs
-            retry by the usual rules and there is no fallback credential. Otherwise read the
+            go back in the queue and every new Claude Job waits for the shared pause
+            (analyst_claude_paused), and there is no fallback credential. Otherwise read the
             Job logs in namespace analyst and the token in analyst-prep-secret.
 
       # The Jobs' Claude subscription token (NEX-330) cannot renew itself. The
@@ -995,6 +996,33 @@ groups:
             See analyst_profile_runs_total{kind="dynamic"} by outcome (rate_limited: the
             Claude subscription's usage limit), the profile Jobs analyst-profile-* in
             namespace analyst and the token in analyst-prep-secret.
+
+      - alert: AnalystClaudeRateLimited
+        expr: analyst_claude_paused{job="analyst"} == 1
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The analyst has paused all Claude Jobs for over 2 hours"
+          description: >-
+            A Job ended on a usage or rate limit of the Claude subscription, so no preparation,
+            test run or profile Job starts until analyst_claude_pause_until_timestamp_seconds.
+            The subscription is shared with the conductor agents, which hit the same limit.
+            Reports prepared in the meantime may be missed (AnalystPrepMissedRateLimited).
+
+      - alert: AnalystPrepMissedRateLimited
+        expr: increase(analyst_prep_missed_rate_limited_total{job="analyst"}[1h]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A report lost its kernel preparation to the Claude usage limit"
+          description: >-
+            The pause of the Claude Jobs after a usage limit ended too late for a preparation to
+            finish before its report (PREP_MIN_LEAD), so that report is decided without a new
+            kernel, or not at all. See analyst_claude_pauses_total, the report targets in the
+            analyst database and the limit of the Claude subscription, which the conductor agents
+            share.
 
       - alert: AnalystDecisionSlow
         expr: >

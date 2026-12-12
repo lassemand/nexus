@@ -284,6 +284,31 @@ impl Store {
         Ok(())
     }
 
+    /// Puts a running run back in the queue after its Job hit a usage or rate
+    /// limit: due again at `run_after`, its place and its queue time kept, the
+    /// Job and token forgotten, `failure_reason` and `rate_limited_count` set.
+    /// False when the run is no longer running.
+    pub async fn requeue_rate_limited_profile_run(
+        &self,
+        id: i64,
+        run_after: DateTime<Utc>,
+        detail: &str,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(sqlx::query(
+            "UPDATE profile_runs SET status = 'queued', started_at = queued_at, run_after = $2,
+                    job_name = NULL, upload_token_hash = NULL, detail = $3,
+                    failure_reason = 'rate_limited', rate_limited_count = rate_limited_count + 1
+             WHERE id = $1 AND status = 'running'",
+        )
+        .bind(id)
+        .bind(run_after)
+        .bind(detail)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0)
+    }
+
     /// Records the Job a claimed run was launched as.
     pub async fn set_profile_launch(
         &self,

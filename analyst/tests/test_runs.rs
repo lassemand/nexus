@@ -285,6 +285,7 @@ struct Lab {
     kube: FakeKube,
     tests: Arc<TestRuns>,
     scheduler: Arc<Scheduler>,
+    pause: Arc<analyst::pause::ClaudePause>,
     reports: Arc<FakeReports>,
     bars: Arc<FakeBars>,
     registry: Arc<KernelRegistry>,
@@ -315,28 +316,40 @@ impl Lab {
             .expect("lock")
             .insert("target".into(), OWN_TEXT.into());
         let bars = Arc::new(FakeBars::new(bars));
-        let tests = Arc::new(TestRuns::new(
+        let pause = Arc::new(analyst::pause::ClaudePause::new(
             w.store.clone(),
-            w.signal.clone(),
-            launcher.clone(),
-            Arc::clone(&runtime),
-            reports.clone(),
-            bars.clone(),
-            sessions(),
             w.clock.clone(),
-            TestConfig {
-                prep_lead: Duration::from_secs(12 * 3600),
-                max_concurrent: max,
-                sim: SimSettings {
-                    hold: Duration::from_secs(30 * 60),
-                    horizons: analyst::config::parse_horizons("1m,5m,15m,30m,60m,close")
-                        .expect("horizons"),
-                    close_buffer: Duration::from_secs(5 * 60),
-                    retry_pause: Duration::ZERO,
-                },
-                retry_pause: Duration::ZERO,
+            analyst::pause::PauseSettings {
+                pause: ChronoDuration::minutes(30),
+                pause_max: ChronoDuration::hours(5),
+                prep_min_lead: ChronoDuration::hours(1),
             },
         ));
+        let tests = Arc::new(
+            TestRuns::new(
+                w.store.clone(),
+                w.signal.clone(),
+                launcher.clone(),
+                Arc::clone(&runtime),
+                reports.clone(),
+                bars.clone(),
+                sessions(),
+                w.clock.clone(),
+                TestConfig {
+                    prep_lead: Duration::from_secs(12 * 3600),
+                    max_concurrent: max,
+                    sim: SimSettings {
+                        hold: Duration::from_secs(30 * 60),
+                        horizons: analyst::config::parse_horizons("1m,5m,15m,30m,60m,close")
+                            .expect("horizons"),
+                        close_buffer: Duration::from_secs(5 * 60),
+                        retry_pause: Duration::ZERO,
+                    },
+                    retry_pause: Duration::ZERO,
+                },
+            )
+            .with_pause(Arc::clone(&pause)),
+        );
         let scheduler = Arc::new(
             Scheduler::new(
                 w.store.clone(),
@@ -351,7 +364,8 @@ impl Lab {
                 w.clock.clone(),
                 launcher,
             )
-            .with_test_runs(Arc::clone(&tests)),
+            .with_test_runs(Arc::clone(&tests))
+            .with_pause(Arc::clone(&pause)),
         );
         let registry = Arc::new(KernelRegistry::new());
         let state = ApiState {
@@ -385,6 +399,7 @@ impl Lab {
             kube,
             tests,
             scheduler,
+            pause,
             reports,
             bars,
             registry,
@@ -582,6 +597,27 @@ async fn a_company_without_a_released_report_or_unregistered_is_422(pool: PgPool
     let (status, _) = lab.post_admin("/tests", &json!({"ticker": "AAA"})).await;
     assert_eq!(status, 400);
     assert_eq!(lab.count("test_runs").await, 0);
+}
+
+#[sqlx::test]
+async fn a_test_run_started_during_a_pause_fails_at_once_and_starts_no_job(pool: PgPool) {
+    let lab = Lab::start(pool, Ok(good_bars()), 1).await;
+    lab.history().await;
+    let until = lab
+        .pause
+        .rate_limited(analyst::pause::JobKind::Profile, 1, now(), None)
+        .await
+        .expect("paused");
+    let id = lab.start_run().await;
+    lab.tests.tick().await;
+    assert_eq!(lab.status_of(id).await, "failed");
+    let (_, body) = lab.get_admin(&format!("/tests/{id}")).await;
+    assert!(
+        body.to_string()
+            .contains(&format!("Claude paused until {until}")),
+        "{body}"
+    );
+    assert!(lab.kube.posted().is_empty(), "no Job was created");
 }
 
 #[sqlx::test]

@@ -38,6 +38,7 @@ use crate::clock::Clock;
 use crate::config::Config;
 use crate::decision::DecisionKind;
 use crate::metrics;
+use crate::pause::{Admission, ClaudePause, JobKind};
 use crate::runtime::{run_blocking, KernelRuntime, RunOutcome};
 use crate::schedule::SignalSchedule;
 use crate::scheduler::{PrepLauncher, PrepRequest, RunResult, SchedulerError, TestMode};
@@ -115,6 +116,7 @@ pub struct TestRuns {
     clock: Arc<dyn Clock>,
     config: TestConfig,
     wake: Notify,
+    pause: Option<Arc<ClaudePause>>,
 }
 
 fn lead(duration: Duration) -> ChronoDuration {
@@ -168,6 +170,30 @@ impl TestRuns {
             clock,
             config,
             wake: Notify::new(),
+            pause: None,
+        }
+    }
+
+    /// Makes a test run fail at once while the Claude Jobs are paused, and wait
+    /// behind a due preparation while recovering.
+    pub fn with_pause(mut self, pause: Arc<ClaudePause>) -> TestRuns {
+        self.pause = Some(pause);
+        self
+    }
+
+    async fn release_run_pause(&self, started_at: chrono::DateTime<chrono::Utc>) {
+        if let Some(pause) = &self.pause {
+            if let Err(error) = pause.release_run(started_at).await {
+                warn!(%error, "cannot release the Claude probe slot");
+            }
+        }
+    }
+
+    async fn release_pause(&self) {
+        if let Some(pause) = &self.pause {
+            if let Err(error) = pause.release().await {
+                warn!(%error, "cannot release the Claude probe slot");
+            }
         }
     }
 
@@ -324,7 +350,31 @@ impl TestRuns {
 
     async fn launch(&self, run: &TestRun) -> Result<(), sqlx::Error> {
         let now = self.clock.now();
+        if let Some(pause) = &self.pause {
+            match pause.admit(JobKind::Test).await? {
+                Admission::Admitted => {}
+                Admission::Paused(until) => {
+                    self.conclude_as(
+                        run.id,
+                        TestStatus::Failed,
+                        &format!("Claude paused until {until}"),
+                        "rate_limited",
+                    )
+                    .await;
+                    return Ok(());
+                }
+                held => {
+                    info!(
+                        test_run_id = run.id,
+                        ?held,
+                        "the test run waits for the Claude probe"
+                    );
+                    return Ok(());
+                }
+            }
+        }
         let Some(prep_run_id) = self.store.start_test_preparation(run.id, now).await? else {
+            self.release_pause().await;
             return Ok(());
         };
         let since = self
@@ -371,6 +421,7 @@ impl TestRuns {
                 );
             }
             Err(error) => {
+                self.release_pause().await;
                 self.store
                     .close_run(prep_run_id, "failed", Some(&error.0), now)
                     .await?;
@@ -415,6 +466,9 @@ impl TestRuns {
         {
             return Err(SchedulerError::NotRunning(run_id));
         }
+        if let Ok(started) = self.store.prep_run_started_at(run_id).await {
+            self.release_run_pause(started).await;
+        }
         let why = format!(
             "the preparation {}{}",
             result.outcome(),
@@ -446,7 +500,7 @@ impl TestRuns {
             .await?
             .ok_or(SchedulerError::NotRunning(run_id))?;
         self.store_web_calls(test_run_id, record).await;
-        let why = format!(
+        let mut why = format!(
             "the preparation was aborted{}",
             detail.map(|d| format!(": {d}")).unwrap_or_default()
         );
@@ -455,6 +509,16 @@ impl TestRuns {
         } else {
             "failed"
         };
+        let started = self.store.prep_run_started_at(run_id).await?;
+        match (&self.pause, result) {
+            (Some(pause), RunResult::RateLimited) => {
+                let until = pause
+                    .rate_limited(JobKind::Test, run_id, started, record.rate_limit_resets_at)
+                    .await?;
+                why = format!("{why}; Claude paused until {until}");
+            }
+            _ => self.release_run_pause(started).await,
+        }
         self.conclude_as(test_run_id, TestStatus::Failed, &why, outcome)
             .await;
         Ok(closed)
@@ -478,6 +542,9 @@ impl TestRuns {
             .await?
             .ok_or(SchedulerError::NotRunning(run_id))?;
         self.store_web_calls(test_run_id, record).await;
+        if let Some(pause) = &self.pause {
+            pause.resolved().await?;
+        }
         match (result, closed.kernel) {
             (RunResult::Succeeded, Some(stored)) => {
                 if self
