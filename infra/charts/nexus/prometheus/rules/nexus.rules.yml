@@ -1092,6 +1092,24 @@ groups:
             ("Saxo streaming"), the token (SaxoQuotesDown) and the Quote stream row
             on the Saxo dashboard.
 
+      # NEX-336: every GET /bars of the last hour failed at Saxo (and there was
+      # at least one), so no analyst test run can price its trade.
+      - alert: SaxoBarsFailing
+        expr: >
+          sum(increase(saxo_bars_requests_total{outcome=~"saxo_error|rate_limited|unreadable|timeout"}[1h])) > 0
+          and on () sum(increase(saxo_bars_requests_total{outcome="ok"}[1h])) == 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Every GET /bars of the last hour failed at Saxo"
+          description: >-
+            saxo-stream's 1-minute bars endpoint got no usable answer from Saxo in the
+            last hour, so analyst test runs end with bars_error ("no bars: <cause>").
+            saxo_bars_failures_total{status} says which status Saxo answered; 404 is a
+            chart API version the gateway does not serve (SAXO_CHART_VERSION, chart
+            value saxo.chartVersion, NEX-336). See the "1-minute bars" row on the Saxo
+            dashboard and the saxo-stream log "Saxo bars request failed".
+
       # NEX-337: a registered company Saxo cannot resolve to an instrument (Uic)
       # gets no daily bars, no live quotes and no minute bars. saxo-stream sets
       # the gauge at startup, on every registration and every company reload.

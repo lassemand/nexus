@@ -685,7 +685,7 @@ the release instant, and one `GET /bars` request (saxo-stream) for the range: en
 high for `bid_ask` bars) of the entry minute, the exit and every observation the **low** (bid low) of their
 minute, `pnl_pct` in `NUMERIC(14,4)` per share without fees, for every decision including `no_buy` and
 `abstain`. A minute without a bar takes the next bar at most 5 minutes later, else `no_bar`; no minute bars
-that far back is `no_history`; an unreadable answer (3 tries) is `bars_error`; an unknown calendar is
+that far back is `no_history`; an unreadable answer (3 tries) is `bars_error`, its detail naming the cause (`no bars: Saxo chart API 404 Not Found`, from saxo-stream's `cause`, NEX-336); an unknown calendar is
 `calendar_unknown`. A `kernel_error` decision has no trade.
 
 **Storage.** `test_runs` (status `queued`, `preparing`, `rejected`, `failed`, `deciding`, `simulating`,

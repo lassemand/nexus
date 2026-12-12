@@ -1,5 +1,7 @@
-//! Historical **daily** bars from Saxo's chart API (`GET /chart/v1/charts`,
-//! `Horizon=1440`).
+//! Historical **daily** bars from Saxo's chart API (`GET /chart/v3/charts`,
+//! `Horizon=1440`). The version is [`DEFAULT_CHART_VERSION`] unless
+//! [`ChartClient::with_version`] overrides it: `/chart/v1` answers 404 on the
+//! live gateway (NEX-183) and on SIM (ADR-0001).
 //!
 //! # Token constraint
 //!
@@ -40,6 +42,10 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::time::Instant;
 use tracing::warn;
+
+/// The chart API version both chart clients (daily and 1-minute) use unless
+/// overridden. `v1` answers 404 on the live gateway (NEX-183, NEX-336).
+pub const DEFAULT_CHART_VERSION: &str = "v3";
 
 /// `Horizon` for daily samples (minutes).
 pub const DAILY_HORIZON: u32 = 1440;
@@ -192,14 +198,14 @@ impl ChartClient {
         Self {
             http,
             api_base: api_base.into(),
-            version: "v1".to_string(),
+            version: DEFAULT_CHART_VERSION.to_string(),
             token,
             min_interval,
             last_request: None,
         }
     }
 
-    /// Use another chart API version (`v1` by default; `v3` is the successor).
+    /// Use another chart API version ([`DEFAULT_CHART_VERSION`] by default).
     pub fn with_version(mut self, version: impl Into<String>) -> Self {
         self.version = version.into();
         self
@@ -519,7 +525,7 @@ mod tests {
     async fn requests_daily_up_to_with_the_streams_token_and_never_touches_the_token_endpoint() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/chart/v1/charts"))
+            .and(path("/chart/v3/charts"))
             .and(query_param("AssetType", "Stock"))
             .and(query_param("Uic", "4711"))
             .and(query_param("Horizon", "1440"))
@@ -647,15 +653,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chart_version_is_configurable() {
+    async fn chart_version_defaults_to_v3_and_is_configurable() {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/chart/v3/charts"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"Data":[]}"#))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let mut c = client(&server).with_version("v3");
+        for version in ["v3", "v4"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/chart/{version}/charts")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"Data":[]}"#))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        client(&server)
+            .fetch_up_to(1, "FNSE", at(2026, 8, 26), 10)
+            .await
+            .unwrap();
+        let mut c = client(&server).with_version("v4");
         c.fetch_up_to(1, "FNSE", at(2026, 8, 26), 10).await.unwrap();
     }
 }

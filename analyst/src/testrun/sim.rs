@@ -371,11 +371,7 @@ pub async fn simulate(
             }
         }
     }
-    SimTrade::nothing(
-        TradeOutcome::BarsError,
-        format!("the bars could not be read: {last}"),
-    )
-    .planned(&plan)
+    SimTrade::nothing(TradeOutcome::BarsError, format!("no bars: {last}")).planned(&plan)
 }
 
 #[cfg(test)]
@@ -630,11 +626,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_failing_read_is_tried_three_times_then_bars_error() {
-        let source = Fixed::new(vec![Err(BarsError::Unavailable("HTTP 503".into()))]);
+        let source = Fixed::new(vec![Err(BarsError::Unavailable(
+            "Saxo chart API 404 Not Found".into(),
+        ))]);
         let trade = run(&source, sto(11, 10, 11, 0, 0)).await;
         assert_eq!(trade.outcome, TradeOutcome::BarsError);
         assert_eq!(source.asked().len(), BARS_ATTEMPTS as usize);
-        assert!(trade.detail.expect("detail").contains("HTTP 503"));
+        assert_eq!(
+            trade.detail.as_deref(),
+            Some("no bars: Saxo chart API 404 Not Found")
+        );
         let recovered = Fixed::new(vec![
             Err(BarsError::Unavailable("HTTP 503".into())),
             Ok(trade_bars(flat_minutes(

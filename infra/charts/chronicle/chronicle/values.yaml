@@ -14,8 +14,9 @@ logLevel: "info"
 # Pushgateway the CronJobs push their run metrics to (PUSHGATEWAY_URL).
 pushgatewayUrl: "http://pushgateway.nexus.svc.cluster.local:9091"
 saxo:
-  # Saxo chart API version for daily bars (SAXO_CHART_VERSION). v1 answered
-  # 404 for GOMX on the live gateway (NEX-183).
+  # Saxo chart API version for daily **and** 1-minute bars (GET /bars)
+  # (SAXO_CHART_VERSION; the binary's default is v3 too). v1 answered 404 on the
+  # live gateway (NEX-183, NEX-336).
   chartVersion: "v3"
   # Container port of /health, /metrics and POST /tokens (HEALTH_PORT). The NodePort
   # Service `saxo-stream` (32080, port 8080) targets it.

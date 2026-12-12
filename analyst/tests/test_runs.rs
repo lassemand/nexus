@@ -939,15 +939,17 @@ async fn no_bars_in_the_window_is_no_bar(pool: PgPool) {
 async fn bars_that_cannot_be_read_are_a_bars_error_after_three_tries(pool: PgPool) {
     let (lab, _, run) = full_run(
         pool,
-        Err(BarsError::Unavailable("HTTP 503".into())),
+        Err(BarsError::Unavailable(
+            "Saxo chart API 404 Not Found".into(),
+        )),
         OWN_TEXT,
     )
     .await;
     assert_eq!(run["trade"]["status"], "bars_error");
-    assert!(run["trade"]["detail"]
-        .as_str()
-        .expect("detail")
-        .contains("HTTP 503"));
+    assert_eq!(
+        run["trade"]["detail"], "no bars: Saxo chart API 404 Not Found",
+        "the run names the Saxo failure"
+    );
     assert_eq!(lab.bars.asked(), 3);
 }
 

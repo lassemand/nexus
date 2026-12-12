@@ -172,6 +172,20 @@ pub const BARS_OUTCOMES: [&str; 9] = [
     "timeout",
 ];
 
+/// The `status` values of `saxo_bars_failures_total` registered at zero; an
+/// HTTP status other than 429 adds its own code (`404`, `502`, ...).
+pub const BARS_FAILURE_STATUSES: [&str; 4] = ["429", "no_response", "unreadable", "timeout"];
+
+/// Counts one failed Saxo call behind `GET /bars`.
+fn count_bars_failure(status: &str) {
+    counter!("saxo_bars_failures_total", "status" => status.to_owned()).increment(1);
+}
+
+/// The `status` label of a failed HTTP exchange: the code, or `no_response`.
+fn status_label(status: Option<reqwest::StatusCode>) -> String {
+    status.map_or_else(|| "no_response".to_owned(), |s| s.as_u16().to_string())
+}
+
 /// Deadline of the whole Saxo work of one bars request (decimals plus every
 /// chart page); a request over it answers 503.
 pub const BARS_DEADLINE: Duration = Duration::from_secs(5);
@@ -260,6 +274,14 @@ pub fn describe_bars() {
     for outcome in BARS_OUTCOMES {
         counter!("saxo_bars_requests_total", "outcome" => outcome).absolute(0);
     }
+    for status in BARS_FAILURE_STATUSES {
+        counter!("saxo_bars_failures_total", "status" => status).absolute(0);
+    }
+    describe_counter!(
+        "saxo_bars_failures_total",
+        "Failed Saxo calls behind GET /bars (chart pages and the decimals' info price), \
+         by HTTP status, or no_response, unreadable, timeout."
+    );
     describe_counter!(
         "saxo_bars_requests_total",
         "Requests to the internal 1-minute bars endpoint, by outcome."
@@ -299,7 +321,18 @@ async fn answer_bars(state: &QuoteState, params: BarsParams) -> (&'static str, R
         Ok(r) => r,
         Err(_) => {
             warn!("bars request exceeded its deadline");
-            ("timeout", retry("timeout", NO_TOKEN_RETRY_AFTER))
+            count_bars_failure("timeout");
+            (
+                "timeout",
+                bars_retry(
+                    "timeout",
+                    NO_TOKEN_RETRY_AFTER,
+                    &format!(
+                        "Saxo chart API did not answer within {} s",
+                        BARS_DEADLINE.as_secs()
+                    ),
+                ),
+            )
         }
     }
 }
@@ -355,9 +388,23 @@ async fn answer_bars_inner(state: &QuoteState, params: BarsParams) -> (&'static 
     let decimals = match state.client.fetch(instrument.uic, &token).await {
         Ok(f) => f.quote.decimals,
         Err(QuoteError::RateLimited { retry_after }) => {
-            return ("rate_limited", retry("rate_limited", retry_after));
+            count_bars_failure("429");
+            return (
+                "rate_limited",
+                bars_retry(
+                    "rate_limited",
+                    retry_after,
+                    "Saxo info price API 429 Too Many Requests",
+                ),
+            );
         }
-        Err(e) => return bars_saxo_error(&ticker, &mic, e.is_transient(), &e),
+        Err(e) => {
+            let status = match &e {
+                QuoteError::Status { status, .. } => Some(*status),
+                _ => None,
+            };
+            return bars_saxo_error(&ticker, &mic, "info price", status, e.is_transient(), &e);
+        }
     };
     match state
         .bars
@@ -405,30 +452,72 @@ async fn answer_bars_inner(state: &QuoteState, params: BarsParams) -> (&'static 
                 ?retry_after,
                 "Saxo rate limited a bars request"
             );
-            ("rate_limited", retry("rate_limited", retry_after))
+            count_bars_failure("429");
+            (
+                "rate_limited",
+                bars_retry(
+                    "rate_limited",
+                    retry_after,
+                    "Saxo chart API 429 Too Many Requests",
+                ),
+            )
         }
         Err(e @ (BarsError::Decode(_) | BarsError::Incomplete(_))) => {
             warn!(ticker, mic, error = %e, "unreadable Saxo chart response");
+            count_bars_failure("unreadable");
             (
                 "unreadable",
                 error(
                     StatusCode::BAD_GATEWAY,
-                    serde_json::json!({"error": "unreadable", "body": e.to_string()}),
+                    serde_json::json!({
+                        "error": "unreadable",
+                        "body": e.to_string(),
+                        "cause": format!("unreadable Saxo chart API answer: {e}"),
+                    }),
                 ),
             )
         }
-        Err(e) => bars_saxo_error(&ticker, &mic, e.is_transient(), &e),
+        Err(e) => {
+            let status = match &e {
+                BarsError::Status { status, .. } => Some(*status),
+                _ => None,
+            };
+            bars_saxo_error(&ticker, &mic, "chart", status, e.is_transient(), &e)
+        }
     }
 }
 
+/// A 503 with `retry_after_ms`, like [`retry`], that also names the cause.
+fn bars_retry(error_kind: &str, wait: Duration, cause: &str) -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        serde_json::json!({
+            "error": error_kind,
+            "retry_after_ms": u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            "cause": cause,
+        }),
+    )
+}
+
+/// The 502 of a failed Saxo call: `api` is `chart` or `info price`, `status`
+/// Saxo's HTTP status when it answered. The body names the cause
+/// (`Saxo chart API 404 Not Found`) for the test run's report.
 fn bars_saxo_error(
     ticker: &str,
     mic: &str,
+    api: &str,
+    status: Option<reqwest::StatusCode>,
     transient: bool,
     e: &dyn std::error::Error,
 ) -> (&'static str, Response) {
     let body = alpha::saxo::error_chain(e);
-    warn!(ticker, mic, transient, error = %body, "Saxo bars request failed");
+    warn!(ticker, mic, transient, saxo_status = ?status.map(|s| s.as_u16()), error = %body,
+          "Saxo bars request failed");
+    count_bars_failure(&status_label(status));
+    let cause = match status {
+        Some(s) => format!("Saxo {api} API {s}"),
+        None => format!("Saxo {api} API gave no answer"),
+    };
     (
         "saxo_error",
         error(
@@ -437,6 +526,8 @@ fn bars_saxo_error(
                 "error": "saxo_error",
                 "body": body,
                 "transient": transient,
+                "saxo_status": status.map(|s| s.as_u16()),
+                "cause": cause,
             }),
         ),
     )
@@ -683,7 +774,7 @@ mod tests {
     async fn saxo_with_chart(chart: ResponseTemplate) -> MockServer {
         let server = saxo_answering(200, TRADABLE).await;
         Mock::given(method("GET"))
-            .and(path("/chart/v1/charts"))
+            .and(path("/chart/v3/charts"))
             .and(query_param("Horizon", "1"))
             .respond_with(chart)
             .mount(&server)
@@ -769,6 +860,13 @@ mod tests {
         let (status, body) = h.bars(RANGE).await;
         assert_eq!(status, 503);
         assert_eq!(body["error"], "timeout");
+        assert_eq!(
+            body["cause"],
+            format!(
+                "Saxo chart API did not answer within {} s",
+                BARS_DEADLINE.as_secs()
+            )
+        );
     }
 
     #[tokio::test]
@@ -811,6 +909,54 @@ mod tests {
         assert_eq!(h.bars(RANGE).await.0, 502);
     }
 
+    /// NEX-336: the live gateway's IIS 404 for `/chart/v1` is a 502 that names
+    /// Saxo's status, so a test run can say why it has no bars.
+    #[tokio::test]
+    async fn a_saxo_chart_404_names_the_cause() {
+        let saxo = saxo_with_chart(ResponseTemplate::new(404).set_body_string(
+            "<!DOCTYPE html><html><body>404 - File or directory not found.</body></html>",
+        ))
+        .await;
+        let h = start(&saxo, Some(valid_token())).await;
+        let (status, body) = h.bars(RANGE).await;
+        assert_eq!(status, 502, "{body}");
+        assert_eq!(body["error"], "saxo_error");
+        assert_eq!(body["saxo_status"], 404);
+        assert_eq!(body["cause"], "Saxo chart API 404 Not Found");
+        assert_eq!(body["transient"], false);
+
+        let saxo =
+            saxo_with_chart(ResponseTemplate::new(429).insert_header("Retry-After", "1")).await;
+        let h = start(&saxo, Some(valid_token())).await;
+        let (_, body) = h.bars(RANGE).await;
+        assert_eq!(body["cause"], "Saxo chart API 429 Too Many Requests");
+    }
+
+    #[test]
+    fn failures_are_counted_by_saxo_status() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            describe_bars();
+            count_bars_failure(&status_label(Some(reqwest::StatusCode::NOT_FOUND)));
+            count_bars_failure(&status_label(Some(reqwest::StatusCode::NOT_FOUND)));
+            count_bars_failure(&status_label(None));
+        });
+        let text = handle.render();
+        assert!(
+            text.contains(r#"saxo_bars_failures_total{status="404"} 2"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"saxo_bars_failures_total{status="no_response"} 1"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"saxo_bars_failures_total{status="timeout"} 0"#),
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn bars_page_through_the_range() {
         let server = saxo_answering(200, TRADABLE).await;
@@ -827,7 +973,7 @@ mod tests {
             })
             .collect();
         Mock::given(method("GET"))
-            .and(path("/chart/v1/charts"))
+            .and(path("/chart/v3/charts"))
             .and(query_param("Time", "2026-11-10T09:10:00.000000Z"))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -836,7 +982,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/chart/v1/charts"))
+            .and(path("/chart/v3/charts"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
                 r#"{"Data":[{"Time":"2026-11-09T12:00:00Z","Open":1,"High":1,"Low":1,"Close":1,"Volume":1}]}"#,
             ))
@@ -853,7 +999,7 @@ mod tests {
             .await
             .unwrap()
             .iter()
-            .filter(|r| r.url.path() == "/chart/v1/charts")
+            .filter(|r| r.url.path() == "/chart/v3/charts")
             .count();
         assert_eq!(chart_calls, 2);
     }

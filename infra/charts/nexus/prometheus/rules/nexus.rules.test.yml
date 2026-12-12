@@ -1904,6 +1904,52 @@ tests:
         alertname: SaxoInstrumentUnresolved
         exp_alerts: []
 
+  - name: SaxoBarsFailing fires when every bars request of the hour failed
+    input_series:
+      - series: 'saxo_bars_requests_total{outcome="ok"}'
+        values: '0+0x120'
+      - series: 'saxo_bars_requests_total{outcome="saxo_error"}'
+        values: '0+0x30 1+1x5 6+0x84'
+      - series: 'saxo_bars_requests_total{outcome="not_found"}'
+        values: '0+1x120'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SaxoBarsFailing
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: SaxoBarsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Every GET /bars of the last hour failed at Saxo"
+              description: "saxo-stream's 1-minute bars endpoint got no usable answer from Saxo in the last hour, so analyst test runs end with bars_error (\"no bars: <cause>\"). saxo_bars_failures_total{status} says which status Saxo answered; 404 is a chart API version the gateway does not serve (SAXO_CHART_VERSION, chart value saxo.chartVersion, NEX-336). See the \"1-minute bars\" row on the Saxo dashboard and the saxo-stream log \"Saxo bars request failed\"."
+      - eval_time: 110m
+        alertname: SaxoBarsFailing
+        exp_alerts: []
+
+  - name: SaxoBarsFailing is silent when one bars request succeeded
+    input_series:
+      - series: 'saxo_bars_requests_total{outcome="ok"}'
+        values: '0+0x30 1+0x60'
+      - series: 'saxo_bars_requests_total{outcome="saxo_error"}'
+        values: '0+0x30 1+1x60'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: SaxoBarsFailing
+        exp_alerts: []
+
+  - name: SaxoBarsFailing is silent without bars requests
+    input_series:
+      - series: 'saxo_bars_requests_total{outcome="ok"}'
+        values: '0+0x90'
+      - series: 'saxo_bars_requests_total{outcome="saxo_error"}'
+        values: '0+0x90'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: SaxoBarsFailing
+        exp_alerts: []
+
   - name: SaxoQuoteStreamDown is silent when nobody watches
     input_series:
       - series: 'saxo_quote_stream_watched_instruments'
