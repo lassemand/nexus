@@ -174,8 +174,47 @@ ConfigMaps (folder "Nexus", Prometheus datasource uid `nexus-prometheus`). The g
 pod restarts, every pushed job and Kafka consumer lag.
 
 **Alerts:** added to `infra/charts/nexus/prometheus/rules/nexus.rules.yml`, each with a test
-in `nexus.rules.test.yml`. Generic alerts: `NexusScrapeTargetDown` (any target in the app
+in one of the three test files below. Generic alerts: `NexusScrapeTargetDown` (any target in the app
 namespaces down for 5 m) and `NexusJobLastRunFailed`.
+
+### Alert tests
+
+`promtool test rules` evaluates **every** rule at **every** step of the file's
+`evaluation_interval`, from the group's start up to its last `eval_time`, and a
+step costs about 2-3 ms (all the rules), plus about 15 ms per test group. So a
+test costs its horizon divided by the step: a 20-day test on a 1-minute step is
+28,800 steps, a minute or more of CI. The tests are split by step, in
+`infra/charts/nexus/prometheus/rules/`:
+
+| File | Step | For tests that |
+|---|---|---|
+| `nexus.rules.test.yml` | 1m | need minute precision (a `for:` under 5m or not a multiple of it, `eval_time`s a minute apart) and at most a few hours of evaluation. The default. |
+| `nexus.rules.5m.test.yml` | 5m | need hours, and whose alert's `for:` is a multiple of 5m (or none), whose range selectors are 10m or longer, and whose `eval_time`s are multiples of 5m. |
+| `nexus.rules.1h.test.yml` | 1h | need days, and whose alert's `for:` is a multiple of 1h (or none), with no range selector under 2h and whole-hour `eval_time`s. |
+
+A test's series use its file's step (`'a+bxN'` adds `b` per step), so when a
+test moves to a coarser file, scale `b` and `N` (`'0+60x300'` at 1m is
+`'0+300x60'` at 5m) and check that every `eval_time` lands on a step: one
+between steps is checked against the step before it. An alert whose `for:` the
+step cannot reach (`for: 5m` on a 10m step) is tested in a finer file.
+
+A long horizon that is idle until shortly before the instant checked (a
+weekend, a constant timestamp, a time-of-day window) does not need a coarser
+file: start the group later with `start_timestamp` (seconds since 1970-01-01
+00:00 UTC, a Thursday; `eval_time` and `time()` count from it) and give the
+series their values at that instant. Leave enough before the first `eval_time`
+for the rule's `for:` and its range selectors, so a silent case would still
+fire if its condition held. Comment the absolute time next to each such
+`eval_time` (`eval_time: 1h # Sat 10:00 (58h)`).
+
+The moon task `infra/charts/nexus/prometheus:rules` (`test-rules.sh`) runs
+`promtool check rules` and the three files as parallel `promtool` processes,
+with the `promtool` of `PROMETHEUS_VERSION` (its `moon.yml`), installed once by
+`scripts/ci/promtool.sh` from the release tarball, checked against a pinned
+SHA-256 and cached in `~/.cache/nexus/promtool` (CI keeps it with
+`actions/cache`). The task fails when `PROMETHEUS_VERSION` is not the
+Prometheus of the vendored kube-prometheus-stack. Run it with
+`moon run infra/charts/nexus/prometheus:rules`.
 
 ## signal report store
 
@@ -299,7 +338,7 @@ set by the planner every minute and set to 0 for a company no longer registered,
 `analyst_profile_event_triggers_total{result}` (`queued`, `capped`, `already_active`, `not_registered`) for
 announcements that read like a board or management change. The alert `AnalystProfileStale` fires when a
 company's last successful dynamic refresh, or its static profile if none succeeded, is older than twice the
-interval; `rules/nexus.rules.test.yml` tests it.
+interval; `rules/nexus.rules.1h.test.yml` tests it.
 
 ## analyst preparation stats and code retention
 
