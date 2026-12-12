@@ -526,7 +526,41 @@ struct Reload {
     /// The companies that got a Uic, or a different one, in this reload.
     newly_resolved: Vec<(SaxoInstrument, ResolvedUic)>,
     /// The companies Saxo could not resolve, with why.
-    unresolved: Vec<(SaxoInstrument, UicResolverError)>,
+    unresolved: Vec<(SaxoInstrument, Unresolved)>,
+}
+
+/// Upper bound on resolving one company (every reference call and retry of
+/// it). Reloads hold [`Companies::lock`], which the daily-bar sweep also
+/// takes, so a stalled Saxo call must never hold it for longer.
+const RESOLVE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Upper bound on one Saxo reference-data request of the resolver's client.
+const RESOLVER_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a company has no Uic after a reload.
+#[derive(Debug)]
+enum Unresolved {
+    /// Saxo answered, or the lookup failed, with this error.
+    Saxo(UicResolverError),
+    /// The lookup did not finish within the deadline.
+    Timeout(Duration),
+}
+
+impl Unresolved {
+    /// Whether a later attempt may succeed.
+    fn is_transient(&self) -> bool {
+        match self {
+            Unresolved::Saxo(e) => e.is_transient(),
+            Unresolved::Timeout(_) => true,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Unresolved::Saxo(e) => error_chain(e),
+            Unresolved::Timeout(d) => format!("no answer from Saxo within {d:?}"),
+        }
+    }
 }
 
 /// Loads the registered companies and resolves each on Saxo: the one place a
@@ -542,6 +576,12 @@ struct Companies {
     /// Companies with a `saxo_instrument_unresolved` series of 1, to set it
     /// back to 0 once they resolve or are unregistered.
     unresolved_series: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+    /// The Uic each company had at the last reload. Only reloads write it (the
+    /// quote path writes the quote map too), so "newly resolved" means new to
+    /// the reloads, whatever a quote request stored in between.
+    reloaded_uics: Arc<Mutex<std::collections::HashMap<(String, String), u64>>>,
+    /// Deadline of resolving one company ([`RESOLVE_DEADLINE`]).
+    resolve_deadline: Duration,
     /// One reload at a time.
     lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -563,15 +603,29 @@ impl Companies {
                 .collect(),
             ..Reload::default()
         };
+        self.reloaded_uics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| out.registered.contains(k));
         for inst in instruments {
             let access_token = self.shared_token.lock().unwrap().access_token.clone();
-            match self
-                .resolver
-                .resolve_with_cfd_check(&inst.query(), &access_token)
-                .await
-            {
+            let resolved = tokio::time::timeout(
+                self.resolve_deadline,
+                self.resolver
+                    .resolve_with_cfd_check(&inst.query(), &access_token),
+            )
+            .await
+            .map_err(|_| Unresolved::Timeout(self.resolve_deadline))
+            .and_then(|r| r.map_err(Unresolved::Saxo));
+            match resolved {
                 Ok(r) => {
-                    if store_quote_uic(&self.quote_uics, &inst, r.uic) {
+                    store_quote_uic(&self.quote_uics, &inst, r.uic);
+                    let previous = self
+                        .reloaded_uics
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((inst.ticker.clone(), inst.exchange_mic.clone()), r.uic);
+                    if previous != Some(r.uic) {
                         out.newly_resolved.push((inst.clone(), r.clone()));
                     }
                     out.resolved.push((inst, r));
@@ -581,7 +635,7 @@ impl Companies {
                         key = inst.key(),
                         isin = ?inst.isin,
                         trigger,
-                        error = error_chain(&e),
+                        error = e.describe(),
                         transient = e.is_transient(),
                         "Saxo instrument unresolved: no Uic, so no daily bars and no quotes \
                          (for a share class: nexus register <TICKER> --mic <MIC> --isin <ISIN>)"
@@ -602,7 +656,7 @@ impl Companies {
 
     /// Sets `saxo_unresolved_instruments` and one `saxo_instrument_unresolved`
     /// series per company (1 while unresolved, 0 afterwards).
-    fn publish_unresolved(&self, unresolved: &[(SaxoInstrument, UicResolverError)]) {
+    fn publish_unresolved(&self, unresolved: &[(SaxoInstrument, Unresolved)]) {
         gauge!("saxo_unresolved_instruments").set(unresolved.len() as f64);
         let now: std::collections::HashSet<(String, String)> = unresolved
             .iter()
@@ -1076,16 +1130,12 @@ async fn bootstrap_from_registration(
     Ok((initial, auth))
 }
 
-/// Puts `inst`'s Uic into the quote path's map; true when the map had no Uic,
-/// or another one, for it.
-fn store_quote_uic(uics: &UicMap, inst: &SaxoInstrument, uic: u64) -> bool {
-    uics.write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            saxo_quotes::key(&inst.ticker, &inst.exchange_mic),
-            QuoteInstrument { uic },
-        )
-        .is_none_or(|old| old.uic != uic)
+/// Puts `inst`'s Uic into the quote path's map.
+fn store_quote_uic(uics: &UicMap, inst: &SaxoInstrument, uic: u64) {
+    uics.write().unwrap_or_else(|e| e.into_inner()).insert(
+        saxo_quotes::key(&inst.ticker, &inst.exchange_mic),
+        QuoteInstrument { uic },
+    );
 }
 
 /// Drops every company from the quote path's map that is not in `registered`,
@@ -1147,7 +1197,7 @@ async fn resolve_unknown_quote_pair(
                 uic = r.uic,
                 "quotes: resolved a newly asked-for company"
             );
-            let _ = store_quote_uic(uics, &inst, r.uic);
+            store_quote_uic(uics, &inst, r.uic);
             gauge!("saxo_quote_instruments")
                 .set(uics.read().unwrap_or_else(|e| e.into_inner()).len() as f64);
         }
@@ -1434,9 +1484,17 @@ async fn main() -> anyhow::Result<()> {
         .build()
         .context("failed to build HTTP client")?;
 
-    // The daily-bar sweep's resolver; it caches Uics for the process lifetime.
+    // The one resolver of every company reload and the quote path; it caches
+    // Uics for the process lifetime. Its own client, so every reference call
+    // has a timeout (reloads also bound each company by RESOLVE_DEADLINE).
+    let resolver_http = reqwest::Client::builder()
+        .user_agent("nexus lasse.alm@gsfleet.io")
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(RESOLVER_HTTP_TIMEOUT)
+        .build()
+        .context("failed to build resolver HTTP client")?;
     let uic_resolver = Arc::new(
-        UicResolver::new(http.clone(), &args.saxo_api_base)
+        UicResolver::new(resolver_http, &args.saxo_api_base)
             .with_exchange_ids(parse_exchange_overrides(&args.saxo_exchange_ids)?),
     );
     let pg_store = PgTokenStore { pool: pool.clone() };
@@ -1580,6 +1638,8 @@ async fn main() -> anyhow::Result<()> {
         quote_uics: quote_uics.clone(),
         mics: saxo_mics.clone(),
         unresolved_series: Arc::default(),
+        reloaded_uics: Arc::default(),
+        resolve_deadline: RESOLVE_DEADLINE,
         lock: Arc::default(),
     };
     let (new_instruments_tx, new_instruments_rx) = mpsc::channel(NEW_INSTRUMENTS_QUEUE);
@@ -2292,6 +2352,8 @@ mod company_reload_tests {
             quote_uics: Arc::default(),
             mics: vec!["XSTO".into()],
             unresolved_series: Arc::default(),
+            reloaded_uics: Arc::default(),
+            resolve_deadline: RESOLVE_DEADLINE,
             lock: Arc::default(),
         }
     }
@@ -2333,7 +2395,7 @@ mod company_reload_tests {
         assert!(first.resolved.is_empty() && first.newly_resolved.is_empty());
         assert!(matches!(
             first.unresolved[0].1,
-            UicResolverError::NotFound(_)
+            Unresolved::Saxo(UicResolverError::NotFound(_))
         ));
         assert!(companies
             .unresolved_series
@@ -2378,6 +2440,69 @@ mod company_reload_tests {
             .await?
             .expect("the backfill recorded its progress");
         assert_eq!(state.backfilled_from, Some(daily_bars::backfill_floor()));
+        Ok(())
+    }
+
+    /// A Saxo reference call that never answers ends at the deadline as a
+    /// transient unresolved company: the reload returns and releases its lock,
+    /// so the next reload (and the daily-bar sweep) is not blocked.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_stalled_saxo_call_ends_at_the_deadline_and_frees_the_lock(
+        pool: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ref/v1/instruments"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"Data":[]}"#)
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let companies = Companies {
+            resolve_deadline: Duration::from_millis(200),
+            ..companies(&pool, &server)
+        };
+        registry::upsert_listings(&pool, &registration(ISIN)).await?;
+
+        let started = std::time::Instant::now();
+        let reload = companies.reload("interval").await?;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(matches!(reload.unresolved[0].1, Unresolved::Timeout(_)));
+        assert!(reload.unresolved[0].1.is_transient());
+        assert!(companies.lock.try_lock().is_ok(), "the lock is released");
+        let again = tokio::time::timeout(Duration::from_secs(5), companies.reload("sweep")).await;
+        assert!(again.is_ok(), "the next reload is not blocked");
+        Ok(())
+    }
+
+    /// A quote request that resolves the company first (it writes the quote
+    /// map too) does not stop the reload from handing it to the backfill.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_uic_stored_by_the_quote_path_is_still_handed_over(
+        pool: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let server = saxo().await;
+        let companies = companies(&pool, &server);
+        registry::upsert_listings(&pool, &registration("")).await?;
+        assert_eq!(companies.reload("startup").await?.unresolved.len(), 1);
+
+        registry::upsert_listings(&pool, &registration(ISIN)).await?;
+        companies.quote_uics.write().unwrap().insert(
+            saxo_quotes::key("ABC-B", "XSTO"),
+            QuoteInstrument { uic: 4711 },
+        );
+        let (tx, mut rx) = mpsc::channel(NEW_INSTRUMENTS_QUEUE);
+        reload_and_hand_over(&companies, None, "company.tickers", &tx, "registration").await;
+        let batch = rx
+            .try_recv()
+            .expect("handed over although the quote map had it");
+        assert_eq!(batch[0].uic, 4711);
         Ok(())
     }
 
