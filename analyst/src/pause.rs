@@ -36,6 +36,9 @@ use crate::store::Store;
 pub const RESET_CAP: Duration = Duration::days(7);
 /// A probe that has not reported in this long no longer holds the probe slot.
 pub const PROBE_STALE: Duration = Duration::hours(2);
+
+/// How much earlier than the probe claim a run may be stamped and still count as the probe.
+pub const PROBE_CLAIM_SLACK: Duration = Duration::seconds(30);
 const MAX_STEP: i32 = 16;
 
 /// Which kind of Claude Job asks to start or ended.
@@ -229,6 +232,22 @@ impl ClaudePause {
              WHERE id = 1 AND probe_started_at IS NOT NULL",
         )
         .bind(self.clock.now())
+        .execute(&self.store.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Gives the probe slot back when a run ends without telling whether the
+    /// limit is over, but only if that run could be the probe: one that
+    /// started before the probe was claimed (a Job that outlived the pause)
+    /// leaves the slot alone.
+    pub async fn release_run(&self, started_at: DateTime<Utc>) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE claude_pause SET probe_started_at = NULL, updated_at = $1
+             WHERE id = 1 AND probe_started_at IS NOT NULL AND probe_started_at <= $2",
+        )
+        .bind(self.clock.now())
+        .bind(started_at + PROBE_CLAIM_SLACK)
         .execute(&self.store.pool)
         .await?;
         Ok(())

@@ -181,6 +181,14 @@ impl TestRuns {
         self
     }
 
+    async fn release_run_pause(&self, started_at: chrono::DateTime<chrono::Utc>) {
+        if let Some(pause) = &self.pause {
+            if let Err(error) = pause.release_run(started_at).await {
+                warn!(%error, "cannot release the Claude probe slot");
+            }
+        }
+    }
+
     async fn release_pause(&self) {
         if let Some(pause) = &self.pause {
             if let Err(error) = pause.release().await {
@@ -458,7 +466,9 @@ impl TestRuns {
         {
             return Err(SchedulerError::NotRunning(run_id));
         }
-        self.release_pause().await;
+        if let Ok(started) = self.store.prep_run_started_at(run_id).await {
+            self.release_run_pause(started).await;
+        }
         let why = format!(
             "the preparation {}{}",
             result.outcome(),
@@ -499,15 +509,15 @@ impl TestRuns {
         } else {
             "failed"
         };
+        let started = self.store.prep_run_started_at(run_id).await?;
         match (&self.pause, result) {
             (Some(pause), RunResult::RateLimited) => {
-                let started = self.store.prep_run_started_at(run_id).await?;
                 let until = pause
                     .rate_limited(JobKind::Test, run_id, started, record.rate_limit_resets_at)
                     .await?;
                 why = format!("{why}; Claude paused until {until}");
             }
-            _ => self.release_pause().await,
+            _ => self.release_run_pause(started).await,
         }
         self.conclude_as(test_run_id, TestStatus::Failed, &why, outcome)
             .await;

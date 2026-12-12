@@ -186,7 +186,7 @@ pub(crate) async fn post_profile_facts(
             }
         }
         if let Some(pause) = state.scheduler.pause() {
-            if let Err(err) = pause.release().await {
+            if let Err(err) = pause.release_run(run.started_at).await {
                 warn!(run_id = run.id, error = %err, "cannot release the Claude probe slot");
             }
         }

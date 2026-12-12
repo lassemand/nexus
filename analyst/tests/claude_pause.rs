@@ -5,16 +5,22 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
+use analyst::api::ApiState;
 use analyst::pause::{Admission, ClaudePause, JobKind, PauseSettings};
 use analyst::profile::job::ProfileLauncher;
 use analyst::profile::scheduler::ProfileScheduler;
+use analyst::profile::NewProfileRun;
 use analyst::profile::{ProfileKind, Trigger};
 use analyst::scheduler::{Scheduler, SchedulerConfig};
 use analyst::store::RunRecord;
 use analyst::{Clock, RunResult, TargetStatus};
+use analyst::{KernelRegistry, KernelRuntime, RuntimeConfig};
 use chrono::{DateTime, Duration, Utc};
 use common::{date, time, utc, FakeProfileLauncher, Settings, World};
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use std::sync::atomic::AtomicBool;
 
 struct Rig {
     world: World,
@@ -445,4 +451,117 @@ async fn a_manual_profile_request_during_a_pause_is_queued_and_says_when_it_ends
     let body: serde_json::Value = answer.json().await.expect("json");
     assert_eq!(body["status"], "already_active", "{body}");
     assert_eq!(body["paused_until"], serde_json::json!(until));
+}
+
+#[sqlx::test]
+async fn a_job_that_outlived_the_pause_does_not_release_the_probe(pool: PgPool) {
+    let rig = Rig::new(pool, utc(2026, 12, 9, 12, 0)).await;
+    let old_start = utc(2026, 12, 9, 11, 0);
+    let until = rig
+        .pause
+        .rate_limited(JobKind::Preparation, 1, old_start, None)
+        .await
+        .expect("paused");
+    rig.world.clock.set(until + Duration::minutes(1));
+    assert_eq!(
+        rig.pause.admit(JobKind::Preparation).await.expect("admit"),
+        Admission::Admitted
+    );
+    rig.pause.release_run(old_start).await.expect("released");
+    assert!(
+        rig.pause
+            .state()
+            .await
+            .expect("state")
+            .probe_started_at
+            .is_some(),
+        "an older Job ending is not the probe ending"
+    );
+    assert_eq!(
+        rig.pause.admit(JobKind::Preparation).await.expect("admit"),
+        Admission::ProbeInFlight
+    );
+    rig.pause
+        .release_run(rig.world.clock.now())
+        .await
+        .expect("released");
+    assert!(rig
+        .pause
+        .state()
+        .await
+        .expect("state")
+        .probe_started_at
+        .is_none());
+}
+
+#[sqlx::test]
+async fn a_rate_limited_profile_abort_through_the_api_requeues_the_run(pool: PgPool) {
+    let mut rig = Rig::new(pool, utc(2026, 12, 9, 12, 0)).await;
+    let token = "token";
+    let run_id = rig
+        .world
+        .store
+        .start_profile_run(&NewProfileRun {
+            ticker: "ACM".to_owned(),
+            exchange_mic: "XSTO".to_owned(),
+            kind: ProfileKind::Static,
+            trigger: Trigger::Manual,
+            job_name: None,
+            upload_token_hash: Some(hex::encode(Sha256::digest(token.as_bytes()))),
+            image: None,
+            started_at: rig.world.clock.now(),
+        })
+        .await
+        .expect("run");
+    let state = ApiState {
+        store: rig.world.store.clone(),
+        scheduler: Arc::new(std::mem::replace(
+            &mut rig.scheduler,
+            Scheduler::new(
+                rig.world.store.clone(),
+                rig.world.signal.clone(),
+                SchedulerConfig {
+                    prep_lead: StdDuration::from_secs(1),
+                    prep_min_lead: StdDuration::from_secs(1),
+                    prep_max_concurrent: 1,
+                    prep_max_attempts: 1,
+                    tick: StdDuration::from_secs(1),
+                },
+                rig.world.clock.clone(),
+                rig.world.launcher.clone(),
+            ),
+        )),
+        runtime: Arc::new(KernelRuntime::new(RuntimeConfig::default()).expect("engine")),
+        registry: Arc::new(KernelRegistry::new()),
+        clock: rig.world.clock.clone(),
+        ready: Arc::new(AtomicBool::new(true)),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a free port");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(analyst::api::serve(listener, state, std::future::pending()));
+    let response = reqwest::Client::new()
+        .post(format!("{base}/profiles"))
+        .bearer_auth(token)
+        .json(&json!({"abort": "usage limit", "failure_reason": "rate_limited"}))
+        .send()
+        .await
+        .expect("answers");
+    assert_eq!(response.status().as_u16(), 200);
+    let until = rig
+        .pause
+        .state()
+        .await
+        .expect("state")
+        .paused_until
+        .expect("paused");
+    let row: (String, DateTime<Utc>) =
+        sqlx::query_as("SELECT status, run_after FROM profile_runs WHERE id = $1")
+            .bind(run_id)
+            .fetch_one(&rig.world.analyst)
+            .await
+            .expect("row");
+    assert_eq!(row, ("queued".to_owned(), until));
+    assert_eq!(rig.step().await, 1);
 }

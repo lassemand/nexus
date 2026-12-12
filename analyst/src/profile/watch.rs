@@ -72,7 +72,7 @@ impl ProfileWatcher {
             Ok(()) => {
                 metrics::profile_run_ended(run, outcome, now);
                 if let Some(pause) = &self.pause {
-                    if let Err(error) = pause.release().await {
+                    if let Err(error) = pause.release_run(run.started_at).await {
                         warn!(%error, "cannot release the Claude probe slot");
                     }
                 }

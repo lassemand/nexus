@@ -696,7 +696,10 @@ impl Scheduler {
                     );
                 }
                 RunResult::Succeeded | RunResult::Rejected => pause.resolved().await?,
-                RunResult::Failed | RunResult::TimedOut => pause.release().await?,
+                RunResult::Failed | RunResult::TimedOut => {
+                    let started_at = self.store.prep_run_started_at(run.id).await?;
+                    pause.release_run(started_at).await?
+                }
             }
         }
         match result {
@@ -745,7 +748,16 @@ impl Scheduler {
             .await?
             .ok_or(SchedulerError::NotRunning(run_id))?;
         metrics::prep_run_ended("already_released");
-        self.release_pause().await;
+        if let Some(pause) = &self.pause {
+            match self.store.prep_run_started_at(run.id).await {
+                Ok(started_at) => {
+                    if let Err(error) = pause.release_run(started_at).await {
+                        warn!(%error, "cannot release the Claude probe slot");
+                    }
+                }
+                Err(error) => warn!(%error, "cannot read the run's start"),
+            }
+        }
         if self.store.cancel_target(run.target_id, now).await? {
             info!(
                 target_id = run.target_id,
