@@ -1,5 +1,13 @@
-//! Historical **1-minute** bars from Saxo's chart API (`GET /chart/v1/charts`,
-//! `Horizon=1`), for the analyst's test runs (NEX-313).
+//! Historical **1-minute** bars from Saxo's chart API (`GET /chart/v3/charts`,
+//! `Horizon=1`), for the analyst's test runs (NEX-313). The version is
+//! [`super::chart::DEFAULT_CHART_VERSION`] unless [`BarsClient::with_version`]
+//! overrides it (saxo-stream passes `SAXO_CHART_VERSION`, the same value as
+//! its daily client): `/chart/v1` answers 404 on the live gateway (NEX-336).
+//!
+//! The v3 answer is read like v1's: `Data` samples with `Time` and
+//! `Open`/`High`/`Low`/`Close`/`Volume` (stocks) or the `…Bid`/`…Ask` fields;
+//! other members (`ChartInfo`, `DataVersion`, `Interest`) are ignored. The
+//! daily client reads the same v3 shape on the live gateway.
 //!
 //! Like [`super::quote::QuoteClient`] it holds no authentication: the caller
 //! passes saxo-stream's current access token. It builds chart URLs only, never
@@ -235,8 +243,15 @@ impl BarsClient {
         Self {
             http,
             api_base: api_base.into().trim_end_matches('/').to_string(),
-            version: "v1".to_string(),
+            version: super::chart::DEFAULT_CHART_VERSION.to_string(),
         }
+    }
+
+    /// Use another chart API version (the default is
+    /// [`super::chart::DEFAULT_CHART_VERSION`]).
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
     }
 
     /// The chart URL for one page ending at `up_to`, the only URL this client
@@ -393,7 +408,7 @@ mod tests {
             .collect();
         let oldest_first = t(18, 0) - ChronoDuration::minutes(MAX_COUNT as i64 - 1);
         Mock::given(method("GET"))
-            .and(path("/chart/v1/charts"))
+            .and(path("/chart/v3/charts"))
             .and(query_param("Horizon", "1"))
             .and(query_param("Uic", "4711"))
             .and(query_param("Time", "2026-11-10T18:00:00.000000Z"))
@@ -468,6 +483,51 @@ mod tests {
             .fetch_range(1, from, t(18, 0), "tok", None)
             .await;
         assert!(matches!(err, Err(BarsError::Incomplete(_))));
+    }
+
+    #[tokio::test]
+    async fn the_version_defaults_to_v3_and_is_configurable() {
+        let server = MockServer::start().await;
+        for version in ["v3", "v4"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/chart/{version}/charts")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"Data":[]}"#))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        client(&server)
+            .fetch_range(1, t(8, 0), t(10, 0), "tok", None)
+            .await
+            .unwrap();
+        client(&server)
+            .with_version("v4")
+            .fetch_range(1, t(8, 0), t(10, 0), "tok", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            client(&server).page_url(1, t(8, 0)).unwrap().path(),
+            "/chart/v3/charts"
+        );
+    }
+
+    /// A v3 answer as Saxo documents it for a stock: `ChartInfo` and
+    /// `DataVersion` beside `Data`, and an `Interest` per sample.
+    #[test]
+    fn a_v3_page_is_read() {
+        let body = r#"{"ChartInfo":{"ExchangeId":"SSE","FirstSampleTime":"2026-11-03T08:00:00.000000Z",
+            "DelayedByMinutes":0,"Horizon":1},"Data":[{"Close":67.35,"High":67.4,"Interest":0,
+            "Low":67.25,"Open":67.3,"Time":"2026-11-10T09:00:00.000000Z","Volume":1200}],
+            "DataVersion":7}"#;
+        let (bars, sent) = parse_minute_page(body, Some(2)).unwrap();
+        assert_eq!(sent, 1);
+        assert_eq!(bars[0].time, t(9, 0));
+        let p = bars[0].trade.as_ref().unwrap();
+        assert_eq!(
+            (p.open.to_string(), p.high.to_string(), p.close.to_string()),
+            ("67.30".into(), "67.40".into(), "67.35".into())
+        );
+        assert_eq!(bars[0].volume, 1200);
     }
 
     #[tokio::test]

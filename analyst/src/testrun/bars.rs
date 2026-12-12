@@ -102,6 +102,22 @@ struct Refusal {
     earliest_available: Option<String>,
 }
 
+/// The error body of a failed `GET /bars`: saxo-stream names the cause of a
+/// Saxo failure (`Saxo chart API 404 Not Found`) in `cause`.
+#[derive(Deserialize)]
+struct Failure {
+    cause: Option<String>,
+}
+
+/// Why a non-2xx `GET /bars` gave no bars: saxo-stream's `cause` when the body
+/// has one, else the HTTP status.
+fn failure_reason(status: reqwest::StatusCode, body: &str) -> String {
+    match serde_json::from_str::<Failure>(body) {
+        Ok(Failure { cause: Some(cause) }) if !cause.trim().is_empty() => cause,
+        _ => format!("saxo-stream HTTP {}", status.as_u16()),
+    }
+}
+
 fn decimal(text: &Option<String>) -> Result<Option<Decimal>, BarsError> {
     text.as_deref()
         .map(|t| Decimal::from_str(t).map_err(|e| BarsError::Unavailable(format!("{t}: {e}"))))
@@ -208,7 +224,8 @@ impl BarSource for HttpBarSource {
             return Err(BarsError::Unavailable("HTTP 422".to_owned()));
         }
         if !status.is_success() {
-            return Err(BarsError::Unavailable(format!("HTTP {}", status.as_u16())));
+            let body = response.text().await.unwrap_or_default();
+            return Err(BarsError::Unavailable(failure_reason(status, &body)));
         }
         let body: Body = response
             .json()
@@ -341,6 +358,38 @@ mod tests {
                 .await,
             Err(BarsError::Unavailable(_))
         ));
+    }
+
+    /// NEX-336: a Saxo failure behind `/bars` is reported by its cause, not as
+    /// a bare HTTP 502.
+    #[tokio::test]
+    async fn a_saxo_failure_is_named_by_its_cause() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(502).set_body_json(serde_json::json!({
+                "error": "saxo_error", "body": "chart API returned 404 Not Found: <!DOCTYPE html>",
+                "transient": false, "saxo_status": 404, "cause": "Saxo chart API 404 Not Found"
+            })))
+            .mount(&server)
+            .await;
+        let source = HttpBarSource::new(&server.uri()).expect("client");
+        let error = source
+            .bars(
+                "AAA",
+                "XSTO",
+                at("2026-11-10T08:00:00Z"),
+                at("2026-11-10T09:00:00Z"),
+            )
+            .await
+            .expect_err("Saxo failed");
+        assert_eq!(
+            error,
+            BarsError::Unavailable("Saxo chart API 404 Not Found".into())
+        );
+        assert_eq!(
+            failure_reason(reqwest::StatusCode::BAD_GATEWAY, "<html>"),
+            "saxo-stream HTTP 502"
+        );
     }
 
     #[test]

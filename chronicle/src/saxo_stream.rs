@@ -106,8 +106,9 @@ struct Args {
     #[arg(long, env = "SAXO_EXCHANGE_IDS", value_delimiter = ',')]
     saxo_exchange_ids: Vec<String>,
 
-    /// Saxo chart API version used for daily bars.
-    #[arg(long, env = "SAXO_CHART_VERSION", default_value = "v1")]
+    /// Saxo chart API version used for daily and 1-minute bars (`v1` answers
+    /// 404 on the live gateway).
+    #[arg(long, env = "SAXO_CHART_VERSION", default_value = alpha::saxo::chart::DEFAULT_CHART_VERSION)]
     saxo_chart_version: String,
 
     /// Streaming WebSocket connect URL (`wss://`). SIM:
@@ -1177,7 +1178,8 @@ async fn main() -> anyhow::Result<()> {
                 .build()
                 .context("failed to build bars HTTP client")?,
             &args.saxo_api_base,
-        ),
+        )
+        .with_version(args.saxo_chart_version.clone()),
         client: QuoteClient::new(quote_http, &args.saxo_api_base),
         token: quote_token.clone(),
         uics: quote_uics.clone(),

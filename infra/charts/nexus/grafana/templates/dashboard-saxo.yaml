@@ -1075,6 +1075,97 @@ data:
             }
           ],
           "description": "Saxo connections lost and reopened, and clients gone by reason (client, slow_consumer, send_failed)."
+        },
+        {
+          "id": 25,
+          "type": "row",
+          "title": "1-minute bars (GET /bars)",
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 58,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "id": 26,
+          "type": "timeseries",
+          "title": "Bars requests by outcome (per hour)",
+          "gridPos": {
+            "x": 0,
+            "y": 59,
+            "w": 12,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (outcome) (increase(saxo_bars_requests_total[1h]))",
+              "legendFormat": "{{ "{{" }}outcome{{ "}}" }}"
+            }
+          ],
+          "description": "Requests to GET /bars (analyst test runs). SaxoBarsFailing fires when every request of the last hour failed at Saxo (saxo_error, rate_limited, unreadable, timeout) and at least one did."
+        },
+        {
+          "id": 27,
+          "type": "timeseries",
+          "title": "Failed Saxo calls behind /bars by status (per hour)",
+          "gridPos": {
+            "x": 12,
+            "y": 59,
+            "w": 12,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (status) (increase(saxo_bars_failures_total[1h]))",
+              "legendFormat": "{{ "{{" }}status{{ "}}" }}"
+            }
+          ],
+          "description": "Chart pages and the decimals' info price, by Saxo's HTTP status (404 is a chart version the gateway does not serve, NEX-336), or no_response, unreadable, timeout."
         }
       ]
     }

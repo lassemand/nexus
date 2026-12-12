@@ -90,7 +90,7 @@ fn page(bars: &[(&str, &str)]) -> ResponseTemplate {
 
 async fn mount_page(server: &MockServer, response: ResponseTemplate) {
     Mock::given(method("GET"))
-        .and(path("/chart/v1/charts"))
+        .and(path("/chart/v3/charts"))
         .respond_with(response)
         .up_to_n_times(1)
         .mount(server)
@@ -350,6 +350,6 @@ async fn the_sync_never_calls_a_token_endpoint() {
     assert!(requests(&server)
         .await
         .iter()
-        .all(|r| r.url.path() == "/chart/v1/charts"));
+        .all(|r| r.url.path() == "/chart/v3/charts"));
     db.drop_db().await;
 }
