@@ -19,17 +19,25 @@
 /// prices for the instruments its clients watch (NEX-270,
 /// [`chronicle_lib::saxo_quote_stream`]). The earlier 1-minute bar stream was
 /// removed (NEX-193).
+///
+/// Companies come from `companies`, kept in line with `company.tickers` by
+/// saxo-stream itself (NEX-337): at startup, on every registration (a listener
+/// on the topic wakes a company reload within seconds) and every
+/// `COMPANY_RELOAD_INTERVAL`. Each reload resolves the companies without a Uic
+/// again, publishes `saxo_unresolved_instruments`, and hands a newly resolved
+/// company to the daily-bar task, which backfills it at once.
 mod db;
 mod kafka;
 
 use alpha::saxo::InfoPriceStreamClient;
 use alpha::saxo::{
-    error_chain, AuthError, ChartClient, ChartError, InstrumentQuery, QuoteClient, RotatedToken,
-    SaxoAuth, SaxoToken, SharedToken, TokenStore, UicResolver,
+    error_chain, AuthError, ChartClient, ChartError, InstrumentQuery, QuoteClient, ResolvedUic,
+    RotatedToken, SaxoAuth, SaxoToken, SharedToken, TokenStore, UicResolver, UicResolverError,
 };
 use anyhow::Context;
 use backon::{BackoffBuilder, ExponentialBuilder, Retryable};
 use chronicle_lib::daily_bars::{self, BarSink, Instrument};
+use chronicle_lib::registry;
 use chronicle_lib::saxo_quote_stream::{self, StreamDeps, StreamSettings};
 use chronicle_lib::saxo_quotes::{self, QuoteInstrument, QuoteState, TokenSlot, UicMap};
 use chrono::Utc;
@@ -37,6 +45,8 @@ use clap::Parser;
 use kafka::ChronicleProducer;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+use rdkafka::consumer::{Consumer, StreamConsumer};
+use rdkafka::{ClientConfig, Offset, TopicPartitionList};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Row;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -140,6 +150,16 @@ struct Args {
     /// Capacity of each `/quotes/stream` client's queue, in messages.
     #[arg(long, env = "QUOTE_STREAM_CLIENT_QUEUE", default_value = "1024")]
     quote_stream_client_queue: usize,
+
+    /// Topic `nexus register` publishes to; each message wakes a company reload.
+    #[arg(long, env = "KAFKA_TICKERS_TOPIC", default_value = registry::TICKERS_TOPIC)]
+    tickers_topic: String,
+
+    /// Seconds between company reloads without a registration: the fallback
+    /// when a registration message is missed, and the retry of companies
+    /// Saxo could not resolve.
+    #[arg(long, env = "COMPANY_RELOAD_INTERVAL", default_value = "300")]
+    company_reload_interval: u64,
 }
 
 const SAXO_TOKEN_SOURCE: &str = "saxo";
@@ -293,35 +313,26 @@ fn is_transient_failure(e: &anyhow::Error) -> bool {
 }
 
 /// One pass over every registered Nordic instrument. Failures are logged and
-/// counted and never propagate. Its company reload also refreshes the quote
-/// path's Uic map (`quote_uics`).
+/// counted and never propagate. It starts with a company reload, which also
+/// refreshes the quote path's Uic map and the unresolved-instrument metrics.
 async fn daily_bars_sweep(
-    pool: &sqlx::PgPool,
-    resolver: &UicResolver,
+    companies: &Companies,
     client: &mut ChartClient,
     sink: &dyn BarSink,
-    shared_token: &SharedToken,
-    mics: &[String],
-    quote_uics: &UicMap,
 ) -> SweepResult {
     let started = std::time::Instant::now();
-    let out =
-        daily_bars_sweep_inner(pool, resolver, client, sink, shared_token, mics, quote_uics).await;
+    let out = daily_bars_sweep_inner(companies, client, sink).await;
     histogram!("saxo_daily_bars_sweep_duration_seconds").record(started.elapsed().as_secs_f64());
     out
 }
 
 async fn daily_bars_sweep_inner(
-    pool: &sqlx::PgPool,
-    resolver: &UicResolver,
+    companies: &Companies,
     client: &mut ChartClient,
     sink: &dyn BarSink,
-    shared_token: &SharedToken,
-    mics: &[String],
-    quote_uics: &UicMap,
 ) -> SweepResult {
-    let tickers = match load_saxo_instruments(pool, mics).await {
-        Ok(t) => t,
+    let reload = match companies.reload("sweep").await {
+        Ok(r) => r,
         Err(e) => {
             error!(error = %e, "daily bars: failed to load Nordic instruments");
             counter!("saxo_daily_bars_failures_total").increment(1);
@@ -331,106 +342,106 @@ async fn daily_bars_sweep_inner(
             };
         }
     };
-    gauge!("saxo_daily_bars_sweep_instruments").set(tickers.len() as f64);
-    let registered: Vec<(String, String)> = tickers
-        .iter()
-        .map(|i| (i.ticker.clone(), i.exchange_mic.clone()))
-        .collect();
-    daily_bars::zero_deregistered(&registered);
-    prune_quote_uics(quote_uics, &tickers);
+    gauge!("saxo_daily_bars_sweep_instruments").set(reload.registered.len() as f64);
+    daily_bars::zero_deregistered(&reload.registered);
     let mut out = SweepResult::default();
-    for inst in &tickers {
-        let ticker = &inst.ticker;
-        let access_token = shared_token.lock().unwrap().access_token.clone();
-        let resolved = match resolver
-            .resolve_with_cfd_check(&inst.query(), &access_token)
-            .await
+    for (_, e) in &reload.unresolved {
+        out.failures += 1;
+        out.transient += usize::from(e.is_transient());
+        counter!("saxo_daily_bars_failures_total").increment(1);
+    }
+    for (inst, resolved) in &reload.resolved {
+        if let Some(transient) =
+            sync_daily_bars(&companies.pool, client, sink, &instrument(inst, resolved)).await
         {
-            Ok(r) => r,
-            Err(e) => {
-                out.failures += 1;
-                out.transient += usize::from(e.is_transient());
-                counter!("saxo_daily_bars_failures_total").increment(1);
-                error!(ticker, exchange_mic = %inst.exchange_mic, error = error_chain(&e),
-                       transient = e.is_transient(), "daily bars: Uic resolution failed");
-                continue;
-            }
-        };
-        store_quote_uic(quote_uics, inst, resolved.uic);
-        let instrument = Instrument {
-            ticker: ticker.clone(),
-            exchange_mic: inst.exchange_mic.clone(),
-            uic: resolved.uic,
-            // Saxo's currency, which is what the prices are quoted in.
-            currency: resolved.currency,
-        };
-        if let Err(e) =
-            daily_bars::sync_instrument(pool, client, sink, &instrument, Utc::now()).await
-        {
-            let transient = is_transient_failure(&e);
             out.failures += 1;
             out.transient += usize::from(transient);
-            counter!("saxo_daily_bars_failures_total").increment(1);
-            // `{:#}`: the whole anyhow chain, not only the outermost context.
-            error!(
-                ticker,
-                exchange_mic = %inst.exchange_mic,
-                error = format!("{e:#}"),
-                transient,
-                "daily bars: sync failed"
-            );
         }
     }
-    if out.failures == 0 && !tickers.is_empty() {
+    if out.failures == 0 && !reload.registered.is_empty() {
         gauge!("saxo_daily_bars_last_success_timestamp").set(Utc::now().timestamp() as f64);
     }
     out
 }
 
+/// The daily-bar instrument of a resolved company.
+fn instrument(inst: &SaxoInstrument, resolved: &ResolvedUic) -> Instrument {
+    Instrument {
+        ticker: inst.ticker.clone(),
+        exchange_mic: inst.exchange_mic.clone(),
+        uic: resolved.uic,
+        // Saxo's currency, which is what the prices are quoted in.
+        currency: resolved.currency.clone(),
+    }
+}
+
+/// Syncs one instrument's daily bars (the full backfill on first sight).
+/// Returns `None` on success, else whether the failure may go away.
+async fn sync_daily_bars(
+    pool: &sqlx::PgPool,
+    client: &mut ChartClient,
+    sink: &dyn BarSink,
+    instrument: &Instrument,
+) -> Option<bool> {
+    let e = daily_bars::sync_instrument(pool, client, sink, instrument, Utc::now())
+        .await
+        .err()?;
+    let transient = is_transient_failure(&e);
+    counter!("saxo_daily_bars_failures_total").increment(1);
+    // `{:#}`: the whole anyhow chain, not only the outermost context.
+    error!(
+        ticker = %instrument.ticker,
+        exchange_mic = %instrument.exchange_mic,
+        error = format!("{e:#}"),
+        transient,
+        "daily bars: sync failed"
+    );
+    Some(transient)
+}
+
+/// Capacity of the queue of newly resolved companies from the company reloads
+/// to the daily-bar task. A batch that does not fit waits for the next sweep.
+const NEW_INSTRUMENTS_QUEUE: usize = 16;
+
 /// Runs the daily-bar sync on startup and then every day at 18:30 Stockholm
-/// time. Independent of the WebSocket loop: each sweep is its own task, so even
-/// a panic can only end that sweep.
-#[allow(clippy::too_many_arguments)]
+/// time, and between sweeps syncs each company a company reload newly resolved
+/// (its 2015 backfill starts within seconds instead of at the next sweep).
+/// Independent of the WebSocket loop: each sweep is its own task, so even a
+/// panic can only end that sweep.
 async fn run_daily_bars(
-    pool: sqlx::PgPool,
+    companies: Companies,
     http: reqwest::Client,
-    resolver: Arc<UicResolver>,
     api_base: String,
     chart_version: String,
-    shared_token: SharedToken,
     sink: Arc<KafkaBarSink>,
-    mics: Vec<String>,
-    quote_uics: UicMap,
+    mut new_instruments: mpsc::Receiver<Vec<Instrument>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let chart_client = {
+        let (http, api_base, chart_version, shared_token) = (
+            http.clone(),
+            api_base.clone(),
+            chart_version.clone(),
+            companies.shared_token.clone(),
+        );
+        move || {
+            ChartClient::new(
+                http.clone(),
+                &api_base,
+                shared_token.clone(),
+                CHART_MIN_INTERVAL,
+            )
+            .with_version(chart_version.clone())
+        }
+    };
     let mut retry = sweep_backoff().build();
     loop {
         let sweep = {
-            let (pool, http, api_base, chart_version, shared_token, sink, resolver, mics) = (
-                pool.clone(),
-                http.clone(),
-                api_base.clone(),
-                chart_version.clone(),
-                shared_token.clone(),
-                sink.clone(),
-                resolver.clone(),
-                mics.clone(),
-            );
-            let quote_uics = quote_uics.clone();
+            let (companies, sink, chart_client) =
+                (companies.clone(), sink.clone(), chart_client.clone());
             tokio::spawn(async move {
-                let mut client =
-                    ChartClient::new(http, &api_base, shared_token.clone(), CHART_MIN_INTERVAL)
-                        .with_version(chart_version);
-                daily_bars_sweep(
-                    &pool,
-                    &resolver,
-                    &mut client,
-                    sink.as_ref(),
-                    &shared_token,
-                    &mics,
-                    &quote_uics,
-                )
-                .await
+                let mut client = chart_client();
+                daily_bars_sweep(&companies, &mut client, sink.as_ref()).await
             })
         };
         // Retry early only if a failure may go away; permanent failures (a 4xx,
@@ -478,8 +489,249 @@ async fn run_daily_bars(
             info!(retry_in = ?wait, "daily bars sweep had failures, retrying");
             wait
         };
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                Some(batch) = new_instruments.recv() => {
+                    let (pool, sink, chart_client) =
+                        (companies.pool.clone(), sink.clone(), chart_client.clone());
+                    let synced = tokio::spawn(async move {
+                        let mut client = chart_client();
+                        for inst in &batch {
+                            info!(ticker = %inst.ticker, exchange_mic = %inst.exchange_mic,
+                                  uic = inst.uic, "daily bars: syncing a newly resolved instrument");
+                            sync_daily_bars(&pool, &mut client, sink.as_ref(), inst).await;
+                        }
+                    })
+                    .await;
+                    if let Err(e) = synced {
+                        counter!("saxo_daily_bars_failures_total").increment(1);
+                        error!(error = %e, "daily bars: sync of newly resolved instruments died");
+                    }
+                }
+                _ = shutdown.changed() => return,
+            }
+        }
+    }
+}
+
+/// What one company reload found.
+#[derive(Debug, Default)]
+struct Reload {
+    /// `(ticker, exchange_mic)` of every registered company on the MICs.
+    registered: Vec<(String, String)>,
+    /// The companies with a Uic.
+    resolved: Vec<(SaxoInstrument, ResolvedUic)>,
+    /// The companies that got a Uic, or a different one, in this reload.
+    newly_resolved: Vec<(SaxoInstrument, ResolvedUic)>,
+    /// The companies Saxo could not resolve, with why.
+    unresolved: Vec<(SaxoInstrument, UicResolverError)>,
+}
+
+/// Loads the registered companies and resolves each on Saxo: the one place a
+/// company gets its Uic, shared by the startup warm-up, every daily-bar sweep,
+/// the registration listener and the reload interval.
+#[derive(Clone)]
+struct Companies {
+    pool: sqlx::PgPool,
+    resolver: Arc<UicResolver>,
+    shared_token: SharedToken,
+    quote_uics: UicMap,
+    mics: Vec<String>,
+    /// Companies with a `saxo_instrument_unresolved` series of 1, to set it
+    /// back to 0 once they resolve or are unregistered.
+    unresolved_series: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+    /// One reload at a time.
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Companies {
+    /// Resolves every registered company (cached ones cost nothing; failures
+    /// are never cached, so an unresolved company is asked again, and one
+    /// whose ISIN changed is looked up with the new ISIN), keeps the quote
+    /// path's map current, and sets the unresolved-instrument metrics.
+    /// `trigger` names the caller in the logs.
+    async fn reload(&self, trigger: &'static str) -> anyhow::Result<Reload> {
+        let _one = self.lock.lock().await;
+        let instruments = load_saxo_instruments(&self.pool, &self.mics).await?;
+        prune_quote_uics(&self.quote_uics, &instruments);
+        let mut out = Reload {
+            registered: instruments
+                .iter()
+                .map(|i| (i.ticker.clone(), i.exchange_mic.clone()))
+                .collect(),
+            ..Reload::default()
+        };
+        for inst in instruments {
+            let access_token = self.shared_token.lock().unwrap().access_token.clone();
+            match self
+                .resolver
+                .resolve_with_cfd_check(&inst.query(), &access_token)
+                .await
+            {
+                Ok(r) => {
+                    if store_quote_uic(&self.quote_uics, &inst, r.uic) {
+                        out.newly_resolved.push((inst.clone(), r.clone()));
+                    }
+                    out.resolved.push((inst, r));
+                }
+                Err(e) => {
+                    warn!(
+                        key = inst.key(),
+                        isin = ?inst.isin,
+                        trigger,
+                        error = error_chain(&e),
+                        transient = e.is_transient(),
+                        "Saxo instrument unresolved: no Uic, so no daily bars and no quotes \
+                         (for a share class: nexus register <TICKER> --mic <MIC> --isin <ISIN>)"
+                    );
+                    out.unresolved.push((inst, e));
+                }
+            }
+        }
+        gauge!("saxo_quote_instruments").set(
+            self.quote_uics
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .len() as f64,
+        );
+        self.publish_unresolved(&out.unresolved);
+        Ok(out)
+    }
+
+    /// Sets `saxo_unresolved_instruments` and one `saxo_instrument_unresolved`
+    /// series per company (1 while unresolved, 0 afterwards).
+    fn publish_unresolved(&self, unresolved: &[(SaxoInstrument, UicResolverError)]) {
+        gauge!("saxo_unresolved_instruments").set(unresolved.len() as f64);
+        let now: std::collections::HashSet<(String, String)> = unresolved
+            .iter()
+            .map(|(i, _)| (i.ticker.clone(), i.exchange_mic.clone()))
+            .collect();
+        let mut series = self
+            .unresolved_series
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (ticker, exchange_mic) in series.difference(&now) {
+            gauge!("saxo_instrument_unresolved", "ticker" => ticker.clone(),
+                   "exchange_mic" => exchange_mic.clone())
+            .set(0.0);
+        }
+        for (ticker, exchange_mic) in &now {
+            gauge!("saxo_instrument_unresolved", "ticker" => ticker.clone(),
+                   "exchange_mic" => exchange_mic.clone())
+            .set(1.0);
+        }
+        series.extend(now);
+    }
+}
+
+/// A company reload outside the daily-bar sweep: brings `companies` in line
+/// with `company.tickers` first (when `brokers` is set), then reloads, and
+/// hands the newly resolved companies to the daily-bar task for their
+/// backfill.
+async fn reload_and_hand_over(
+    companies: &Companies,
+    brokers: Option<&str>,
+    topic: &str,
+    new_instruments: &mpsc::Sender<Vec<Instrument>>,
+    trigger: &'static str,
+) {
+    registry::sync_or_warn(&companies.pool, brokers, topic).await;
+    let reload = match companies.reload(trigger).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(trigger, error = %e, "company reload failed");
+            return;
+        }
+    };
+    if reload.newly_resolved.is_empty() {
+        return;
+    }
+    info!(
+        trigger,
+        instruments = ?reload.newly_resolved.iter().map(|(i, _)| i.key()).collect::<Vec<_>>(),
+        "company reload resolved new instruments; their daily bars sync now"
+    );
+    let batch = reload
+        .newly_resolved
+        .iter()
+        .map(|(i, r)| instrument(i, r))
+        .collect();
+    if let Err(e) = new_instruments.try_send(batch) {
+        warn!(error = %e, "daily-bar task busy; the newly resolved instruments sync at the next sweep");
+    }
+}
+
+/// Reloads the companies on every registration (`registrations`, woken by
+/// [`run_registration_listener`]) and every `every`.
+async fn run_company_reloads(
+    companies: Companies,
+    brokers: String,
+    topic: String,
+    every: Duration,
+    mut registrations: mpsc::Receiver<()>,
+    new_instruments: mpsc::Sender<Vec<Instrument>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut tick = interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is immediate; the startup warm-up has just reloaded.
+    tick.tick().await;
+    loop {
+        let trigger = tokio::select! {
+            Some(()) = registrations.recv() => "registration",
+            _ = tick.tick() => "interval",
+            _ = shutdown.changed() => return,
+        };
+        reload_and_hand_over(
+            &companies,
+            Some(&brokers),
+            &topic,
+            &new_instruments,
+            trigger,
+        )
+        .await;
+    }
+}
+
+/// A consumer of `topic`'s only partition from its end, without a group
+/// offset: it only wakes reloads, which read the whole topic themselves.
+fn registration_consumer(brokers: &str, topic: &str) -> anyhow::Result<StreamConsumer> {
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .set(
+            "group.id",
+            format!("saxo-stream-registrations-{}", std::process::id()),
+        )
+        .set("enable.auto.commit", "false")
+        .create()
+        .context("creating the registration consumer")?;
+    let mut tpl = TopicPartitionList::new();
+    tpl.add_partition_offset(topic, 0, Offset::End)?;
+    consumer.assign(&tpl)?;
+    Ok(consumer)
+}
+
+/// Wakes a company reload for every message on `company.tickers`. Never does
+/// the reload itself: `wake` holds one pending reload, so a burst of
+/// registrations coalesces into one and the consumer never waits.
+async fn run_registration_listener(
+    consumer: StreamConsumer,
+    wake: mpsc::Sender<()>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
         tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
+            msg = consumer.recv() => match msg {
+                Ok(_) => {
+                    let _ = wake.try_send(());
+                }
+                Err(e) => {
+                    warn!(error = %e, "registration listener: Kafka error");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            },
             _ = shutdown.changed() => return,
         }
     }
@@ -824,12 +1076,16 @@ async fn bootstrap_from_registration(
     Ok((initial, auth))
 }
 
-/// Puts `inst`'s Uic into the quote path's map.
-fn store_quote_uic(uics: &UicMap, inst: &SaxoInstrument, uic: u64) {
-    uics.write().unwrap_or_else(|e| e.into_inner()).insert(
-        saxo_quotes::key(&inst.ticker, &inst.exchange_mic),
-        QuoteInstrument { uic },
-    );
+/// Puts `inst`'s Uic into the quote path's map; true when the map had no Uic,
+/// or another one, for it.
+fn store_quote_uic(uics: &UicMap, inst: &SaxoInstrument, uic: u64) -> bool {
+    uics.write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            saxo_quotes::key(&inst.ticker, &inst.exchange_mic),
+            QuoteInstrument { uic },
+        )
+        .is_none_or(|old| old.uic != uic)
 }
 
 /// Drops every company from the quote path's map that is not in `registered`,
@@ -844,50 +1100,6 @@ fn prune_quote_uics(uics: &UicMap, registered: &[SaxoInstrument]) -> usize {
     map.retain(|k, _| keys.contains(k));
     gauge!("saxo_quote_instruments").set(map.len() as f64);
     map.len()
-}
-
-/// The startup warm-up of the quote path's Uic map: resolves every registered
-/// company on `mics`, each Uic going into the map as soon as it resolves. Later
-/// company reloads (each daily-bar sweep) keep the map current.
-async fn warm_quote_uics(
-    pool: &sqlx::PgPool,
-    resolver: &UicResolver,
-    shared_token: &SharedToken,
-    uics: &UicMap,
-    mics: &[String],
-) {
-    let instruments = match load_saxo_instruments(pool, mics).await {
-        Ok(i) => i,
-        Err(e) => {
-            error!(error = %e, "quotes: failed to load registered companies for the warm-up");
-            return;
-        }
-    };
-    let mut failed = 0usize;
-    for inst in &instruments {
-        let access_token = shared_token.lock().unwrap().access_token.clone();
-        match resolver
-            .resolve_with_cfd_check(&inst.query(), &access_token)
-            .await
-        {
-            Ok(r) => store_quote_uic(uics, inst, r.uic),
-            Err(e) => {
-                failed += 1;
-                warn!(
-                    key = inst.key(),
-                    error = error_chain(&e),
-                    "quotes: Uic resolution failed"
-                );
-            }
-        }
-    }
-    let resolved = prune_quote_uics(uics, &instruments);
-    info!(
-        resolved,
-        registered = instruments.len(),
-        failed,
-        "quotes: Uic map warm"
-    );
 }
 
 /// Resolves a pair the quote handler did not know, if it is a registered
@@ -935,7 +1147,7 @@ async fn resolve_unknown_quote_pair(
                 uic = r.uic,
                 "quotes: resolved a newly asked-for company"
             );
-            store_quote_uic(uics, &inst, r.uic);
+            let _ = store_quote_uic(uics, &inst, r.uic);
             gauge!("saxo_quote_instruments")
                 .set(uics.read().unwrap_or_else(|e| e.into_inner()).len() as f64);
         }
@@ -1201,6 +1413,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    registry::sync_or_warn(&pool, Some(&args.kafka_brokers), &args.tickers_topic).await;
     let tickers = load_saxo_instruments(&pool, &saxo_mics)
         .await
         .unwrap_or_default();
@@ -1208,7 +1421,7 @@ async fn main() -> anyhow::Result<()> {
         warn!(
             mics = ?saxo_mics,
             "no Nordic instruments registered yet — register via: nexus register GOMX.ST; \
-             each daily-bar sweep reloads the list"
+             a registration reloads the list within seconds"
         );
     } else {
         info!(count = tickers.len(), per_mic = ?count_per_mic(&saxo_mics, &tickers),
@@ -1360,33 +1573,68 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    let companies = Companies {
+        pool: pool.clone(),
+        resolver: uic_resolver.clone(),
+        shared_token: shared_token.clone(),
+        quote_uics: quote_uics.clone(),
+        mics: saxo_mics.clone(),
+        unresolved_series: Arc::default(),
+        lock: Arc::default(),
+    };
+    let (new_instruments_tx, new_instruments_rx) = mpsc::channel(NEW_INSTRUMENTS_QUEUE);
     let daily_bars = run_daily_bars(
-        pool.clone(),
+        companies.clone(),
         http.clone(),
-        uic_resolver.clone(),
         args.saxo_api_base.clone(),
         args.saxo_chart_version.clone(),
-        shared_token.clone(),
         Arc::new(KafkaBarSink {
             producer: producer.clone(),
             topic: args.daily_bars_topic.clone(),
         }),
-        saxo_mics.clone(),
-        quote_uics.clone(),
+        new_instruments_rx,
         shutdown_rx.clone(),
     );
-    {
-        let (pool, resolver, shared_token, mics) = (
-            pool.clone(),
-            uic_resolver.clone(),
-            shared_token.clone(),
-            saxo_mics.clone(),
-        );
-        tokio::spawn(async move {
-            warm_quote_uics(&pool, &resolver, &shared_token, &quote_uics, &mics).await;
-            daily_bars.await;
-        });
+    let (wake_tx, wake_rx) = mpsc::channel::<()>(1);
+    match registration_consumer(&args.kafka_brokers, &args.tickers_topic) {
+        Ok(consumer) => {
+            tokio::spawn(run_registration_listener(
+                consumer,
+                wake_tx,
+                shutdown_rx.clone(),
+            ));
+        }
+        Err(e) => error!(
+            error = format!("{e:#}"),
+            "registration listener not started; companies reload every COMPANY_RELOAD_INTERVAL"
+        ),
     }
+    let reloads = run_company_reloads(
+        companies.clone(),
+        args.kafka_brokers.clone(),
+        args.tickers_topic.clone(),
+        Duration::from_secs(args.company_reload_interval.max(30)),
+        wake_rx,
+        new_instruments_tx,
+        shutdown_rx.clone(),
+    );
+    tokio::spawn(async move {
+        // The startup warm-up of the quote path's Uic map, before the first
+        // sweep; the reloads start after it, so it alone counts as the first.
+        match companies.reload("startup").await {
+            Ok(r) => info!(
+                resolved = r.resolved.len(),
+                registered = r.registered.len(),
+                unresolved = r.unresolved.len(),
+                "quotes: Uic map warm"
+            ),
+            Err(e) => {
+                error!(error = %e, "quotes: failed to load registered companies for the warm-up")
+            }
+        }
+        tokio::spawn(reloads);
+        daily_bars.await;
+    });
 
     info!("token refresh and daily-bar sync running");
     let mut shutdown = shutdown_rx.clone();
@@ -1988,5 +2236,164 @@ mod tests {
             .await
             .expect("load_refresh_token failed");
         assert_eq!(persisted.as_deref(), Some(VALID_REFRESH_TOKEN));
+    }
+}
+
+#[cfg(test)]
+mod company_reload_tests {
+    use super::*;
+    use model::generated::{DailyBar, TickerRegistration};
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const ISIN: &str = "SE0000115446";
+
+    /// Saxo's reference data: nothing for the ticker text (`ABC-B`, `ABC B`)
+    /// or as a CFD, one stock on the Stockholm exchange for the ISIN.
+    async fn saxo() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ref/v1/instruments"))
+            .and(query_param("Keywords", ISIN))
+            .and(query_param("AssetTypes", "Stock"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"Data":[{"Identifier":4711,"AssetType":"Stock","ExchangeId":"SSE","CurrencyCode":"SEK","Symbol":"ABCb:xsto"}]}"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ref/v1/instruments"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"Data":[]}"#))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/chart/v1/charts"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"Data":[]}"#))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn token() -> SharedToken {
+        Arc::new(Mutex::new(SaxoToken {
+            access_token: "t".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        }))
+    }
+
+    fn companies(pool: &sqlx::PgPool, server: &MockServer) -> Companies {
+        Companies {
+            pool: pool.clone(),
+            resolver: Arc::new(
+                UicResolver::new(reqwest::Client::new(), server.uri())
+                    .with_retry(alpha::saxo::RetryPolicy::NONE),
+            ),
+            shared_token: token(),
+            quote_uics: Arc::default(),
+            mics: vec!["XSTO".into()],
+            unresolved_series: Arc::default(),
+            lock: Arc::default(),
+        }
+    }
+
+    fn registration(isin: &str) -> Vec<registry::Listing> {
+        registry::replay([TickerRegistration {
+            ticker: "ABC-B".into(),
+            exchange_mic: "XSTO".into(),
+            currency: "SEK".into(),
+            isin: isin.into(),
+            ..Default::default()
+        }])
+        .active
+    }
+
+    struct NoSink;
+
+    #[async_trait::async_trait]
+    impl BarSink for NoSink {
+        async fn publish(&self, _: &DailyBar) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// NEX-337: a share class registered without an ISIN stays unresolved and
+    /// is counted; registering it again with its ISIN resolves it at the next
+    /// reload (no restart, no cached failure), puts it in the quote map and
+    /// hands it to the daily-bar task, whose sync backfills it.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_new_isin_resolves_at_the_next_reload_and_starts_the_backfill(
+        pool: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let server = saxo().await;
+        let companies = companies(&pool, &server);
+        registry::upsert_listings(&pool, &registration("")).await?;
+
+        let first = companies.reload("startup").await?;
+        assert_eq!(first.registered.len(), 1);
+        assert!(first.resolved.is_empty() && first.newly_resolved.is_empty());
+        assert!(matches!(
+            first.unresolved[0].1,
+            UicResolverError::NotFound(_)
+        ));
+        assert!(companies
+            .unresolved_series
+            .lock()
+            .unwrap()
+            .contains(&("ABC-B".to_string(), "XSTO".to_string())));
+
+        registry::upsert_listings(&pool, &registration(ISIN)).await?;
+        let (tx, mut rx) = mpsc::channel(NEW_INSTRUMENTS_QUEUE);
+        reload_and_hand_over(&companies, None, "company.tickers", &tx, "registration").await;
+        let batch = rx
+            .try_recv()
+            .expect("the newly resolved company is handed over");
+        assert_eq!(batch.len(), 1);
+        assert_eq!((batch[0].ticker.as_str(), batch[0].uic), ("ABC-B", 4711));
+        let key = saxo_quotes::key("ABC-B", "XSTO");
+        assert_eq!(
+            companies
+                .quote_uics
+                .read()
+                .unwrap()
+                .get(&key)
+                .map(|q| q.uic),
+            Some(4711)
+        );
+
+        let again = companies.reload("interval").await?;
+        assert!(again.unresolved.is_empty() && again.newly_resolved.is_empty());
+        assert_eq!(again.resolved.len(), 1, "resolved, not handed over twice");
+
+        let mut client = ChartClient::new(
+            reqwest::Client::new(),
+            server.uri(),
+            companies.shared_token.clone(),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            sync_daily_bars(&pool, &mut client, &NoSink, &batch[0]).await,
+            None
+        );
+        let state = daily_bars::load_state(&pool, "ABC-B", "XSTO")
+            .await?
+            .expect("the backfill recorded its progress");
+        assert_eq!(state.backfilled_from, Some(daily_bars::backfill_floor()));
+        Ok(())
+    }
+
+    /// An unregistered company is no longer counted as unresolved.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_unregistered_company_leaves_the_unresolved_set(
+        pool: sqlx::PgPool,
+    ) -> anyhow::Result<()> {
+        let server = saxo().await;
+        let companies = companies(&pool, &server);
+        registry::upsert_listings(&pool, &registration("")).await?;
+        assert_eq!(companies.reload("startup").await?.unresolved.len(), 1);
+
+        registry::delete_listings(&pool, &[("ABC-B".into(), "XSTO".into())]).await?;
+        let after = companies.reload("registration").await?;
+        assert!(after.registered.is_empty() && after.unresolved.is_empty());
+        Ok(())
     }
 }

@@ -21,6 +21,9 @@ pub struct Mappings {
     pub mfn_slug: Option<String>,
     pub fi_issuer: Option<String>,
     pub isin: Option<String>,
+    /// The valid ISINs the MFN company lists when none was taken because it
+    /// lists several (one per share class); empty otherwise.
+    pub isin_candidates: Vec<String>,
 }
 
 /// Values given on the command line, which skip the matching lookup.
@@ -28,6 +31,41 @@ pub struct Mappings {
 pub struct Overrides {
     pub mfn_slug: Option<String>,
     pub fi_issuer: Option<String>,
+    /// ISIN of the listing; replaces whatever MFN lists.
+    pub isin: Option<String>,
+}
+
+/// Whether `ticker` names one share class of an issuer: a `-<class>` suffix
+/// after a non-empty symbol (`VOLV-B`, `NOVO-B`).
+pub fn is_share_class_ticker(ticker: &str) -> bool {
+    ticker
+        .rsplit_once('-')
+        .is_some_and(|(symbol, class)| !symbol.is_empty() && !class.is_empty())
+}
+
+/// The warning `nexus register` prints when it sends no ISIN for a share-class
+/// ticker because MFN lists several: Saxo can then only search the ticker
+/// text, which does not find every share class.
+pub fn isin_warning(ticker: &str, exchange_mic: &str, m: &Mappings) -> Option<String> {
+    if m.isin.is_some() || m.isin_candidates.len() < 2 || !is_share_class_ticker(ticker) {
+        return None;
+    }
+    Some(format!(
+        "{ticker} ({exchange_mic}): no ISIN sent, MFN lists several ({}) and cannot tell which \
+         is this share class. Saxo may not find the instrument by its ticker; register again \
+         with the right one: nexus register {ticker} --mic {exchange_mic} --isin <ISIN>",
+        m.isin_candidates.join(", ")
+    ))
+}
+
+/// The normalised ISIN given with `--isin`, or an error when it is not valid.
+pub fn parse_isin(input: &str) -> anyhow::Result<String> {
+    let isin = input.trim().to_uppercase();
+    if model::isin::is_valid(&isin) {
+        Ok(isin)
+    } else {
+        anyhow::bail!("'{input}' is not a valid ISIN (12 characters with a correct check digit)")
+    }
 }
 
 /// A company as MFN's company search returns it.
@@ -54,6 +92,21 @@ impl MfnCompany {
         {
             [only] => Some(only.to_string()),
             _ => None,
+        }
+    }
+
+    /// Every valid ISIN the company lists, when it lists more than one.
+    fn isin_candidates(&self) -> Vec<String> {
+        let valid: Vec<String> = self
+            .isins
+            .iter()
+            .filter(|i| model::isin::is_valid(i))
+            .cloned()
+            .collect();
+        if valid.len() > 1 {
+            valid
+        } else {
+            Vec::new()
         }
     }
 
@@ -184,7 +237,10 @@ impl Lookup {
         overrides: &Overrides,
         chooser: &mut dyn Chooser,
     ) -> Mappings {
-        let mut out = Mappings::default();
+        let mut out = Mappings {
+            isin: overrides.isin.clone(),
+            ..Mappings::default()
+        };
         if !is_nordic(exchange_mic) {
             return out;
         }
@@ -203,6 +259,10 @@ impl Lookup {
                     slug.clone(),
                     found.as_ref().map(|c| c.name.clone()),
                     found.as_ref().and_then(MfnCompany::isin),
+                    found
+                        .as_ref()
+                        .map(MfnCompany::isin_candidates)
+                        .unwrap_or_default(),
                 ))
             }
             None => match self.search_mfn(ticker).await {
@@ -229,7 +289,14 @@ impl Lookup {
                                 .map(|i| candidates[i])
                         }
                     };
-                    chosen.map(|c| (c.slug.clone(), Some(c.name.clone()), c.isin()))
+                    chosen.map(|c| {
+                        (
+                            c.slug.clone(),
+                            Some(c.name.clone()),
+                            c.isin(),
+                            c.isin_candidates(),
+                        )
+                    })
                 }
                 Err(e) => {
                     eprintln!("  ! {label}: {e:#}; reports need mfn_slug (--mfn-slug)");
@@ -237,10 +304,13 @@ impl Lookup {
                 }
             },
         };
-        if let Some((slug, name, isin)) = company {
+        if let Some((slug, name, isin, candidates)) = company {
             out.mfn_slug = Some(slug);
             out.name = name;
-            out.isin = isin;
+            if out.isin.is_none() {
+                out.isin = isin;
+                out.isin_candidates = candidates;
+            }
         }
 
         if uses_fi_register(exchange_mic) {
@@ -513,7 +583,95 @@ mod tests {
         assert_eq!(m.mfn_slug.as_deref(), Some("volvo"));
         assert_eq!(m.fi_issuer.as_deref(), Some("AB Volvo (publ)"));
         assert_eq!(m.isin, None, "two share classes, so no ISIN");
+        assert_eq!(m.isin_candidates, ["SE0000115420", "SE0000115446"]);
         assert_eq!(chooser.asked.len(), 1, "only the FI issuer was ambiguous");
+        let warning = isin_warning("VOLV-B", "XSTO", &m).expect("a share class without an ISIN");
+        assert!(warning.contains("SE0000115420, SE0000115446"), "{warning}");
+        assert!(
+            warning.contains("nexus register VOLV-B --mic XSTO --isin <ISIN>"),
+            "{warning}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_given_isin_replaces_mfns_and_silences_the_warning() {
+        let server = server_with(
+            "VOLV-B",
+            r#"[{"slug":"volvo","name":"Volvo","tickers":["XSTO:VOLV A","XSTO:VOLV B"],
+                 "isins":["SE0000115420","SE0000115446"]}]"#,
+        )
+        .await;
+        Mock::given(method("GET"))
+            .and(path(FI_AUTOCOMPLETE))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(r#"["AB Volvo (publ)"]"#, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let lookup = Lookup::with_bases(reqwest::Client::new(), &server.uri(), &server.uri());
+        let overrides = Overrides {
+            isin: Some("SE0000115446".into()),
+            ..Overrides::default()
+        };
+        let m = lookup
+            .mappings("VOLV-B", "XSTO", &overrides, &mut scripted(&[]))
+            .await;
+        assert_eq!(m.isin.as_deref(), Some("SE0000115446"));
+        assert!(m.isin_candidates.is_empty());
+        assert_eq!(
+            m.mfn_slug.as_deref(),
+            Some("volvo"),
+            "the other lookups still run"
+        );
+        assert_eq!(isin_warning("VOLV-B", "XSTO", &m), None);
+
+        let failed = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&failed)
+            .await;
+        let lookup = Lookup::with_bases(reqwest::Client::new(), &failed.uri(), &failed.uri());
+        let m = lookup
+            .mappings("VOLV-B", "XSTO", &overrides, &mut scripted(&[]))
+            .await;
+        assert_eq!(
+            m.isin.as_deref(),
+            Some("SE0000115446"),
+            "kept when MFN is down"
+        );
+    }
+
+    #[test]
+    fn only_share_class_tickers_without_an_isin_are_warned_about() {
+        let several = Mappings {
+            isin_candidates: vec!["SE0000115420".into(), "SE0000115446".into()],
+            ..Mappings::default()
+        };
+        assert!(isin_warning("VOLV-B", "XSTO", &several).is_some());
+        assert_eq!(
+            isin_warning("VOLV", "XSTO", &several),
+            None,
+            "no class suffix"
+        );
+        let chosen = Mappings {
+            isin: Some("SE0000115446".into()),
+            ..several.clone()
+        };
+        assert_eq!(isin_warning("VOLV-B", "XSTO", &chosen), None);
+        assert_eq!(isin_warning("VOLV-B", "XSTO", &Mappings::default()), None);
+
+        assert!(is_share_class_ticker("ATCO-B") && is_share_class_ticker("ALIV-SDB"));
+        assert!(!is_share_class_ticker("GOMX"));
+        assert!(!is_share_class_ticker("-B") && !is_share_class_ticker("ATCO-"));
+    }
+
+    #[test]
+    fn isins_are_validated_and_normalised() {
+        assert_eq!(parse_isin(" se0000115446 ").unwrap(), "SE0000115446");
+        for bad in ["SE0000115447", "SE000011544", "ATCO-B", ""] {
+            assert!(parse_isin(bad).is_err(), "{bad}");
+        }
     }
 
     /// NEX-211 snapshot: only a Swedish listing consults FI's insider register.
@@ -563,7 +721,7 @@ mod tests {
         let lookup = Lookup::with_bases(reqwest::Client::new(), &server.uri(), &server.uri());
         let overrides = Overrides {
             mfn_slug: Some("torm".into()),
-            fi_issuer: None,
+            ..Overrides::default()
         };
         let mut chooser = scripted(&[]);
         let m = lookup
