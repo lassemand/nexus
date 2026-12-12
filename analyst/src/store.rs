@@ -246,6 +246,8 @@ pub struct RunRecord {
     pub transcript: Option<Transcript>,
     /// Why the run failed, when the Job said so in a machine-readable way.
     pub failure_reason: Option<FailureReason>,
+    /// When the usage limit resets, if Claude Code reported it (`rate_limit_resets_at`).
+    pub rate_limit_resets_at: Option<DateTime<Utc>>,
 }
 
 /// Why a run failed, as the Job reports it in `failure_reason` and as
@@ -545,6 +547,16 @@ impl Store {
         }))
     }
 
+    /// When a preparation run started.
+    pub async fn prep_run_started_at(&self, run_id: i64) -> Result<DateTime<Utc>, sqlx::Error> {
+        let (at,): (DateTime<Utc>,) =
+            sqlx::query_as("SELECT started_at FROM prep_runs WHERE id = $1")
+                .bind(run_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(at)
+    }
+
     /// Records the Job, the upload token's hash and the image a launcher started.
     pub async fn set_run_launch(
         &self,
@@ -738,6 +750,27 @@ impl Store {
         .bind(retry_after)
         .bind(reset_attempts)
         .bind(prepared_for_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Puts a `preparing` target back to `waiting` after its Job hit a usage
+    /// limit: due again at `retry_after`, and the attempt it used is given back.
+    pub async fn requeue_rate_limited_target(
+        &self,
+        id: i64,
+        retry_after: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE report_targets SET status = 'waiting', retry_after = $2,
+                    prep_attempts = GREATEST(prep_attempts - 1, 0), updated_at = $3
+             WHERE id = $1 AND status = 'preparing'",
+        )
+        .bind(id)
+        .bind(retry_after)
         .bind(now)
         .execute(&self.pool)
         .await?;

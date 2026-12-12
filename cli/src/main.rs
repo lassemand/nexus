@@ -47,7 +47,9 @@ enum Commands {
     /// For Nordic listings it also looks up the MFN company (slug and name)
     /// and, for Swedish ones, the FI insider-register issuer, and asks when a
     /// lookup has several candidates. Registering an already registered
-    /// ticker again fills in its mappings.
+    /// ticker again fills in its mappings; with `--isin` it sets or replaces
+    /// the listing's ISIN, and saxo-stream resolves the instrument again
+    /// within seconds.
     /// All tickers are attempted even if earlier ones fail; the process
     /// exits with code 1 if any validation or delivery fails.
     Register {
@@ -73,6 +75,12 @@ enum Commands {
         /// Issuer name in FI's insider register; skips the FI lookup. One ticker only.
         #[arg(long)]
         fi_issuer: Option<String>,
+
+        /// ISIN of this listing (its own share class), e.g. when MFN lists one
+        /// per share class and none is sent. Sets or replaces the ISIN of an
+        /// already registered listing. One ticker only.
+        #[arg(long, value_parser = lookup::parse_isin)]
+        isin: Option<String>,
 
         /// Kafka broker addresses.
         #[arg(long, env = "KAFKA_BROKERS", default_value = "localhost:9092")]
@@ -573,12 +581,14 @@ async fn main() -> Result<()> {
             mic,
             mfn_slug,
             fi_issuer,
+            isin,
             brokers,
             topic,
         } => {
             let overrides = lookup::Overrides {
                 mfn_slug,
                 fi_issuer,
+                isin,
             };
             cmd_register(tickers, mic, overrides, brokers, topic).await
         }
@@ -854,9 +864,7 @@ async fn cmd_register(
     brokers: String,
     topic: String,
 ) -> Result<()> {
-    if tickers.len() > 1 && (overrides.mfn_slug.is_some() || overrides.fi_issuer.is_some()) {
-        anyhow::bail!("--mfn-slug and --fi-issuer apply to one ticker at a time");
-    }
+    check_single_ticker_overrides(tickers.len(), &overrides)?;
     let http = reqwest::Client::new();
 
     // Resolve all tickers concurrently.
@@ -908,6 +916,10 @@ async fn cmd_register(
                 &mut chooser,
             )
             .await;
+        if let Some(warning) = lookup::isin_warning(&resolved.canonical, &resolved.exchange_mic, &m)
+        {
+            eprintln!("  ! {warning}");
+        }
         messages.push(TickerRegistration {
             ticker: resolved.canonical,
             exchange_mic: resolved.exchange_mic,
@@ -925,6 +937,16 @@ async fn cmd_register(
         std::process::exit(1);
     }
 
+    Ok(())
+}
+
+/// `--mfn-slug`, `--fi-issuer` and `--isin` name one listing's own mapping.
+fn check_single_ticker_overrides(tickers: usize, overrides: &lookup::Overrides) -> Result<()> {
+    let any =
+        overrides.mfn_slug.is_some() || overrides.fi_issuer.is_some() || overrides.isin.is_some();
+    if tickers > 1 && any {
+        anyhow::bail!("--mfn-slug, --fi-issuer and --isin apply to one ticker at a time");
+    }
     Ok(())
 }
 
@@ -1393,6 +1415,44 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "unknown MIC 'ZZZZ'");
+    }
+
+    #[test]
+    fn register_takes_a_valid_isin_for_one_ticker_only() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied()))
+        };
+        let Commands::Register {
+            tickers, mic, isin, ..
+        } = parse(&[
+            "register",
+            "ATCO-B",
+            "--mic",
+            "XSTO",
+            "--isin",
+            "se0000115446",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not a register")
+        };
+        assert_eq!(tickers, ["ATCO-B"]);
+        assert_eq!(mic.as_deref(), Some("XSTO"));
+        assert_eq!(isin.as_deref(), Some("SE0000115446"), "normalised");
+
+        let invalid = parse(&["register", "ATCO-B", "--isin", "SE0000115447"]);
+        assert!(invalid.is_err(), "a wrong check digit is refused");
+
+        let isin = lookup::Overrides {
+            isin: Some("SE0000115446".into()),
+            ..lookup::Overrides::default()
+        };
+        assert!(check_single_ticker_overrides(1, &isin).is_ok());
+        let error = check_single_ticker_overrides(2, &isin).unwrap_err();
+        assert!(error.to_string().contains("--isin"), "{error}");
+        assert!(check_single_ticker_overrides(2, &lookup::Overrides::default()).is_ok());
     }
 
     #[test]

@@ -162,15 +162,19 @@ struct InstrumentListResponse {
     data: Vec<InstrumentSummary>,
 }
 
+/// `(ticker, MIC, ISIN)` of a cached resolution.
+type CacheKey = (String, String, Option<String>);
+
 /// Resolves listings to Saxo `Uic` values via the reference data API.
 ///
 /// Successful resolutions are cached for the resolver's lifetime, keyed by
-/// `(ticker, MIC)`: a Uic never changes, and every lookup counts against Saxo's
-/// request limits. Share one resolver between all users in a process.
+/// `(ticker, MIC, ISIN)`: a Uic never changes, and every lookup counts against
+/// Saxo's request limits. A new or replaced ISIN is a new key, so the listing
+/// is looked up again; a failure is never cached. Share one resolver between all users in a process.
 pub struct UicResolver {
     client: reqwest::Client,
     api_base: String,
-    cache: Mutex<HashMap<(String, String), ResolvedUic>>,
+    cache: Mutex<HashMap<CacheKey, ResolvedUic>>,
     exchange_overrides: HashMap<String, String>,
     retry: RetryPolicy,
 }
@@ -365,15 +369,19 @@ impl UicResolver {
         resp.json().await.map_err(http)
     }
 
-    fn cache_key(q: &InstrumentQuery<'_>) -> (String, String) {
-        (q.ticker.to_uppercase(), q.exchange_mic.to_string())
+    fn cache_key(q: &InstrumentQuery<'_>) -> CacheKey {
+        (
+            q.ticker.to_uppercase(),
+            q.exchange_mic.to_string(),
+            q.isin.map(str::to_uppercase),
+        )
     }
 
     fn cached(&self, q: &InstrumentQuery<'_>) -> Option<ResolvedUic> {
         self.cache.lock().unwrap().get(&Self::cache_key(q)).cloned()
     }
 
-    fn remember(&self, key: (String, String), resolved: &ResolvedUic) {
+    fn remember(&self, key: CacheKey, resolved: &ResolvedUic) {
         self.cache.lock().unwrap().insert(key, resolved.clone());
     }
 
@@ -766,6 +774,55 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!((se.uic, dk.uic), (1, 2));
+        }
+
+        /// NEX-337: a share class registered without an ISIN is not found by its
+        /// ticker text; once the ISIN is set the same resolver finds it, and a
+        /// replaced ISIN is looked up again instead of served from the cache.
+        #[tokio::test]
+        async fn a_new_or_replaced_isin_is_looked_up_again() {
+            let server = MockServer::start().await;
+            mock_keywords(
+                &server,
+                "SE0000115446",
+                list(&[stock(7, "ABCb:xsto", "SSE", "SEK")]),
+            )
+            .await;
+            mock_keywords(
+                &server,
+                "SE0000115420",
+                list(&[stock(8, "ABCa:xsto", "SSE", "SEK")]),
+            )
+            .await;
+            for kw in ["ABC-B", "ABC B"] {
+                mock_keywords(&server, kw, list(&[])).await;
+            }
+            Mock::given(method("GET"))
+                .and(path("/ref/v1/instruments"))
+                .and(query_param("AssetTypes", "CfdOnStock"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(list(&[])))
+                .mount(&server)
+                .await;
+            let r = UicResolver::new(reqwest::Client::new(), server.uri());
+            let without = InstrumentQuery::new("ABC-B", "XSTO");
+            assert!(matches!(
+                r.resolve_with_cfd_check(&without, "t").await,
+                Err(UicResolverError::NotFound(_))
+            ));
+            let with = |isin| InstrumentQuery {
+                isin: Some(isin),
+                ..InstrumentQuery::new("ABC-B", "XSTO")
+            };
+            let got = r
+                .resolve_with_cfd_check(&with("SE0000115446"), "t")
+                .await
+                .unwrap();
+            assert_eq!(got.uic, 7);
+            let replaced = r
+                .resolve_with_cfd_check(&with("SE0000115420"), "t")
+                .await
+                .unwrap();
+            assert_eq!(replaced.uic, 8, "not the cached Uic of the old ISIN");
         }
 
         #[tokio::test]

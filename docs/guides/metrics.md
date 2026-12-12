@@ -60,7 +60,12 @@ sets `nexus_build_info{service="saxo-stream"}` by hand. Series: the original fou
 re-published every sweep), `saxo_daily_bars_backfills_total{outcome}`,
 `saxo_daily_bars_latest_date_timestamp_seconds{ticker,exchange_mic}` (midnight UTC of the newest bar),
 `saxo_api_requests_total{endpoint,status_class}`, `saxo_api_request_duration_seconds{endpoint}` and
-`saxo_api_rate_limited_total`. `endpoint` is `token`, `chart`, `instruments`, `infoprices`,
+`saxo_api_rate_limited_total`, and (NEX-337) `saxo_unresolved_instruments` (registered companies on
+`SAXO_MICS` that Saxo could not resolve to a Uic, so no daily bars and no quotes) with
+`saxo_instrument_unresolved{ticker,exchange_mic}` (1 while that company is unresolved, 0 once it
+resolves or is unregistered), both set at each company reload: at startup, on every registration on
+`company.tickers`, every `COMPANY_RELOAD_INTERVAL` (5 minutes) and at the start of each daily-bar
+sweep. `endpoint` is `token`, `chart`, `instruments`, `infoprices`,
 `infoprice_subscriptions` (streaming subscribe/delete) or `streaming_authorize`;
 `status_class` is `2xx`, `4xx`, `5xx` or `error` (no response). The HTTP series are recorded in
 `alpha::saxo`.
@@ -100,6 +105,9 @@ The streaming quotes (`GET /quotes/stream` on `QUOTE_PORT`, NEX-270) add:
 
 Alerts: `SaxoQuoteStreamDown` (watched instruments but not connected for 2 minutes, Mon–Fri
 07:00–17:00 UTC) and `SaxoQuoteStreamReauthFailing` (3 or more failed re-authorizations in 10 minutes).
+`SaxoInstrumentUnresolved` (warning) fires when `saxo_unresolved_instruments` has been above 0 for
+15 minutes; the fix is usually `nexus register <TICKER> --mic <MIC> --isin <ISIN>`
+(`docs/guides/nordic-companies.md`, "Share-class tickers").
 
 A deregistered ticker keeps no stale series: on every sweep, instruments that had a freshness gauge
 and are no longer registered are set to 0 (the `metrics` crate cannot delete a series) and
@@ -266,6 +274,8 @@ which stays the release path's `verdict_run`.
 Every `POST /profiles` (`analyst/src/profile/upload.rs`) is counted in
 `analyst_profile_uploads_total{outcome}` (`stored`, `rejected`, `aborted`, `unauthorized`,
 `conflict`; a 400 or 413 is not counted).
+
+The shared pause of the analyst's Claude Jobs after a usage limit (NEX-335, `analyst/README.md`, "Usage limits"): gauge `analyst_claude_paused` (1 while paused), gauge `analyst_claude_pause_until_timestamp_seconds` (when the last pause ends, 0 before the first), counter `analyst_claude_pauses_total`, counter `analyst_rate_limited_runs_total{kind}` (`preparation`, `test`, `profile`) and counter `analyst_prep_missed_rate_limited_total` (preparations that ran out of time because of a pause). Alerts `AnalystClaudeRateLimited` (paused for over 2 h, warning; the subscription is shared with the conductor agents) and `AnalystPrepMissedRateLimited` (critical).
 
 The profile runs (`analyst/README.md`, "Static profile runs") are counted when they end in
 `analyst_profile_runs_total{kind,trigger,outcome}` (`kind`: `static`, `dynamic`, `section`; `trigger`:
