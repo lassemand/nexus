@@ -327,7 +327,10 @@ async fn answer_bars(state: &QuoteState, params: BarsParams) -> (&'static str, R
                 bars_retry(
                     "timeout",
                     NO_TOKEN_RETRY_AFTER,
-                    "Saxo chart API did not answer within 5 s",
+                    &format!(
+                        "Saxo chart API did not answer within {} s",
+                        BARS_DEADLINE.as_secs()
+                    ),
                 ),
             )
         }
@@ -857,6 +860,13 @@ mod tests {
         let (status, body) = h.bars(RANGE).await;
         assert_eq!(status, 503);
         assert_eq!(body["error"], "timeout");
+        assert_eq!(
+            body["cause"],
+            format!(
+                "Saxo chart API did not answer within {} s",
+                BARS_DEADLINE.as_secs()
+            )
+        );
     }
 
     #[tokio::test]
