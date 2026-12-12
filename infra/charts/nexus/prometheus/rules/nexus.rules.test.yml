@@ -1884,6 +1884,26 @@ tests:
               summary: "Saxo quote stream is down while 3 instruments are watched"
               description: "saxo-stream has /quotes/stream clients watching instruments but its Saxo streaming connection is down or reconnecting, so clients see saxo_connected false and use GET /quote. Check the saxo-stream logs (\"Saxo streaming\"), the token (SaxoQuotesDown) and the Quote stream row on the Saxo dashboard."
 
+  - name: SaxoInstrumentUnresolved fires after 15 minutes above 0 and clears at 0
+    input_series:
+      - series: 'saxo_unresolved_instruments{job="saxo-stream"}'
+        values: '0+0x10 2+0x30 0+0x10'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: SaxoInstrumentUnresolved
+        exp_alerts: []
+      - eval_time: 27m
+        alertname: SaxoInstrumentUnresolved
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "2 registered companies have no Saxo instrument"
+              description: "saxo-stream cannot resolve these companies to a Saxo Uic, so they get no daily bars, no quotes and no minute bars. List them with saxo_instrument_unresolved == 1 (or the saxo-stream log \"Saxo instrument unresolved\"). A share class registered without an ISIN is the usual cause: register it again with its own ISIN, nexus register <TICKER> --mic <MIC> --isin <ISIN>, and it resolves within seconds. See docs/guides/nordic-companies.md, \"Share-class tickers\"."
+      - eval_time: 45m
+        alertname: SaxoInstrumentUnresolved
+        exp_alerts: []
+
   - name: SaxoQuoteStreamDown is silent when nobody watches
     input_series:
       - series: 'saxo_quote_stream_watched_instruments'

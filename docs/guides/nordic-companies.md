@@ -16,13 +16,15 @@ sets them on the chronicle `companies` table:
 | `name` | Display name used by the dashboard, free text |
 | `mfn_slug` | Slug of the company page on MFN (`https://mfn.se/a/<slug>`). Must match `^[a-z0-9][a-z0-9-]*$` and be unique |
 | `fi_issuer` | Issuer name exactly as Finansinspektionen's insider register spells it. Used by `pdmr` for PDMR (insider) transactions (every Swedish listing, `FNSE` and `XSTO`). Unique |
-| `isin` | Sent by `nexus register`, else filled in by `nordic-reports` (see below); set by hand only when MFN lists several |
+| `isin` | Sent by `nexus register` (`--isin <ISIN>` gives it), else filled in by `nordic-reports` (see below); give it with `--isin` when MFN lists several |
 
 All are nullable. A registration that leaves a mapping empty never clears it,
 and a later registration with a value replaces it, so running `nexus register`
 again for a registered company fills in or corrects its mappings. The row (and
-its mappings) appear at the next `pdmr`, `nordic-reports` (daily at 22:00) or
-`nordic-calendar` run, or start one by hand.
+its mappings) appear within seconds: `saxo-stream` listens on `company.tickers`
+and syncs the table on every registration (and every `COMPANY_RELOAD_INTERVAL`,
+5 minutes, as the fallback); the `pdmr`, `nordic-reports` (daily at 22:00) and
+`nordic-calendar` runs sync it too.
 
 ## Source mappings
 
@@ -43,7 +45,11 @@ Each line of the result says what was set, e.g.
 `registered (XCSE / DKK), MFN <slug> (<name>)`. Without a terminal (a script)
 an ambiguous lookup is left empty and its options are printed. A failed lookup
 never fails the registration. `--mfn-slug <slug>` and `--fi-issuer <name>` (one
-ticker per command) skip the lookup. A mapping the table rejects (a slug or
+ticker per command) skip the lookup; `--isin <ISIN>` (one ticker per command,
+checked with the ISO 6166 check digit, an invalid one is refused) replaces the
+ISIN MFN lists. When `nexus register` sends no ISIN for a share-class ticker
+(`<TICKER>-<class>`) because MFN lists several, it prints a warning naming
+them and the `--isin` command to run. A mapping the table rejects (a slug or
 issuer another company already has) is logged by the sync and skipped.
 
 ## Choosing the symbol and MIC
@@ -392,8 +398,43 @@ lists exactly one valid ISIN. Otherwise `nordic-reports` reads it from MFN's
 `author.isins` the first time it fetches a company's feed (so after `mfn_slug`
 is set) and stores it in `companies.isin` when that is empty; it never
 overwrites one. When MFN lists several valid ISINs (several share classes) none
-is stored; set it by hand then, from `https://mfn.se/all/a/<slug>.json` →
-`author.isins`.
+is stored; give it with `--isin` then (below).
+
+### Share-class tickers
+
+MFN's company search returns an issuer's `tickers` and `isins` as two separate
+lists, and an ISIN carries no share class, so for an issuer with several classes
+(`<TICKER>-A`, `<TICKER>-B`) nobody but the person registering can tell which ISIN
+is this listing's. `nexus register` then sends none and warns.
+
+`saxo-stream` resolves an instrument by its ISIN when set, else by the ticker
+text as registered and with `-` as a space (`<TICKER>-B`, `<TICKER> B`), always
+on the MIC's expected Saxo ExchangeId and refusing several matching stocks.
+Saxo writes share classes in its own convention, so the ticker text does not
+always find a class: such a company gets **no** Uic, so no daily bars, no live
+quotes and no minute bars. It is counted in `saxo_unresolved_instruments`, named
+in `saxo_instrument_unresolved{ticker,exchange_mic}` and the log line `Saxo
+instrument unresolved`, and `SaxoInstrumentUnresolved` fires after 15 minutes.
+(A share-class spelling fallback in the resolver is not built: Saxo's spelling
+is unverified, NEX-337.)
+
+The fix is the class's own ISIN (from the issuer's investor pages, or
+`https://mfn.se/all/a/<slug>.json` → `author.isins`, matched to the class):
+
+```bash
+nexus register <TICKER> --mic <MIC> --isin <ISIN>
+```
+
+This works for an already registered company: the registration sets or replaces
+`companies.isin` (a later registration without an ISIN keeps it). Signal stores
+no ISIN, so nothing changes there. Within seconds `saxo-stream` syncs the row,
+resolves the company again with the new ISIN (failures are never cached, and the
+resolver's cache is keyed by ticker, MIC and ISIN), puts its Uic in the quote map
+(`GET /quote` and `/quotes/stream` answer for it) and starts its daily-bar
+backfill to 2015-01-01 at once, not at the next 18:30 sweep. No restart and no
+`saxo_daily_bars_state` row is needed: a company that never resolved has none.
+`saxo_unresolved_instruments` drops at the same reload. If it still does not
+resolve, the log line says why (`not found`, `ambiguous`, `CFD only`).
 
 ## FI issuer name
 

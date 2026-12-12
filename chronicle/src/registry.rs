@@ -467,6 +467,36 @@ mod tests {
         );
     }
 
+    /// NEX-337: registering a listing again with `--isin` sets its ISIN, and a
+    /// later one replaces it; a registration without one keeps it.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_later_isin_sets_and_replaces_the_listings(pool: PgPool) -> sqlx::Result<()> {
+        let with_isin = |isin: &str| TickerRegistration {
+            isin: isin.into(),
+            ..reg("ABC-B", "XSTO", "SEK")
+        };
+        let isin = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT isin FROM companies WHERE ticker = 'ABC-B' AND exchange_mic = 'XSTO'",
+            )
+            .fetch_one(&pool)
+            .await
+        };
+        upsert_listings(&pool, &replay([with_isin("")]).active).await?;
+        assert_eq!(isin(pool.clone()).await?, None);
+        upsert_listings(&pool, &replay([with_isin("SE0000115420")]).active).await?;
+        assert_eq!(isin(pool.clone()).await?.as_deref(), Some("SE0000115420"));
+        let log = [
+            with_isin(""),
+            with_isin("SE0000115420"),
+            with_isin("SE0000115446"),
+            with_isin(""),
+        ];
+        upsert_listings(&pool, &replay(log).active).await?;
+        assert_eq!(isin(pool.clone()).await?.as_deref(), Some("SE0000115446"));
+        Ok(())
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     async fn upsert_sets_given_mappings_and_keeps_the_rest(pool: PgPool) -> sqlx::Result<()> {
         let plain = replay([reg("GOMX", "FNSE", "SEK")]).active;

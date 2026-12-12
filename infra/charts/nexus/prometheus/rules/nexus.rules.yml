@@ -1092,6 +1092,25 @@ groups:
             ("Saxo streaming"), the token (SaxoQuotesDown) and the Quote stream row
             on the Saxo dashboard.
 
+      # NEX-337: a registered company Saxo cannot resolve to an instrument (Uic)
+      # gets no daily bars, no live quotes and no minute bars. saxo-stream sets
+      # the gauge at startup, on every registration and every company reload.
+      - alert: SaxoInstrumentUnresolved
+        expr: max(saxo_unresolved_instruments) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} registered companies have no Saxo instrument"
+          description: >-
+            saxo-stream cannot resolve these companies to a Saxo Uic, so they get no
+            daily bars, no quotes and no minute bars. List them with
+            saxo_instrument_unresolved == 1 (or the saxo-stream log "Saxo instrument
+            unresolved"). A share class registered without an ISIN is the usual
+            cause: register it again with its own ISIN, nexus register <TICKER>
+            --mic <MIC> --isin <ISIN>, and it resolves within seconds. See
+            docs/guides/nordic-companies.md, "Share-class tickers".
+
       - alert: SaxoQuoteStreamReauthFailing
         expr: increase(saxo_quote_stream_reauthorize_failures_total[10m]) >= 3
         labels:
