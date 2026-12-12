@@ -59,7 +59,7 @@ Alloy's metrics (`alloy_*`, `loki_write_*`) are scraped through its ServiceMonit
 
 ## When an alert fires
 
-The rules are the group `nexus.log-pipeline` in `infra/charts/nexus/prometheus/rules/nexus.rules.yml` (unit tests in `nexus.rules.test.yml`). They route to Slack through the existing Alertmanager.
+The rules are the group `nexus.log-pipeline` in `infra/charts/nexus/prometheus/rules/nexus.rules.yml` (unit tests in `nexus.rules.5m.test.yml` and `nexus.rules.test.yml`). They route to Slack through the existing Alertmanager.
 
 - **LokiDown** (critical): no Loki target is up for 5 minutes, so logs are not stored. Check `kubectl -n nexus get pods -l app.kubernetes.io/name=loki` and `kubectl -n nexus logs statefulset/loki`.
 - **AlloyDown** (critical): no Alloy pod is up for 5 minutes, so logs are being lost. Check `kubectl -n nexus get pods -l app.kubernetes.io/name=alloy` and `kubectl -n nexus logs daemonset/alloy`.

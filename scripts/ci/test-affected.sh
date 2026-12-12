@@ -119,6 +119,8 @@ done
 
 check "alert rules: promtool and the ArgoCD chart coverage" "$fmt $promtool $argocd" -- infra/charts/nexus/prometheus/rules/nexus.rules.yml
 
+check "promtool installer: only the alert rule tests" "$fmt $promtool" -- scripts/ci/promtool.sh
+
 check "chart values: only the ArgoCD chart coverage" "$fmt $argocd" -- infra/charts/signal/signal/values.yaml
 
 check "ApplicationSet: only the ArgoCD chart coverage" "$fmt $argocd" -- infra/argocd/apps/nexus-appset.yaml

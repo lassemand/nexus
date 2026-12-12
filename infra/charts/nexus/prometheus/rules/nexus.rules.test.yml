@@ -1,7 +1,11 @@
-# Unit tests for nexus.rules.yml. Run from this directory:
-#   promtool test rules nexus.rules.test.yml
-# Every alert has at least one firing and one silent case. Series use a 1m
-# step ('a+bxN' = start a, add b, N more samples), '_' is a missing sample.
+# Unit tests for nexus.rules.yml on a 1-minute step. Run from this directory:
+#   promtool test rules nexus.rules.test.yml nexus.rules.5m.test.yml nexus.rules.1h.test.yml
+# Every alert has at least one firing and one silent case across the three
+# files. Series use a 1m step ('a+bxN' = start a, add b, N more samples), '_'
+# is a missing sample. promtool evaluates every rule at every step up to a
+# group's last eval_time, so a test here should need at most a few hours:
+# longer ones go into nexus.rules.5m.test.yml or nexus.rules.1h.test.yml, or
+# start later with start_timestamp (docs/guides/metrics.md, "Alert tests").
 rule_files:
   - nexus.rules.yml
 
@@ -451,105 +455,6 @@ tests:
         alertname: LokiObjectStoreErrors
         exp_alerts: []
 
-  - name: LokiChunksNotFlushing fires when logs arrive but nothing flushes for 3h
-    input_series:
-      - series: 'loki_distributor_lines_received_total'
-        values: '0+100x300'
-      - series: 'loki_ingester_chunks_flushed_total{reason="idle"}'
-        values: '5+0x300'
-      - series: 'process_start_time_seconds{job="loki"}'
-        values: '0+0x300'
-    alert_rule_test:
-      - eval_time: 2h
-        alertname: LokiChunksNotFlushing
-        exp_alerts: []
-      - eval_time: 4h
-        alertname: LokiChunksNotFlushing
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-            exp_annotations:
-              summary: "Loki has not flushed any chunk for 3h"
-              description: "Loki is receiving logs but has flushed no chunk to B2 in 3 hours, so the WAL is filling the local disk (10Gi PVC). Check `kubectl -n nexus logs statefulset/loki | grep -i flush` and the B2 key in Vault `secret/nexus/loki`."
-
-  - name: LokiChunksNotFlushing is silent while chunks flush
-    input_series:
-      - series: 'loki_distributor_lines_received_total'
-        values: '0+100x300'
-      - series: 'loki_ingester_chunks_flushed_total{reason="idle"}'
-        values: '0+1x300'
-      - series: 'process_start_time_seconds{job="loki"}'
-        values: '0+0x300'
-    alert_rule_test:
-      - eval_time: 4h
-        alertname: LokiChunksNotFlushing
-        exp_alerts: []
-
-  - name: LokiChunksNotFlushing is silent when no logs are received
-    input_series:
-      - series: 'loki_distributor_lines_received_total'
-        values: '100+0x300'
-      - series: 'loki_ingester_chunks_flushed_total{reason="idle"}'
-        values: '5+0x300'
-      - series: 'process_start_time_seconds{job="loki"}'
-        values: '0+0x300'
-    alert_rule_test:
-      - eval_time: 4h
-        alertname: LokiChunksNotFlushing
-        exp_alerts: []
-
-  - name: LokiChunksNotFlushing is silent in the first 3h after a Loki start
-    input_series:
-      - series: 'loki_distributor_lines_received_total'
-        values: '0+100x300'
-      - series: 'process_start_time_seconds{job="loki"}'
-        values: '10800+0x300'
-    alert_rule_test:
-      - eval_time: 4h
-        alertname: LokiChunksNotFlushing
-        exp_alerts: []
-
-  - name: LokiCompactorNotRunning fires when the last retention run is over 3h old
-    input_series:
-      - series: 'loki_compactor_apply_retention_last_successful_run_timestamp_seconds'
-        values: '600+0x300'
-      - series: 'process_start_time_seconds{job="loki"}'
-        values: '0+0x300'
-    alert_rule_test:
-      - eval_time: 2h
-        alertname: LokiCompactorNotRunning
-        exp_alerts: []
-      - eval_time: 4h
-        alertname: LokiCompactorNotRunning
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-            exp_annotations:
-              summary: "Loki retention has not run for 3h"
-              description: "The Loki compactor has not completed a retention run in over 3 hours, so expired logs are not deleted and B2 storage and cost grow without limit. Check `kubectl -n nexus logs statefulset/loki | grep -i compactor`."
-
-  - name: LokiCompactorNotRunning is silent while retention runs
-    input_series:
-      - series: 'loki_compactor_apply_retention_last_successful_run_timestamp_seconds'
-        values: '0+60x300'
-      - series: 'process_start_time_seconds{job="loki"}'
-        values: '0+0x300'
-    alert_rule_test:
-      - eval_time: 4h
-        alertname: LokiCompactorNotRunning
-        exp_alerts: []
-
-  - name: LokiCompactorNotRunning is silent in the first 3h after a Loki start
-    input_series:
-      - series: 'loki_compactor_apply_retention_last_successful_run_timestamp_seconds'
-        values: '0+0x300'
-      - series: 'process_start_time_seconds{job="loki"}'
-        values: '10800+0x300'
-    alert_rule_test:
-      - eval_time: 4h
-        alertname: LokiCompactorNotRunning
-        exp_alerts: []
-
   - name: AlloyLokiWriteFailing fires on dropped entries
     input_series:
       - series: 'loki_write_dropped_entries_total{reason="ingester_error"}'
@@ -658,33 +563,6 @@ tests:
         alertname: NordicSlackPostsFailing
         exp_alerts: []
 
-
-  - name: ThanosSidecarUploadFailing fires after 4h without an upload
-    input_series:
-      - series: 'thanos_objstore_bucket_last_successful_upload_time{job="prometheus-kube-prometheus-thanos-discovery"}'
-        values: '0+0x400'
-    alert_rule_test:
-      - eval_time: 3h
-        alertname: ThanosSidecarUploadFailing
-        exp_alerts: []
-      - eval_time: 5h
-        alertname: ThanosSidecarUploadFailing
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-            exp_annotations:
-              summary: "Thanos sidecar has not uploaded a block to B2 for 4h"
-              description: "Blocks are cut every 2 hours, so no successful upload in 4 hours means uploads are failing. Local data is safe for 14 days. Check `kubectl -n nexus logs prometheus-prometheus-kube-prometheus-prometheus-0 -c thanos-sidecar` and the thanos-objstore secret."
-
-  - name: ThanosSidecarUploadFailing is silent while uploads succeed
-    input_series:
-      - series: 'thanos_objstore_bucket_last_successful_upload_time{job="prometheus-kube-prometheus-thanos-discovery"}'
-        values: '0+60x400'
-    alert_rule_test:
-      - eval_time: 5h
-        alertname: ThanosSidecarUploadFailing
-        exp_alerts: []
-
   - name: ThanosCompactorHalted fires when halted
     input_series:
       - series: 'thanos_compact_halted{job="thanos-compact"}'
@@ -709,37 +587,6 @@ tests:
     alert_rule_test:
       - eval_time: 10m
         alertname: ThanosCompactorHalted
-        exp_alerts: []
-
-  - name: ThanosCompactorNotRunning fires with no iterations in 24h
-    input_series:
-      - series: 'thanos_compact_iterations_total{job="thanos-compact"}'
-        values: '5+0x2000'
-      - series: 'process_start_time_seconds{job="thanos-compact"}'
-        values: '0+0x2000'
-    alert_rule_test:
-      - eval_time: 12h
-        alertname: ThanosCompactorNotRunning
-        exp_alerts: []
-      - eval_time: 26h
-        alertname: ThanosCompactorNotRunning
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              job: thanos-compact
-            exp_annotations:
-              summary: "Thanos compactor has had no successful run in 24h"
-              description: "The compactor runs every 30 minutes. With no successful iteration for a day, retention and downsampling are not applied. Check `kubectl -n nexus get pods -l app.kubernetes.io/component=compact`."
-
-  - name: ThanosCompactorNotRunning is silent while iterating
-    input_series:
-      - series: 'thanos_compact_iterations_total{job="thanos-compact"}'
-        values: '0+1x2000'
-      - series: 'process_start_time_seconds{job="thanos-compact"}'
-        values: '0+0x2000'
-    alert_rule_test:
-      - eval_time: 26h
-        alertname: ThanosCompactorNotRunning
         exp_alerts: []
 
   - name: ThanosStoreGatewayBucketErrors fires on failing operations
@@ -767,46 +614,6 @@ tests:
       - eval_time: 30m
         alertname: ThanosStoreGatewayBucketErrors
         exp_alerts: []
-
-  - name: PrometheusLocalRetentionShort fires when old Prometheus holds under 12 days
-    input_series:
-      # lowest sample is 10 days before "now" (eval at 20d = 1728000s)
-      - series: 'prometheus_tsdb_lowest_timestamp_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
-        values: '864000+0x30000'
-      - series: 'process_start_time_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
-        values: '0+0x30000'
-    alert_rule_test:
-      - eval_time: 20d
-        alertname: PrometheusLocalRetentionShort
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              job: prometheus-kube-prometheus-prometheus
-              instance: a
-            exp_annotations:
-              summary: "Prometheus holds less than 12 days locally"
-              description: "retentionSize is cutting local data below the store gateway's 12-day boundary, so the most recent B2 data is missing from queries. Raise retentionSize (the PVC is 20Gi) in infra/charts/nexus/prometheus/values.yaml."
-
-  - name: PrometheusLocalRetentionShort is silent in the first 14 days
-    input_series:
-      - series: 'prometheus_tsdb_lowest_timestamp_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
-        values: '0+0x30000'
-      - series: 'process_start_time_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
-        values: '0+0x30000'
-    alert_rule_test:
-      - eval_time: 10d
-        alertname: PrometheusLocalRetentionShort
-        exp_alerts: []
-
-  - name: PrometheusLocalRetentionShort is silent when 20 days are held
-    input_series:
-      - series: 'prometheus_tsdb_lowest_timestamp_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
-        values: '0+0x30000'
-      - series: 'process_start_time_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
-        values: '0+0x30000'
-    alert_rule_test:
-      - eval_time: 20d
-        alertname: PrometheusLocalRetentionShort
 
   # ── NexusScrapeTargetDown: up == 0 for 5m in the app namespaces ──────────
   - name: NexusScrapeTargetDown fires after 5m down
@@ -989,70 +796,6 @@ tests:
         alertname: NordicLiveDisconnected
         exp_alerts: []
 
-  # ── NordicLiveSilent: 1h without a message, Mon-Fri 06:00-20:00 UTC ─────
-  # promtool time 0 is 1970-01-01 00:00 UTC, a Thursday. The last message is
-  # at 07:00 UTC (25200 s); eval_time is relative to 00:00.
-  - name: NordicLiveSilent fires on a weekday afternoon
-    input_series:
-      - series: 'nordic_live_last_message_timestamp_seconds{job="nordic-live"}'
-        values: '25200x1200'
-    alert_rule_test:
-      - eval_time: 8h
-        alertname: NordicLiveSilent
-        exp_alerts: []
-      - eval_time: 8h5m
-        alertname: NordicLiveSilent
-        exp_alerts: []
-      - eval_time: 8h15m
-        alertname: NordicLiveSilent
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              job: nordic-live
-            exp_annotations:
-              summary: "nordic-live has received no MFN message for 1 hour"
-              description: "Nothing has arrived on the MFN WebSocket during working hours. The socket may be connected but dead, or MFN changed the feed. The 22:00 poll is the fallback."
-
-  - name: NordicLiveSilent is silent at night
-    input_series:
-      - series: 'nordic_live_last_message_timestamp_seconds{job="nordic-live"}'
-        values: '25200x1500'
-    alert_rule_test:
-      - eval_time: 21h
-        alertname: NordicLiveSilent
-        exp_alerts: []
-      - eval_time: 23h
-        alertname: NordicLiveSilent
-        exp_alerts: []
-
-  - name: NordicLiveSilent is silent right after the window opens
-    input_series:
-      - series: 'nordic_live_last_message_timestamp_seconds{job="nordic-live"}'
-        values: '0x1500'
-    alert_rule_test:
-      - eval_time: 6h10m
-        alertname: NordicLiveSilent
-        exp_alerts: []
-
-  - name: NordicLiveSilent is silent at the weekend
-    # 1970-01-03 is a Saturday: 2 days = 172800 s.
-    input_series:
-      - series: 'nordic_live_last_message_timestamp_seconds{job="nordic-live"}'
-        values: '172800x1500'
-    alert_rule_test:
-      - eval_time: 58h
-        alertname: NordicLiveSilent
-        exp_alerts: []
-
-  - name: NordicLiveSilent is silent while messages arrive
-    input_series:
-      - series: 'nordic_live_last_message_timestamp_seconds{job="nordic-live"}'
-        values: '25200+60x1200'
-    alert_rule_test:
-      - eval_time: 10h
-        alertname: NordicLiveSilent
-        exp_alerts: []
-
   # ── NordicLiveEmitLosingEvents: any dropped/failed in 15m, for 5m ─────────
   - name: NordicLiveEmitLosingEvents fires on failed events
     input_series:
@@ -1079,74 +822,6 @@ tests:
     alert_rule_test:
       - eval_time: 30m
         alertname: NordicLiveEmitLosingEvents
-        exp_alerts: []
-
-  # ── NordicLiveWatermarkLag: lag > 3600 s for 15m, Mon-Fri 06:00-20:00 UTC ─
-  # promtool time 0 is 1970-01-01 00:00 UTC, a Thursday. The lag series starts
-  # at 07:00 UTC (420 missing samples first).
-  - name: NordicLiveWatermarkLag fires on a weekday after 15 minutes above 1 hour
-    input_series:
-      - series: 'nordic_live_watermark_lag_seconds{job="nordic-live"}'
-        values: '_x420 60+60x100'
-    alert_rule_test:
-      - eval_time: 7h30m
-        alertname: NordicLiveWatermarkLag
-        exp_alerts: []
-      - eval_time: 8h10m
-        alertname: NordicLiveWatermarkLag
-        exp_alerts: []
-      - eval_time: 8h20m
-        alertname: NordicLiveWatermarkLag
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              job: nordic-live
-            exp_annotations:
-              summary: "nordic-live has seen no newer MFN item for 1 hour"
-              description: "The newest publish_date nordic-live has processed is 1h 21m 0s old. The socket may be dead, or MFN published nothing. The catch-up after each reconnect and the 22:00 poll are the fallback. See the Nordic Live dashboard."
-
-  - name: NordicLiveWatermarkLag is silent while the watermark is fresh
-    input_series:
-      - series: 'nordic_live_watermark_lag_seconds{job="nordic-live"}'
-        values: '5x1200'
-    alert_rule_test:
-      - eval_time: 10h
-        alertname: NordicLiveWatermarkLag
-        exp_alerts: []
-
-  - name: NordicLiveWatermarkLag is silent at night
-    input_series:
-      - series: 'nordic_live_watermark_lag_seconds{job="nordic-live"}'
-        values: '0+60x1500'
-    alert_rule_test:
-      - eval_time: 21h
-        alertname: NordicLiveWatermarkLag
-        exp_alerts: []
-      - eval_time: 3h
-        alertname: NordicLiveWatermarkLag
-        exp_alerts: []
-
-  - name: NordicLiveWatermarkLag is silent when the quiet began before the window
-    input_series:
-      - series: 'nordic_live_watermark_lag_seconds{job="nordic-live"}'
-        values: '0+60x1500'
-    alert_rule_test:
-      - eval_time: 6h20m
-        alertname: NordicLiveWatermarkLag
-        exp_alerts: []
-      - eval_time: 7h
-        alertname: NordicLiveWatermarkLag
-        exp_alerts: []
-
-  - name: NordicLiveWatermarkLag is silent at the weekend
-    # 1970-01-04 is a Sunday: 3 days = 259200 s. Lag grows from Sunday 00:00.
-    # Sunday 15:00 is the case that fired on 2026-11-08.
-    input_series:
-      - series: 'nordic_live_watermark_lag_seconds{job="nordic-live"}'
-        values: '_x4320 0+60x1500'
-    alert_rule_test:
-      - eval_time: 3d15h
-        alertname: NordicLiveWatermarkLag
         exp_alerts: []
 
   # ── NordicLiveSlowReleases: p95 latency > 60s over 30m with traffic ───────
@@ -1204,60 +879,6 @@ tests:
         alertname: NordicLiveSlowReleases
         exp_alerts: []
 
-  # ── SaxoDailyBarsStaleInstrument: latest bar > 4 days, weekdays from 18:00 UTC
-  # promtool time 0 is Thu 1970-01-01 00:00 UTC; one sample per hour here.
-  - name: SaxoDailyBarsStaleInstrument fires on a weekday evening
-    interval: 1h
-    input_series:
-      # Latest bar: Fri 1970-01-02 (86400). Evaluated Wed 1970-01-07 19:00 (163 h).
-      - series: 'saxo_daily_bars_latest_date_timestamp_seconds{ticker="AAA",exchange_mic="XSTO"}'
-        values: '86400x200'
-      # A fresh instrument next to it.
-      - series: 'saxo_daily_bars_latest_date_timestamp_seconds{ticker="BBB",exchange_mic="XSTO"}'
-        values: '518400x200'
-    alert_rule_test:
-      - eval_time: 163h
-        alertname: SaxoDailyBarsStaleInstrument
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              ticker: AAA
-              exchange_mic: XSTO
-            exp_annotations:
-              summary: "AAA (XSTO) has no daily bar for 5d 19h 0m 0s"
-              description: "The newest Saxo daily bar for AAA on XSTO is 5d 19h 0m 0s old. Report reactions for it stay at missing_reaction_bar. Check for a delisting, an ISIN change or Saxo returning nothing (saxo-stream logs \"daily bars: sync failed\")."
-
-  - name: SaxoDailyBarsStaleInstrument is silent before 18:00 UTC, at weekends and for 0
-    interval: 1h
-    input_series:
-      - series: 'saxo_daily_bars_latest_date_timestamp_seconds{ticker="AAA",exchange_mic="XSTO"}'
-        values: '86400x300'
-      # Deregistered: set to 0 by saxo-stream.
-      - series: 'saxo_daily_bars_latest_date_timestamp_seconds{ticker="GONE",exchange_mic="XCSE"}'
-        values: '0x300'
-    alert_rule_test:
-      # Wed 1970-01-07 10:00: before the window.
-      - eval_time: 154h
-        alertname: SaxoDailyBarsStaleInstrument
-        exp_alerts: []
-      # Sat 1970-01-10 19:00.
-      - eval_time: 235h
-        alertname: SaxoDailyBarsStaleInstrument
-        exp_alerts: []
-
-  - name: SaxoDailyBarsStaleInstrument tolerates a weekend and a holiday
-    interval: 1h
-    input_series:
-      # Latest bar Fri 1970-01-02; evaluated Tue 1970-01-06 19:00 = 4 d 19 h
-      # after a Monday holiday would still need the Tuesday bar, so this
-      # instrument got it: latest = Tue 1970-01-06.
-      - series: 'saxo_daily_bars_latest_date_timestamp_seconds{ticker="AAA",exchange_mic="XSTO"}'
-        values: '432000x200'
-    alert_rule_test:
-      - eval_time: 139h
-        alertname: SaxoDailyBarsStaleInstrument
-        exp_alerts: []
-
   # ── SaxoApiRateLimited: more than 5 429s in 30m ───────────────────────────
   - name: SaxoApiRateLimited fires on a burst of 429s
     input_series:
@@ -1281,155 +902,6 @@ tests:
     alert_rule_test:
       - eval_time: 35m
         alertname: SaxoApiRateLimited
-
-  # ── ChronicleJobStale: 30 h (daily) / 78 h (weekday jobs) ─────────────────
-  - name: ChronicleJobStale fires for a daily job after 30 hours
-    input_series:
-      # Last success at t=0; no later push.
-      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-reports"}'
-        values: '0x2400'
-    alert_rule_test:
-      - eval_time: 29h
-        alertname: ChronicleJobStale
-        exp_alerts: []
-      - eval_time: 31h
-        alertname: ChronicleJobStale
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              job: nordic-reports
-            exp_annotations:
-              summary: "Chronicle job nordic-reports has not succeeded for 1d 7h 0m 0s"
-              description: "No successful run of nordic-reports for 1d 7h 0m 0s: it failed, was not scheduled, or its CronJob is suspended. See the Chronicle Jobs dashboard and `kubectl -n chronicle get cronjob`."
-
-  - name: ChronicleJobStale lets a weekday job skip the weekend
-    input_series:
-      # Friday 22:00 run, next run Monday 22:00 (72 h later).
-      - series: 'nexus_job_last_success_timestamp_seconds{job="market"}'
-        values: '0x4800'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="pdmr"}'
-        values: '0x4800'
-    alert_rule_test:
-      - eval_time: 72h
-        alertname: ChronicleJobStale
-        exp_alerts: []
-      - eval_time: 77h
-        alertname: ChronicleJobStale
-        exp_alerts: []
-      - eval_time: 79h
-        alertname: ChronicleJobStale
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              job: market
-            exp_annotations:
-              summary: "Chronicle job market has not succeeded for 3d 7h 0m 0s"
-              description: "No successful run of market for 3d 7h 0m 0s: it failed, was not scheduled, or its CronJob is suspended. See the Chronicle Jobs dashboard and `kubectl -n chronicle get cronjob`."
-          - exp_labels:
-              severity: warning
-              job: pdmr
-            exp_annotations:
-              summary: "Chronicle job pdmr has not succeeded for 3d 7h 0m 0s"
-              description: "No successful run of pdmr for 3d 7h 0m 0s: it failed, was not scheduled, or its CronJob is suspended. See the Chronicle Jobs dashboard and `kubectl -n chronicle get cronjob`."
-
-  - name: ChronicleJobStale ignores the backfill job
-    input_series:
-      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-reports-backfill"}'
-        values: '0x2400'
-    alert_rule_test:
-      - eval_time: 40h
-        alertname: ChronicleJobStale
-        exp_alerts: []
-
-  - name: ChronicleJobStale is silent for a job that keeps succeeding
-    input_series:
-      - series: 'nexus_job_last_success_timestamp_seconds{job="chronicle"}'
-        # The timestamp tracks time: a push every minute.
-        values: '0+60x2400'
-    alert_rule_test:
-      - eval_time: 40h
-        alertname: ChronicleJobStale
-        exp_alerts: []
-
-  # ── ChronicleJobNeverSucceeded: absent for 48 h (78 h for weekday jobs) ───
-  - name: ChronicleJobNeverSucceeded fires for a daily job that never reported
-    input_series:
-      - series: 'nexus_job_last_success_timestamp_seconds{job="earnings"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-reports"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-calendar"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="market"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="filings"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="pdmr"}'
-        values: '0+0x4000'
-    alert_rule_test:
-      - eval_time: 47h
-        alertname: ChronicleJobNeverSucceeded
-        exp_alerts: []
-      - eval_time: 49h
-        alertname: ChronicleJobNeverSucceeded
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              schedule: daily
-              job: chronicle
-            exp_annotations:
-              summary: "Chronicle job chronicle has never reported a success"
-              description: "No successful run of chronicle has been pushed for 48 hours after the rules were loaded. Check that its CronJob has PUSHGATEWAY_URL set and that it ran."
-
-  - name: ChronicleJobNeverSucceeded waits 78 hours for weekday jobs
-    input_series:
-      - series: 'nexus_job_last_success_timestamp_seconds{job="chronicle"}'
-        values: '0+0x4800'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="earnings"}'
-        values: '0+0x4800'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-reports"}'
-        values: '0+0x4800'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-calendar"}'
-        values: '0+0x4800'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="market"}'
-        values: '0+0x4800'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="filings"}'
-        values: '0+0x4800'
-    alert_rule_test:
-      - eval_time: 49h
-        alertname: ChronicleJobNeverSucceeded
-        exp_alerts: []
-      - eval_time: 79h
-        alertname: ChronicleJobNeverSucceeded
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              schedule: weekday
-              job: pdmr
-            exp_annotations:
-              summary: "Chronicle job pdmr has never reported a success"
-              description: "No successful run of pdmr has been pushed for 78 hours after the rules were loaded. Check that its CronJob has PUSHGATEWAY_URL set and that it ran."
-
-  - name: ChronicleJobNeverSucceeded is silent once every job has reported
-    input_series:
-      - series: 'nexus_job_last_success_timestamp_seconds{job="chronicle"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="earnings"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-reports"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-calendar"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="market"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="filings"}'
-        values: '0+0x4000'
-      - series: 'nexus_job_last_success_timestamp_seconds{job="pdmr"}'
-        values: '0+0x4000'
-    alert_rule_test:
-      - eval_time: 60h
-        alertname: ChronicleJobNeverSucceeded
-        exp_alerts: []
 
   # ── ChronicleJobPartialFailure: failed companies in the last run ──────────
   - name: ChronicleJobPartialFailure fires for failed companies
@@ -1698,24 +1170,6 @@ tests:
         alertname: AnalystPrepJobStuck
         exp_alerts: []
 
-  - name: AnalystKernelRetentionStale fires after 3 hours without a success
-    input_series:
-      - series: 'analyst_retention_last_success_timestamp{job="analyst"}'
-        values: '0+0x240'
-    alert_rule_test:
-      - eval_time: 3h
-        alertname: AnalystKernelRetentionStale
-        exp_alerts: []
-      - eval_time: 3h10m
-        alertname: AnalystKernelRetentionStale
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              job: analyst
-            exp_annotations:
-              summary: "The kernel code retention sweep has not succeeded for 3h 10m 0s"
-              description: "The hourly sweep that clears kernel code after KERNEL_CODE_RETENTION has not succeeded for 3 hours. Check the analyst logs for the sweep's error."
-
   - name: AnalystPrepFailing fires at 3 failures in 6h
     input_series:
       - series: 'analyst_prep_failed_total{job="analyst",reason="failed"}'
@@ -1743,15 +1197,6 @@ tests:
             exp_annotations:
               summary: "10 kernel preparations failed in 6 hours"
               description: "Preparations fail by reason (launch, failed, timed_out, rejected, rate_limited). rate_limited means the Claude subscription's usage limit was reached: the runs go back in the queue and every new Claude Job waits for the shared pause (analyst_claude_paused), and there is no fallback credential. Otherwise read the Job logs in namespace analyst and the token in analyst-prep-secret."
-
-  - name: AnalystClaudeCredentialExpiring is quiet with 8 days left
-    input_series:
-      - series: 'analyst_claude_credential_expiry_timestamp_seconds{job="analyst"}'
-        values: '691200x200'
-    alert_rule_test:
-      - eval_time: 2h
-        alertname: AnalystClaudeCredentialExpiring
-        exp_alerts: []
 
   - name: AnalystClaudeCredentialExpiring fires after 1h with 6 days left
     input_series:
@@ -1812,15 +1257,6 @@ tests:
               summary: "The expiry date of the analyst's Claude token is unknown"
               description: "The analyst cannot read CLAUDE_CODE_OAUTH_TOKEN_EXPIRES_AT from the Secret analyst-credential-meta (missing, not an RFC 3339 date, or no RBAC). Store the date with the token in Vault nexus/analyst-prep. The analyst log has the reason (\"Claude credential expiry unknown\")."
 
-  - name: AnalystClaudeCredentialExpiryUnknown is quiet without the gauges (no PREP_IMAGE)
-    input_series:
-      - series: 'up{job="analyst"}'
-        values: '1x200'
-    alert_rule_test:
-      - eval_time: 2h
-        alertname: AnalystClaudeCredentialExpiryUnknown
-        exp_alerts: []
-
   - name: AnalystPrepFailing is silent below 3
     input_series:
       - series: 'analyst_prep_failed_total{job="analyst",reason="failed"}'
@@ -1861,21 +1297,25 @@ tests:
               summary: "analyst release to decision p99 is 495.5ms"
               description: "The 99th percentile from a release arriving to its decision has been above 50 ms for 10 minutes. Check CPU throttling of the analyst pod and kernel run times on the Analyst dashboard."
 
-  # promtool time 0 is Thursday 1970-01-01 00:00 UTC.
+  # promtool time 0 is Thursday 1970-01-01 00:00 UTC. These tests start
+  # (start_timestamp) an hour or more before the instant they check, so the
+  # hours before it are not evaluated every minute; eval_time is relative to
+  # that start.
   - name: SaxoQuoteStreamDown fires on a weekday session and is silent otherwise
+    start_timestamp: 28800 # Thu 08:00 UTC
     input_series:
       - series: 'saxo_quote_stream_watched_instruments'
-        values: '3+0x660'
+        values: '3+0x180'
       - series: 'saxo_quote_stream_connected'
-        values: '1+0x540 0+0x120'
+        values: '1+0x60 0+0x120'
     alert_rule_test:
-      - eval_time: 9h
+      - eval_time: 1h # 09:00
         alertname: SaxoQuoteStreamDown
         exp_alerts: []
-      - eval_time: 9h1m
+      - eval_time: 1h1m # 09:01, pending
         alertname: SaxoQuoteStreamDown
         exp_alerts: []
-      - eval_time: 9h3m
+      - eval_time: 1h3m # 09:03
         alertname: SaxoQuoteStreamDown
         exp_alerts:
           - exp_labels:
@@ -1905,27 +1345,40 @@ tests:
         exp_alerts: []
 
   - name: SaxoQuoteStreamDown is silent when nobody watches
+    start_timestamp: 32400 # Thu 09:00 UTC
     input_series:
       - series: 'saxo_quote_stream_watched_instruments'
-        values: '0+0x660'
+        values: '0+0x120'
       - series: 'saxo_quote_stream_connected'
-        values: '0+0x660'
+        values: '0+0x120'
     alert_rule_test:
-      - eval_time: 10h
+      - eval_time: 1h # 10:00
         alertname: SaxoQuoteStreamDown
         exp_alerts: []
 
-  - name: SaxoQuoteStreamDown is silent at night and at the weekend
+  # One case in two groups, each starting an hour before its eval_time: a
+  # single group would evaluate every minute from 18:00 to Saturday 10:00.
+  - name: SaxoQuoteStreamDown is silent at night and at the weekend (night)
+    start_timestamp: 61200 # Thu 17:00 UTC
     input_series:
       - series: 'saxo_quote_stream_watched_instruments'
-        values: '3+0x3500'
+        values: '3+0x120'
       - series: 'saxo_quote_stream_connected'
-        values: '0+0x3500'
+        values: '0+0x120'
     alert_rule_test:
-      - eval_time: 18h
+      - eval_time: 1h # Thu 18:00
         alertname: SaxoQuoteStreamDown
         exp_alerts: []
-      - eval_time: 2d10h
+
+  - name: SaxoQuoteStreamDown is silent at night and at the weekend (weekend)
+    start_timestamp: 205200 # Sat 09:00 UTC (2d9h)
+    input_series:
+      - series: 'saxo_quote_stream_watched_instruments'
+        values: '3+0x120'
+      - series: 'saxo_quote_stream_connected'
+        values: '0+0x120'
+    alert_rule_test:
+      - eval_time: 1h # Sat 10:00 (2d10h)
         alertname: SaxoQuoteStreamDown
         exp_alerts: []
 
@@ -1944,25 +1397,6 @@ tests:
             exp_annotations:
               summary: "saxo-stream answers quote requests with no_token"
               description: "saxo-stream has no valid Saxo access token, so every quote request is 503. Re-authenticate (docs/guides/saxo-oauth-setup.md); simulated entries fail until then."
-
-  - name: AnalystQuoteErrors fires during market hours and is silent at night
-    input_series:
-      - series: 'analyst_quotes_total{job="analyst",source="request",outcome="ok"}'
-        values: '0+5x700'
-      - series: 'analyst_quotes_total{job="analyst",source="request",outcome="timeout"}'
-        values: '0+5x700'
-    alert_rule_test:
-      - eval_time: 3h
-        alertname: AnalystQuoteErrors
-        exp_alerts: []
-      - eval_time: 9h
-        alertname: AnalystQuoteErrors
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-            exp_annotations:
-              summary: "50% of analyst quotes are not ok"
-              description: "More than 20 % of the quotes the analyst asked saxo-stream for failed over the last 10 minutes. See the outcome split on the Analyst dashboard and the Saxo dashboard."
 
   - name: ConductorReviewsFailing fires at 3 failed reviews in 6h and not before
     input_series:
@@ -1984,15 +1418,6 @@ tests:
             exp_annotations:
               summary: "Automatic reviews are failing"
               description: "At least 3 automatic reviews failed in the last 6 hours (no verdict file, an invalid verdict, a timeout or a Linear write that kept failing). Each failure left a Linear comment with its reason; see `scripts/conductor reviews list`, the \"Reviews\" row on the Conductor dashboard and the pod logs."
-
-  - name: ConductorClaudeCredentialExpiring is quiet with 8 days left
-    input_series:
-      - series: 'conductor_claude_credential_expiry_timestamp_seconds{job="conductor",source="oauth_token"}'
-        values: '691200x200'
-    alert_rule_test:
-      - eval_time: 2h
-        alertname: ConductorClaudeCredentialExpiring
-        exp_alerts: []
 
   - name: ConductorClaudeCredentialExpiring fires after 1h with 6 days left
     input_series:
@@ -2072,130 +1497,6 @@ tests:
               summary: "The Claude credential's expiry date is unknown"
               description: "Conductor is up but exports no expiry. For a static token, run `nexus conductor claude-token`: it rotates the token and registers its estimated expiry, so no date is typed. For a credentials file, check that it exists and holds claudeAiOauth.refreshTokenExpiresAt. The pod log has the reason (\"Claude credential expiry unknown\")."
 
-  - name: ConductorClaudeCredentialExpiryUnknown is quiet while conductor is down
-    input_series:
-      - series: 'up{job="conductor"}'
-        values: '0x200'
-    alert_rule_test:
-      - eval_time: 2h
-        alertname: ConductorClaudeCredentialExpiryUnknown
-        exp_alerts: []
-
-  - name: ConductorClaudeCredentialExpiryUnknown is quiet in api_key mode
-    input_series:
-      - series: 'up{job="conductor"}'
-        values: '1x200'
-      - series: 'conductor_claude_auth_mode{job="conductor",mode="api_key"}'
-        values: '1x200'
-      - series: 'conductor_claude_auth_mode{job="conductor",mode="subscription"}'
-        values: '0x200'
-    alert_rule_test:
-      - eval_time: 2h
-        alertname: ConductorClaudeCredentialExpiryUnknown
-        exp_alerts: []
-
-  - name: AnalystQuoteErrors ignores stream reads
-    input_series:
-      - series: 'analyst_quotes_total{job="analyst",source="request",outcome="ok"}'
-        values: '0+5x700'
-      - series: 'analyst_quotes_total{job="analyst",source="stream",outcome="no_quote"}'
-        values: '0+50x700'
-    alert_rule_test:
-      - eval_time: 9h
-        alertname: AnalystQuoteErrors
-        exp_alerts: []
-
-  - name: AnalystQuoteErrors ignores a working fallback with retries
-    input_series:
-      - series: 'analyst_quotes_total{job="analyst",source="request",purpose="entry",outcome="rejected"}'
-        values: '0+4x700'
-      - series: 'analyst_quotes_total{job="analyst",source="request",purpose="entry",outcome="accepted"}'
-        values: '0+1x700'
-    alert_rule_test:
-      - eval_time: 9h
-        alertname: AnalystQuoteErrors
-        exp_alerts: []
-
-  - name: AnalystQuoteFallbackUsed fires on request quotes during market hours
-    input_series:
-      - series: 'analyst_quotes_total{job="analyst",source="request",purpose="entry",outcome="ok"}'
-        values: '0+1x700'
-    alert_rule_test:
-      - eval_time: 9h
-        alertname: AnalystQuoteFallbackUsed
-        exp_alerts:
-          - exp_labels:
-              severity: info
-              job: analyst
-              source: request
-              purpose: entry
-              outcome: ok
-            exp_annotations:
-              summary: "The analyst fell back to GET /quote"
-              description: "The analyst asked saxo-stream for a quote with GET /quote in the last 15 minutes during trading hours. The fallback should be rare: the quote stream is normally healthy. See the Analyst dashboard and the Saxo \"Quote stream\" row."
-
-  - name: AnalystQuoteFallbackUsed is silent without request quotes
-    input_series:
-      - series: 'analyst_quotes_total{job="analyst",source="stream",purpose="entry",outcome="ok"}'
-        values: '0+1x700'
-      - series: 'analyst_quotes_total{job="analyst",source="request",purpose="entry",outcome="ok"}'
-        values: '3+0x700'
-    alert_rule_test:
-      - eval_time: 9h
-        alertname: AnalystQuoteFallbackUsed
-        exp_alerts: []
-
-  - name: AnalystQuoteFallbackUsed is silent outside trading hours
-    input_series:
-      - series: 'analyst_quotes_total{job="analyst",source="request",purpose="entry",outcome="ok"}'
-        values: '0+1x700'
-    alert_rule_test:
-      - eval_time: 3h
-        alertname: AnalystQuoteFallbackUsed
-        exp_alerts: []
-
-  - name: ConductorCacheSweepStale fires 3 days after the last success
-    input_series:
-      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-author"}'
-        values: '0x4400'
-      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-review"}'
-        values: '0+60x4400'
-      - series: 'kube_cronjob_created{job="kube-state-metrics",namespace="conductor",cronjob="conductor-cache-sweep"}'
-        values: '0x4400'
-    alert_rule_test:
-      - eval_time: 71h
-        alertname: ConductorCacheSweepStale
-        exp_alerts: []
-      - eval_time: 72h10m
-        alertname: ConductorCacheSweepStale
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              job: conductor-cache-sweep-author
-            exp_annotations:
-              summary: "Conductor cache sweep conductor-cache-sweep-author has not swept for 3 days"
-              description: "The nightly sweep of conductor's cargo build caches has not succeeded, or has skipped a target dir locked by a build, for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."
-
-  - name: ConductorCacheSweepStale fires when a sweep never pushed for 3 days
-    input_series:
-      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-author"}'
-        values: '0+60x4400'
-      - series: 'kube_cronjob_created{job="kube-state-metrics",namespace="conductor",cronjob="conductor-cache-sweep"}'
-        values: '0x4400'
-    alert_rule_test:
-      - eval_time: 71h
-        alertname: ConductorCacheSweepStale
-        exp_alerts: []
-      - eval_time: 72h10m
-        alertname: ConductorCacheSweepStale
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              job: conductor-cache-sweep-review
-            exp_annotations:
-              summary: "Conductor cache sweep conductor-cache-sweep-review has not swept for 3 days"
-              description: "The nightly sweep of conductor's cargo build caches has not succeeded, or has skipped a target dir locked by a build, for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."
-
   - name: ConductorDataDiskFull fires over 85 % after 15m and not at 80 %
     input_series:
       - series: 'node_filesystem_size_bytes{instance="node",mountpoint="/var/lib/rancher/k3s",fstype="btrfs",device="/dev/vdb1"}'
@@ -2225,126 +1526,6 @@ tests:
             exp_annotations:
               summary: "The VM disk behind local-path is 90% full"
               description: "The OrbStack VM filesystem that holds every local-path volume is over 85 % full. Conductor's /data is usually the biggest: see the \"Disk\" row on the Conductor dashboard, run the cache sweep by hand (`kubectl -n conductor create job --from=cronjob/conductor-cache-sweep cache-sweep-manual`) or lower cacheSweep.budgetGiB."
-
-  - name: ConductorCacheSweepStale is quiet without the CronJob or while it is young
-    input_series:
-      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-author"}'
-        values: '0x4400'
-      - series: 'kube_cronjob_created{job="kube-state-metrics",namespace="conductor",cronjob="other"}'
-        values: '0x4400'
-    alert_rule_test:
-      - eval_time: 72h10m
-        alertname: ConductorCacheSweepStale
-        exp_alerts: []
-
-  - name: ConductorCacheSweepStale fires for a dir skipped as locked every night for 3 days
-    input_series:
-      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-author"}'
-        values: '0+60x4400'
-      - series: 'conductor_cache_sweep_last_success_timestamp{job="conductor-cache-sweep-review"}'
-        values: '0+60x4400'
-      - series: 'conductor_cache_sweep_skipped_total{job="conductor-cache-sweep-author",path="/data/target",reason="locked"}'
-        values: '1x4400'
-      - series: 'conductor_cache_sweep_skipped_total{job="conductor-cache-sweep-review",path="/data/review/target",reason="locked"}'
-        values: '1x2000 0x2400'
-      - series: 'kube_cronjob_created{job="kube-state-metrics",namespace="conductor",cronjob="conductor-cache-sweep"}'
-        values: '0x4400'
-    alert_rule_test:
-      - eval_time: 72h10m
-        alertname: ConductorCacheSweepStale
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              job: conductor-cache-sweep-author
-              path: /data/target
-              reason: locked
-            exp_annotations:
-              summary: "Conductor cache sweep conductor-cache-sweep-author has not swept for 3 days"
-              description: "The nightly sweep of conductor's cargo build caches has not succeeded, or has skipped a target dir locked by a build, for 3 days, so /data keeps growing. See the \"Disk\" row on the Conductor dashboard, `kubectl -n conductor get jobs` and the logs of the last conductor-cache-sweep Job."
-  # ── AnalystProfileStale: a dynamic profile older than 2 x the interval ────
-  # The series are timestamps, so the tests sample hourly and evaluate at
-  # 100h (5.4M s); 2 x 21d is 3.6288M s.
-  - name: AnalystProfileStale fires when the last dynamic refresh is older than twice the interval
-    interval: 1h
-    input_series:
-      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
-        values: '86400+0x100'
-      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="OLD",exchange_mic="XSTO",kind="dynamic"}'
-        values: '100+0x100'
-      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="NEW",exchange_mic="XSTO",kind="dynamic"}'
-        values: '300000+0x100'
-    alert_rule_test:
-      - eval_time: 100h
-        alertname: AnalystProfileStale
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              ticker: OLD
-              exchange_mic: XSTO
-            exp_annotations:
-              summary: "The dynamic profile of OLD:XSTO is 4d 3h 58m 20s old"
-              description: "No dynamic profile refresh of this company has succeeded for more than twice PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old). See analyst_profile_runs_total{kind=\"dynamic\"} by outcome (rate_limited: the Claude subscription's usage limit), the profile Jobs analyst-profile-* in namespace analyst and the token in analyst-prep-secret."
-
-  - name: AnalystProfileStale counts from the static profile when no dynamic refresh ever succeeded
-    interval: 1h
-    input_series:
-      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
-        values: '86400+0x100'
-      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="STAT",exchange_mic="XSTO",kind="static"}'
-        values: '100+0x100'
-      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="FRESH",exchange_mic="XSTO",kind="static"}'
-        values: '300000+0x100'
-    alert_rule_test:
-      - eval_time: 100h
-        alertname: AnalystProfileStale
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              ticker: STAT
-              exchange_mic: XSTO
-            exp_annotations:
-              summary: "The dynamic profile of STAT:XSTO is 4d 3h 58m 20s old"
-              description: "No dynamic profile refresh of this company has succeeded for more than twice PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old). See analyst_profile_runs_total{kind=\"dynamic\"} by outcome (rate_limited: the Claude subscription's usage limit), the profile Jobs analyst-profile-* in namespace analyst and the token in analyst-prep-secret."
-
-  - name: AnalystProfileStale is silent when the dynamic profile is fresh, even if the static one is old
-    interval: 1h
-    input_series:
-      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
-        values: '86400+0x100'
-      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="ACM",exchange_mic="XSTO",kind="static"}'
-        values: '100+0x100'
-      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="ACM",exchange_mic="XSTO",kind="dynamic"}'
-        values: '300000+0x100'
-    alert_rule_test:
-      - eval_time: 100h
-        alertname: AnalystProfileStale
-        exp_alerts: []
-
-  - name: AnalystProfileStale is silent for a company that is no longer registered
-    interval: 1h
-    input_series:
-      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
-        values: '86400+0x100'
-      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="GONE",exchange_mic="XSTO",kind="dynamic"}'
-        values: '0+0x100'
-      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="GONE",exchange_mic="XSTO",kind="static"}'
-        values: '0+0x100'
-    alert_rule_test:
-      - eval_time: 100h
-        alertname: AnalystProfileStale
-        exp_alerts: []
-
-  - name: AnalystProfileStale is silent before the interval is known and just inside twice the interval
-    interval: 1h
-    input_series:
-      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="OLD",exchange_mic="XSTO",kind="dynamic"}'
-        values: '100+0x100'
-      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst",case="other"}'
-        values: '4000000+0x100'
-    alert_rule_test:
-      - eval_time: 100h
-        alertname: AnalystProfileStale
-        exp_alerts: []
 
   # ── AnalystClaudeRateLimited and AnalystPrepMissedRateLimited (NEX-335) ───
   - name: AnalystClaudeRateLimited fires after 2 hours of pause

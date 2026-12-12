@@ -216,6 +216,14 @@ jobs:
         with:
           auto-install: true
 
+      # promtool for infra/charts/nexus/prometheus:rules: scripts/ci/promtool.sh
+      # downloads and checks it only when this directory has no copy.
+      - name: Cache promtool
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/nexus/promtool
+          key: promtool-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/promtool.sh') }}
+
       # One task at a time: parallel cargo processes oversubscribe the runner
       # and break wall-clock tests (analyst's decision latency test, p50 < 10 ms and p99 < 100 ms under CI);
       # cargo parallelises each build itself.

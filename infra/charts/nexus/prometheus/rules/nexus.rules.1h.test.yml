@@ -1,0 +1,351 @@
+# Unit tests for nexus.rules.yml on a 1-hour step: tests that need days of
+# evaluation and whose alert's `for` is a multiple of 1h (or none), with no
+# range selector shorter than 2h. promtool evaluates every rule at every step
+# up to a group's last eval_time, so a test costs its horizon divided by the
+# step. Series use the same 1h step ('a+bxN' = start a, add b, N more
+# samples, one every hour); every eval_time is a whole hour. Which file a test
+# goes into: docs/guides/metrics.md, "Alert tests".
+rule_files:
+  - nexus.rules.yml
+
+evaluation_interval: 1h
+
+tests:
+  # ── PrometheusLocalRetentionShort: under 12 days held, up over 14 days ───
+  # The series are constant and the rule has no range selector, so each test
+  # starts a day before the instant it checks (start_timestamp) instead of at
+  # t=0: a day covers the rule's `for: 1h`. eval_time 1d is 10d or 20d.
+  - name: PrometheusLocalRetentionShort fires when old Prometheus holds under 12 days
+    start_timestamp: 1641600 # 19d
+    input_series:
+      # lowest sample is 10 days before "now" (eval at 20d = 1728000s)
+      - series: 'prometheus_tsdb_lowest_timestamp_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
+        values: '864000+0x24'
+      - series: 'process_start_time_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
+        values: '0+0x24'
+    alert_rule_test:
+      - eval_time: 1d # 20d
+        alertname: PrometheusLocalRetentionShort
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: prometheus-kube-prometheus-prometheus
+              instance: a
+            exp_annotations:
+              summary: "Prometheus holds less than 12 days locally"
+              description: "retentionSize is cutting local data below the store gateway's 12-day boundary, so the most recent B2 data is missing from queries. Raise retentionSize (the PVC is 20Gi) in infra/charts/nexus/prometheus/values.yaml."
+
+  - name: PrometheusLocalRetentionShort is silent in the first 14 days
+    start_timestamp: 777600 # 9d
+    input_series:
+      - series: 'prometheus_tsdb_lowest_timestamp_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
+        values: '0+0x24'
+      - series: 'process_start_time_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
+        values: '0+0x24'
+    alert_rule_test:
+      - eval_time: 1d # 10d
+        alertname: PrometheusLocalRetentionShort
+        exp_alerts: []
+
+  - name: PrometheusLocalRetentionShort is silent when 20 days are held
+    start_timestamp: 1641600 # 19d
+    input_series:
+      - series: 'prometheus_tsdb_lowest_timestamp_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
+        values: '0+0x24'
+      - series: 'process_start_time_seconds{job="prometheus-kube-prometheus-prometheus",instance="a"}'
+        values: '0+0x24'
+    alert_rule_test:
+      - eval_time: 1d # 20d
+        alertname: PrometheusLocalRetentionShort
+
+  # ── SaxoDailyBarsStaleInstrument: latest bar > 4 days, weekdays from 18:00 UTC
+  # promtool time 0 is Thu 1970-01-01 00:00 UTC; one sample per hour here.
+  - name: SaxoDailyBarsStaleInstrument fires on a weekday evening
+    start_timestamp: 583200 # 162h
+    input_series:
+      # Latest bar: Fri 1970-01-02 (86400). Evaluated Wed 1970-01-07 19:00 (163 h).
+      - series: 'saxo_daily_bars_latest_date_timestamp_seconds{ticker="AAA",exchange_mic="XSTO"}'
+        values: '86400x24'
+      # A fresh instrument next to it.
+      - series: 'saxo_daily_bars_latest_date_timestamp_seconds{ticker="BBB",exchange_mic="XSTO"}'
+        values: '518400x24'
+    alert_rule_test:
+      - eval_time: 1h # 163h
+        alertname: SaxoDailyBarsStaleInstrument
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ticker: AAA
+              exchange_mic: XSTO
+            exp_annotations:
+              summary: "AAA (XSTO) has no daily bar for 5d 19h 0m 0s"
+              description: "The newest Saxo daily bar for AAA on XSTO is 5d 19h 0m 0s old. Report reactions for it stay at missing_reaction_bar. Check for a delisting, an ISIN change or Saxo returning nothing (saxo-stream logs \"daily bars: sync failed\")."
+
+  - name: SaxoDailyBarsStaleInstrument is silent before 18:00 UTC, at weekends and for 0
+    start_timestamp: 550800 # 153h
+    input_series:
+      - series: 'saxo_daily_bars_latest_date_timestamp_seconds{ticker="AAA",exchange_mic="XSTO"}'
+        values: '86400x90'
+      # Deregistered: set to 0 by saxo-stream.
+      - series: 'saxo_daily_bars_latest_date_timestamp_seconds{ticker="GONE",exchange_mic="XCSE"}'
+        values: '0x90'
+    alert_rule_test:
+      # Wed 1970-01-07 10:00: before the window.
+      - eval_time: 1h # 154h
+        alertname: SaxoDailyBarsStaleInstrument
+        exp_alerts: []
+      # Sat 1970-01-10 19:00.
+      - eval_time: 82h # 235h
+        alertname: SaxoDailyBarsStaleInstrument
+        exp_alerts: []
+
+  - name: SaxoDailyBarsStaleInstrument tolerates a weekend and a holiday
+    start_timestamp: 496800 # 138h
+    input_series:
+      # Latest bar Fri 1970-01-02; evaluated Tue 1970-01-06 19:00 = 4 d 19 h
+      # after a Monday holiday would still need the Tuesday bar, so this
+      # instrument got it: latest = Tue 1970-01-06.
+      - series: 'saxo_daily_bars_latest_date_timestamp_seconds{ticker="AAA",exchange_mic="XSTO"}'
+        values: '432000x24'
+    alert_rule_test:
+      - eval_time: 1h # 139h
+        alertname: SaxoDailyBarsStaleInstrument
+        exp_alerts: []
+
+  # ── ChronicleJobStale: 30 h (daily) / 78 h (weekday jobs) ─────────────────
+  - name: ChronicleJobStale fires for a daily job after 30 hours
+    start_timestamp: 100800 # 28h
+    input_series:
+      # Last success at t=0; no later push.
+      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-reports"}'
+        values: '0x24'
+    alert_rule_test:
+      - eval_time: 1h # 29h
+        alertname: ChronicleJobStale
+        exp_alerts: []
+      - eval_time: 3h # 31h
+        alertname: ChronicleJobStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: nordic-reports
+            exp_annotations:
+              summary: "Chronicle job nordic-reports has not succeeded for 1d 7h 0m 0s"
+              description: "No successful run of nordic-reports for 1d 7h 0m 0s: it failed, was not scheduled, or its CronJob is suspended. See the Chronicle Jobs dashboard and `kubectl -n chronicle get cronjob`."
+
+  - name: ChronicleJobStale lets a weekday job skip the weekend
+    start_timestamp: 255600 # 71h
+    input_series:
+      # Friday 22:00 run, next run Monday 22:00 (72 h later).
+      - series: 'nexus_job_last_success_timestamp_seconds{job="market"}'
+        values: '0x24'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="pdmr"}'
+        values: '0x24'
+    alert_rule_test:
+      - eval_time: 1h # 72h
+        alertname: ChronicleJobStale
+        exp_alerts: []
+      - eval_time: 6h # 77h
+        alertname: ChronicleJobStale
+        exp_alerts: []
+      - eval_time: 8h # 79h
+        alertname: ChronicleJobStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: market
+            exp_annotations:
+              summary: "Chronicle job market has not succeeded for 3d 7h 0m 0s"
+              description: "No successful run of market for 3d 7h 0m 0s: it failed, was not scheduled, or its CronJob is suspended. See the Chronicle Jobs dashboard and `kubectl -n chronicle get cronjob`."
+          - exp_labels:
+              severity: warning
+              job: pdmr
+            exp_annotations:
+              summary: "Chronicle job pdmr has not succeeded for 3d 7h 0m 0s"
+              description: "No successful run of pdmr for 3d 7h 0m 0s: it failed, was not scheduled, or its CronJob is suspended. See the Chronicle Jobs dashboard and `kubectl -n chronicle get cronjob`."
+
+  - name: ChronicleJobStale ignores the backfill job
+    start_timestamp: 140400 # 39h
+    input_series:
+      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-reports-backfill"}'
+        values: '0x24'
+    alert_rule_test:
+      - eval_time: 1h # 40h
+        alertname: ChronicleJobStale
+        exp_alerts: []
+
+  - name: ChronicleJobStale is silent for a job that keeps succeeding
+    start_timestamp: 140400 # 39h
+    input_series:
+      - series: 'nexus_job_last_success_timestamp_seconds{job="chronicle"}'
+        # The timestamp tracks time: a push every hour.
+        values: '140400+3600x24'
+    alert_rule_test:
+      - eval_time: 1h # 40h
+        alertname: ChronicleJobStale
+        exp_alerts: []
+
+  # ── ChronicleJobNeverSucceeded: absent for 48 h (78 h for weekday jobs) ───
+  - name: ChronicleJobNeverSucceeded fires for a daily job that never reported
+    input_series:
+      - series: 'nexus_job_last_success_timestamp_seconds{job="earnings"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-reports"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-calendar"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="market"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="filings"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="pdmr"}'
+        values: '0+0x66'
+    alert_rule_test:
+      - eval_time: 47h
+        alertname: ChronicleJobNeverSucceeded
+        exp_alerts: []
+      - eval_time: 49h
+        alertname: ChronicleJobNeverSucceeded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              schedule: daily
+              job: chronicle
+            exp_annotations:
+              summary: "Chronicle job chronicle has never reported a success"
+              description: "No successful run of chronicle has been pushed for 48 hours after the rules were loaded. Check that its CronJob has PUSHGATEWAY_URL set and that it ran."
+
+  - name: ChronicleJobNeverSucceeded waits 78 hours for weekday jobs
+    input_series:
+      - series: 'nexus_job_last_success_timestamp_seconds{job="chronicle"}'
+        values: '0+0x80'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="earnings"}'
+        values: '0+0x80'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-reports"}'
+        values: '0+0x80'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-calendar"}'
+        values: '0+0x80'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="market"}'
+        values: '0+0x80'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="filings"}'
+        values: '0+0x80'
+    alert_rule_test:
+      - eval_time: 49h
+        alertname: ChronicleJobNeverSucceeded
+        exp_alerts: []
+      - eval_time: 79h
+        alertname: ChronicleJobNeverSucceeded
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              schedule: weekday
+              job: pdmr
+            exp_annotations:
+              summary: "Chronicle job pdmr has never reported a success"
+              description: "No successful run of pdmr has been pushed for 78 hours after the rules were loaded. Check that its CronJob has PUSHGATEWAY_URL set and that it ran."
+
+  - name: ChronicleJobNeverSucceeded is silent once every job has reported
+    input_series:
+      - series: 'nexus_job_last_success_timestamp_seconds{job="chronicle"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="earnings"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-reports"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="nordic-calendar"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="market"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="filings"}'
+        values: '0+0x66'
+      - series: 'nexus_job_last_success_timestamp_seconds{job="pdmr"}'
+        values: '0+0x66'
+    alert_rule_test:
+      - eval_time: 60h
+        alertname: ChronicleJobNeverSucceeded
+        exp_alerts: []
+
+  # ── AnalystProfileStale: a dynamic profile older than 2 x the interval ────
+  # The series are timestamps, so the tests sample hourly and evaluate at
+  # 100h (5.4M s); 2 x 21d is 3.6288M s.
+  - name: AnalystProfileStale fires when the last dynamic refresh is older than twice the interval
+    start_timestamp: 356400 # 99h
+    input_series:
+      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
+        values: '86400+0x24'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="OLD",exchange_mic="XSTO",kind="dynamic"}'
+        values: '100+0x24'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="NEW",exchange_mic="XSTO",kind="dynamic"}'
+        values: '300000+0x24'
+    alert_rule_test:
+      - eval_time: 1h # 100h
+        alertname: AnalystProfileStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ticker: OLD
+              exchange_mic: XSTO
+            exp_annotations:
+              summary: "The dynamic profile of OLD:XSTO is 4d 3h 58m 20s old"
+              description: "No dynamic profile refresh of this company has succeeded for more than twice PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old). See analyst_profile_runs_total{kind=\"dynamic\"} by outcome (rate_limited: the Claude subscription's usage limit), the profile Jobs analyst-profile-* in namespace analyst and the token in analyst-prep-secret."
+
+  - name: AnalystProfileStale counts from the static profile when no dynamic refresh ever succeeded
+    start_timestamp: 356400 # 99h
+    input_series:
+      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
+        values: '86400+0x24'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="STAT",exchange_mic="XSTO",kind="static"}'
+        values: '100+0x24'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="FRESH",exchange_mic="XSTO",kind="static"}'
+        values: '300000+0x24'
+    alert_rule_test:
+      - eval_time: 1h # 100h
+        alertname: AnalystProfileStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ticker: STAT
+              exchange_mic: XSTO
+            exp_annotations:
+              summary: "The dynamic profile of STAT:XSTO is 4d 3h 58m 20s old"
+              description: "No dynamic profile refresh of this company has succeeded for more than twice PROFILE_DYNAMIC_INTERVAL (or, if none ever did, its static profile is that old). See analyst_profile_runs_total{kind=\"dynamic\"} by outcome (rate_limited: the Claude subscription's usage limit), the profile Jobs analyst-profile-* in namespace analyst and the token in analyst-prep-secret."
+
+  - name: AnalystProfileStale is silent when the dynamic profile is fresh, even if the static one is old
+    start_timestamp: 356400 # 99h
+    input_series:
+      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
+        values: '86400+0x24'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="ACM",exchange_mic="XSTO",kind="static"}'
+        values: '100+0x24'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="ACM",exchange_mic="XSTO",kind="dynamic"}'
+        values: '300000+0x24'
+    alert_rule_test:
+      - eval_time: 1h # 100h
+        alertname: AnalystProfileStale
+        exp_alerts: []
+
+  - name: AnalystProfileStale is silent for a company that is no longer registered
+    start_timestamp: 356400 # 99h
+    input_series:
+      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst"}'
+        values: '86400+0x24'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="GONE",exchange_mic="XSTO",kind="dynamic"}'
+        values: '0+0x24'
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="GONE",exchange_mic="XSTO",kind="static"}'
+        values: '0+0x24'
+    alert_rule_test:
+      - eval_time: 1h # 100h
+        alertname: AnalystProfileStale
+        exp_alerts: []
+
+  - name: AnalystProfileStale is silent before the interval is known and just inside twice the interval
+    start_timestamp: 356400 # 99h
+    input_series:
+      - series: 'analyst_profile_last_success_timestamp{job="analyst",ticker="OLD",exchange_mic="XSTO",kind="dynamic"}'
+        values: '100+0x24'
+      - series: 'analyst_profile_dynamic_interval_seconds{job="analyst",case="other"}'
+        values: '4000000+0x24'
+    alert_rule_test:
+      - eval_time: 1h # 100h
+        alertname: AnalystProfileStale
+        exp_alerts: []

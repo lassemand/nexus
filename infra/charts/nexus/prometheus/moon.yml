@@ -3,13 +3,16 @@ $schema: '../../../../.moon/cache/schemas/project.json'
 tasks:
   rules:
     description: 'promtool check and test of the nexus alert rules'
-    script: >-
-      docker run --rm --entrypoint promtool -v "$PWD/rules:/rules:ro" -w /rules "$PROMETHEUS_IMAGE" check rules nexus.rules.yml &&
-      docker run --rm --entrypoint promtool -v "$PWD/rules:/rules:ro" -w /rules "$PROMETHEUS_IMAGE" test rules nexus.rules.test.yml
+    command: 'bash test-rules.sh'
     inputs:
       - 'rules/**/*'
+      - 'test-rules.sh'
+      - 'charts/kube-prometheus-stack-*.tgz'
+      - '/scripts/ci/promtool.sh'
     env:
-      # The Prometheus of kube-prometheus-stack; keep in step with the chart.
-      PROMETHEUS_IMAGE: 'prom/prometheus:v3.15.0'
+      # The Prometheus of kube-prometheus-stack; keep in step with the chart
+      # (test-rules.sh fails when they differ) and pin its sums in
+      # scripts/ci/promtool.sh.
+      PROMETHEUS_VERSION: '3.15.0'
     options:
       cache: false

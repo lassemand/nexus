@@ -534,19 +534,22 @@ dashboards are switched off because they can never show data here.
 The nexus alert rules live in one file,
 `infra/charts/nexus/prometheus/rules/nexus.rules.yml` (plain Prometheus rule
 format; the chart loads it into the `PrometheusRule`). Unit tests for them are in
-`rules/nexus.rules.test.yml`, and CI (the moon task `infra/charts/nexus/prometheus:rules`, docs/guides/ci.md) runs them on every change under that
-directory with Prometheus v3.15.0, the version kube-prometheus-stack deploys.
+`rules/nexus.rules.test.yml`, `rules/nexus.rules.5m.test.yml` and
+`rules/nexus.rules.1h.test.yml` (one file per evaluation step; which file a test
+goes into: docs/guides/metrics.md, "Alert tests"), and CI (the moon task
+`infra/charts/nexus/prometheus:rules`, docs/guides/ci.md) runs them on every
+change under that directory with promtool 3.15.0, the Prometheus version
+kube-prometheus-stack deploys.
 
-Run them locally with `promtool`, or with Docker if it is not installed:
+Run them locally through moon, which installs that promtool once
+(`scripts/ci/promtool.sh`), or with a promtool of your own:
 
 ```bash
+moon run infra/charts/nexus/prometheus:rules
+
 cd infra/charts/nexus/prometheus/rules
 promtool check rules nexus.rules.yml
-promtool test rules nexus.rules.test.yml
-
-# without a local promtool
-docker run --rm --entrypoint promtool -v "$PWD:/rules:ro" -w /rules \
-  prom/prometheus:v3.15.0 test rules nexus.rules.test.yml
+promtool test rules nexus.rules.test.yml nexus.rules.5m.test.yml nexus.rules.1h.test.yml
 ```
 
 ## Out of scope (follow-up tasks)

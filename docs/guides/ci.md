@@ -22,7 +22,7 @@ commands to run.
 | `root` | `moon.yml` at the root | `fmt` (`cargo fmt --all -- --check`), input: every file, so it runs on every change |
 | `verdict/prep` | listed in `.moon/workspace.yml` | `syntax` (`bash -n`), `test` (`test_entrypoint.sh`; also reads `verdict/sdk`, `verdict/template`, `infra/agents/analyst.md`) |
 | `conductor/deploy` | listed | `shellcheck`, `test` (`entrypoint-test.sh`), `isolation` (`review-isolation-test.sh`; needs the switch helper installed with sudo and setcap first, so `moon ci` leaves it out and a separate job runs it) |
-| `infra/charts/nexus/prometheus` | listed | `rules`: `promtool check rules` and `promtool test rules` in `prom/prometheus:v3.15.0`; input `rules/**` |
+| `infra/charts/nexus/prometheus` | listed | `rules` (`test-rules.sh`): `promtool check rules` and `promtool test rules` of the three test files in parallel, with promtool 3.15.0 from `scripts/ci/promtool.sh` (pinned SHA-256, cached; `docs/guides/metrics.md`, "Alert tests"); inputs `rules/**`, `test-rules.sh`, the vendored kube-prometheus-stack, `scripts/ci/promtool.sh` |
 | `release/nexus`, `release/conductor`, `release/analyst-prep` | listed (`infra/release/<image>/`) | `image`: a marker that runs nothing and never in CI; it decides which images a merge releases (`docs/guides/releases.md`) |
 
 Every Cargo package also has `code`, a marker task like `image` (`runInCI:
