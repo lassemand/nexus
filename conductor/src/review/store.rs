@@ -419,6 +419,98 @@ pub async fn head_action(
     .await
 }
 
+/// What [`note_unowned`] found about an unowned pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnownedNote {
+    /// The head was not the one last noted, so it is logged and counted.
+    pub new_head: bool,
+    /// When the pull request was first seen without an owner.
+    pub first_seen_at: DateTime<Utc>,
+    /// When its one Linear comment was posted.
+    pub commented_at: Option<DateTime<Utc>>,
+}
+
+/// Notes that this head of a pull request with finished checks has no owning
+/// set: creates the pull request's row or moves it to this head.
+pub async fn note_unowned(
+    pool: &PgPool,
+    repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+    now: DateTime<Utc>,
+) -> Result<UnownedNote, sqlx::Error> {
+    let head = head_sha.to_ascii_lowercase();
+    let row = sqlx::query(
+        "WITH prev AS (SELECT last_head_sha FROM pr_unowned WHERE repo = $1 AND pr_number = $2) \
+         INSERT INTO pr_unowned (repo, pr_number, first_seen_at, last_head_sha) \
+         VALUES ($1, $2, $4, $3) \
+         ON CONFLICT (repo, pr_number) DO UPDATE SET last_head_sha = EXCLUDED.last_head_sha \
+         RETURNING first_seen_at, commented_at, (SELECT last_head_sha FROM prev) AS prev_head",
+    )
+    .bind(repo.to_ascii_lowercase())
+    .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+    .bind(&head)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    let prev: Option<String> = row.try_get("prev_head")?;
+    Ok(UnownedNote {
+        new_head: prev.as_deref() != Some(head.as_str()),
+        first_seen_at: row.try_get("first_seen_at")?,
+        commented_at: row.try_get("commented_at")?,
+    })
+}
+
+/// Claims the pull request's one unowned comment, if it has none yet and was
+/// first seen unowned at or before `seen_before`.
+pub async fn claim_unowned_comment(
+    pool: &PgPool,
+    repo: &str,
+    pr_number: u64,
+    seen_before: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE pr_unowned SET commented_at = $4 \
+         WHERE repo = $1 AND pr_number = $2 AND commented_at IS NULL AND first_seen_at <= $3 \
+         RETURNING repo",
+    )
+    .bind(repo.to_ascii_lowercase())
+    .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+    .bind(seen_before)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?
+    .is_some())
+}
+
+/// Gives back a claimed comment that could not be posted.
+pub async fn release_unowned_comment(
+    pool: &PgPool,
+    repo: &str,
+    pr_number: u64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE pr_unowned SET commented_at = NULL WHERE repo = $1 AND pr_number = $2")
+        .bind(repo.to_ascii_lowercase())
+        .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Forgets an unowned spell once the pull request has an owner, unless its
+/// comment was posted: that row stays, so a pull request is commented on once.
+pub async fn clear_unowned(pool: &PgPool, repo: &str, pr_number: u64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM pr_unowned WHERE repo = $1 AND pr_number = $2 AND commented_at IS NULL",
+    )
+    .bind(repo.to_ascii_lowercase())
+    .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Changes a head's recorded action to `to` unless it is already `to`.
 /// Returns whether a row changed.
 pub async fn retarget_head(

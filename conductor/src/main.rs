@@ -66,6 +66,17 @@ enum Command {
     Hook,
 }
 
+/// The level `serve` logs at without `RUST_LOG`; `telemetry::trace::init`
+/// applies the same default.
+const DEFAULT_LOG_FILTER: &str = "info";
+
+/// The operator commands' filter: `RUST_LOG`, else `warn`, so their own output
+/// on stdout stays readable.
+fn cli_log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -79,8 +90,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Plain formatter on stdout — what Kubernetes log collection expects.
-    tracing_subscriber::fmt::init();
+    let _tracing = match &cli.command {
+        Command::Serve { .. } => {
+            let guard = telemetry::trace::init("conductor")?;
+            tracing::info!(
+                filter = %std::env::var("RUST_LOG")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_LOG_FILTER.into()),
+                "logging configured"
+            );
+            Some(guard)
+        }
+        _ => {
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_env_filter(cli_log_filter())
+                .init();
+            None
+        }
+    };
 
     match cli.command {
         Command::Hook => unreachable!("handled above"),
@@ -229,7 +258,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ));
                 }
             }
-            let reviews = review_deps(&config.review, github.clone(), reviewer_labels, threads)?;
+            let reviews = review_deps(
+                &config.review,
+                github.clone(),
+                reviewer_labels,
+                threads,
+                recovery_linear.clone(),
+            )?;
             match &config.model {
                 Some(model) => tracing::info!("claude model: {model}"),
                 None => {
@@ -328,6 +363,7 @@ fn review_deps(
     github: Option<Arc<GithubRest>>,
     reviewer_labels: Option<ReviewerLabels>,
     threads: Option<Arc<dyn conductor::review::threads::ThreadsApi>>,
+    notices: Option<Arc<dyn conductor::review::ReviewLinear>>,
 ) -> Result<Option<ReviewDeps>, Box<dyn std::error::Error>> {
     if !config.enabled {
         tracing::info!("CONDUCTOR_REVIEW_ENABLED is false; automatic and manual reviews are off");
@@ -370,6 +406,7 @@ fn review_deps(
         github,
         reviewer_labels,
         threads,
+        notices,
     }))
 }
 

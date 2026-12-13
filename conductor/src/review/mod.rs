@@ -342,6 +342,8 @@ pub struct ReviewIssue {
     pub team_id: String,
     /// URLs of every attachment; the GitHub pull requests are picked out.
     pub attachment_urls: Vec<String>,
+    /// Names of the issue's labels, unchanged; `session:<set>` names its set.
+    pub labels: Vec<String>,
     /// When Linear last updated the issue; a lower bound of when it entered
     /// its state for an issue conductor has not seen move.
     pub updated_at: Option<chrono::DateTime<Utc>>,
@@ -375,6 +377,12 @@ pub struct PullRequest {
 pub trait ReviewLinear: Send + Sync {
     /// An issue by UUID or identifier; `None` when it does not exist.
     async fn issue(&self, id: &str) -> Result<Option<ReviewIssue>, LinearApiError>;
+    /// The identifier of the issue that has the pull request at `url` as an
+    /// attachment, `None` when no issue has. A client that cannot search
+    /// attachments finds none.
+    async fn issue_for_pr_url(&self, _url: &str) -> Result<Option<String>, LinearApiError> {
+        Ok(None)
+    }
     /// Posts a comment on the issue.
     async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError>;
     /// Moves the issue to Todo.
@@ -441,6 +449,9 @@ pub struct ReviewDeps {
     pub reviewer_labels: Option<ReviewerLabels>,
     /// Resolves the threads a verdict accepts; `None` resolves nothing.
     pub threads: Option<Arc<dyn threads::ThreadsApi>>,
+    /// Posts conductor's own notices (an unowned pull request) as
+    /// `LINEAR_API_KEY`, never the reviewer; `None` posts none.
+    pub notices: Option<Arc<dyn ReviewLinear>>,
 }
 
 /// Why a review-flow label call must use the author app: `None` when the
@@ -855,6 +866,7 @@ pub struct Reviews {
     github: Arc<dyn ReviewGithub>,
     reviewer_labels: Option<ReviewerLabels>,
     threads: Option<Arc<dyn threads::ThreadsApi>>,
+    notices: Option<Arc<dyn ReviewLinear>>,
     registry: Registry,
     runtime: Arc<dyn SessionRuntime>,
     repo_root: PathBuf,
@@ -890,6 +902,7 @@ impl Reviews {
             github: deps.github,
             reviewer_labels: deps.reviewer_labels,
             threads: deps.threads,
+            notices: deps.notices,
             registry,
             runtime,
             repo_root,
