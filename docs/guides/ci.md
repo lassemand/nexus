@@ -110,7 +110,10 @@ manual run and every night:
   conductor's CI gate sees them.
 - `moon ci` runs one task at a time (`MOON_CONCURRENCY=1`): parallel cargo
   processes oversubscribe the 4-vCPU runner and break wall-clock tests, and
-  cargo parallelises each build itself.
+  cargo parallelises each build itself. nextest's `serial-timing` group
+  (below) only keeps the other tests of the same run away from a timing test;
+  with 2 and 4 moon tasks at a time (NEX-340) the analyst and chronicle
+  latency tests failed, so it stays at 1.
 - Each job's summary lists the mode (affected, or everything and why), the
   touched files, the tasks moon ran with result and time, and the tasks it did
   not run (`scripts/ci/moon-summary.py`).

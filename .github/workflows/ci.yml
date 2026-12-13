@@ -233,10 +233,13 @@ jobs:
 
       # One task at a time: parallel cargo processes oversubscribe the runner
       # and break wall-clock tests (analyst's decision latency test, p50 < 10 ms and p99 < 100 ms under CI);
-      # cargo parallelises each build itself.
+      # cargo parallelises each build itself. nextest's serial-timing group
+      # (.config/nextest.toml) keeps the other tests of the same crate away
+      # from a timing test, not another moon task: with 2 (run 49084057184)
+      # and 4 (run 49085128341) tasks at a time the timing tests failed.
       - name: moon ci
         env:
-          MOON_CONCURRENCY: '4'
+          MOON_CONCURRENCY: '1'
           NEXTEST_PROFILE: ci
         run: scripts/ci/moon-ci.sh
 
