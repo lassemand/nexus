@@ -42,14 +42,26 @@ tasks:
     inputs:
       - '**/*'
       - 'group://globals'
+  # cargo-nextest runs every test as its own process, across all of the
+  # crate's test binaries at once (.config/nextest.toml; docs/guides/ci.md,
+  # "Tests with nextest"). Same targets and features as `cargo test -p`.
   test:
-    description: 'tests of this crate'
-    command: 'cargo test -p $projectAlias'
+    description: 'tests of this crate (cargo nextest)'
+    command: 'cargo nextest run -p $projectAlias --no-tests=warn'
     deps:
       - '^:lint'
     inputs:
       - '**/*'
       - 'group://globals'
+  # nextest does not run doctests. Every crate with a library target keeps
+  # this task; binary-only crates and the verdict workspaces (whose `cargo
+  # test` runs them) exclude it in their moon.yml.
+  doctest:
+    description: 'doctests of this crate'
+    extends: 'lint'
+    command: 'cargo test --doc -p $projectAlias'
+    options:
+      mergeArgs: 'replace'
   # Runs nothing and never runs in CI: it exists so that its inputs (the
   # `code` file group) and its deps on the `code` of every crate below make a
   # change to a crate's code affect the release projects above it, deeply.

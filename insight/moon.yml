@@ -1,5 +1,10 @@
 $schema: '../.moon/cache/schemas/project.json'
 
+# A binary-only crate: no library, so no doctests.
+workspace:
+  inheritedTasks:
+    exclude: ['doctest']
+
 tasks:
   test:
     inputs:

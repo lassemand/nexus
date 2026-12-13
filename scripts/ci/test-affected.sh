@@ -75,10 +75,14 @@ check() {
   fi
 }
 
+# lint, test and, for a crate with a library target, doctest.
 crate() {
   local c
   for c in "$@"; do
-    printf '%s:lint %s:test ' "$c" "$c"
+    case "$c" in
+      signal | insight | cli) printf '%s:lint %s:test ' "$c" "$c" ;;
+      *) printf '%s:lint %s:test %s:doctest ' "$c" "$c" "$c" ;;
+    esac
   done
   return 0
 }
