@@ -1361,3 +1361,69 @@ async fn the_admin_api_answers_whenever_the_prep_image_is_set(pool: PgPool) {
         assert!(body["run_id"].as_i64().is_some(), "{body}");
     }
 }
+
+#[sqlx::test]
+async fn a_run_cancelled_after_its_claim_never_gets_a_job(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    rig.company("RUN").await;
+    let RegistrationOutcome::Queued(id) = rig
+        .triggers
+        .on_registration(&registration("RUN", "XSTO", false))
+        .await
+        .expect("handled")
+    else {
+        panic!("queued")
+    };
+    let mut lock = rig
+        .world
+        .signal_writer
+        .begin()
+        .await
+        .expect("a transaction");
+    sqlx::query("LOCK TABLE companies IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("signal's companies locked");
+    let scheduler = Arc::new(ProfileScheduler::new(
+        rig.world.store.clone(),
+        rig.world.signal.clone(),
+        rig.launcher.clone() as Arc<dyn ProfileLauncher>,
+        rig.world.clock.clone(),
+        2,
+        Duration::from_secs(10),
+    ));
+    let pass = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.pass().await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while rig.status_of(id).await != "running" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the run is claimed while the company read waits on the lock");
+    assert_eq!(
+        rig.triggers
+            .unregister("RUN", "XSTO")
+            .await
+            .expect("unregistered"),
+        RegistrationOutcome::Unregistered {
+            cancelled: 1,
+            stopped: 0
+        }
+    );
+    lock.rollback().await.expect("lock released");
+
+    let pass = pass.await.expect("the pass ends").expect("pass");
+    assert_eq!((pass.started, pass.cancelled), (0, 1));
+    assert!(
+        rig.launcher.launched().is_empty(),
+        "the re-check before the launch creates no Job for a cancelled run"
+    );
+    assert!(
+        rig.launcher.deleted().is_empty(),
+        "so there is none to delete"
+    );
+    assert_eq!(rig.status_of(id).await, "cancelled");
+}
