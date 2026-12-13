@@ -15,7 +15,7 @@ tasks:
       # tests/dashboards.rs runs the SQL of the analyst dashboards (include_str!).
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-prep.yaml'
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-tests.yaml'
-  # nextest's count partitions (every other test of each binary): together
+  # nextest's count partitions (every third test of each binary): together
   # exactly the tests of `test`.
   test-part-1:
     description: 'tests of this crate (cargo nextest), first third'

@@ -161,7 +161,8 @@ long as its slowest shard, not the sum. The shards are in
 
 **The 5-minute target.** A run, from its start to `ci-ok`, should take at most
 5 minutes with a warm cache. `ci-ok`'s summary has each shard's wall time,
-setup (until `moon ci` starts) and slowest task, and the run's wall time
+setup (from the job's start in the Actions API, so starting the Postgres
+container counts, until `moon ci` starts) and slowest task, and the run's wall time
 (`scripts/ci/shard-report.py`). A run over 5 minutes gets a warning
 annotation naming the slowest shard and task; it never fails the run. A run
 that changes `Cargo.lock`, `rust-toolchain.toml` or `.cargo/config.toml`
@@ -266,8 +267,9 @@ Per-crate `cargo test -p` builds dependencies in other feature sets than
 `cargo test --all`, so each shard's cache must come from a moon run of every
 crate in it. It is saved only on main by a run of **every** task (the nightly
 run, a manual run, a push that changes a run-everything file): `save-if`
-requires the plan's mode (`moon-plan.sh`, which lets `moon-ci.sh` choose) to
-start with `everything`. An affected-only main run never saves, so it cannot
+requires the range's run-everything reason (`ci-range.py`, the plan job's
+`all` output), not the plan's mode, which a planning error also sets to
+everything. An affected-only main run never saves, so it cannot
 store a partial cache.
 
 The key holds the rustc version, `Cargo.lock`, the job and the shard, and rust-cache never

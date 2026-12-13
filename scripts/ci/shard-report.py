@@ -9,7 +9,9 @@
 
   shard-report.py summary <dir>
       In ci-ok: reads every <dir>/*.json, writes a table to the job summary
-      (each shard's wall time, setup and slowest task), and the run's wall
+      (each shard's wall time and setup, both from the job's start in the
+      Actions API so the service containers count, and its slowest task), and
+      the run's wall
       time: from the run's start (the Actions API, else $STARTED, the plan's
       start) to now. A run over 5 minutes gets a warning annotation naming the
       slowest shard and task, unless $COLD is true (a change to Cargo.lock,
@@ -61,11 +63,54 @@ def record(shard, out):
         "shard": shard,
         "wall": now - start if start else None,
         "setup": setup_end - start if start and setup_end else None,
+        "setup_end": setup_end,
+        "end": now,
         "tasks": tasks_from_report(".moon/cache/moon-ci/report.json"),
     }
     with open(out, "w", encoding="utf-8") as f:
         json.dump(data, f)
     print(json.dumps(data))
+
+
+def api_get(path):
+    token = os.environ.get("GITHUB_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    request = urllib.request.Request(
+        f"{api}/repos/{repo}/{path}",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def epoch(stamp):
+    return int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp())
+
+
+def job_starts():
+    """Each shard job's start (`moon ci (<shard>)`), from the Actions jobs API.
+
+    The job starts before its service containers (Postgres), which the first
+    step's clock misses."""
+    run = os.environ.get("GITHUB_RUN_ID")
+    if not (os.environ.get("GITHUB_TOKEN") and os.environ.get("GITHUB_REPOSITORY") and run):
+        return {}
+    starts = {}
+    try:
+        page = 1
+        while True:
+            jobs = api_get(f"actions/runs/{run}/jobs?per_page=100&page={page}").get("jobs", [])
+            for job in jobs:
+                name = job.get("name", "")
+                if name.startswith("moon ci (") and name.endswith(")") and job.get("started_at"):
+                    starts[name[len("moon ci ("):-1]] = epoch(job["started_at"])
+            if len(jobs) < 100:
+                return starts
+            page += 1
+    except Exception as error:  # noqa: BLE001 - the summary never fails the job
+        print(f"shard-report.py: job starts from the API failed ({error}), using each shard's clock", file=sys.stderr)
+        return starts
 
 
 def run_started():
@@ -111,6 +156,15 @@ def summary(directory):
                         shards.append(json.load(f))
                 except (OSError, ValueError):
                     pass
+    starts = job_starts()
+    for shard in shards:
+        start = starts.get(shard.get("shard"))
+        if start is None:
+            continue
+        if shard.get("end"):
+            shard["wall"] = shard["end"] - start
+        if shard.get("setup_end"):
+            shard["setup"] = shard["setup_end"] - start
     started = run_started()
     wall = int(time.time()) - started if started else None
     cold = os.environ.get("COLD") == "true"

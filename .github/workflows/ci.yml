@@ -215,8 +215,9 @@ jobs:
       # each shard its own key: it restores only its crates' dependencies. It
       # is saved only by a run of every task on main (the nightly run, a
       # manual run, a push that changes Cargo.lock or another run-everything
-      # file), so it holds every dependency of the shard's crates; an
-      # affected-only run never saves a partial cache. rust-cache never
+      # file; the range's reason in `all`, not the plan's mode, which a
+      # planning error also sets to everything), so it holds every dependency
+      # of the shard's crates; an affected-only run never saves a partial cache. rust-cache never
       # overwrites an exact key hit, and the key changes with Cargo.lock and
       # rustc, both of which run everything or wait for the nightly run.
       - name: Cache dependencies
@@ -225,7 +226,7 @@ jobs:
         with:
           prefix-key: v1-moon
           key: ${{ matrix.cache }}
-          save-if: ${{ github.ref == 'refs/heads/main' && startsWith(needs.plan.outputs.mode, 'everything') }}
+          save-if: ${{ github.ref == 'refs/heads/main' && needs.plan.outputs.all != '' }}
 
       - name: Install moon
         uses: moonrepo/setup-toolchain@261c62cb5b0f580c7be7c8cd0f023a2e96756095 # v0.6.4
