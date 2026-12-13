@@ -2389,10 +2389,12 @@ dependencies = [
 name = "model"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "chrono",
  "chrono-tz",
  "prost 0.13.5",
  "prost-build",
+ "rdkafka",
  "sqlx",
  "tokio",
  "tracing",

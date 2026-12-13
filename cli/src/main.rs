@@ -4,6 +4,7 @@ mod analyst_test;
 mod analyst_token;
 mod conductor_token;
 mod lookup;
+mod registry;
 mod saxo_auth;
 #[cfg(test)]
 mod test_support {
@@ -19,6 +20,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use futures::future::join_all;
 use model::generated::{ReportNote, TickerRegistration};
+use model::registry::Origin;
 use prost::Message;
 use rdkafka::{
     producer::{FutureProducer, FutureRecord},
@@ -876,7 +878,7 @@ async fn cmd_register(
             let mic_override = mic_override.clone();
             async move {
                 match validate_and_resolve(&http, &input, mic_override.as_deref()).await {
-                    Ok(Some(resolved)) => Ok::<_, anyhow::Error>(Some(resolved)),
+                    Ok(Some(resolved)) => Ok::<_, anyhow::Error>(Some((input, resolved))),
                     Ok(None) => {
                         eprintln!("✗ {input} — not found on Yahoo Finance");
                         Ok(None)
@@ -890,7 +892,7 @@ async fn cmd_register(
         })
         .collect();
 
-    let mut validated: Vec<ResolvedTicker> = Vec::new();
+    let mut validated: Vec<(String, ResolvedTicker)> = Vec::new();
     let mut had_invalid = false;
     for res in join_all(resolution_futures).await {
         match res? {
@@ -906,8 +908,9 @@ async fn cmd_register(
     // One ticker at a time, so a question is never interleaved with another's.
     let lookups = lookup::Lookup::new(http);
     let mut chooser = lookup::TerminalChooser;
+    let sender = registry::sender();
     let mut messages = Vec::with_capacity(validated.len());
-    for resolved in validated {
+    for (input, resolved) in validated {
         let m = lookups
             .mappings(
                 &resolved.canonical,
@@ -920,20 +923,49 @@ async fn cmd_register(
         {
             eprintln!("  ! {warning}");
         }
-        messages.push(TickerRegistration {
-            ticker: resolved.canonical,
-            exchange_mic: resolved.exchange_mic,
-            currency: resolved.currency,
-            unregister: false,
-            name: m.name.unwrap_or_default(),
-            mfn_slug: m.mfn_slug.unwrap_or_default(),
-            fi_issuer: m.fi_issuer.unwrap_or_default(),
-            isin: m.isin.unwrap_or_default(),
-        });
+        let command = registry::CommandArgs {
+            input: &input,
+            mic: mic_override.as_deref(),
+            mfn_slug: overrides.mfn_slug.as_deref(),
+            fi_issuer: overrides.fi_issuer.as_deref(),
+            isin: overrides.isin.as_deref(),
+        }
+        .render("register");
+        messages.push((
+            TickerRegistration {
+                ticker: resolved.canonical,
+                exchange_mic: resolved.exchange_mic,
+                currency: resolved.currency,
+                unregister: false,
+                name: m.name.unwrap_or_default(),
+                mfn_slug: m.mfn_slug.unwrap_or_default(),
+                fi_issuer: m.fi_issuer.unwrap_or_default(),
+                isin: m.isin.unwrap_or_default(),
+            },
+            registry::origin(&sender, command),
+        ));
     }
-    let delivered = publish(&brokers, &topic, messages).await?;
 
-    if had_invalid || !delivered {
+    let kafka = registry::KafkaRegistry {
+        brokers: &brokers,
+        topic: &topic,
+    };
+    let checked = tokio::task::block_in_place(|| {
+        registry::refuse_duplicates(messages, mic_override.is_some(), &kafka)
+    });
+    let (messages, refused) = match checked {
+        Ok(split) => split,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            std::process::exit(1);
+        }
+    };
+    for dup in &refused {
+        eprintln!("✗ {} — {dup}", dup.ticker);
+    }
+    let delivered = messages.is_empty() || publish(&brokers, &topic, messages).await?;
+
+    if had_invalid || !refused.is_empty() || !delivered {
         std::process::exit(1);
     }
 
@@ -1137,16 +1169,28 @@ async fn cmd_unregister(
     )
     .await;
 
+    let sender = registry::sender();
     let mut messages = Vec::new();
     let mut had_invalid = false;
     for (input, res) in tickers.iter().zip(resolutions) {
         match res {
-            Ok((ticker, exchange_mic)) => messages.push(TickerRegistration {
-                ticker,
-                exchange_mic,
-                unregister: true,
-                ..Default::default()
-            }),
+            Ok((ticker, exchange_mic)) => {
+                let command = registry::CommandArgs {
+                    input,
+                    mic: mic.as_deref(),
+                    ..Default::default()
+                }
+                .render("unregister");
+                messages.push((
+                    TickerRegistration {
+                        ticker,
+                        exchange_mic,
+                        unregister: true,
+                        ..Default::default()
+                    },
+                    registry::origin(&sender, command),
+                ))
+            }
             Err(e) => {
                 eprintln!("✗ {input} — {e}");
                 had_invalid = true;
@@ -1279,22 +1323,25 @@ async fn cmd_expect(
     }
 }
 
-/// Publishes each message to `topic`, keyed by its ticker, and prints the
-/// outcome per ticker. Returns whether every message was delivered.
-async fn publish(brokers: &str, topic: &str, messages: Vec<TickerRegistration>) -> Result<bool> {
+/// Publishes each message to `topic`, keyed by its ticker, with its origin as
+/// headers ([`record`]), and prints the outcome per ticker. Returns whether
+/// every message was delivered.
+async fn publish(
+    brokers: &str,
+    topic: &str,
+    messages: Vec<(TickerRegistration, Origin)>,
+) -> Result<bool> {
     let producer: FutureProducer = ClientConfig::new()
         .set("bootstrap.servers", brokers)
         .set("message.timeout.ms", "5000")
         .create()
         .context("failed to create Kafka producer")?;
 
-    let results = join_all(messages.into_iter().map(|msg| {
+    let results = join_all(messages.into_iter().map(|(msg, origin)| {
         let producer = producer.clone();
         async move {
             let payload = msg.encode_to_vec();
-            let record = FutureRecord::to(topic)
-                .key(msg.ticker.as_str())
-                .payload(payload.as_slice());
+            let record = record(topic, &msg, &payload, &origin);
             match producer.send(record, Duration::from_secs(5)).await {
                 Ok(_) if msg.unregister => {
                     println!("✓ {} — unregistered ({})", msg.ticker, msg.exchange_mic);
@@ -1319,6 +1366,20 @@ async fn publish(brokers: &str, topic: &str, messages: Vec<TickerRegistration>) 
     }))
     .await;
     Ok(results.into_iter().all(|ok| ok))
+}
+
+/// The Kafka record of a registry message: keyed by its ticker, its origin
+/// in the `nexus-sender`, `nexus-cli-version` and `nexus-command` headers.
+fn record<'a>(
+    topic: &'a str,
+    msg: &'a TickerRegistration,
+    payload: &'a [u8],
+    origin: &Origin,
+) -> FutureRecord<'a, str, [u8]> {
+    FutureRecord::to(topic)
+        .key(msg.ticker.as_str())
+        .payload(payload)
+        .headers(origin.to_kafka())
 }
 
 /// `, MFN torm (Torm), FI …` for the mappings a registration carries.
@@ -1586,6 +1647,35 @@ mod tests {
         let (_, defaulted) = build_note("A".into(), "XSTO".into(), None, None, "t".into(), 1);
         assert_eq!(defaulted.fiscal_period, "");
         assert!(!defaulted.author.is_empty());
+    }
+
+    /// NEX-342: both commands send the three headers, and the key stays the ticker.
+    #[test]
+    fn register_and_unregister_records_carry_the_sender_headers() {
+        use rdkafka::message::Headers as _;
+        for (command, unregister) in [("register", false), ("unregister", true)] {
+            let msg = TickerRegistration {
+                ticker: "ABC-B".into(),
+                exchange_mic: "XSTO".into(),
+                unregister,
+                ..Default::default()
+            };
+            let args = registry::CommandArgs {
+                input: "ABC-B.ST",
+                mic: Some("XSTO"),
+                ..Default::default()
+            };
+            let origin = registry::origin("ops@mini", args.render(command));
+            let payload = msg.encode_to_vec();
+            let rec = record("company.tickers", &msg, &payload, &origin);
+            assert_eq!(rec.key, Some("ABC-B"));
+            let headers = rec.headers.as_ref().expect("headers");
+            assert_eq!(headers.count(), 3);
+            let read = Origin::from_kafka(Some(headers));
+            assert_eq!(read.sender(), "ops@mini");
+            assert_eq!(read.cli_version(), registry::CLI_VERSION);
+            assert_eq!(read.command(), format!("{command} ABC-B.ST --mic XSTO"));
+        }
     }
 
     #[test]

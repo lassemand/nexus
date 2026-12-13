@@ -26,6 +26,7 @@ use model::{
         DailyBar, EarningsEvent, MarketEvent, SpecialEvent, TickerRegistration,
         UnifiedInsiderTransaction,
     },
+    registry::Origin,
     sector::Sector,
 };
 use prost::Message;
@@ -100,9 +101,14 @@ struct Args {
 ///   on API failure, but the caller should still commit the offset.
 /// - On success, persists the mapping to Postgres.
 ///
+/// Every applied registration and unregistration is logged at INFO with the
+/// sender headers of the message ([`Origin`]; `unknown` for a message
+/// without them).
+///
 /// Returns how the message ended, for the metrics.
 async fn handle_ticker_registration<P: CompanyProvider>(
     payload: &[u8],
+    origin: &Origin,
     pool: &PgPool,
     sector_provider: &P,
 ) -> &'static str {
@@ -124,11 +130,15 @@ async fn handle_ticker_registration<P: CompanyProvider>(
     if msg.unregister {
         return match delete_company(pool, &ticker, &exchange_mic).await {
             Ok(true) => {
-                info!(ticker = %ticker, exchange_mic = %exchange_mic, "ticker unregistered");
+                info!(ticker = %ticker, exchange_mic = %exchange_mic,
+                      sender = origin.sender(), cli_version = origin.cli_version(),
+                      command = origin.command(), "ticker unregistered");
                 "stored"
             }
             Ok(false) => {
                 info!(ticker = %ticker, exchange_mic = %exchange_mic,
+                      sender = origin.sender(), cli_version = origin.cli_version(),
+                      command = origin.command(),
                       "unregistration for a ticker that is not registered, nothing to do");
                 "skipped_invalid"
             }
@@ -169,7 +179,8 @@ async fn handle_ticker_registration<P: CompanyProvider>(
     }
 
     info!(ticker = %ticker, exchange_mic = %exchange_mic, currency = %currency,
-          "ticker registered and sector persisted");
+          sender = origin.sender(), cli_version = origin.cli_version(),
+          command = origin.command(), "ticker registered and sector persisted");
     "stored"
 }
 
@@ -356,8 +367,10 @@ async fn main() {
                     };
 
                     if topic == args.tickers_topic {
+                        let origin = Origin::from_kafka(msg.headers());
                         outcome =
-                            handle_ticker_registration(payload, &pool, &sector_provider).await;
+                            handle_ticker_registration(payload, &origin, &pool, &sector_provider)
+                                .await;
                     } else if topic == args.topic {
                         let event = match EarningsEvent::decode(payload) {
                             Ok(e) => e,
@@ -774,6 +787,111 @@ mod tests {
         assert_eq!(p.calls.load(Ordering::SeqCst), 1);
     }
 
+    /// NEX-342: the sender headers of `company.tickers` messages.
+    mod registrations {
+        use super::*;
+        use rdkafka::message::OwnedHeaders;
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone, Default)]
+        struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("log buffer").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Logs {
+            fn take(&self) -> String {
+                String::from_utf8(std::mem::take(&mut *self.0.lock().expect("log buffer")))
+                    .expect("utf-8 logs")
+            }
+        }
+
+        fn message(unregister: bool) -> Vec<u8> {
+            TickerRegistration {
+                ticker: "abc-b".into(),
+                exchange_mic: "FNSE".into(),
+                currency: "SEK".into(),
+                unregister,
+                ..Default::default()
+            }
+            .encode_to_vec()
+        }
+
+        fn headers(sender: &str, command: &str) -> OwnedHeaders {
+            Origin {
+                sender: Some(sender.into()),
+                cli_version: Some("0.0.0+test".into()),
+                command: Some(command.into()),
+            }
+            .to_kafka()
+        }
+
+        async fn handle(
+            pool: &PgPool,
+            logs: &Logs,
+            payload: &[u8],
+            h: Option<&OwnedHeaders>,
+        ) -> String {
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let outcome =
+                handle_ticker_registration(payload, &Origin::from_kafka(h), pool, &provider())
+                    .with_subscriber(subscriber)
+                    .await;
+            assert_eq!(outcome, "stored");
+            logs.take()
+        }
+
+        async fn registered(pool: &PgPool) -> bool {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM companies WHERE ticker = 'ABC-B' AND exchange_mic = 'FNSE')",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("companies")
+        }
+
+        #[sqlx::test(migrations = "./migrations")]
+        async fn every_applied_message_is_logged_with_its_sender(pool: PgPool) {
+            let logs = Logs::default();
+            let h = headers("first@mini", "register ABC-B.ST --mfn-slug abc");
+            let out = handle(&pool, &logs, &message(false), Some(&h)).await;
+            assert!(out.contains("ticker registered"), "{out}");
+            assert!(out.contains("sender=\"first@mini\""), "{out}");
+            assert!(out.contains("cli_version=\"0.0.0+test\""), "{out}");
+            assert!(
+                out.contains("command=\"register ABC-B.ST --mfn-slug abc\""),
+                "{out}"
+            );
+            assert!(registered(&pool).await);
+
+            let h = headers("second@mini", "unregister ABC-B.ST --mic FNSE");
+            let out = handle(&pool, &logs, &message(true), Some(&h)).await;
+            assert!(out.contains("ticker unregistered"), "{out}");
+            assert!(out.contains("sender=\"second@mini\""), "{out}");
+            assert!(!registered(&pool).await);
+
+            let out = handle(&pool, &logs, &message(false), None).await;
+            assert!(out.contains("ticker registered"), "{out}");
+            assert!(out.contains("sender=\"unknown\""), "{out}");
+            assert!(out.contains("command=\"unknown\""), "{out}");
+            assert!(
+                registered(&pool).await,
+                "a registration after an unregister brings it back"
+            );
+        }
+    }
+
     mod tracing_scope {
         use super::*;
         use rdkafka::message::{Header, OwnedHeaders, OwnedMessage, Timestamp};
@@ -882,6 +1000,7 @@ mod tests {
             };
             let outcome = handle_ticker_registration(
                 &registration.encode_to_vec(),
+                &Origin::default(),
                 &pool,
                 &super::provider(),
             )

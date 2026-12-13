@@ -11,6 +11,7 @@ use std::time::Duration;
 use chrono::Datelike;
 use model::asset::mic;
 use model::generated::TickerRegistration;
+use model::registry::Origin;
 use prost::Message;
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -180,6 +181,25 @@ impl ProfileTriggers {
         &self,
         payload: &[u8],
     ) -> Result<RegistrationOutcome, sqlx::Error> {
+        self.on_registration_from(payload, &Origin::default()).await
+    }
+
+    /// [`Self::on_registration`] for a message with sender headers: logs every
+    /// registration and unregistration at INFO with them (`unknown` for a
+    /// header the message lacks).
+    pub async fn on_registration_from(
+        &self,
+        payload: &[u8],
+        origin: &Origin,
+    ) -> Result<RegistrationOutcome, sqlx::Error> {
+        self.apply_registration(payload, origin).await
+    }
+
+    async fn apply_registration(
+        &self,
+        payload: &[u8],
+        origin: &Origin,
+    ) -> Result<RegistrationOutcome, sqlx::Error> {
         let message = match TickerRegistration::decode(payload) {
             Ok(message) => message,
             Err(error) => {
@@ -210,19 +230,41 @@ impl ProfileTriggers {
             for run in &cancelled {
                 crate::metrics::profile_run_ended(run, "cancelled", self.clock.now());
             }
-            info!(%ticker, %exchange_mic, cancelled = cancelled.len(), "company unregistered: queued profile runs cancelled");
+            info!(
+                %ticker,
+                %exchange_mic,
+                cancelled = cancelled.len(),
+                sender = origin.sender(),
+                cli_version = origin.cli_version(),
+                command = origin.command(),
+                "company unregistered: queued profile runs cancelled"
+            );
             return Ok(RegistrationOutcome::Unregistered {
                 cancelled: cancelled.len(),
             });
         }
-        if !self.signal.allows(&ticker, &exchange_mic) {
+        let outcome = self.registered(&ticker, &exchange_mic).await?;
+        info!(
+            %ticker,
+            %exchange_mic,
+            outcome = outcome.label(),
+            sender = origin.sender(),
+            cli_version = origin.cli_version(),
+            command = origin.command(),
+            "company registered"
+        );
+        Ok(outcome)
+    }
+
+    async fn registered(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<RegistrationOutcome, sqlx::Error> {
+        if !self.signal.allows(ticker, exchange_mic) {
             return Ok(RegistrationOutcome::NotAllowed);
         }
-        if let Some(finished) = self
-            .store
-            .last_static_success(&ticker, &exchange_mic)
-            .await?
-        {
+        if let Some(finished) = self.store.last_static_success(ticker, exchange_mic).await? {
             let age = (self.clock.now() - finished).to_std().unwrap_or_default();
             if age < self.static_max_age {
                 return Ok(RegistrationOutcome::Fresh);
@@ -230,7 +272,7 @@ impl ProfileTriggers {
         }
         Ok(
             match self
-                .queue(&ticker, &exchange_mic, Trigger::Registered, None)
+                .queue(ticker, exchange_mic, Trigger::Registered, None)
                 .await?
             {
                 Enqueued::Queued(id) => RegistrationOutcome::Queued(id),
@@ -399,8 +441,14 @@ impl ProfileTriggers {
 #[async_trait::async_trait]
 impl PayloadHandler for ProfileTriggers {
     async fn handle(&self, payload: &[u8]) -> Result<(), sqlx::Error> {
-        if let RegistrationOutcome::Invalid(reason) = self.on_registration(payload).await? {
-            warn!(%reason, "registration ignored");
+        self.handle_with_origin(payload, &Origin::default()).await
+    }
+
+    async fn handle_with_origin(&self, payload: &[u8], origin: &Origin) -> Result<(), sqlx::Error> {
+        if let RegistrationOutcome::Invalid(reason) =
+            self.on_registration_from(payload, origin).await?
+        {
+            warn!(%reason, sender = origin.sender(), "registration ignored");
         }
         Ok(())
     }

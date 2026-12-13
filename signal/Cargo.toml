@@ -8,7 +8,7 @@ name = "signal"
 path = "src/main.rs"
 
 [dependencies]
-model = { path = "../model" }
+model = { path = "../model", features = ["kafka"] }
 alpha = { path = "../alpha" }
 telemetry = { path = "../telemetry", features = ["kafka"] }
 metrics = "0.24"

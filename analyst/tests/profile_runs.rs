@@ -1153,3 +1153,47 @@ async fn the_admin_api_answers_whenever_the_prep_image_is_set(pool: PgPool) {
         assert!(body["run_id"].as_i64().is_some(), "{body}");
     }
 }
+
+/// NEX-342: register, unregister, register again; the last message wins, and
+/// a message with sender headers is handled like one without.
+#[sqlx::test]
+async fn a_registration_after_an_unregistration_queues_again(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    let origin = model::registry::Origin {
+        sender: Some("ops@mini".to_owned()),
+        cli_version: Some("0.0.0+test".to_owned()),
+        command: Some("register ACM.ST --mic XSTO".to_owned()),
+    };
+    let first = rig
+        .triggers
+        .on_registration_from(&registration("ACM", "XSTO", false), &origin)
+        .await
+        .expect("handled");
+    let RegistrationOutcome::Queued(first) = first else {
+        panic!("expected a queued run, got {first:?}");
+    };
+    let gone = rig
+        .triggers
+        .on_registration_from(&registration("ACM", "XSTO", true), &origin)
+        .await
+        .expect("handled");
+    assert_eq!(gone, RegistrationOutcome::Unregistered { cancelled: 1 });
+    let run = rig
+        .world
+        .store
+        .profile_run(first)
+        .await
+        .expect("run")
+        .expect("exists");
+    assert_eq!(run.status, "cancelled");
+
+    let back = rig
+        .triggers
+        .on_registration(&registration("ACM", "XSTO", false))
+        .await
+        .expect("handled");
+    let RegistrationOutcome::Queued(second) = back else {
+        panic!("expected a new queued run, got {back:?}");
+    };
+    assert_ne!(second, first);
+}

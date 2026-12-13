@@ -46,7 +46,7 @@ use kafka::ChronicleProducer;
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::{ClientConfig, Offset, TopicPartitionList};
+use rdkafka::{ClientConfig, Message as _, Offset, TopicPartitionList};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Row;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -779,7 +779,8 @@ async fn run_registration_listener(
     loop {
         tokio::select! {
             msg = consumer.recv() => match msg {
-                Ok(_) => {
+                Ok(msg) => {
+                    log_registration(msg.payload(), &registry::Origin::from_kafka(msg.headers()));
                     let _ = wake.try_send(());
                 }
                 Err(e) => {
@@ -790,6 +791,32 @@ async fn run_registration_listener(
             _ = shutdown.changed() => return,
         }
     }
+}
+
+/// Logs a live `company.tickers` message with its sender headers, before the
+/// reload it wakes applies it. Returns what it logged, for the tests.
+fn log_registration(payload: Option<&[u8]>, origin: &registry::Origin) -> Option<String> {
+    use prost::Message as _;
+    let r = model::generated::TickerRegistration::decode(payload?).ok()?;
+    let (ticker, exchange_mic) = model::registry::listing_key(&r)?;
+    let action = if r.unregister {
+        "unregister"
+    } else {
+        "registration"
+    };
+    info!(
+        %ticker,
+        %exchange_mic,
+        action,
+        sender = origin.sender(),
+        cli_version = origin.cli_version(),
+        command = origin.command(),
+        "registry message received; reloading companies"
+    );
+    Some(format!(
+        "{action} {ticker}:{exchange_mic} sender={}",
+        origin.sender()
+    ))
 }
 
 /// A registered company to stream and sync.
@@ -2358,6 +2385,38 @@ mod company_reload_tests {
             resolve_deadline: RESOLVE_DEADLINE,
             lock: Arc::default(),
         }
+    }
+
+    #[test]
+    fn a_live_registry_message_is_logged_with_its_sender() {
+        use prost::Message as _;
+        let unregister = TickerRegistration {
+            ticker: "abc-b".into(),
+            exchange_mic: "FNSE".into(),
+            unregister: true,
+            ..Default::default()
+        };
+        let origin = registry::Origin {
+            sender: Some("ops@mini".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            log_registration(Some(&unregister.encode_to_vec()), &origin).as_deref(),
+            Some("unregister ABC-B:FNSE sender=ops@mini")
+        );
+        let register = TickerRegistration {
+            unregister: false,
+            ..unregister
+        };
+        assert_eq!(
+            log_registration(
+                Some(&register.encode_to_vec()),
+                &registry::Origin::default()
+            )
+            .as_deref(),
+            Some("registration ABC-B:FNSE sender=unknown")
+        );
+        assert_eq!(log_registration(None, &origin), None);
     }
 
     fn registration(isin: &str) -> Vec<registry::Listing> {

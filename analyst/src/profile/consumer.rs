@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use model::registry::Origin;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::error::KafkaError;
 use rdkafka::{ClientConfig, Message as KafkaMessage};
@@ -20,6 +21,13 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 pub trait PayloadHandler: Send + Sync {
     /// Handles one payload.
     async fn handle(&self, payload: &[u8]) -> Result<(), sqlx::Error>;
+
+    /// Handles one payload with the sender headers of its message (NEX-342).
+    /// Only the `company.tickers` handler reads them.
+    async fn handle_with_origin(&self, payload: &[u8], origin: &Origin) -> Result<(), sqlx::Error> {
+        let _ = origin;
+        self.handle(payload).await
+    }
 }
 
 /// Consumes `topic` in `group` until `shutdown` completes, handing every
@@ -57,7 +65,11 @@ pub async fn consume(
         let mut pause = RETRY_START;
         loop {
             let handled = match message.payload() {
-                Some(payload) => handler.handle(payload).await,
+                Some(payload) => {
+                    handler
+                        .handle_with_origin(payload, &Origin::from_kafka(message.headers()))
+                        .await
+                }
                 None => Ok(()),
             };
             match handled {

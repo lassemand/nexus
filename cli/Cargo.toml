@@ -8,7 +8,7 @@ name = "nexus"
 path = "src/main.rs"
 
 [dependencies]
-model = { path = "../model" }
+model = { path = "../model", features = ["kafka"] }
 alpha = { path = "../alpha" }
 clap = { version = "4", features = ["derive", "env"] }
 tokio = { version = "1", features = ["full"] }

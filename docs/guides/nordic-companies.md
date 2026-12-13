@@ -69,6 +69,25 @@ currency from it. The registry keeps the Yahoo symbol without its suffix
 - Check the result line, e.g. `registered (XCSE / DKK), MFN …`. A wrong
   listing is withdrawn with `nexus unregister` (below).
 
+### Duplicate listings on the wrong MIC
+
+`<TICKER>.ST` without `--mic` gives `FNSE` even for a main-market share. So
+`nexus register` refuses a Nordic listing whose MIC came from Yahoo (no
+`--mic`) when the MFN slug or the ISIN it would send already belongs to a
+registered listing with the **same ticker on another MIC**:
+
+```
+✗ <TICKER> — MFN slug <slug> already belongs to <TICKER>:XSTO, the same ticker on another MIC; not registering <TICKER>:FNSE. Pass --mic FNSE to register it anyway (or --mic XSTO if you meant that listing).
+```
+
+The other tickers of the same command are still registered, and the command
+exits 1. With `--mic` the check is skipped: a listing registered on two MICs on
+purpose is allowed. The CLI reads the registered listings by replaying
+`company.tickers` from the start (no database access, the same replay as
+chronicle, `model::registry`); if Kafka can't be read, nothing is registered.
+A listing that needs no check (a US listing, no slug and no ISIN, or `--mic`
+given) never reads the topic.
+
 ## Finnish companies
 
 Register with the Yahoo symbol and its `.HE` suffix:
@@ -378,6 +397,47 @@ fetching it from its next sweep. The US jobs (`chronicle`, `market`,
 registering the company again looks them up again. signal deletes its own
 `companies` row straight away and skips the ticker's new events. Data already
 stored (`special_events`, `daily_bars`, ...) is kept.
+
+### Ordering: the last message wins
+
+`company.tickers` has **one partition**, so every reader sees the messages in
+the order they were written, whatever their key. chronicle and saxo-stream
+replay the whole topic on every sync, signal and the analyst read it live, and
+all of them keep, per `ticker:MIC`, only what the **last** message says. A
+registration after an unregistration is a real re-registration and brings the
+listing back; nothing ignores it as "old". So a listing that comes back after
+`nexus unregister` was registered again by someone: find who from the headers
+below.
+
+### Who sent a message
+
+Since NEX-342 `nexus register` and `nexus unregister` add three Kafka headers to
+every message (the key stays the ticker):
+
+| Header | Value |
+|---|---|
+| `nexus-sender` | `$USER@hostname` of whoever ran the CLI |
+| `nexus-cli-version` | the CLI's crate version plus the commit it was built from, e.g. `0.0.0+1a2b3c4d5e6f` (`-dirty` with uncommitted changes) |
+| `nexus-command` | `register` or `unregister`, the ticker as typed and the arguments that name the listing (`--mic`, `--mfn-slug`, `--fi-issuer`, `--isin`); never a token or a secret |
+
+Every reader logs them at INFO (`sender`, `cli_version`, `command`) when it
+applies a message: signal on each registration and unregistration, the
+analyst's profile triggers (`company registered`, `company unregistered`),
+saxo-stream when a live message wakes its reload, and the chronicle sync for
+each listing whose `companies` row it inserts (`listing registered`) or
+deletes (`listing unregistered`). The sync replays the whole topic, so it logs
+only those changes, not the topic's history. A message without the headers
+(every message from before NEX-342) is still applied and logged as
+`sender=unknown`.
+
+To read the topic with its headers and timestamps:
+
+```bash
+kubectl --context orbstack -n nexus exec nexus-kafka-0 -- bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic company.tickers --from-beginning --timeout-ms 10000 \
+  --property print.offset=true --property print.timestamp=true --property print.key=true \
+  --property print.headers=true | tail -20
+```
 
 ## Checking the MFN slug
 

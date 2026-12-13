@@ -10,9 +10,12 @@ chrono-tz = "0.10"
 tracing = "0.1"
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "chrono", "runtime-tokio"], optional = true }
 tokio = { version = "1", features = ["time"], optional = true }
+rdkafka = { version = "0.36", features = ["cmake-build", "tokio"], optional = true }
+anyhow = { version = "1", optional = true }
 
 [features]
 postgres = ["dep:sqlx", "dep:tokio"]
+kafka = ["dep:rdkafka", "dep:anyhow"]
 
 [build-dependencies]
 prost-build = "0.13"

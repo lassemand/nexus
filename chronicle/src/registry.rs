@@ -9,242 +9,17 @@
 //! anyone editing the table by hand. `nexus register` looks up the source
 //! mappings (`name`, `mfn_slug`, `fi_issuer`) of Nordic listings and sends them
 //! along; the sync sets them, and never clears one a registration leaves empty.
-
-use std::time::{Duration, Instant};
+//! The replay itself lives in [`model::registry`], shared with the CLI; each
+//! sync logs the sender headers ([`Origin`]) of the messages behind the rows it
+//! inserts or deletes.
 
 use anyhow::Context;
-use model::asset::mic;
-use model::generated::TickerRegistration;
-use prost::Message;
-use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::{ClientConfig, Message as _, Offset, TopicPartitionList};
 use sqlx::PgPool;
 use tracing::{info, warn};
 
-/// Default topic `nexus register` publishes to.
-pub const TICKERS_TOPIC: &str = "company.tickers";
-
-/// A listing as registered on `company.tickers`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Listing {
-    /// Uppercase ticker symbol, e.g. `GOMX`.
-    pub ticker: String,
-    /// ISO 10383 MIC, e.g. `FNSE`.
-    pub exchange_mic: String,
-    /// ISO 4217 trading currency, e.g. `SEK`.
-    pub currency: String,
-    /// Source mappings sent with the registration.
-    pub mappings: Mappings,
-}
-
-/// Source mappings a registration may carry. `None` means "not given".
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Mappings {
-    /// Display name.
-    pub name: Option<String>,
-    /// Slug of the company page on MFN.
-    pub mfn_slug: Option<String>,
-    /// Issuer name in Finansinspektionen's insider register.
-    pub fi_issuer: Option<String>,
-    /// ISIN of the listing.
-    pub isin: Option<String>,
-}
-
-fn given(s: &str) -> Option<String> {
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.to_string())
-}
-
-impl Mappings {
-    fn from_registration(r: &TickerRegistration) -> Self {
-        Self {
-            name: given(&r.name),
-            mfn_slug: given(&r.mfn_slug),
-            fi_issuer: given(&r.fi_issuer),
-            isin: given(&r.isin),
-        }
-    }
-
-    /// Whether no mapping is given.
-    pub fn is_empty(&self) -> bool {
-        self.name.is_none()
-            && self.mfn_slug.is_none()
-            && self.fi_issuer.is_none()
-            && self.isin.is_none()
-    }
-
-    /// Takes every mapping `newer` gives; keeps the others.
-    fn overlay(&mut self, newer: Mappings) {
-        if newer.name.is_some() {
-            self.name = newer.name;
-        }
-        if newer.mfn_slug.is_some() {
-            self.mfn_slug = newer.mfn_slug;
-        }
-        if newer.fi_issuer.is_some() {
-            self.fi_issuer = newer.fi_issuer;
-        }
-        if newer.isin.is_some() {
-            self.isin = newer.isin;
-        }
-    }
-}
-
-/// Uppercase ticker and MIC (`XNAS` when none was sent) of a registration,
-/// or `None` without a ticker.
-fn listing_key(r: &TickerRegistration) -> Option<(String, String)> {
-    let ticker = r.ticker.trim().to_uppercase();
-    if ticker.is_empty() {
-        return None;
-    }
-    let exchange_mic = if r.exchange_mic.is_empty() {
-        mic::XNAS.to_string()
-    } else {
-        r.exchange_mic.clone()
-    };
-    Some((ticker, exchange_mic))
-}
-
-impl Listing {
-    fn is(&self, ticker: &str, exchange_mic: &str) -> bool {
-        self.ticker == ticker && self.exchange_mic == exchange_mic
-    }
-
-    /// Normalises a registration the same way signal does: uppercase ticker,
-    /// `XNAS` when no MIC was sent, currency derived from the MIC when absent.
-    /// Returns `None` for a registration without a ticker, or without a
-    /// currency on a MIC whose currency is unknown (logged).
-    pub fn from_registration(r: &TickerRegistration) -> Option<Self> {
-        let (ticker, exchange_mic) = listing_key(r)?;
-        let currency = if r.currency.is_empty() {
-            match mic::currency(&exchange_mic) {
-                Some(c) => c.to_string(),
-                None => {
-                    tracing::warn!(
-                        ticker = %ticker,
-                        exchange_mic = %exchange_mic,
-                        "skipping registration: no currency given and MIC has no known currency"
-                    );
-                    return None;
-                }
-            }
-        } else {
-            r.currency.clone()
-        };
-        Some(Self {
-            ticker,
-            exchange_mic,
-            currency,
-            mappings: Mappings::from_registration(r),
-        })
-    }
-}
-
-/// The outcome of replaying `company.tickers`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct Registrations {
-    /// Listings whose last message is a registration, in first-registered order.
-    pub active: Vec<Listing>,
-    /// `(ticker, exchange_mic)` of listings whose last message is an unregistration.
-    pub withdrawn: Vec<(String, String)>,
-}
-
-impl Registrations {
-    /// The distinct tickers of the active listings, sorted.
-    pub fn tickers(&self) -> Vec<String> {
-        let mut tickers: Vec<String> = self.active.iter().map(|l| l.ticker.clone()).collect();
-        tickers.sort();
-        tickers.dedup();
-        tickers
-    }
-}
-
-/// Replays registrations in log order. The last message for a listing wins;
-/// a repeated registration keeps the first one's currency, like
-/// [`upsert_listings`] does, and adds the mappings it gives.
-pub fn replay<I: IntoIterator<Item = TickerRegistration>>(messages: I) -> Registrations {
-    let mut out = Registrations::default();
-    for r in messages {
-        if r.unregister {
-            let Some((ticker, exchange_mic)) = listing_key(&r) else {
-                continue;
-            };
-            out.active.retain(|l| !l.is(&ticker, &exchange_mic));
-            if !out
-                .withdrawn
-                .contains(&(ticker.clone(), exchange_mic.clone()))
-            {
-                out.withdrawn.push((ticker, exchange_mic));
-            }
-        } else if let Some(listing) = Listing::from_registration(&r) {
-            out.withdrawn.retain(|(t, m)| !listing.is(t, m));
-            match out
-                .active
-                .iter_mut()
-                .find(|l| l.is(&listing.ticker, &listing.exchange_mic))
-            {
-                Some(existing) => existing.mappings.overlay(listing.mappings),
-                None => out.active.push(listing),
-            }
-        }
-    }
-    out
-}
-
-/// Reads every message on partition 0 of `topic`, from the start, and
-/// [`replay`]s them.
-///
-/// Blocking: call it through [`sync_from_topic`] (or `spawn_blocking`). Uses
-/// manual assignment and never commits, so there is no consumer-group state.
-pub fn read_registrations(brokers: &str, topic: &str) -> anyhow::Result<Registrations> {
-    let consumer: BaseConsumer = ClientConfig::new()
-        .set("bootstrap.servers", brokers)
-        .set(
-            "group.id",
-            format!("chronicle-registry-{}", std::process::id()),
-        )
-        .set("enable.auto.commit", "false")
-        .create()
-        .context("creating the registry consumer")?;
-
-    let (low, high) = consumer
-        .fetch_watermarks(topic, 0, Duration::from_secs(10))
-        .with_context(|| format!("reading the watermarks of {topic}"))?;
-    if high <= low {
-        return Ok(Registrations::default());
-    }
-
-    let mut tpl = TopicPartitionList::new();
-    tpl.add_partition_offset(topic, 0, Offset::Beginning)?;
-    consumer.assign(&tpl)?;
-
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut messages = Vec::new();
-    let mut next = low;
-    while next < high {
-        if Instant::now() > deadline {
-            anyhow::bail!("timed out reading {topic} at offset {next} of {high}");
-        }
-        match consumer.poll(Duration::from_millis(500)) {
-            Some(Ok(msg)) => {
-                next = msg.offset() + 1;
-                let Some(payload) = msg.payload() else {
-                    continue;
-                };
-                match TickerRegistration::decode(payload) {
-                    Ok(r) => messages.push(r),
-                    Err(e) => warn!(
-                        offset = msg.offset(),
-                        "malformed TickerRegistration, skipping: {e}"
-                    ),
-                }
-            }
-            Some(Err(e)) => warn!("kafka poll error: {e}"),
-            None => {}
-        }
-    }
-    Ok(replay(messages))
-}
+pub use model::registry::{
+    read_registrations, replay, Listing, Mappings, Origin, Received, Registrations, TICKERS_TOPIC,
+};
 
 /// Inserts listings that are not in `companies` yet, then sets the mappings
 /// each one gives. A mapping a listing leaves empty is never cleared, so
@@ -253,9 +28,17 @@ pub fn read_registrations(brokers: &str, topic: &str) -> anyhow::Result<Registra
 /// listing's mappings skipped, so one bad registration cannot block the sync.
 /// Returns the number of new rows.
 pub async fn upsert_listings(pool: &PgPool, listings: &[Listing]) -> sqlx::Result<u64> {
-    let mut inserted = 0;
+    Ok(insert_and_map(pool, listings).await?.len() as u64)
+}
+
+/// [`upsert_listings`], returning the `(ticker, exchange_mic)` of the new rows.
+async fn insert_and_map(
+    pool: &PgPool,
+    listings: &[Listing],
+) -> sqlx::Result<Vec<(String, String)>> {
+    let mut inserted = Vec::new();
     for l in listings {
-        inserted += sqlx::query(
+        let new = sqlx::query(
             "INSERT INTO companies (ticker, exchange_mic, currency) VALUES ($1, $2, $3) \
              ON CONFLICT (ticker, exchange_mic) DO NOTHING",
         )
@@ -265,6 +48,9 @@ pub async fn upsert_listings(pool: &PgPool, listings: &[Listing]) -> sqlx::Resul
         .execute(pool)
         .await?
         .rows_affected();
+        if new > 0 {
+            inserted.push((l.ticker.clone(), l.exchange_mic.clone()));
+        }
 
         if l.mappings.is_empty() {
             continue;
@@ -308,8 +94,16 @@ pub async fn upsert_listings(pool: &PgPool, listings: &[Listing]) -> sqlx::Resul
 /// transaction. Hand-set mappings go with the row. Returns the number of
 /// companies deleted.
 pub async fn delete_listings(pool: &PgPool, withdrawn: &[(String, String)]) -> sqlx::Result<u64> {
+    Ok(delete_and_list(pool, withdrawn).await?.len() as u64)
+}
+
+/// [`delete_listings`], returning the `(ticker, exchange_mic)` of the deleted rows.
+async fn delete_and_list(
+    pool: &PgPool,
+    withdrawn: &[(String, String)],
+) -> sqlx::Result<Vec<(String, String)>> {
     let mut tx = pool.begin().await?;
-    let mut deleted = 0;
+    let mut deleted = Vec::new();
     for (ticker, exchange_mic) in withdrawn {
         for state in [
             "DELETE FROM mfn_ingest_state WHERE ticker = $1 AND exchange_mic = $2",
@@ -321,12 +115,15 @@ pub async fn delete_listings(pool: &PgPool, withdrawn: &[(String, String)]) -> s
                 .execute(&mut *tx)
                 .await?;
         }
-        deleted += sqlx::query("DELETE FROM companies WHERE ticker = $1 AND exchange_mic = $2")
+        let gone = sqlx::query("DELETE FROM companies WHERE ticker = $1 AND exchange_mic = $2")
             .bind(ticker)
             .bind(exchange_mic)
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        if gone > 0 {
+            deleted.push((ticker.clone(), exchange_mic.clone()));
+        }
     }
     tx.commit().await?;
     Ok(deleted)
@@ -340,8 +137,44 @@ pub async fn sync_from_topic(pool: &PgPool, brokers: &str, topic: &str) -> anyho
         tokio::task::spawn_blocking(move || read_registrations(&brokers, &topic_owned))
             .await
             .context("registry reader panicked")??;
-    let inserted = upsert_listings(pool, &registrations.active).await?;
-    let deleted = delete_listings(pool, &registrations.withdrawn).await?;
+    apply(pool, topic, &registrations).await
+}
+
+/// Applies a replay to `companies`. Logs, with the sender of the message that
+/// decided it, every listing whose row this changes: inserted (registered) or
+/// deleted (unregistered). Listings already in that state are not logged, so a
+/// replay of the whole topic does not log its history again. Returns the
+/// number of new rows.
+pub async fn apply(
+    pool: &PgPool,
+    topic: &str,
+    registrations: &Registrations,
+) -> anyhow::Result<u64> {
+    let inserted_keys = insert_and_map(pool, &registrations.active).await?;
+    for (ticker, exchange_mic) in &inserted_keys {
+        let origin = registrations.origin(ticker, exchange_mic);
+        info!(
+            %ticker,
+            %exchange_mic,
+            sender = origin.sender(),
+            cli_version = origin.cli_version(),
+            command = origin.command(),
+            "listing registered"
+        );
+    }
+    let deleted_keys = delete_and_list(pool, &registrations.withdrawn).await?;
+    for (ticker, exchange_mic) in &deleted_keys {
+        let origin = registrations.origin(ticker, exchange_mic);
+        info!(
+            %ticker,
+            %exchange_mic,
+            sender = origin.sender(),
+            cli_version = origin.cli_version(),
+            command = origin.command(),
+            "listing unregistered"
+        );
+    }
+    let (inserted, deleted) = (inserted_keys.len() as u64, deleted_keys.len() as u64);
     info!(
         topic,
         registered = registrations.active.len(),
@@ -368,6 +201,7 @@ pub async fn sync_or_warn(pool: &PgPool, brokers: Option<&str>, topic: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use model::generated::TickerRegistration;
 
     fn reg(ticker: &str, mic: &str, currency: &str) -> TickerRegistration {
         TickerRegistration {
@@ -588,6 +422,111 @@ mod tests {
             .fetch_one(&pool)
             .await?;
         assert_eq!(state, 0);
+        Ok(())
+    }
+
+    /// Captures what a future logs, as plain text.
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logs {
+        async fn of<F: std::future::Future>(&self, f: F) -> F::Output {
+            use tracing::instrument::WithSubscriber as _;
+            let writer = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            f.with_subscriber(subscriber).await
+        }
+
+        fn take(&self) -> String {
+            String::from_utf8(std::mem::take(&mut *self.0.lock().expect("log buffer")))
+                .expect("utf-8 logs")
+        }
+    }
+
+    fn sent_by(sender: &str, r: TickerRegistration) -> Received {
+        Received {
+            registration: r,
+            origin: Origin {
+                sender: Some(sender.into()),
+                cli_version: Some("0.0.0+test".into()),
+                command: Some("register ABC-B.ST".into()),
+            },
+        }
+    }
+
+    async fn tickers(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar("SELECT ticker || ':' || exchange_mic FROM companies ORDER BY 1")
+            .fetch_all(pool)
+            .await
+            .expect("companies")
+    }
+
+    /// NEX-342: a sync logs the sender of each message that inserts or deletes
+    /// a row, and nothing for listings already in that state; a message
+    /// without headers is applied and logged as `sender=unknown`. Register,
+    /// unregister, register again: the listing is back.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_sync_logs_the_sender_of_every_change_it_applies(pool: PgPool) -> anyhow::Result<()> {
+        let logs = Logs::default();
+        let mut log: Vec<Received> = vec![
+            sent_by("first@mini", reg("ABC-B", "FNSE", "")),
+            reg("OLD", "XSTO", "").into(),
+        ];
+        logs.of(apply(&pool, TICKERS_TOPIC, &replay(log.clone())))
+            .await?;
+        let out = logs.take();
+        assert!(
+            out.contains("listing registered")
+                && out.contains("ticker=ABC-B exchange_mic=FNSE sender=\"first@mini\""),
+            "{out}"
+        );
+        assert!(
+            out.contains("ticker=OLD exchange_mic=XSTO sender=\"unknown\""),
+            "{out}"
+        );
+        assert_eq!(tickers(&pool).await, vec!["ABC-B:FNSE", "OLD:XSTO"]);
+
+        logs.of(apply(&pool, TICKERS_TOPIC, &replay(log.clone())))
+            .await?;
+        let out = logs.take();
+        assert!(!out.contains("listing registered"), "{out}");
+        assert!(!out.contains("listing unregistered"), "{out}");
+
+        log.push(sent_by(
+            "second@mini",
+            TickerRegistration {
+                unregister: true,
+                ..reg("ABC-B", "FNSE", "")
+            },
+        ));
+        logs.of(apply(&pool, TICKERS_TOPIC, &replay(log.clone())))
+            .await?;
+        let out = logs.take();
+        assert!(
+            out.contains("listing unregistered")
+                && out.contains("ticker=ABC-B exchange_mic=FNSE sender=\"second@mini\""),
+            "{out}"
+        );
+        assert_eq!(tickers(&pool).await, vec!["OLD:XSTO"]);
+
+        log.push(sent_by("third@mini", reg("ABC-B", "FNSE", "")));
+        logs.of(apply(&pool, TICKERS_TOPIC, &replay(log))).await?;
+        let out = logs.take();
+        assert!(out.contains("sender=\"third@mini\""), "{out}");
+        assert_eq!(tickers(&pool).await, vec!["ABC-B:FNSE", "OLD:XSTO"]);
         Ok(())
     }
 
