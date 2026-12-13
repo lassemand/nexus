@@ -5,14 +5,19 @@
                                 of .github/workflows/ci.yml (job `shard`) as
                                 JSON: one entry per shard with at least one
                                 target, in the file's order, with `name`,
-                                `targets` (space separated), `postgres` and
-                                `rust`. A target of a project in no shard goes
-                                to the default shard with a warning; with
-                                --strict that is an error instead.
+                                `targets` (space separated), `cache` (the
+                                rust-cache key), `postgres` and `rust`. A
+                                target goes to the shard that lists it in
+                                `targets`, else to the shard of its project. A
+                                target of a project in no shard goes to the
+                                default shard with a warning; with --strict
+                                that is an error instead.
   shards.py check               every moon project with a task that runs in CI
-                                is in exactly one shard, every listed project
-                                exists, and the default shard exists (needs
-                                moon on PATH).
+                                is in exactly one shard's `projects`, every
+                                listed project exists, every listed target is
+                                a CI task of a listed project and in one shard
+                                only, and the default shard exists (needs moon
+                                on PATH).
 
 docs/guides/ci.md, "Shards".
 """
@@ -39,13 +44,16 @@ def project_of(target):
 def assign(targets, strict=False):
     config = load()
     owner = {}
+    target_owner = {}
     for shard in config["shards"]:
-        for project in shard["projects"]:
+        for project in shard.get("projects", []):
             owner[project] = shard["name"]
+        for target in shard.get("targets", []):
+            target_owner[target] = shard["name"]
     picked = {shard["name"]: [] for shard in config["shards"]}
     unknown = []
     for target in targets:
-        name = owner.get(project_of(target))
+        name = target_owner.get(target) or owner.get(project_of(target))
         if name is None:
             unknown.append(target)
             name = config["default"]
@@ -59,6 +67,7 @@ def assign(targets, strict=False):
         {
             "name": shard["name"],
             "targets": " ".join(sorted(picked[shard["name"]])),
+            "cache": shard.get("cache", shard["name"]),
             "postgres": bool(shard["postgres"]),
             "rust": bool(shard["rust"]),
         }
@@ -67,15 +76,16 @@ def assign(targets, strict=False):
     ]
 
 
-def ci_projects():
+def ci_tasks():
     out = subprocess.run(
         [os.environ.get("MOON", "moon"), "query", "tasks"], check=True, capture_output=True, text=True
     ).stdout
     tasks = json.loads(out).get("tasks", {})
     return {
-        project
+        f"{project}:{name}"
         for project, project_tasks in tasks.items()
-        if any(t.get("options", {}).get("runInCI") not in (False, "skip") for t in project_tasks.values())
+        for name, task in project_tasks.items()
+        if task.get("options", {}).get("runInCI") not in (False, "skip")
     }
 
 
@@ -91,13 +101,24 @@ def check():
     if config.get("default") not in names:
         problems.append(f"the default shard {config.get('default')!r} is not a shard")
     listed = {}
+    listed_targets = {}
     for shard in config["shards"]:
-        for project in shard["projects"]:
+        for project in shard.get("projects", []):
             listed.setdefault(project, []).append(shard["name"])
+        for target in shard.get("targets", []):
+            listed_targets.setdefault(target, []).append(shard["name"])
     for project, shards in sorted(listed.items()):
         if len(shards) > 1:
             problems.append(f"{project} is in more than one shard: {', '.join(shards)}")
-    projects = ci_projects()
+    tasks = ci_tasks()
+    projects = {project_of(t) for t in tasks}
+    for target, shards in sorted(listed_targets.items()):
+        if len(shards) > 1:
+            problems.append(f"{target} is in more than one shard: {', '.join(shards)}")
+        if target not in tasks:
+            problems.append(f"{target} is listed but is not a task that runs in CI")
+        elif project_of(target) not in listed:
+            problems.append(f"{target} is listed but its project is in no shard's projects")
     for project in sorted(projects - listed.keys()):
         problems.append(f"{project} has CI tasks but is in no shard")
     for project in sorted(listed.keys() - projects):

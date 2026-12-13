@@ -102,11 +102,23 @@ crate() {
   local c
   for c in "$@"; do
     case "$c" in
-      signal | insight | cli) printf '%s:lint %s:test ' "$c" "$c" ;;
-      *) printf '%s:lint %s:test %s:doctest ' "$c" "$c" "$c" ;;
+      signal | insight | cli) printf '%s:lint %s ' "$c" "$(tests "$c")" ;;
+      *) printf '%s:lint %s %s:doctest ' "$c" "$(tests "$c")" "$c" ;;
     esac
   done
   return 0
+}
+
+# The test tasks CI runs for a crate: analyst's `test` is runInCI: false and
+# runs as two halves (analyst/moon.yml, the shards analyst and analyst-2).
+tests() {
+  local c
+  for c in "$@"; do
+    case "$c" in
+      analyst) printf 'analyst:test-part-1 analyst:test-part-2 ' ;;
+      *) printf '%s:test ' "$c" ;;
+    esac
+  done
 }
 
 fmt="root:fmt"
@@ -128,7 +140,7 @@ check "chronicle: chronicle and its dependents only" \
   "$fmt $(crate chronicle)" -- chronicle/src/nordic/live.rs
 
 check "signal migration: signal, and analyst's, chronicle's and insight's tests" \
-  "$fmt $(crate signal) analyst:test chronicle:test insight:test" -- signal/migrations/20990101000000_x.sql
+  "$fmt $(crate signal) $(tests analyst chronicle insight)" -- signal/migrations/20990101000000_x.sql
 
 check "recorded e2e events: chronicle and signal" \
   "$fmt $(crate chronicle signal)" -- chronicle/tests/fixtures/mfn/e2e/x.pb
@@ -136,7 +148,7 @@ check "recorded e2e events: chronicle and signal" \
 check "docs: only fmt" "$fmt" -- docs/guides/x.md
 
 check "nextest configuration: every crate's tests" \
-  "$fmt $(for c in $rust_crates; do printf '%s:test ' "$c"; done) $telemetry_extra verdict/bench:test verdict/template:test" \
+  "$fmt $(tests $rust_crates) $telemetry_extra verdict/bench:test verdict/template:test" \
   -- .config/nextest.toml
 
 # A shard (MOON_CI_EXACT=1 with targets) runs exactly its targets: with model

@@ -224,7 +224,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-moon
-          key: ${{ matrix.name }}
+          key: ${{ matrix.cache }}
           # TEMPORARY (NEX-341 measurement, removed before merge): PR 401 saves too.
           save-if: ${{ (github.ref == 'refs/heads/main' && startsWith(needs.plan.outputs.mode, 'everything')) || github.event.pull_request.number == 401 }}
 

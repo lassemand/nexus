@@ -1,7 +1,12 @@
 $schema: '../.moon/cache/schemas/project.json'
 
 tasks:
+  # The full test suite, for `moon run analyst:test`. CI runs it as the two
+  # halves below instead, in two shards (scripts/ci/shards.json): analyst's
+  # tests alone took longer than the 5-minute CI target.
   test:
+    options:
+      runInCI: false
     inputs:
       # tests/common/mod.rs applies signal's migrations.
       - '/signal/migrations/**/*'
@@ -10,6 +15,22 @@ tasks:
       # tests/dashboards.rs runs the SQL of the analyst dashboards (include_str!).
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-prep.yaml'
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-tests.yaml'
+  # nextest's count partitions (every other test of each binary): together
+  # exactly the tests of `test`.
+  test-part-1:
+    description: 'tests of this crate (cargo nextest), first half'
+    extends: 'test'
+    command: 'cargo nextest run -p analyst --no-tests=warn --partition count:1/2'
+    options:
+      mergeArgs: 'replace'
+      runInCI: true
+  test-part-2:
+    description: 'tests of this crate (cargo nextest), second half'
+    extends: 'test'
+    command: 'cargo nextest run -p analyst --no-tests=warn --partition count:2/2'
+    options:
+      mergeArgs: 'replace'
+      runInCI: true
   lint:
     inputs:
       # tests/dashboards.rs includes the dashboards (include_str!).

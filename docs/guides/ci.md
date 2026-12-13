@@ -126,28 +126,37 @@ long as its slowest shard, not the sum. The shards are in
 
 | Shard | Projects | Postgres | Rust cache |
 |---|---|---|---|
-| `analyst` | `analyst` | yes | own key |
+| `analyst` | `analyst` (`lint`, `doctest`, `test-part-1`) | yes | own key |
+| `analyst-2` | the target `analyst:test-part-2` | yes | `analyst`'s |
 | `conductor` | `conductor`, `conductor/deploy` | yes | own key |
 | `chronicle-signal` | `chronicle`, `signal` | yes | own key |
 | `crates` | `alpha`, `model`, `telemetry`, `insight`, `cli`, `verdict/*` | yes | own key |
 | `checks` | `root` (fmt), `infra/argocd`, `infra/charts/nexus/prometheus` | no | none |
 
-- `moon-plan.sh` gives each planned target to the shard of its project
-  (`scripts/ci/shards.py assign`), so a shard runs only the affected targets
+- `moon-plan.sh` gives each planned target to the shard that lists it in
+  `targets`, else to the shard of its project (`scripts/ci/shards.py assign`), so a shard runs only the affected targets
   of its projects, and a shard with none does not start. In the everything
   mode every target is planned. `moon-ci.sh` passes `--upstream none` in both
   modes, so a target's `^:lint` deps, which belong to other shards, are not
   run twice.
 - Each shard restores and saves its own `rust-cache` (`prefix-key: v1-moon`,
-  `key: <shard>`), only the dependencies of its crates. As before, only a run
+  `key: <shard>`, or its `cache`), only the dependencies of its crates. As before, only a run
   of every task on main saves it, so an affected-only run never overwrites a
   complete cache with a partial one.
 - **A new crate or project** goes into one shard's `projects`.
   `shards.py check` (job `moon config checks`) fails until every project with
   a CI task is in exactly one shard. Until then its targets run in the
   default shard (`crates`) with a warning. A new shard needs only an entry
-  (`name`, `projects`, `postgres`, `rust`, `why`); keep each under about
-  2.5 minutes of build plus test.
+  (`name`, `projects` or `targets`, `postgres`, `rust`, `why`, and `cache` to
+  share another shard's rust-cache key); keep each under about 2.5 minutes of
+  build plus test.
+- **analyst's tests run in two halves.** `analyst:test` (the whole suite, for
+  `moon run analyst:test`) has `runInCI: false`; CI runs `analyst:test-part-1`
+  and `analyst:test-part-2` instead (`analyst/moon.yml`, nextest's
+  `--partition count:1/2` and `count:2/2`, every other test of each binary), in
+  the shards `analyst` and `analyst-2`. Each builds the test binaries; together
+  they run exactly the tests of `analyst:test`. One crate's tests in one
+  shard took longer than the 5-minute target allows.
 
 **The 5-minute target.** A run, from its start to `ci-ok`, should take at most
 5 minutes with a warm cache. `ci-ok`'s summary has each shard's wall time,

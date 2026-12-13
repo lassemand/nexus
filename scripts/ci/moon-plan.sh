@@ -34,7 +34,7 @@ moon="${MOON:-moon}"
 state=.moon/cache/moon-ci
 
 started="$(date +%s)"
-fallback='[{"name":"all","targets":"","postgres":true,"rust":true}]'
+fallback='[{"name":"all","targets":"","cache":"all","postgres":true,"rust":true}]'
 
 is_cold() {
   grep -qxE 'Cargo.lock|rust-toolchain.toml|\.cargo/config.toml' "$state/touched" 2>/dev/null ||

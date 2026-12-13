@@ -1,24 +1,42 @@
 {
-  "about": "CI shards: each runs as its own job of .github/workflows/ci.yml (matrix `shard`), with the affected moon targets of its projects. Every moon project with a task that runs in CI is in exactly one shard (scripts/ci/shards.py check). docs/guides/ci.md, \"Shards\".",
+  "about": "CI shards: each runs as its own job of .github/workflows/ci.yml (matrix `shard`), with the affected moon targets it owns: those listed in `targets`, else those of its `projects`. Every moon project with a task that runs in CI is in exactly one shard's projects, and a target listed in `targets` is a CI task of a listed project (scripts/ci/shards.py check). `cache` names the rust-cache key (default: the shard's name). docs/guides/ci.md, \"Shards\".",
   "default": "crates",
   "shards": [
     {
       "name": "analyst",
-      "projects": ["analyst"],
+      "projects": [
+        "analyst"
+      ],
       "postgres": true,
       "rust": true,
-      "why": "The longest crate: nightly 48999329852 (cargo test) analyst:test 243 s, analyst:lint 12 s."
+      "why": "The longest crate. Its tests run in two halves (analyst:test-part-1 here, analyst:test-part-2 in analyst-2; nextest count partitions), each with its own build of the test binaries: NEX-340's PR run 49082667837 had analyst:test at 3m 40s (nextest 142 s of tests, 68 s build), too long for one shard. Also analyst:lint 15 s and analyst:doctest 2 s."
+    },
+    {
+      "name": "analyst-2",
+      "targets": [
+        "analyst:test-part-2"
+      ],
+      "cache": "analyst",
+      "postgres": true,
+      "rust": true,
+      "why": "The second half of analyst's tests (see analyst). Shares analyst's Rust cache: same crate, same dependencies."
     },
     {
       "name": "conductor",
-      "projects": ["conductor", "conductor/deploy"],
+      "projects": [
+        "conductor",
+        "conductor/deploy"
+      ],
       "postgres": true,
       "rust": true,
       "why": "Nightly 48999329852: conductor:test 114 s, conductor:lint 10 s, conductor/deploy 5 s; its tests need tmux."
     },
     {
       "name": "chronicle-signal",
-      "projects": ["chronicle", "signal"],
+      "projects": [
+        "chronicle",
+        "signal"
+      ],
       "postgres": true,
       "rust": true,
       "why": "Nightly 48999329852: chronicle:test 82 s, signal:test 37 s, lints 15 s; signal reads chronicle's recorded events."
@@ -44,7 +62,11 @@
     },
     {
       "name": "checks",
-      "projects": ["root", "infra/argocd", "infra/charts/nexus/prometheus"],
+      "projects": [
+        "root",
+        "infra/argocd",
+        "infra/charts/nexus/prometheus"
+      ],
       "postgres": false,
       "rust": false,
       "why": "No Rust build: rustfmt (root:fmt, 10 s), the ArgoCD chart coverage (1 s) and the promtool rule tests (20 s since NEX-339)."
