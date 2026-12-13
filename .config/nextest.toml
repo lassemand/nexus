@@ -13,11 +13,18 @@ dir = "target/nextest"
 # Each test is its own process, so without this every one of them ran its
 # own `cargo build` and they queued on cargo's lock (8 to 12 s per test in
 # CI). The script builds it once per run and hands the path to the tests;
-# under `cargo test` they build it themselves.
+# under `cargo test` they build it themselves. Setup scripts run in the
+# workspace root and tests in their package, so the path is made absolute.
 [scripts.setup.build-test-kernel]
 command = [
     "sh", "-c",
-    "cargo build -q -p verdict-test-kernel --release --target wasm32-unknown-unknown && echo \"VERDICT_TEST_KERNEL_WASM=${CARGO_TARGET_DIR:-$PWD/target}/wasm32-unknown-unknown/release/verdict_test_kernel.wasm\" >> \"$NEXTEST_ENV\"",
+    """
+    set -e
+    cargo build -q -p verdict-test-kernel --release --target wasm32-unknown-unknown
+    target="${CARGO_TARGET_DIR:-target}"
+    case "$target" in /*) ;; *) target="$PWD/$target" ;; esac
+    echo "VERDICT_TEST_KERNEL_WASM=$target/wasm32-unknown-unknown/release/verdict_test_kernel.wasm" >> "$NEXTEST_ENV"
+    """,
 ]
 
 # Tests whose assertion is an upper bound on wall time (a p50/p99 or an

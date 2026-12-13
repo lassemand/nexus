@@ -129,7 +129,8 @@ and features are the same as `cargo test -p <crate>` (default features; the
 `--all-features` runs are `telemetry:test-kafka` and clippy). nextest does not
 run doctests, so every crate with a library has a `doctest` task as well.
 
-Configuration: `.config/nextest.toml`.
+Configuration: `.config/nextest.toml`, an input of every crate's `test` task, so
+a change to it runs all of them.
 
 - **`serial-timing`**: the tests whose assertion is an upper bound on wall
   time (a p50/p99 or an elapsed time under a second). They run one at a time,

@@ -113,6 +113,10 @@ check "recorded e2e events: chronicle and signal" \
 
 check "docs: only fmt" "$fmt" -- docs/guides/x.md
 
+check "nextest configuration: every crate's tests" \
+  "$fmt $(for c in $rust_crates; do printf '%s:test ' "$c"; done) $telemetry_extra verdict/bench:test verdict/template:test" \
+  -- .config/nextest.toml
+
 check "Cargo.lock: every Rust task" \
   "$fmt $(crate $rust_crates) $telemetry_extra $bench $template $wasm verdict/prep:test" -- Cargo.lock
 

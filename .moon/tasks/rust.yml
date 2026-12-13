@@ -53,6 +53,9 @@ tasks:
     inputs:
       - '**/*'
       - 'group://globals'
+      # nextest's configuration (serial-timing group, setup script, ci
+      # profile): a change to it runs every crate's tests.
+      - '/.config/nextest.toml'
   # nextest does not run doctests. Every crate with a library target keeps
   # this task; binary-only crates and the verdict workspaces (whose `cargo
   # test` runs them) exclude it in their moon.yml.
