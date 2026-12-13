@@ -236,7 +236,7 @@ jobs:
       # cargo parallelises each build itself.
       - name: moon ci
         env:
-          MOON_CONCURRENCY: '1'
+          MOON_CONCURRENCY: '2'
           NEXTEST_PROFILE: ci
         run: scripts/ci/moon-ci.sh
 
