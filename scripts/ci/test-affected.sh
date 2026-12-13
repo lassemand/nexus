@@ -139,6 +139,33 @@ check "nextest configuration: every crate's tests" \
   "$fmt $(for c in $rust_crates; do printf '%s:test ' "$c"; done) $telemetry_extra verdict/bench:test verdict/template:test" \
   -- .config/nextest.toml
 
+# A shard (MOON_CI_EXACT=1 with targets) runs exactly its targets: with model
+# affected, its targets must not bring the crates above model, which other
+# shards run.
+shard_exact() {
+  local name="$1" mode_env="$2" got want
+  want="$(printf '%s\n' alpha:test model:lint model:test)"
+  printf '%s\n' model/src/lib.rs > "$work/changed"
+  rm -f "$copy/.moon/cache/moon-ci/report.json"
+  if ! (cd "$copy" && env $mode_env CHANGED_FILES="$work/changed" MOON="$moon" MOON_CI_EXACT=1 \
+    bash scripts/ci/moon-ci.sh model:lint model:test alpha:test) > "$work/out" 2>&1; then
+    echo "FAIL $name: moon-ci.sh failed"
+    cat "$work/out" >&2
+    failures=$((failures + 1))
+    return
+  fi
+  got="$(report_targets)"
+  if [[ "$got" == "$want" ]]; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name"
+    diff <(echo "$want") <(echo "$got") | sed -n 's/^</  missing:/p; s/^>/  extra:  /p'
+    failures=$((failures + 1))
+  fi
+}
+shard_exact "shard, affected: exactly its targets" ""
+shard_exact "shard, everything: exactly its targets" "MOON_CI_ALL=test"
+
 check "Cargo.lock: every Rust task" \
   "$fmt $(crate $rust_crates) $telemetry_extra $bench $template $wasm verdict/prep:test" -- Cargo.lock
 

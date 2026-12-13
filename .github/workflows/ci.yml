@@ -225,7 +225,8 @@ jobs:
         with:
           prefix-key: v1-moon
           key: ${{ matrix.name }}
-          save-if: ${{ github.ref == 'refs/heads/main' && startsWith(needs.plan.outputs.mode, 'everything') }}
+          # TEMPORARY (NEX-341 measurement, removed before merge): PR 401 saves too.
+          save-if: ${{ (github.ref == 'refs/heads/main' && startsWith(needs.plan.outputs.mode, 'everything')) || github.event.pull_request.number == 401 }}
 
       - name: Install moon
         uses: moonrepo/setup-toolchain@261c62cb5b0f580c7be7c8cd0f023a2e96756095 # v0.6.4
@@ -261,6 +262,7 @@ jobs:
         env:
           MOON_CONCURRENCY: '1'
           NEXTEST_PROFILE: ci
+          MOON_CI_EXACT: '1'
           TARGETS: ${{ matrix.targets }}
         run: |
           date +%s > "$RUNNER_TEMP/shard-setup-end"
@@ -274,14 +276,14 @@ jobs:
       # Wall time, setup time and the slowest task, for the table in ci-ok.
       - name: Shard timing
         if: always()
-        run: python3 scripts/ci/shard-report.py record "${{ matrix.name }}" "$RUNNER_TEMP/shard-timing.json"
+        run: python3 scripts/ci/shard-report.py record "${{ matrix.name }}" "$RUNNER_TEMP/shard-timing-${{ matrix.name }}.json"
 
       - name: Upload shard timing
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: shard-timing-${{ matrix.name }}
-          path: ${{ runner.temp }}/shard-timing.json
+          path: ${{ runner.temp }}/shard-timing-${{ matrix.name }}.json
           retention-days: 7
 
   # The review session's boundary (NEX-285), with the real mechanism: the
