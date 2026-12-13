@@ -128,6 +128,7 @@ long as its slowest shard, not the sum. The shards are in
 |---|---|---|---|
 | `analyst` | `analyst` (`lint`, `doctest`, `test-part-1`) | yes | own key |
 | `analyst-2` | the target `analyst:test-part-2` | yes | `analyst`'s |
+| `analyst-3` | the target `analyst:test-part-3` | yes | `analyst`'s |
 | `conductor` | `conductor`, `conductor/deploy` | yes | own key |
 | `chronicle-signal` | `chronicle`, `signal` | yes | own key |
 | `crates` | `alpha`, `model`, `telemetry`, `insight`, `cli`, `verdict/*` | yes | own key |
@@ -150,11 +151,11 @@ long as its slowest shard, not the sum. The shards are in
   (`name`, `projects` or `targets`, `postgres`, `rust`, `why`, and `cache` to
   share another shard's rust-cache key); keep each under about 2.5 minutes of
   build plus test.
-- **analyst's tests run in two halves.** `analyst:test` (the whole suite, for
-  `moon run analyst:test`) has `runInCI: false`; CI runs `analyst:test-part-1`
-  and `analyst:test-part-2` instead (`analyst/moon.yml`, nextest's
-  `--partition count:1/2` and `count:2/2`, every other test of each binary), in
-  the shards `analyst` and `analyst-2`. Each builds the test binaries; together
+- **analyst's tests run in three parts.** `analyst:test` (the whole suite, for
+  `moon run analyst:test`) has `runInCI: false`; CI runs `analyst:test-part-1`,
+  `-2` and `-3` instead (`analyst/moon.yml`, nextest's `--partition
+  count:1/3` to `count:3/3`, every third test of each binary), in the shards
+  `analyst`, `analyst-2` and `analyst-3`. Each builds the test binaries; together
   they run exactly the tests of `analyst:test`. One crate's tests in one
   shard took longer than the 5-minute target allows.
 

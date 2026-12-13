@@ -1,8 +1,8 @@
 $schema: '../.moon/cache/schemas/project.json'
 
 tasks:
-  # The full test suite, for `moon run analyst:test`. CI runs it as the two
-  # halves below instead, in two shards (scripts/ci/shards.json): analyst's
+  # The full test suite, for `moon run analyst:test`. CI runs it as the three
+  # parts below instead, in three shards (scripts/ci/shards.json): analyst's
   # tests alone took longer than the 5-minute CI target.
   test:
     options:
@@ -18,16 +18,23 @@ tasks:
   # nextest's count partitions (every other test of each binary): together
   # exactly the tests of `test`.
   test-part-1:
-    description: 'tests of this crate (cargo nextest), first half'
+    description: 'tests of this crate (cargo nextest), first third'
     extends: 'test'
-    command: 'cargo nextest run -p analyst --no-tests=warn --partition count:1/2'
+    command: 'cargo nextest run -p analyst --no-tests=warn --partition count:1/3'
     options:
       mergeArgs: 'replace'
       runInCI: true
   test-part-2:
-    description: 'tests of this crate (cargo nextest), second half'
+    description: 'tests of this crate (cargo nextest), second third'
     extends: 'test'
-    command: 'cargo nextest run -p analyst --no-tests=warn --partition count:2/2'
+    command: 'cargo nextest run -p analyst --no-tests=warn --partition count:2/3'
+    options:
+      mergeArgs: 'replace'
+      runInCI: true
+  test-part-3:
+    description: 'tests of this crate (cargo nextest), last third'
+    extends: 'test'
+    command: 'cargo nextest run -p analyst --no-tests=warn --partition count:3/3'
     options:
       mergeArgs: 'replace'
       runInCI: true

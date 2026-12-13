@@ -110,12 +110,12 @@ crate() {
 }
 
 # The test tasks CI runs for a crate: analyst's `test` is runInCI: false and
-# runs as two halves (analyst/moon.yml, the shards analyst and analyst-2).
+# runs as three parts (analyst/moon.yml, the shards analyst, analyst-2, analyst-3).
 tests() {
   local c
   for c in "$@"; do
     case "$c" in
-      analyst) printf 'analyst:test-part-1 analyst:test-part-2 ' ;;
+      analyst) printf 'analyst:test-part-1 analyst:test-part-2 analyst:test-part-3 ' ;;
       *) printf '%s:test ' "$c" ;;
     esac
   done

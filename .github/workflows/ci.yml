@@ -225,8 +225,7 @@ jobs:
         with:
           prefix-key: v1-moon
           key: ${{ matrix.cache }}
-          # TEMPORARY (NEX-341 measurement, removed before merge): PR 401 saves too.
-          save-if: ${{ (github.ref == 'refs/heads/main' && startsWith(needs.plan.outputs.mode, 'everything')) || github.event.pull_request.number == 401 }}
+          save-if: ${{ github.ref == 'refs/heads/main' && startsWith(needs.plan.outputs.mode, 'everything') }}
 
       - name: Install moon
         uses: moonrepo/setup-toolchain@261c62cb5b0f580c7be7c8cd0f023a2e96756095 # v0.6.4

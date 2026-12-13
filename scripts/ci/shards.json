@@ -9,7 +9,7 @@
       ],
       "postgres": true,
       "rust": true,
-      "why": "The longest crate. Its tests run in two halves (analyst:test-part-1 here, analyst:test-part-2 in analyst-2; nextest count partitions), each with its own build of the test binaries: NEX-340's PR run 49082667837 had analyst:test at 3m 40s (nextest 142 s of tests, 68 s build), too long for one shard. Also analyst:lint 15 s and analyst:doctest 2 s."
+      "why": "The longest crate. Its tests run in three parts (analyst:test-part-1 here, -2 and -3 in analyst-2 and analyst-3; nextest count partitions), each with its own build of the test binaries: with nextest, analyst:test took 3m 40s in run 49082667837, and in two halves 3m 02s and 2m 49s (run 49099268542, the run 5m 24s). Also analyst:lint 15 s and analyst:doctest 2 s."
     },
     {
       "name": "analyst-2",
@@ -19,7 +19,17 @@
       "cache": "analyst",
       "postgres": true,
       "rust": true,
-      "why": "The second half of analyst's tests (see analyst). Shares analyst's Rust cache: same crate, same dependencies."
+      "why": "The second third of analyst's tests (see analyst). Shares analyst's Rust cache: same crate, same dependencies."
+    },
+    {
+      "name": "analyst-3",
+      "targets": [
+        "analyst:test-part-3"
+      ],
+      "cache": "analyst",
+      "postgres": true,
+      "rust": true,
+      "why": "The last third of analyst's tests (see analyst). Shares analyst's Rust cache."
     },
     {
       "name": "conductor",
