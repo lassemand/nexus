@@ -89,12 +89,30 @@ impl PrepLauncher for FakeLauncher {
 pub struct FakeProfileLauncher {
     launched: Mutex<Vec<(analyst::profile::ProfileRun, String)>>,
     failure: Mutex<Option<String>>,
+    deleted: Mutex<Vec<String>>,
+    delete_failure: Mutex<Option<String>>,
 }
 
 impl FakeProfileLauncher {
     /// A launcher that succeeds.
     pub fn new() -> FakeProfileLauncher {
         FakeProfileLauncher::default()
+    }
+
+    /// The Jobs deleted so far, oldest first.
+    pub fn deleted(&self) -> Vec<String> {
+        self.deleted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Makes every following delete fail with `message`; `None` makes them succeed again.
+    pub fn fail_deletes_with(&self, message: Option<&str>) {
+        *self
+            .delete_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = message.map(str::to_owned);
     }
 
     /// Every launch so far, oldest first: the run and its `PROFILE_INPUT`.
@@ -143,6 +161,22 @@ impl analyst::profile::job::ProfileLauncher for FakeProfileLauncher {
                 image: Some("registry/nexus-analyst-prep:test".to_owned()),
             }),
         }
+    }
+
+    async fn delete_profile_job(&self, name: &str) -> Result<(), LaunchError> {
+        if let Some(message) = self
+            .delete_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Err(LaunchError(message));
+        }
+        self.deleted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(name.to_owned());
+        Ok(())
     }
 }
 

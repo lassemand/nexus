@@ -20,7 +20,7 @@ use tracing::{debug, info};
 use super::runs::ProfileRun;
 use super::Fact;
 use crate::launcher::{
-    assemble_job, create_job, env, job_name_with, JobPlan, JobSettings, UploadToken,
+    assemble_job, create_job, delete_job, env, job_name_with, JobPlan, JobSettings, UploadToken,
 };
 use crate::metrics;
 use crate::schedule::{Announcement, Company, LatestReport};
@@ -336,6 +336,10 @@ pub fn is_profile_job(job: &Job) -> bool {
 pub trait ProfileLauncher: Send + Sync {
     /// Starts a Job for `run` with `input_json` as its `PROFILE_INPUT`.
     async fn launch(&self, run: &ProfileRun, input_json: &str) -> Result<LaunchInfo, LaunchError>;
+
+    /// Deletes the Job `name` and its pod. A Job that is already gone counts as
+    /// deleted.
+    async fn delete_profile_job(&self, name: &str) -> Result<(), LaunchError>;
 }
 
 /// Starts nothing; for a service without `PREP_IMAGE`.
@@ -349,6 +353,10 @@ impl ProfileLauncher for NoopProfileLauncher {
             "no profile Job image is set: nothing started"
         );
         Err(LaunchError("no PREP_IMAGE is set".to_owned()))
+    }
+
+    async fn delete_profile_job(&self, _name: &str) -> Result<(), LaunchError> {
+        Ok(())
     }
 }
 
@@ -403,6 +411,10 @@ impl ProfileLauncher for KubeProfileLauncher {
             upload_token_hash: Some(token.hash()),
             image: Some(self.settings.image.clone()),
         })
+    }
+
+    async fn delete_profile_job(&self, name: &str) -> Result<(), LaunchError> {
+        delete_job(&self.jobs, name).await
     }
 }
 

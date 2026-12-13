@@ -539,6 +539,24 @@ pub(crate) async fn create_job(
     }
 }
 
+/// Deletes the Job `name` with background propagation, so its pod goes too. A
+/// Job that is already gone counts as deleted.
+pub(crate) async fn delete_job(jobs: &Api<Job>, name: &str) -> Result<(), LaunchError> {
+    match tokio::time::timeout(
+        CREATE_TIMEOUT,
+        jobs.delete(name, &DeleteParams::background()),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(kube::Error::Api(response))) if response.code == 404 => Ok(()),
+        Ok(Err(error)) => Err(LaunchError(format!("cannot delete Job {name}: {error}"))),
+        Err(_) => Err(LaunchError(format!(
+            "deleting Job {name} took longer than {CREATE_TIMEOUT:?}"
+        ))),
+    }
+}
+
 /// Starts each preparation as a Kubernetes Job in `PREP_NAMESPACE`.
 pub struct KubeLauncher {
     jobs: Api<Job>,

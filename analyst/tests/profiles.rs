@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use analyst::api::ApiState;
+use analyst::profile::triggers::{ProfileTriggers, RegistrationOutcome};
 use analyst::profile::{
     validate, ChangeKind, NewProfileRun, ProfileKind, ProfileRunEnd, ProfileSchema, Scope, Trigger,
     ValidFact,
@@ -640,6 +641,51 @@ async fn a_valid_upload_is_stored_and_closes_the_run(pool: PgPool) {
     assert_eq!(fact.run_id, run_id);
     let (status, _) = api.post(TOKEN, &body).await;
     assert_eq!(status, 409);
+}
+
+#[sqlx::test]
+async fn an_upload_after_the_company_was_unregistered_is_refused(pool: PgPool) {
+    let (api, run_id) = Api::start(pool, ProfileKind::Static).await;
+    let triggers = ProfileTriggers::new(
+        api.world.store.clone(),
+        api.world.signal.clone(),
+        api.world.clock.clone(),
+        Arc::new(tokio::sync::Notify::new()),
+        std::time::Duration::from_secs(365 * 24 * 3600),
+    );
+    assert_eq!(
+        triggers
+            .unregister(TICKER, MIC)
+            .await
+            .expect("unregistered"),
+        RegistrationOutcome::Unregistered {
+            cancelled: 1,
+            stopped: 0
+        }
+    );
+    let body = json!({
+        "facts": [{"section": "identity", "key": "reporting_currency", "value": "SEK",
+                   "source_name": "annual report"}],
+        "stats": {"model": "claude-opus-5-5"}
+    });
+    let (status, _) = api.post(TOKEN, &body).await;
+    assert_eq!(status, 409, "the run is no longer running");
+    let (stored,): (i64,) = sqlx::query_as("SELECT count(*) FROM profile_facts")
+        .fetch_one(&api.world.analyst)
+        .await
+        .expect("count");
+    assert_eq!(stored, 0, "nothing of the upload is stored");
+    let run = api
+        .world
+        .store
+        .profile_run(run_id)
+        .await
+        .expect("run")
+        .expect("exists");
+    assert_eq!(
+        (run.status.as_str(), run.detail.as_deref()),
+        ("cancelled", Some("company_unregistered"))
+    );
 }
 
 #[sqlx::test]

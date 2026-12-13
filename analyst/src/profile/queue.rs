@@ -6,6 +6,16 @@ use chrono::{DateTime, Utc};
 use super::runs::{ProfileKind, ProfileRun, ProfileRunEnd, Trigger, RUN_COLUMNS};
 use crate::store::Store;
 
+/// A run cancelled by [`Store::cancel_company_profile_runs`].
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct CancelledRun {
+    /// The run, as cancelled.
+    #[sqlx(flatten)]
+    pub run: ProfileRun,
+    /// Whether it was running (claimed or launched) rather than queued.
+    pub was_running: bool,
+}
+
 /// What queueing a run did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Enqueued {
@@ -165,18 +175,29 @@ impl Store {
         Ok(row.map(|(id,)| id))
     }
 
-    /// Cancels the company's queued runs and returns them.
-    pub async fn cancel_queued_profile_runs(
+    /// Cancels the company's queued and running runs of every kind, in one
+    /// statement, and returns them with their `job_name` and whether each was
+    /// running, so the caller can delete the Jobs. A running run is cancelled
+    /// before its Job is deleted, so an upload racing with the cancel finds the
+    /// run no longer running and is refused.
+    pub async fn cancel_company_profile_runs(
         &self,
         ticker: &str,
         exchange_mic: &str,
         detail: &str,
         now: DateTime<Utc>,
-    ) -> Result<Vec<ProfileRun>, sqlx::Error> {
+    ) -> Result<Vec<CancelledRun>, sqlx::Error> {
         let sql = format!(
-            "UPDATE profile_runs SET status = 'cancelled', detail = $3, finished_at = $4
-             WHERE ticker = $1 AND exchange_mic = $2 AND status = 'queued'
-             RETURNING {RUN_COLUMNS}"
+            "WITH target AS (
+                 SELECT id, status AS was FROM profile_runs
+                 WHERE ticker = $1 AND exchange_mic = $2 AND status IN ('queued', 'running')
+                 FOR UPDATE),
+             done AS (
+                 UPDATE profile_runs SET status = 'cancelled', detail = $3, finished_at = $4
+                 WHERE id IN (SELECT id FROM target)
+                 RETURNING {RUN_COLUMNS})
+             SELECT done.*, target.was = 'running' AS was_running
+             FROM done JOIN target USING (id) ORDER BY id"
         );
         sqlx::query_as(&sql)
             .bind(ticker)
@@ -185,6 +206,19 @@ impl Store {
             .bind(now)
             .fetch_all(&self.pool)
             .await
+    }
+
+    /// The cancelled runs among `ids`: whose Jobs, if any still exist, a cancel
+    /// left behind.
+    pub async fn cancelled_profile_runs(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<ProfileRun>, sqlx::Error> {
+        let sql = format!(
+            "SELECT {RUN_COLUMNS} FROM profile_runs
+             WHERE status = 'cancelled' AND id = ANY($1) ORDER BY id"
+        );
+        sqlx::query_as(&sql).bind(ids).fetch_all(&self.pool).await
     }
 
     /// Cancels one claimed or queued run that cannot start.
@@ -309,15 +343,16 @@ impl Store {
             > 0)
     }
 
-    /// Records the Job a claimed run was launched as.
+    /// Records the Job a claimed run was launched as. False when the run is no
+    /// longer running (it was cancelled while its Job was created).
     pub async fn set_profile_launch(
         &self,
         id: i64,
         job_name: &str,
         upload_token_hash: &str,
         image: Option<&str>,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
+    ) -> Result<bool, sqlx::Error> {
+        Ok(sqlx::query(
             "UPDATE profile_runs SET job_name = $2, upload_token_hash = $3, image = $4
              WHERE id = $1 AND status = 'running'",
         )
@@ -326,8 +361,9 @@ impl Store {
         .bind(upload_token_hash)
         .bind(image)
         .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected()
+            > 0)
     }
 
     /// The runs holding a slot.

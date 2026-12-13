@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 use super::job::{is_profile_job, profile_run_id_of, PROFILE_JOB_SELECTOR};
 use super::runs::{ProfileError, ProfileRun, ProfileRunEnd};
 use crate::clock::Clock;
+use crate::launcher::delete_job;
 use crate::metrics;
 use crate::prep_watch::{follow, job_state, JobFollower, JobState, WatchError, MISSING_GRACE};
 use crate::store::{RunRecord, Store};
@@ -139,7 +140,8 @@ impl ProfileWatcher {
         Ok(true)
     }
 
-    /// Lists the Jobs, handles each, and closes running runs whose Job is gone:
+    /// Lists the Jobs, handles each, deletes the Jobs of cancelled runs, and
+    /// closes running runs whose Job is gone:
     /// one with a Job name once `grace` has passed, one that never got a Job
     /// name once it is that old too (the analyst stopped between claiming and
     /// launching).
@@ -162,6 +164,7 @@ impl ProfileWatcher {
                 closed += 1;
             }
         }
+        self.delete_cancelled(&list.items).await?;
         let now = self.clock.now();
         let grace = chrono::Duration::from_std(grace).unwrap_or(chrono::Duration::MAX);
         for run in self.store.running_profile_runs().await? {
@@ -182,6 +185,41 @@ impl ProfileWatcher {
             }
         }
         Ok((closed, version))
+    }
+
+    /// Deletes every listed Job whose run was cancelled (its company was
+    /// unregistered while it ran, and the delete then failed or the analyst
+    /// stopped before it). Returns how many it deleted.
+    pub async fn delete_cancelled(&self, jobs: &[Job]) -> Result<u32, WatchError> {
+        let ids: Vec<i64> = jobs
+            .iter()
+            .filter(|job| is_profile_job(job))
+            .filter_map(profile_run_id_of)
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut deleted = 0;
+        for run in self.store.cancelled_profile_runs(&ids).await? {
+            for job in jobs
+                .iter()
+                .filter(|job| is_profile_job(job) && profile_run_id_of(job) == Some(run.id))
+            {
+                let Some(name) = job.metadata.name.as_deref() else {
+                    continue;
+                };
+                match delete_job(&self.jobs, name).await {
+                    Ok(()) => {
+                        warn!(run_id = run.id, ticker = %run.ticker, exchange_mic = %run.exchange_mic, job_name = %name, detail = ?run.detail, "a cancelled profile run still had a Job: Job deleted");
+                        deleted += 1;
+                    }
+                    Err(error) => {
+                        warn!(run_id = run.id, job_name = %name, %error, "cannot delete the Job of a cancelled profile run; the next sweep retries");
+                    }
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     /// The startup reconciliation: runs whose Job ended or vanished are closed.

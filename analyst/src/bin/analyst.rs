@@ -272,6 +272,7 @@ async fn main() -> Result<()> {
         )
         .with_dynamic_enabled(config.profile_dynamic_enabled)
         .with_pause(Arc::clone(&pause))
+        .with_launcher(Arc::clone(&profile_launcher))
     });
     let dynamic_profiles = profile_triggers.is_some() && config.profile_dynamic_enabled;
     let profile_planner = if dynamic_profiles {
