@@ -151,9 +151,9 @@ fn git(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-#[sqlx::test(migrations = "./migrations")]
-async fn stop_records_branches_pushed_from_head_but_not_main_or_another_sets(pool: PgPool) {
-    let registry = Registry::new(pool.clone(), Arc::new(SystemClock), 7);
+/// A worktree on branch `agent/grp` with two commits, and remote-tracking refs
+/// as `refs` names them (`HEAD` or the first commit, `old`).
+fn worktree(refs: &[(&str, &str)]) -> tempfile::TempDir {
     let repo = tempfile::tempdir().unwrap();
     let dir = repo.path();
     git(dir, &["init", "-q", "-b", "agent/grp"]);
@@ -163,12 +163,8 @@ async fn stop_records_branches_pushed_from_head_but_not_main_or_another_sets(poo
     git(dir, &["commit", "-q", "--allow-empty", "-m", "one"]);
     let old = git(dir, &["rev-parse", "HEAD"]);
     git(dir, &["commit", "-q", "--allow-empty", "-m", "two"]);
-    for (name, at) in [
-        ("main", "HEAD"),
-        ("bug/NEX-1-pushed", "HEAD"),
-        ("taken-by-other", "HEAD"),
-        ("old-work", old.as_str()),
-    ] {
+    for (name, at) in refs {
+        let at = if *at == "old" { old.as_str() } else { at };
         git(
             dir,
             &["update-ref", &format!("refs/remotes/origin/{name}"), at],
@@ -182,13 +178,20 @@ async fn stop_records_branches_pushed_from_head_but_not_main_or_another_sets(poo
             "refs/remotes/origin/main",
         ],
     );
+    repo
+}
 
+/// Runs one turn of set `grp` in `dir` with `owned` branches recorded on
+/// other sets first, and returns the branches `grp` recorded.
+async fn branches_after_stop(pool: PgPool, dir: &Path, owned: &[(GroupKey, &str)]) -> Vec<String> {
+    let registry = Registry::new(pool.clone(), Arc::new(SystemClock), 7);
     let key = GroupKey::Named("grp".into());
-    let other = GroupKey::Named("other".into());
     let mut txn = registry.begin().await.unwrap();
     let (session, _) = txn.session_for_dispatch(&key).await.unwrap();
-    txn.session_for_dispatch(&other).await.unwrap();
-    txn.record_branch(&other, "taken-by-other").await.unwrap();
+    for (other, branch) in owned {
+        txn.session_for_dispatch(other).await.unwrap();
+        txn.record_branch(other, branch).await.unwrap();
+    }
     txn.commit().await.unwrap();
     sqlx::query("UPDATE session_groups SET state = $2, worktree = $3 WHERE slug = $1")
         .bind(key.slug())
@@ -213,22 +216,47 @@ async fn stop_records_branches_pushed_from_head_but_not_main_or_another_sets(poo
     post(&app, hook("UserPromptSubmit")).await;
     post(&app, hook("Stop")).await;
 
-    let branches: Vec<String> = registry
+    registry
         .group_by_slug("grp")
         .await
         .unwrap()
         .unwrap()
         .branches
         .into_iter()
-        .collect();
-    assert_eq!(branches, vec!["agent/grp", "bug/NEX-1-pushed"]);
-    let others: Vec<String> = registry
-        .group_by_slug("other")
-        .await
-        .unwrap()
-        .unwrap()
-        .branches
-        .into_iter()
-        .collect();
-    assert_eq!(others, vec!["taken-by-other"]);
+        .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn stop_records_branches_pushed_from_head_but_not_main_or_another_sets(pool: PgPool) {
+    let repo = worktree(&[
+        ("main", "old"),
+        ("bug/NEX-1-pushed", "HEAD"),
+        ("taken-by-other", "HEAD"),
+        ("seen-by-fallback", "HEAD"),
+        ("old-work", "old"),
+    ]);
+    let owned = [
+        (GroupKey::Named("other".into()), "taken-by-other"),
+        (
+            GroupKey::Named("gh-lassemand-nexus-pr-9".into()),
+            "seen-by-fallback",
+        ),
+    ];
+
+    let branches = branches_after_stop(pool, repo.path(), &owned).await;
+
+    assert_eq!(
+        branches,
+        vec!["agent/grp", "bug/NEX-1-pushed", "seen-by-fallback"],
+        "a fallback set never owns a branch, another set does"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_turn_still_on_main_takes_no_pushed_branch(pool: PgPool) {
+    let repo = worktree(&[("main", "HEAD"), ("someone-elses-fresh-branch", "HEAD")]);
+
+    let branches = branches_after_stop(pool, repo.path(), &[]).await;
+
+    assert_eq!(branches, vec!["agent/grp"]);
 }

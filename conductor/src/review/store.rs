@@ -431,7 +431,8 @@ pub struct UnownedNote {
 }
 
 /// Notes that this head of a pull request with finished checks has no owning
-/// set: creates the pull request's row or moves it to this head.
+/// set, found by a lookup through Linear at `now`: creates the pull request's
+/// row or moves it to this head.
 pub async fn note_unowned(
     pool: &PgPool,
     repo: &str,
@@ -442,9 +443,10 @@ pub async fn note_unowned(
     let head = head_sha.to_ascii_lowercase();
     let row = sqlx::query(
         "WITH prev AS (SELECT last_head_sha FROM pr_unowned WHERE repo = $1 AND pr_number = $2) \
-         INSERT INTO pr_unowned (repo, pr_number, first_seen_at, last_head_sha) \
-         VALUES ($1, $2, $4, $3) \
-         ON CONFLICT (repo, pr_number) DO UPDATE SET last_head_sha = EXCLUDED.last_head_sha \
+         INSERT INTO pr_unowned (repo, pr_number, first_seen_at, last_head_sha, issue_checked_at) \
+         VALUES ($1, $2, $4, $3, $4) \
+         ON CONFLICT (repo, pr_number) DO UPDATE \
+         SET last_head_sha = EXCLUDED.last_head_sha, issue_checked_at = EXCLUDED.issue_checked_at \
          RETURNING first_seen_at, commented_at, (SELECT last_head_sha FROM prev) AS prev_head",
     )
     .bind(repo.to_ascii_lowercase())
@@ -459,6 +461,28 @@ pub async fn note_unowned(
         first_seen_at: row.try_get("first_seen_at")?,
         commented_at: row.try_get("commented_at")?,
     })
+}
+
+/// Whether this head was found unowned by a Linear lookup after `since`, so
+/// the lookup is not repeated yet.
+pub async fn unowned_checked_since(
+    pool: &PgPool,
+    repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+    since: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "SELECT 1 FROM pr_unowned WHERE repo = $1 AND pr_number = $2 \
+         AND last_head_sha = $3 AND issue_checked_at > $4",
+    )
+    .bind(repo.to_ascii_lowercase())
+    .bind(i64::try_from(pr_number).unwrap_or(i64::MAX))
+    .bind(head_sha.to_ascii_lowercase())
+    .bind(since)
+    .fetch_optional(pool)
+    .await?
+    .is_some())
 }
 
 /// Claims the pull request's one unowned comment, if it has none yet and was

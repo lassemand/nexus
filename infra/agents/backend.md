@@ -101,6 +101,7 @@ Examples:
 - `feature/BACK-42-add-payment-event`
 - `bug/BACK-99-fix-duplicate-consumer`
 - `chore/BACK-17-update-sqlx-version`
+
 Work on a checked-out branch: create it with `git switch -c <branch>` (named as above) and commit and push from it (`git push -u origin <branch>`). Never push with `HEAD:<branch>` or any other refspec that names a branch you have not checked out: conductor learns which branches your set owns from the branch checked out in your worktree, and routes CI results, review feedback and PR comments by it.
 
 ### Prefix guide

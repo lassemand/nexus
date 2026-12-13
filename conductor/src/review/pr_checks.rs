@@ -29,7 +29,8 @@
 //! on the set, so the next lookup is direct. A pull request with finished
 //! checks and no owner is counted `no_owner` and logged once per head, and
 //! after [`UNOWNED_NOTICE_AFTER`] its open issue gets one Linear comment, once
-//! per pull request.
+//! per pull request. An unowned head is looked up through Linear again only
+//! every [`UNOWNED_RECHECK`]; the branch lookup runs at every poll.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -47,12 +48,19 @@ pub const TODO_STATE: &str = "Todo";
 /// before its issue gets the one Linear comment about it.
 pub const UNOWNED_NOTICE_AFTER: chrono::Duration = chrono::Duration::minutes(30);
 
+/// How often a head found unowned is looked up through Linear again. A branch
+/// a set records in the meantime is still found at the next poll.
+pub const UNOWNED_RECHECK: chrono::Duration = chrono::Duration::minutes(10);
+
 /// Why a pull request's owning set and issue were not found.
 enum OwnerMiss {
     /// No set owns the pull request; the issue, when one was found.
     NoSet(Option<Box<ReviewIssue>>),
     /// A set owns the branch, but no issue owns the pull request.
     NoIssue,
+    /// This head was found unowned through Linear less than
+    /// [`UNOWNED_RECHECK`] ago; not looked up again yet.
+    Recent,
     /// Linear could not be read.
     Linear,
     /// The database could not be read or written.
@@ -287,6 +295,7 @@ impl Reviews {
                 self.note_unowned(pr, None).await;
                 return PrChecksOutcome::NoOwner;
             }
+            Err(OwnerMiss::Recent) => return PrChecksOutcome::NoOwner,
             Err(OwnerMiss::Linear) => return PrChecksOutcome::LinearError,
             Err(OwnerMiss::Database) => return PrChecksOutcome::Idle,
         };
@@ -378,6 +387,25 @@ impl Reviews {
             Some(_) => OwnerMiss::NoIssue,
             None => OwnerMiss::NoSet(issue.map(Box::new)),
         };
+        if by_branch.is_none() {
+            let since = Utc::now() - UNOWNED_RECHECK;
+            match store::unowned_checked_since(
+                self.registry.pool(),
+                &pr.repo,
+                pr.number,
+                &pr.head_sha,
+                since,
+            )
+            .await
+            {
+                Ok(true) => return Err(OwnerMiss::Recent),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot read the unowned pull request");
+                    return Err(OwnerMiss::Database);
+                }
+            }
+        }
         let key = match issue_key_from_pr(&pr.head_ref, &pr.body) {
             Some(key) => Some(key),
             None => match self.linear.issue_for_pr_url(&pr.url).await {

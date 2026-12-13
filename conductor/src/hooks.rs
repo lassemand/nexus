@@ -180,9 +180,22 @@ pub fn pushed_branches(refs: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a set counts as a branch's owner, by the rule of
+/// [`crate::resolve::owning_set`]: never a review set or a per-pull-request
+/// fallback set.
+fn may_own(key: &GroupKey) -> bool {
+    match key {
+        GroupKey::Named(name) => !crate::resolve::is_pr_fallback_name(name),
+        GroupKey::Issue(_) => true,
+        GroupKey::Review(_) | GroupKey::Unresolved => false,
+    }
+}
+
 /// Records the branches of the group's worktree after a turn: the one checked
 /// out, and every branch whose remote-tracking ref points at `HEAD`, which is
-/// how a `git push origin HEAD:<branch>` shows.
+/// how a `git push origin HEAD:<branch>` shows. While `HEAD` is still on
+/// `origin/main` (a turn that committed nothing) no pushed branch is taken:
+/// other sets' fresh branches point at that same commit.
 ///
 /// Routing a pull request comment or CI result back to the group depends on
 /// every branch the session has worked on, and the agent may have switched
@@ -199,19 +212,34 @@ async fn record_branch(state: &HookState, slug: &str) {
         .await
         .map(|out| out.trim().to_string())
         .unwrap_or_default();
-    let pushed = crate::dispatcher::run_git(
+    let on_main = crate::dispatcher::run_git(
         &group.worktree,
         &[
-            "for-each-ref",
-            "--points-at",
+            "merge-base",
+            "--is-ancestor",
             "HEAD",
-            "--format=%(refname)",
-            "refs/remotes/origin",
+            &format!("refs/remotes/origin/{DEFAULT_BRANCH}"),
         ],
     )
     .await
-    .map(|out| pushed_branches(&out))
-    .unwrap_or_default();
+    .is_ok();
+    let pushed = if on_main {
+        Vec::new()
+    } else {
+        crate::dispatcher::run_git(
+            &group.worktree,
+            &[
+                "for-each-ref",
+                "--points-at",
+                "HEAD",
+                "--format=%(refname)",
+                "refs/remotes/origin",
+            ],
+        )
+        .await
+        .map(|out| pushed_branches(&out))
+        .unwrap_or_default()
+    };
 
     let mut branches = Vec::new();
     if !current.is_empty() {
@@ -226,7 +254,7 @@ async fn record_branch(state: &HookState, slug: &str) {
                 let others: Vec<String> = owners
                     .iter()
                     .map(|(key, _)| key)
-                    .filter(|key| **key != group.key && !key.is_review())
+                    .filter(|key| **key != group.key && may_own(key))
                     .map(GroupKey::slug)
                     .collect();
                 if others.is_empty() {

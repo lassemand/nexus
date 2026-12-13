@@ -38,6 +38,7 @@ struct FakeLinear {
     fail_writes: AtomicBool,
     fail_move: AtomicBool,
     fail_reads: AtomicBool,
+    issue_reads: std::sync::atomic::AtomicUsize,
     attached: Mutex<HashMap<String, String>>,
 }
 
@@ -55,6 +56,7 @@ impl FakeLinear {
 #[async_trait::async_trait]
 impl ReviewLinear for FakeLinear {
     async fn issue(&self, id: &str) -> Result<Option<ReviewIssue>, LinearApiError> {
+        self.issue_reads.fetch_add(1, Ordering::SeqCst);
         if self.fail_reads.load(Ordering::SeqCst) {
             return Err(LinearApiError::Status(503));
         }
@@ -2744,10 +2746,13 @@ async fn an_unowned_pr_is_noted_per_head_and_commented_on_once_after_half_an_hou
     assert!(moves(&s).is_empty());
     assert_eq!(head_action(&s, &s.sha).await, None);
 
-    sqlx::query("UPDATE pr_unowned SET first_seen_at = now() - interval '31 minutes'")
-        .execute(&s.h.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE pr_unowned SET first_seen_at = now() - interval '31 minutes', \
+         issue_checked_at = now() - interval '11 minutes'",
+    )
+    .execute(&s.h.pool)
+    .await
+    .unwrap();
     sink.submit(pr_checks_done("c2", &s.sha, &[316]));
     assert!(wait_until(|| comments(&s) == 1).await);
 
@@ -2765,6 +2770,37 @@ async fn an_unowned_pr_is_noted_per_head_and_commented_on_once_after_half_an_hou
         comments(&s),
         1,
         "one comment per pull request, not per head"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_unowned_head_is_looked_up_on_linear_again_only_after_ten_minutes(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    entered_state(&s, &sink, "In Progress", "e1").await;
+    let reads = |s: &Setup| s.linear.issue_reads.load(Ordering::SeqCst);
+
+    sink.submit(pr_checks_done("c1", &s.sha, &[316]));
+    assert!(wait_until_async(|| async { unowned_row(&s).await.is_some() }).await);
+    settle().await;
+    let after_first = reads(&s);
+
+    sink.submit(pr_checks_done("c2", &s.sha, &[316]));
+    settle().await;
+    assert_eq!(reads(&s), after_first, "no Linear read within ten minutes");
+
+    sqlx::query("UPDATE pr_unowned SET issue_checked_at = now() - interval '11 minutes'")
+        .execute(&s.h.pool)
+        .await
+        .unwrap();
+    sink.submit(pr_checks_done("c3", &s.sha, &[316]));
+    assert!(wait_until(|| reads(&s) > after_first).await);
+
+    own_branch(&s.h, &GroupKey::Issue("NEX-1".into())).await;
+    sink.submit(pr_checks_done("c4", &s.sha, &[316]));
+    assert!(
+        wait_until(|| moves(&s) == vec!["In Review"]).await,
+        "a branch recorded meanwhile is found at once"
     );
 }
 

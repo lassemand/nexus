@@ -459,8 +459,11 @@ finished:
    worktree after every turn (`Stop` hook), and also every branch whose
    remote-tracking ref `refs/remotes/origin/<branch>` points at the worktree's
    `HEAD`, which is what `git push origin HEAD:<branch>` leaves; `main`,
-   `HEAD` and a branch another (non-review) set already owns are not taken (the
-   last logged at `warn` with both sets).
+   `HEAD` and a branch another set already owns (a review set or a
+   `gh-<repo>-pr-<n>` set never counts) are not taken, the last logged at
+   `warn` with both sets. While `HEAD` is still an ancestor of `origin/main`
+   (a turn that committed nothing) no pushed branch is taken, because other
+   sets' fresh branches point at that same commit.
 2. Else through the issue: the set the issue is dispatched to, named by its
    `session:` label or `linear-<key>` without one (labels read from Linear),
    if that set exists. The branch is then recorded on the set, so the next
@@ -473,7 +476,10 @@ is counted `conductor_pr_checks_total{outcome="no_owner"}` and logged at `warn`
 once per head (table `pr_unowned`, one row per pull request), and after 30
 minutes unowned its open issue gets **one** Linear comment per pull request (not
 per head), posted with `LINEAR_API_KEY`, saying what to do. Nothing is recorded
-in `pr_checks_actions`, so every poll looks again until an owner is found.
+in `pr_checks_actions`, so every poll looks again until an owner is found: the
+branch lookup at every poll, the lookup through Linear for the same head at most
+every 10 minutes (`pr_unowned.issue_checked_at`), so a pull request that never
+gets an owner costs few Linear reads.
 
 - **Ready PR, green:** an issue in Todo or In Progress whose head is promotable
   is moved to In Review. The move's webhook runs the gate and starts the
