@@ -399,14 +399,23 @@ one warning at startup.
 
 * **The queue** is `profile_runs`: a trigger inserts a run as `queued`, the scheduler claims the oldest
   (`running`), the Job ends it. Statuses: `queued`, `running`, `succeeded`, `failed`, `timed_out`,
-  `cancelled` (never launched). The database allows one queued or running **static** run per company,
+  `cancelled` (never launched, or stopped because its company was unregistered). The database allows one queued or running **static** run per company,
   and an `annual_report` run once per `(company, fiscal year)` (`trigger_key`).
 * **Triggers** (`profile/triggers.rs`), all of which only queue:
   * a registration on `company.tickers` (group `analyst-profiles`; uppercase ticker, `XNAS` without a
     MIC) of a company with no successful static run, or one older than `PROFILE_STATIC_MAX_AGE`:
-    trigger `registered`. A fresh profile queues nothing. An unregistration cancels the company's
-    queued runs; a Job that runs finishes, and a run whose company signal no longer has is cancelled
-    when its turn comes. History is kept;
+    trigger `registered`. A fresh profile queues nothing. An **unregistration** stops the company's
+    profile runs (NEX-343): one statement cancels its `queued` and `running` runs of every kind
+    (`static`, `dynamic`, `section`) with detail `company_unregistered`, **then** the analyst deletes
+    each running run's Job with background propagation, so its pod goes too (a Job already gone counts
+    as deleted). Cancelling first means an upload racing with the unregistration finds the run no
+    longer running and gets 409 with nothing stored. A run still being claimed (no Job yet) is only
+    cancelled: the scheduler re-reads the run before it creates the Job, and if the cancel lands while
+    the Job is being created, it cannot record the Job on the run and deletes the Job at once. One INFO
+    line per stopped run (`run_id`, `ticker`, `exchange_mic`, `job_name`,
+    `reason=company_unregistered`). The Job stops within seconds of the message on `company.tickers`;
+    if its delete fails, or the analyst was down, the watcher's next pass or startup deletes it (below).
+    A run whose company signal no longer has is also cancelled when its turn comes. History is kept;
   * the **backfill** at startup: every registered company without a successful static run, trigger
     `backfill`, so the first deploy profiles everyone, `PROFILE_MAX_CONCURRENT` at a time. A second
     start queues nothing new;
@@ -457,9 +466,12 @@ one warning at startup.
 * **The watcher** (`profile/watch.rs`) shares the preparation watcher's watch-and-re-list loop and
   closes a running run whose Job failed (`failed`), ran past its deadline (`timed_out`), completed
   without an accepted upload (`failed`, `no_upload`) or is gone (`job_missing`, `launch_lost` when it
-  never got a Job). A run whose upload was accepted is already `succeeded`.
+  never got a Job). A run whose upload was accepted is already `succeeded`. A `cancelled` run is never
+  turned into `failed` when its Job ends; instead every pass (the re-list and the startup
+  reconciliation) deletes any Job still there for a `cancelled` run, matched by its
+  `analyst-prep/profile-run-id` label, with a warning per Job.
 * **Metrics**: `analyst_profile_runs_total{kind,trigger,outcome}` (`succeeded`, `failed`,
-  `rate_limited` (an abort with `failure_reason: "rate_limited"`), `timed_out`, `cancelled`, `launch_failed`, `no_upload`, `job_missing`),
+  `rate_limited` (an abort with `failure_reason: "rate_limited"`), `timed_out`, `cancelled` (queued and running runs alike), `launch_failed`, `no_upload`, `job_missing`),
   `analyst_profile_run_seconds{kind}` (launch to end), `analyst_profile_queue_depth`,
   `analyst_profile_jobs_started_total`, and the upload counter above. Logs carry `ticker`,
   `exchange_mic` and `run_id`.

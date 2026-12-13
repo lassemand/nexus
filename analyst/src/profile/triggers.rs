@@ -16,6 +16,7 @@ use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use super::consumer::{consume, PayloadHandler};
+use super::job::ProfileLauncher;
 use super::queue::Enqueued;
 use super::runs::{ProfileKind, Trigger};
 use crate::clock::Clock;
@@ -35,10 +36,14 @@ pub enum RegistrationOutcome {
     Fresh,
     /// A static run is already queued or running.
     AlreadyActive(i64),
-    /// An unregistration: the queued runs were cancelled.
+    /// An unregistration: the queued and running runs were cancelled, and
+    /// the Jobs of the running ones deleted.
     Unregistered {
-        /// How many queued runs it cancelled.
+        /// How many runs it cancelled, queued and running.
         cancelled: usize,
+        /// How many of them were running with a Job, which it deleted (or
+        /// left to the watcher's sweep when the delete failed).
+        stopped: usize,
     },
     /// Outside `ANALYST_TICKERS`.
     NotAllowed,
@@ -102,7 +107,11 @@ pub struct ProfileTriggers {
     static_max_age: Duration,
     dynamic_enabled: bool,
     pause: Option<Arc<crate::pause::ClaudePause>>,
+    launcher: Option<Arc<dyn ProfileLauncher>>,
 }
+
+/// The `detail` of a run cancelled because its company was unregistered.
+pub const COMPANY_UNREGISTERED: &str = "company_unregistered";
 
 impl ProfileTriggers {
     /// Triggers queueing into `store`, reading companies from `signal`, waking
@@ -123,7 +132,15 @@ impl ProfileTriggers {
             static_max_age,
             dynamic_enabled: false,
             pause: None,
+            launcher: None,
         }
+    }
+
+    /// Lets an unregistration delete the Jobs of the company's running runs.
+    /// Without it a cancelled run's Job is left to the watcher's sweep.
+    pub fn with_launcher(mut self, launcher: Arc<dyn ProfileLauncher>) -> ProfileTriggers {
+        self.launcher = Some(launcher);
+        self
     }
 
     /// Lets manual requests report when the Claude pause ends.
@@ -173,9 +190,9 @@ impl ProfileTriggers {
     /// Handles one `company.tickers` message. A registration of a company with
     /// no static profile, or one older than the maximum age, queues a run with
     /// trigger `registered`; an unregistration cancels the company's queued
-    /// runs (a running Job finishes, and nothing more is scheduled: the
-    /// scheduler cancels runs of companies signal no longer has). Only an
-    /// unavailable database is an error.
+    /// and running runs and deletes the running ones' Jobs (see
+    /// [`ProfileTriggers::unregister`]). Only an unavailable database is an
+    /// error.
     pub async fn on_registration(
         &self,
         payload: &[u8],
@@ -198,22 +215,7 @@ impl ProfileTriggers {
             message.exchange_mic.trim().to_owned()
         };
         if message.unregister {
-            let cancelled = self
-                .store
-                .cancel_queued_profile_runs(
-                    &ticker,
-                    &exchange_mic,
-                    "the company was unregistered",
-                    self.clock.now(),
-                )
-                .await?;
-            for run in &cancelled {
-                crate::metrics::profile_run_ended(run, "cancelled", self.clock.now());
-            }
-            info!(%ticker, %exchange_mic, cancelled = cancelled.len(), "company unregistered: queued profile runs cancelled");
-            return Ok(RegistrationOutcome::Unregistered {
-                cancelled: cancelled.len(),
-            });
+            return self.unregister(&ticker, &exchange_mic).await;
         }
         if !self.signal.allows(&ticker, &exchange_mic) {
             return Ok(RegistrationOutcome::NotAllowed);
@@ -238,6 +240,60 @@ impl ProfileTriggers {
                 Enqueued::AlreadyFired => RegistrationOutcome::Fresh,
             },
         )
+    }
+
+    /// Cancels the company's queued and running runs of every kind (detail
+    /// `company_unregistered`), then deletes the Job of each running one. The
+    /// runs are cancelled first, so an upload racing with the unregistration
+    /// is refused; a run still being claimed (no Job yet) is only cancelled,
+    /// and the scheduler does not launch it. A Job whose delete fails is
+    /// deleted by the watcher's next sweep.
+    pub async fn unregister(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<RegistrationOutcome, sqlx::Error> {
+        let now = self.clock.now();
+        let cancelled = self
+            .store
+            .cancel_company_profile_runs(ticker, exchange_mic, COMPANY_UNREGISTERED, now)
+            .await?;
+        let mut stopped = 0;
+        for cancelled in &cancelled {
+            let run = &cancelled.run;
+            crate::metrics::profile_run_ended(run, "cancelled", now);
+            if !cancelled.was_running {
+                continue;
+            }
+            if let Some(pause) = &self.pause {
+                if let Err(error) = pause.release_run(run.started_at).await {
+                    warn!(%error, "cannot release the Claude probe slot");
+                }
+            }
+            let Some(job_name) = run.job_name.as_deref() else {
+                info!(run_id = run.id, %ticker, %exchange_mic, job_name = "", reason = COMPANY_UNREGISTERED, "profile run stopped before its Job was created");
+                continue;
+            };
+            stopped += 1;
+            match &self.launcher {
+                Some(launcher) => match launcher.delete_profile_job(job_name).await {
+                    Ok(()) => {
+                        info!(run_id = run.id, %ticker, %exchange_mic, %job_name, reason = COMPANY_UNREGISTERED, "profile run stopped: Job deleted")
+                    }
+                    Err(error) => {
+                        warn!(run_id = run.id, %ticker, %exchange_mic, %job_name, %error, "cannot delete the Job of a cancelled profile run; the watcher's sweep will")
+                    }
+                },
+                None => {
+                    info!(run_id = run.id, %ticker, %exchange_mic, %job_name, reason = COMPANY_UNREGISTERED, "profile run stopped: its Job is left to the watcher's sweep")
+                }
+            }
+        }
+        info!(%ticker, %exchange_mic, cancelled = cancelled.len(), stopped, "company unregistered: profile runs cancelled");
+        Ok(RegistrationOutcome::Unregistered {
+            cancelled: cancelled.len(),
+            stopped,
+        })
     }
 
     /// Queues a run, trigger `backfill`, for every registered company that has

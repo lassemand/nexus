@@ -173,6 +173,26 @@ impl ProfileScheduler {
         Ok(Started::Failed)
     }
 
+    async fn still_running(&self, run: &ProfileRun) -> Result<bool, sqlx::Error> {
+        let status = self.store.profile_run(run.id).await?.map(|run| run.status);
+        if status.as_deref() == Some("running") {
+            return Ok(true);
+        }
+        info!(run_id = run.id, ticker = %run.ticker, exchange_mic = %run.exchange_mic, ?status, "profile run cancelled while claimed: no Job is created");
+        Ok(false)
+    }
+
+    async fn drop_job(&self, run: &ProfileRun, job_name: &str) {
+        match self.launcher.delete_profile_job(job_name).await {
+            Ok(()) => {
+                info!(run_id = run.id, ticker = %run.ticker, exchange_mic = %run.exchange_mic, %job_name, "profile run cancelled while its Job was created: Job deleted")
+            }
+            Err(error) => {
+                warn!(run_id = run.id, ticker = %run.ticker, exchange_mic = %run.exchange_mic, %job_name, %error, "cannot delete the Job of a profile run cancelled while it was created")
+            }
+        }
+    }
+
     async fn start(&self, run: &ProfileRun) -> Result<Started, sqlx::Error> {
         let now = self.clock.now();
         let company = match self.signal.company(&run.ticker, &run.exchange_mic).await {
@@ -244,12 +264,20 @@ impl ProfileScheduler {
                     .await
             }
         };
+        if !self.still_running(run).await? {
+            return Ok(Started::Cancelled);
+        }
         match self.launcher.launch(run, &json).await {
             Ok(info) => {
                 if let (Some(name), Some(hash)) = (&info.job_name, &info.upload_token_hash) {
-                    self.store
+                    if !self
+                        .store
                         .set_profile_launch(run.id, name, hash, info.image.as_deref())
-                        .await?;
+                        .await?
+                    {
+                        self.drop_job(run, name).await;
+                        return Ok(Started::Cancelled);
+                    }
                 }
                 Ok(Started::Launched)
             }

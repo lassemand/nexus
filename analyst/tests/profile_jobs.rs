@@ -399,6 +399,101 @@ async fn a_running_run_with_no_job_is_closed_after_the_grace(pool: PgPool) {
     );
 }
 
+fn unregistration(ticker: &str) -> Vec<u8> {
+    TickerRegistration {
+        ticker: ticker.to_owned(),
+        exchange_mic: "XSTO".to_owned(),
+        unregister: true,
+        ..TickerRegistration::default()
+    }
+    .encode_to_vec()
+}
+
+#[sqlx::test]
+async fn an_unregistration_deletes_the_running_job_through_the_api(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    let id = rig.launch("ACM").await;
+    let launcher = Arc::new(KubeProfileLauncher::new(
+        rig.kube.client(),
+        settings(),
+        profile_settings(),
+    )) as Arc<dyn ProfileLauncher>;
+    let triggers = rig.triggers.clone().with_launcher(launcher.clone());
+    let outcome = triggers
+        .on_registration(&unregistration("ACM"))
+        .await
+        .expect("handled");
+    assert_eq!(
+        outcome,
+        RegistrationOutcome::Unregistered {
+            cancelled: 1,
+            stopped: 1
+        }
+    );
+    assert!(rig.kube.jobs().is_empty(), "the Job is deleted");
+    assert_eq!(rig.run(id).await.status, "cancelled");
+    let name = rig.run(id).await.job_name.expect("a Job name");
+    launcher
+        .delete_profile_job(&name)
+        .await
+        .expect("a Job that is already gone counts as deleted");
+}
+
+#[sqlx::test]
+async fn the_watcher_deletes_a_job_left_behind_by_a_cancelled_run(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    let cancelled = rig.launch("ACM").await;
+    let live = rig.launch("LIVE").await;
+    let outcome = rig
+        .triggers
+        .on_registration(&unregistration("ACM"))
+        .await
+        .expect("handled");
+    assert_eq!(
+        outcome,
+        RegistrationOutcome::Unregistered {
+            cancelled: 1,
+            stopped: 1
+        },
+        "without a launcher (as after a failed delete) the Job is left behind"
+    );
+    let name = rig.run(cancelled).await.job_name.expect("a Job name");
+    assert_eq!(rig.kube.jobs().len(), 2);
+
+    rig.kube.end_job(&name, End::Failed);
+    let job = rig
+        .kube
+        .jobs()
+        .into_iter()
+        .find(|job| job.metadata.name.as_deref() == Some(name.as_str()))
+        .expect("the Job");
+    assert!(!rig.watcher.handle(&job).await.expect("handled"));
+    let run = rig.run(cancelled).await;
+    assert_eq!(
+        (run.status.as_str(), run.detail.as_deref()),
+        ("cancelled", Some("company_unregistered")),
+        "the cancelled run is not turned into failed when its Job ends"
+    );
+
+    assert_eq!(rig.watcher.reconcile().await.expect("reconciled"), 0);
+    let left: Vec<String> = rig
+        .kube
+        .jobs()
+        .iter()
+        .filter_map(|job| job.metadata.name.clone())
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_ne!(left[0], name, "the cancelled run's Job is deleted");
+    assert_eq!(rig.run(cancelled).await.status, "cancelled");
+    assert_eq!(
+        rig.run(live).await.status,
+        "running",
+        "another company's Job is untouched"
+    );
+    assert_eq!(rig.watcher.reconcile().await.expect("reconciled"), 0);
+    assert_eq!(rig.kube.jobs().len(), 1);
+}
+
 #[sqlx::test]
 async fn the_preparation_watcher_ignores_profile_jobs(pool: PgPool) {
     let rig = Rig::new(pool).await;

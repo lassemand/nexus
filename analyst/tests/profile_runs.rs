@@ -49,7 +49,8 @@ impl Rig {
             wake.clone(),
             MAX_AGE,
         )
-        .with_dynamic_enabled(true);
+        .with_dynamic_enabled(true)
+        .with_launcher(launcher.clone() as Arc<dyn ProfileLauncher>);
         let scheduler = ProfileScheduler::new(
             world.store.clone(),
             world.signal.clone(),
@@ -250,7 +251,7 @@ async fn a_fresh_profile_is_not_rebuilt_but_a_stale_one_is(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn an_unregistration_cancels_queued_runs_and_keeps_the_history(pool: PgPool) {
+async fn an_unregistration_cancels_queued_and_claimed_runs_and_keeps_the_history(pool: PgPool) {
     let rig = Rig::new(pool).await;
     for ticker in ["AAA", "BBB", "RUN"] {
         rig.company(ticker).await;
@@ -297,8 +298,12 @@ async fn an_unregistration_cancels_queued_runs_and_keeps_the_history(pool: PgPoo
     );
     assert_eq!(
         rig.status_of(ids[2]).await,
-        "running",
-        "a Job that runs is left to finish"
+        "cancelled",
+        "a claimed run is cancelled too"
+    );
+    assert!(
+        rig.launcher.deleted().is_empty(),
+        "a claimed run has no Job to delete"
     );
     let (runs,): (i64,) = sqlx::query_as("SELECT count(*) FROM profile_runs")
         .fetch_one(&rig.world.analyst)
@@ -312,11 +317,214 @@ async fn an_unregistration_cancels_queued_runs_and_keeps_the_history(pool: PgPoo
         .await
         .expect("run")
         .expect("exists");
-    assert_eq!(
-        cancelled.detail.as_deref(),
-        Some("the company was unregistered")
-    );
+    assert_eq!(cancelled.detail.as_deref(), Some("company_unregistered"));
     assert!(cancelled.finished_at.is_some());
+}
+
+#[sqlx::test]
+async fn an_unregistration_stops_a_running_run_and_deletes_its_job(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    rig.company("RUN").await;
+    rig.company("OTHER").await;
+    let RegistrationOutcome::Queued(running) = rig
+        .triggers
+        .on_registration(&registration("RUN", "XSTO", false))
+        .await
+        .expect("handled")
+    else {
+        panic!("queued")
+    };
+    let RegistrationOutcome::Queued(other) = rig
+        .triggers
+        .on_registration(&registration("OTHER", "XSTO", false))
+        .await
+        .expect("handled")
+    else {
+        panic!("queued")
+    };
+    assert_eq!(rig.scheduler.pass().await.expect("pass").started, 2);
+    let queued = match rig
+        .triggers
+        .request_dynamic("RUN", "XSTO")
+        .await
+        .expect("queued")
+    {
+        ManualOutcome::Queued(id) => id,
+        other => panic!("{other:?}"),
+    };
+
+    let outcome = rig
+        .triggers
+        .on_registration(&registration("RUN", "XSTO", true))
+        .await
+        .expect("handled");
+    assert_eq!(
+        outcome,
+        RegistrationOutcome::Unregistered {
+            cancelled: 2,
+            stopped: 1
+        }
+    );
+    let run = rig
+        .world
+        .store
+        .profile_run(running)
+        .await
+        .expect("run")
+        .expect("exists");
+    assert_eq!(
+        (run.status.as_str(), run.detail.as_deref()),
+        ("cancelled", Some("company_unregistered"))
+    );
+    assert!(run.finished_at.is_some());
+    assert_eq!(
+        rig.launcher.deleted(),
+        [format!("fake-profile-{running}")],
+        "the running run's Job is deleted, and only it"
+    );
+    assert_eq!(
+        rig.status_of(queued).await,
+        "cancelled",
+        "a queued dynamic run of the company is cancelled as before"
+    );
+    assert_eq!(
+        rig.status_of(other).await,
+        "running",
+        "another company's running run is untouched"
+    );
+
+    let again = rig
+        .triggers
+        .on_registration(&registration("RUN", "XSTO", true))
+        .await
+        .expect("handled");
+    assert_eq!(
+        again,
+        RegistrationOutcome::Unregistered {
+            cancelled: 0,
+            stopped: 0
+        },
+        "a second unregistration finds nothing to stop"
+    );
+    assert_eq!(rig.launcher.deleted().len(), 1);
+}
+
+#[sqlx::test]
+async fn a_failed_job_delete_still_cancels_the_run(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    rig.company("RUN").await;
+    let RegistrationOutcome::Queued(id) = rig
+        .triggers
+        .on_registration(&registration("RUN", "XSTO", false))
+        .await
+        .expect("handled")
+    else {
+        panic!("queued")
+    };
+    assert_eq!(rig.scheduler.pass().await.expect("pass").started, 1);
+    rig.launcher
+        .fail_deletes_with(Some("the API server is away"));
+    let outcome = rig
+        .triggers
+        .on_registration(&registration("RUN", "XSTO", true))
+        .await
+        .expect("a failed delete is not an error: the watcher's sweep retries");
+    assert_eq!(
+        outcome,
+        RegistrationOutcome::Unregistered {
+            cancelled: 1,
+            stopped: 1
+        }
+    );
+    assert_eq!(rig.status_of(id).await, "cancelled");
+}
+
+/// A launcher whose Job creation races with an unregistration: the company is
+/// unregistered while the Job is being created.
+struct UnregisteredDuringLaunch {
+    inner: Arc<FakeProfileLauncher>,
+    triggers: ProfileTriggers,
+}
+
+#[async_trait::async_trait]
+impl ProfileLauncher for UnregisteredDuringLaunch {
+    async fn launch(
+        &self,
+        run: &analyst::profile::ProfileRun,
+        input_json: &str,
+    ) -> Result<analyst::LaunchInfo, analyst::LaunchError> {
+        let outcome = self
+            .triggers
+            .unregister(&run.ticker, &run.exchange_mic)
+            .await
+            .expect("unregistered");
+        assert_eq!(
+            outcome,
+            RegistrationOutcome::Unregistered {
+                cancelled: 1,
+                stopped: 0
+            },
+            "the run has no Job name yet: only cancelled"
+        );
+        self.inner.launch(run, input_json).await
+    }
+
+    async fn delete_profile_job(&self, name: &str) -> Result<(), analyst::LaunchError> {
+        self.inner.delete_profile_job(name).await
+    }
+}
+
+#[sqlx::test]
+async fn a_run_cancelled_while_its_job_is_created_keeps_no_job(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    rig.company("RUN").await;
+    let RegistrationOutcome::Queued(id) = rig
+        .triggers
+        .on_registration(&registration("RUN", "XSTO", false))
+        .await
+        .expect("handled")
+    else {
+        panic!("queued")
+    };
+    let inner = Arc::new(FakeProfileLauncher::new());
+    let launcher = Arc::new(UnregisteredDuringLaunch {
+        inner: inner.clone(),
+        triggers: rig.triggers.clone(),
+    });
+    let scheduler = ProfileScheduler::new(
+        rig.world.store.clone(),
+        rig.world.signal.clone(),
+        launcher as Arc<dyn ProfileLauncher>,
+        rig.world.clock.clone(),
+        2,
+        Duration::from_secs(10),
+    );
+    let pass = scheduler.pass().await.expect("pass");
+    assert_eq!((pass.started, pass.cancelled), (0, 1));
+    assert_eq!(
+        inner.deleted(),
+        [format!("fake-profile-{id}")],
+        "the Job created for a cancelled run is deleted at once"
+    );
+    let run = rig
+        .world
+        .store
+        .profile_run(id)
+        .await
+        .expect("run")
+        .expect("exists");
+    assert_eq!(
+        (run.status.as_str(), run.detail.as_deref()),
+        ("cancelled", Some("company_unregistered"))
+    );
+    assert!(run.job_name.is_none(), "the cancelled run records no Job");
+    assert!(run.upload_token_hash.is_none(), "nor an upload token");
+    assert_eq!(
+        scheduler.pass().await.expect("pass"),
+        analyst::profile::scheduler::ProfilePass::default(),
+        "nothing is launched for it later"
+    );
+    assert_eq!(inner.launched().len(), 1);
 }
 
 #[sqlx::test]
