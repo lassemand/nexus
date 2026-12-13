@@ -73,6 +73,28 @@ check() {
     diff <(echo "$want") <(echo "$got") | sed -n 's/^</  missing:/p; s/^>/  extra:  /p'
     failures=$((failures + 1))
   fi
+  in_one_shard "$name" "$got"
+}
+
+# Every target moon runs lands in exactly one CI shard (scripts/ci/shards.json):
+# the shards' targets together are the planned ones, none twice, and none in
+# the default shard only because its project is in no shard.
+in_one_shard() {
+  local name="$1" got="$2" sharded
+  [[ -n "$got" ]] || return 0
+  if ! sharded="$(python3 "$repo/scripts/ci/shards.py" assign --strict <<< "$got" | python3 -c '
+import json, sys
+for shard in json.load(sys.stdin):
+    for target in shard["targets"].split():
+        print(target)
+' | sort)"; then
+    echo "FAIL $name: a target is in no shard"
+    failures=$((failures + 1))
+  elif [[ "$sharded" != "$(sort <<< "$got")" ]]; then
+    echo "FAIL $name: the shards do not hold each target exactly once"
+    diff <(sort <<< "$got") <(echo "$sharded") | sed -n 's/^</  missing:/p; s/^>/  twice:  /p'
+    failures=$((failures + 1))
+  fi
 }
 
 # lint, test and, for a crate with a library target, doctest.
@@ -80,11 +102,23 @@ crate() {
   local c
   for c in "$@"; do
     case "$c" in
-      signal | insight | cli) printf '%s:lint %s:test ' "$c" "$c" ;;
-      *) printf '%s:lint %s:test %s:doctest ' "$c" "$c" "$c" ;;
+      signal | insight | cli) printf '%s:lint %s ' "$c" "$(tests "$c")" ;;
+      *) printf '%s:lint %s %s:doctest ' "$c" "$(tests "$c")" "$c" ;;
     esac
   done
   return 0
+}
+
+# The test tasks CI runs for a crate: analyst's `test` is runInCI: false and
+# runs as three parts (analyst/moon.yml, the shards analyst, analyst-2, analyst-3).
+tests() {
+  local c
+  for c in "$@"; do
+    case "$c" in
+      analyst) printf 'analyst:test-part-1 analyst:test-part-2 analyst:test-part-3 ' ;;
+      *) printf '%s:test ' "$c" ;;
+    esac
+  done
 }
 
 fmt="root:fmt"
@@ -106,7 +140,7 @@ check "chronicle: chronicle and its dependents only" \
   "$fmt $(crate chronicle)" -- chronicle/src/nordic/live.rs
 
 check "signal migration: signal, and analyst's, chronicle's and insight's tests" \
-  "$fmt $(crate signal) analyst:test chronicle:test insight:test" -- signal/migrations/20990101000000_x.sql
+  "$fmt $(crate signal) $(tests analyst chronicle insight)" -- signal/migrations/20990101000000_x.sql
 
 check "recorded e2e events: chronicle and signal" \
   "$fmt $(crate chronicle signal)" -- chronicle/tests/fixtures/mfn/e2e/x.pb
@@ -114,8 +148,35 @@ check "recorded e2e events: chronicle and signal" \
 check "docs: only fmt" "$fmt" -- docs/guides/x.md
 
 check "nextest configuration: every crate's tests" \
-  "$fmt $(for c in $rust_crates; do printf '%s:test ' "$c"; done) $telemetry_extra verdict/bench:test verdict/template:test" \
+  "$fmt $(tests $rust_crates) $telemetry_extra verdict/bench:test verdict/template:test" \
   -- .config/nextest.toml
+
+# A shard (MOON_CI_EXACT=1 with targets) runs exactly its targets: with model
+# affected, its targets must not bring the crates above model, which other
+# shards run.
+shard_exact() {
+  local name="$1" mode_env="$2" got want
+  want="$(printf '%s\n' alpha:test model:lint model:test)"
+  printf '%s\n' model/src/lib.rs > "$work/changed"
+  rm -f "$copy/.moon/cache/moon-ci/report.json"
+  if ! (cd "$copy" && env $mode_env CHANGED_FILES="$work/changed" MOON="$moon" MOON_CI_EXACT=1 \
+    bash scripts/ci/moon-ci.sh model:lint model:test alpha:test) > "$work/out" 2>&1; then
+    echo "FAIL $name: moon-ci.sh failed"
+    cat "$work/out" >&2
+    failures=$((failures + 1))
+    return
+  fi
+  got="$(report_targets)"
+  if [[ "$got" == "$want" ]]; then
+    echo "ok   $name"
+  else
+    echo "FAIL $name"
+    diff <(echo "$want") <(echo "$got") | sed -n 's/^</  missing:/p; s/^>/  extra:  /p'
+    failures=$((failures + 1))
+  fi
+}
+shard_exact "shard, affected: exactly its targets" ""
+shard_exact "shard, everything: exactly its targets" "MOON_CI_ALL=test"
 
 check "Cargo.lock: every Rust task" \
   "$fmt $(crate $rust_crates) $telemetry_extra $bench $template $wasm verdict/prep:test" -- Cargo.lock

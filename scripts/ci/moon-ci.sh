@@ -26,6 +26,8 @@
 # same flags. MOON_CI_DECIDE_ONLY=1 stops after choosing, without running moon
 # (scripts/ci/moon-plan.sh). CHANGED_FILES=<file> replaces the git diff with
 # that list (scripts/ci/test-affected.sh). MOON overrides the moon binary.
+# MOON_CI_EXACT=1 with targets runs exactly those targets (a CI shard of
+# .github/workflows/ci.yml, whose targets scripts/ci/moon-plan.sh chose).
 #
 # It leaves, in .moon/cache/moon-ci/: `mode` ("affected", or "everything:
 # <reason>"), `touched` (the touched files) and `report.json` (moon's report of
@@ -82,13 +84,32 @@ run_everything() {
   # changed files even with --force; on GitHub Actions it takes the base from
   # the pull request (or MOON_BASE), and in a shallow clone that git call
   # fails, so it is given HEAD against itself, which always works.
-  env -u MOON_BASE -u MOON_HEAD "${base_cmd[@]}" --force --base HEAD --head HEAD "$@"
+  # --upstream none: a shard (scripts/ci/shards.json) names its targets, and
+  # their `^:lint` deps belong to other shards.
+  env -u MOON_BASE -u MOON_HEAD "${base_cmd[@]}" --force --base HEAD --head HEAD --upstream none "$@"
+  local status=$?
+  keep_report
+  exit "$status"
+}
+
+# MOON_CI_EXACT=1 with targets (a CI shard): the plan already chose these
+# targets with the affected semantics above (scripts/ci/moon-plan.sh), so run
+# exactly them. In the affected run, `--downstream deep` would also add the
+# dependents of each target whose own project is affected (a `model` target
+# brings every crate above it, which other shards run).
+run_exact() {
+  rm -f .moon/cache/ciReport.json .moon/cache/runReport.json "$state/report.json"
+  env -u MOON_BASE -u MOON_HEAD "${base_cmd[@]}" --force --base HEAD --head HEAD --upstream none --downstream none "$@"
   local status=$?
   keep_report
   exit "$status"
 }
 
 if [[ -n "${MOON_CI_ALL:-}" ]]; then
+  if [[ -n "${MOON_CI_EXACT:-}" && $# -gt 0 && -z "${MOON_CI_DECIDE_ONLY:-}" ]]; then
+    echo "everything: $MOON_CI_ALL" > "$state/mode"
+    run_exact "$@"
+  fi
   run_everything "$MOON_CI_ALL" "$@"
 fi
 if ! touched_files > "$changed"; then
@@ -101,6 +122,9 @@ fi
 log "$(grep -c . "$changed") touched files"
 echo "affected" > "$state/mode"
 [[ -n "${MOON_CI_DECIDE_ONLY:-}" ]] && exit 0
+if [[ -n "${MOON_CI_EXACT:-}" && $# -gt 0 ]]; then
+  run_exact "$@"
+fi
 "${base_cmd[@]}" "${affected[@]}" --stdin --include-relations --downstream deep --upstream none "$@" < "$changed"
 status=$?
 keep_report

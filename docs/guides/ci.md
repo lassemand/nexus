@@ -92,11 +92,11 @@ manual run and every night:
 
 | Job | What it does |
 |---|---|
-| `plan / fmt` | Light (no Postgres, no system packages, no Rust cache). `scripts/ci/ci-range.py` decides the range for every job (`MOON_BASE`, or `MOON_CI_ALL` with the reason; passed on as job outputs, and shown in the summary under "range"). `scripts/ci/moon-plan.sh` lets `moon-ci.sh` choose as the real run will, then runs it in the stubbed copy (`scripts/ci/stub-workspace.sh`, the selection test's copy) and reads moon's report: does anything beyond the light tasks run (`heavy`), does `conductor/deploy:isolation` (`isolation`)? The light tasks are `root:fmt` and `infra/argocd:coverage` (rustfmt and python3 only); when only they run, they run here and the jobs below are skipped. Any error means both are true. |
-| `moon config checks` | `check-moon-graph.py`, `check-cross-crate-inputs.py`, `test-affected.sh`, `test_ci_range.py`, the release and chart checks. |
-| `moon ci` | When `heavy`: Postgres, system packages, toolchain, `Swatinem/rust-cache`, then `scripts/ci/moon-ci.sh` with the plan's range. |
+| `plan / fmt` | Light (no Postgres, no system packages, no Rust cache). `scripts/ci/ci-range.py` decides the range for every job (`MOON_BASE`, or `MOON_CI_ALL` with the reason; passed on as job outputs, and shown in the summary under "range"). `scripts/ci/moon-plan.sh` lets `moon-ci.sh` choose as the real run will, then runs it in the stubbed copy (`scripts/ci/stub-workspace.sh`, the selection test's copy) and reads moon's report: does anything beyond the light tasks run (`heavy`), does `conductor/deploy:isolation` (`isolation`)? It splits the planned targets into shards (`shards`, below), and says whether the run builds dependencies from scratch (`cold`). The light tasks are `root:fmt` and `infra/argocd:coverage` (rustfmt and python3 only); when only they run, they run here and no shard starts. Any error means both are true and one shard, `all`, runs what `moon-ci.sh` chooses. |
+| `moon config checks` | `check-moon-graph.py`, `check-cross-crate-inputs.py`, `shards.py check`, `test-affected.sh` (which also proves each case's targets land in exactly one shard), `test_ci_range.py`, the release and chart checks. |
+| `moon ci (<shard>)` | When `heavy`, one job per shard with a target, in parallel: Postgres and the system packages when the shard needs them, the toolchain, `Swatinem/rust-cache` with the shard's own key, then `scripts/ci/moon-ci.sh <the shard's targets>` with the plan's range. |
 | `review session isolation` | When `isolation`: builds and installs the uid-switch helper (sudo, setcap), then `MOON_CI_IGNORE_CI_CHECKS=1 scripts/ci/moon-ci.sh conductor/deploy:isolation`. |
-| `ci-ok` | `needs:` all of the above, `if: always()`; passes only when each is `success` or `skipped`. The one check to look at, and the one to require in the `main` ruleset. |
+| `ci-ok` | `needs:` all of the above, `if: always()`; passes only when each is `success` or `skipped` (one failed or cancelled shard fails the matrix job, and so `ci-ok`). The one check to look at, and the one to require in the `main` ruleset. Its summary has the timing table (below). |
 
 - **Pull request:** `MOON_BASE=origin/<base branch>` (checkout with
   `fetch-depth: 0`), so only the affected tasks run, with deep dependents.
@@ -117,6 +117,56 @@ manual run and every night:
 - Each job's summary lists the mode (affected, or everything and why), the
   touched files, the tasks moon ran with result and time, and the tasks it did
   not run (`scripts/ci/moon-summary.py`).
+
+## Shards
+
+The heavy work runs in parallel jobs, one per **shard**, so a run takes as
+long as its slowest shard, not the sum. The shards are in
+`scripts/ci/shards.json`, with the times that justify each:
+
+| Shard | Projects | Postgres | Rust cache |
+|---|---|---|---|
+| `analyst` | `analyst` (`lint`, `doctest`, `test-part-1`) | yes | own key |
+| `analyst-2` | the target `analyst:test-part-2` | yes | `analyst`'s |
+| `analyst-3` | the target `analyst:test-part-3` | yes | `analyst`'s |
+| `conductor` | `conductor`, `conductor/deploy` | yes | own key |
+| `chronicle-signal` | `chronicle`, `signal` | yes | own key |
+| `crates` | `alpha`, `model`, `telemetry`, `insight`, `cli`, `verdict/*` | yes | own key |
+| `checks` | `root` (fmt), `infra/argocd`, `infra/charts/nexus/prometheus` | no | none |
+
+- `moon-plan.sh` gives each planned target to the shard that lists it in
+  `targets`, else to the shard of its project (`scripts/ci/shards.py assign`), so a shard runs only the affected targets
+  of its projects, and a shard with none does not start. In the everything
+  mode every target is planned. `moon-ci.sh` passes `--upstream none` in both
+  modes, so a target's `^:lint` deps, which belong to other shards, are not
+  run twice.
+- Each shard restores and saves its own `rust-cache` (`prefix-key: v1-moon`,
+  `key: <shard>`, or its `cache`), only the dependencies of its crates. As before, only a run
+  of every task on main saves it, so an affected-only run never overwrites a
+  complete cache with a partial one.
+- **A new crate or project** goes into one shard's `projects`.
+  `shards.py check` (job `moon config checks`) fails until every project with
+  a CI task is in exactly one shard. Until then its targets run in the
+  default shard (`crates`) with a warning. A new shard needs only an entry
+  (`name`, `projects` or `targets`, `postgres`, `rust`, `why`, and `cache` to
+  share another shard's rust-cache key); keep each under about 2.5 minutes of
+  build plus test.
+- **analyst's tests run in three parts.** `analyst:test` (the whole suite, for
+  `moon run analyst:test`) has `runInCI: false`; CI runs `analyst:test-part-1`,
+  `-2` and `-3` instead (`analyst/moon.yml`, nextest's `--partition
+  count:1/3` to `count:3/3`, every third test of each binary), in the shards
+  `analyst`, `analyst-2` and `analyst-3`. Each builds the test binaries; together
+  they run exactly the tests of `analyst:test`. One crate's tests in one
+  shard took longer than the 5-minute target allows.
+
+**The 5-minute target.** A run, from its start to `ci-ok`, should take at most
+5 minutes with a warm cache. `ci-ok`'s summary has each shard's wall time,
+setup (from the job's start in the Actions API, so starting the Postgres
+container counts, until `moon ci` starts) and slowest task, and the run's wall time
+(`scripts/ci/shard-report.py`). A run over 5 minutes gets a warning
+annotation naming the slowest shard and task; it never fails the run. A run
+that changes `Cargo.lock`, `rust-toolchain.toml` or `.cargo/config.toml`
+builds every dependency from scratch and is exempt (`cold`, a notice instead).
 
 ## Tests with nextest
 
@@ -212,16 +262,17 @@ on the `schedule` run, which never releases.
 
 ## The Rust cache
 
-`Swatinem/rust-cache`, prefix `v1-moon`. Per-crate `cargo test -p` builds
-dependencies in other feature sets than `cargo test --all`, so the cache must
-come from a moon run of every crate. It is saved only on main by a run of
-**every** task (the nightly run, a manual run, a push that changes a
-run-everything file): the `moon ci` job's `Mode` step runs
-`MOON_CI_DECIDE_ONLY=1 moon-ci.sh` before the cache step, and `save-if`
-requires its mode to start with `everything`. An affected-only main run never
-saves, so it cannot store a partial cache.
+`Swatinem/rust-cache`, prefix `v1-moon`, one key per shard (`key: <shard>`).
+Per-crate `cargo test -p` builds dependencies in other feature sets than
+`cargo test --all`, so each shard's cache must come from a moon run of every
+crate in it. It is saved only on main by a run of **every** task (the nightly
+run, a manual run, a push that changes a run-everything file): `save-if`
+requires the range's run-everything reason (`ci-range.py`, the plan job's
+`all` output), not the plan's mode, which a planning error also sets to
+everything. An affected-only main run never saves, so it cannot
+store a partial cache.
 
-The key holds the rustc version, `Cargo.lock` and the job, and rust-cache never
+The key holds the rustc version, `Cargo.lock`, the job and the shard, and rust-cache never
 overwrites an exact key hit. A `Cargo.lock` change runs everything on its
 merge, which saves a complete cache under the new key at once. A new stable
 rustc (the toolchain step installs `stable`) changes the key without a commit;
