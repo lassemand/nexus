@@ -191,6 +191,19 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8788/health   # 200
 
 `scripts/conductor` in the repository root wraps the exec form.
 
+### Logs
+
+`conductor serve` logs through the workspace's `telemetry::trace::init`
+(NEX-338): one JSON object per line on stdout (`LOG_FORMAT=text` for plain
+text), at **INFO** unless `RUST_LOG` says otherwise (`DEBUG` stays off). The
+first line, `logging configured`, names the filter in use. The chart sets no
+level; before NEX-338 the default was `ERROR`, so no `INFO` or `WARN` line was
+ever written. The operator commands (`sessions`, `reviews`) log to stderr at
+`WARN`. The `hook` subcommand keeps its own setup: stderr only, at INFO
+whatever `RUST_LOG` says (it logs nothing but `warn` lines when it cannot read
+stdin or reach `serve`), always exit 0 and nothing on stdout, so Claude Code
+never reads it as hook output.
+
 ## Reviews
 
 Every Linear issue that moves **into** `review.state` (default `In Review`)
@@ -432,10 +445,41 @@ Who changes an issue's state:
 When every check run on the head of an open pull request is `completed`
 (`check_suite` / `check_run` `completed`, which name the pull requests; the
 poll below is the fallback), conductor finds the owning issue (`NEX-<n>` in the
-branch name, else the Linear link in the PR body, as reviews do) and the set
-that owns the branch (the `BranchResolver` lookup, never a review set or a
-`gh-<repo>-pr-<n>` set, so a CI result never creates a set). The head is green
-or red by the CI gate's own rule (`ci_gate::classify`, one function).
+branch name, else the Linear link in the PR body, as reviews do, else the issue
+that has the pull request as a Linear attachment) and the owning set (below).
+The head is green or red by the CI gate's own rule (`ci_gate::classify`, one
+function).
+
+**How the owning set is found (NEX-338).** Once the head's checks have
+finished:
+
+1. The set that recorded the head branch (`session_groups.branches`), most
+   recently active first, never a review set or a `gh-<repo>-pr-<n>` set, so a
+   CI result never creates a set. A set records the branch checked out in its
+   worktree after every turn (`Stop` hook), and also every branch whose
+   remote-tracking ref `refs/remotes/origin/<branch>` points at the worktree's
+   `HEAD`, which is what `git push origin HEAD:<branch>` leaves; `main`,
+   `HEAD` and a branch another set already owns (a review set or a
+   `gh-<repo>-pr-<n>` set never counts) are not taken, the last logged at
+   `warn` with both sets. While `HEAD` is still an ancestor of `origin/main`
+   (a turn that committed nothing) no pushed branch is taken, because other
+   sets' fresh branches point at that same commit.
+2. Else through the issue: the set the issue is dispatched to, named by its
+   `session:` label or `linear-<key>` without one (labels read from Linear),
+   if that set exists. The branch is then recorded on the set, so the next
+   lookup is the first step. Linear not answering counts `linear_error` and the
+   next poll retries; an issue in Done or Canceled, no issue, or no such set is
+   `no_owner`.
+
+A pull request with finished checks and no owner is never skipped silently: it
+is counted `conductor_pr_checks_total{outcome="no_owner"}` and logged at `warn`
+once per head (table `pr_unowned`, one row per pull request), and after 30
+minutes unowned its open issue gets **one** Linear comment per pull request (not
+per head), posted with `LINEAR_API_KEY`, saying what to do. Nothing is recorded
+in `pr_checks_actions`, so every poll looks again until an owner is found: the
+branch lookup at every poll, the lookup through Linear for the same head at most
+every 10 minutes (`pr_unowned.issue_checked_at`), so a pull request that never
+gets an owner costs few Linear reads.
 
 - **Ready PR, green:** an issue in Todo or In Progress whose head is promotable
   is moved to In Review. The move's webhook runs the gate and starts the
@@ -467,15 +511,16 @@ or red by the CI gate's own rule (`ci_gate::classify`, one function).
   be promoted by `ready_for_review`, a check event or the poll. That is a move,
   never a second wake-up. A head that is no longer the PR's head is ignored.
 - **Poll:** every `review.ci.pollInterval`, next to the watch poll, for the
-  open pull requests of `CONDUCTOR_REVIEW_REPO` that a live set owns and whose
-  head has no recorded action, or is not a draft and is recorded `woken_passed`
-  or `woken_failed`. Such a recorded head is re-read every interval until it is
+  open pull requests of `CONDUCTOR_REVIEW_REPO` whose head has no recorded
+  action, or is not a draft and is recorded `woken_passed` or `woken_failed`;
+  an unowned pull request is included, so its owner lookup is retried. Such a recorded head is re-read every interval until it is
   promoted, retargeted `not_promotable` (sent back, or green before the issue
   entered its state) or `ignored` (issue in In Review, Done or Canceled), or
   replaced by a new head; a red one costs one check-runs read per interval and
   no Linear read. Calls are bounded: one list call per hundred open pull
-  requests, one check-runs read per such pull request, and a Linear read only
-  after its checks have finished and could lead to a promotion. A webhook for a
+  requests, one check-runs read per such pull request, and Linear reads only
+  after its checks have finished (for an unowned pull request, every interval
+  until it has an owner). A webhook for a
   head recorded `promoted`, `ignored` or `not_promotable` costs no GitHub call;
   for one recorded `woken_*` it reads the pull request and its check runs.
 - **Events** queued for the set, in `<channel source="webhook" event="...">`:

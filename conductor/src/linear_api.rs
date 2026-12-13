@@ -51,7 +51,12 @@ const ISSUE_QUERY: &str =
 
 /// `id` accepts an identifier such as `NEX-1` as well as the UUID.
 const REVIEW_ISSUE_QUERY: &str = "query ReviewIssue($id: String!) { issue(id: $id) { \
-id identifier url updatedAt state { name } team { id } attachments(first: 50) { nodes { url } } } }";
+id identifier url updatedAt state { name } team { id } attachments(first: 50) { nodes { url } } \
+labels(first: 50) { nodes { name } } } }";
+
+/// Issues with an attachment of this URL, as Linear's GitHub integration links a pull request.
+const ATTACHMENT_ISSUE_QUERY: &str = "query PrAttachment($url: String!) { \
+attachmentsForURL(url: $url, first: 5) { nodes { issue { identifier } } } }";
 
 const TODO_STATE_QUERY: &str = "query TodoState($team: ID!, $name: String!) { \
 workflowStates(filter: { team: { id: { eq: $team } }, name: { eqIgnoreCase: $name } }, first: 5) { \
@@ -339,6 +344,33 @@ struct ReviewIssueNode {
     state: Option<NamedNode>,
     team: Option<IdNode>,
     attachments: Option<UrlConnection>,
+    labels: Option<NameConnection>,
+}
+
+#[derive(Deserialize)]
+struct NameConnection {
+    nodes: Vec<NamedNode>,
+}
+
+#[derive(Deserialize)]
+struct AttachmentsData {
+    #[serde(rename = "attachmentsForURL")]
+    attachments: AttachmentConnection,
+}
+
+#[derive(Deserialize)]
+struct AttachmentConnection {
+    nodes: Vec<AttachmentNode>,
+}
+
+#[derive(Deserialize)]
+struct AttachmentNode {
+    issue: Option<IdentifierNode>,
+}
+
+#[derive(Deserialize)]
+struct IdentifierNode {
+    identifier: String,
 }
 
 #[derive(Deserialize)]
@@ -398,7 +430,29 @@ impl LinearGraphql {
                 .attachments
                 .map(|a| a.nodes.into_iter().filter_map(|n| n.url).collect())
                 .unwrap_or_default(),
+            labels: node
+                .labels
+                .map(|l| l.nodes.into_iter().filter_map(|n| n.name).collect())
+                .unwrap_or_default(),
         }))
+    }
+
+    /// The identifier of the issue an attachment with this URL belongs to,
+    /// `Ok(None)` when no issue has one.
+    pub async fn issue_for_attachment(&self, url: &str) -> Result<Option<String>, LinearApiError> {
+        let env: Envelope<AttachmentsData> = self
+            .post(ATTACHMENT_ISSUE_QUERY, json!({ "url": url }))
+            .await?;
+        if let Some(errors) = env.errors.filter(|e| !e.is_empty()) {
+            return Err(LinearApiError::GraphQl(Value::Array(errors).to_string()));
+        }
+        Ok(env
+            .data
+            .ok_or_else(|| LinearApiError::Malformed("missing data".into()))?
+            .attachments
+            .nodes
+            .into_iter()
+            .find_map(|n| n.issue.map(|i| i.identifier)))
     }
 
     /// The id of the team's workflow state with this name.
@@ -662,6 +716,14 @@ impl LinearReviewApi {
 impl ReviewLinear for LinearReviewApi {
     async fn issue(&self, id: &str) -> Result<Option<ReviewIssue>, LinearApiError> {
         let result = self.reader.review_issue(id).await;
+        if result.is_err() {
+            metrics::counter!("conductor_linear_api_errors_total").increment(1);
+        }
+        result
+    }
+
+    async fn issue_for_pr_url(&self, url: &str) -> Result<Option<String>, LinearApiError> {
+        let result = self.reader.issue_for_attachment(url).await;
         if result.is_err() {
             metrics::counter!("conductor_linear_api_errors_total").increment(1);
         }
@@ -1076,6 +1138,7 @@ mod tests {
             team_id: "team-1".into(),
             updated_at: None,
             attachment_urls: vec![],
+            labels: vec![],
         }
     }
 
@@ -1234,7 +1297,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": { "issue": {
                 "id": "uuid-1", "identifier": "NEX-1", "url": "https://linear.app/x/issue/NEX-1",
                 "state": { "name": "In Review" }, "team": { "id": "team-1" },
-                "attachments": { "nodes": [{ "url": "https://github.com/o/r/pull/3" }, { "url": null }] }
+                "attachments": { "nodes": [{ "url": "https://github.com/o/r/pull/3" }, { "url": null }] },
+                "labels": { "nodes": [{ "name": "Bug" }, { "name": "session:pr-owner" }] }
             }}})))
             .mount(&server)
             .await;
@@ -1249,5 +1313,47 @@ mod tests {
             issue.attachment_urls,
             vec!["https://github.com/o/r/pull/3".to_string()]
         );
+        assert_eq!(issue.labels, vec!["Bug", "session:pr-owner"]);
+    }
+
+    #[tokio::test]
+    async fn the_issue_of_a_pull_request_attachment_is_found_by_its_url() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {
+                "attachmentsForURL": { "nodes": [{ "issue": null }, { "issue": { "identifier": "NEX-7" } }] }
+            }})))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client(&server)
+                .issue_for_attachment("https://github.com/o/r/pull/3")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("NEX-7")
+        );
+    }
+
+    #[tokio::test]
+    async fn no_attachment_is_none_and_a_graphql_error_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "data": { "attachmentsForURL": { "nodes": [] } } })),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "errors": [{ "message": "x" }] })),
+            )
+            .mount(&server)
+            .await;
+        let linear = client(&server);
+        assert_eq!(linear.issue_for_attachment("u").await.unwrap(), None);
+        assert!(linear.issue_for_attachment("u").await.is_err());
     }
 }

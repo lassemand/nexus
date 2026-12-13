@@ -71,7 +71,7 @@ pub struct LinearIssue {
 ///
 /// Only an exact `session:` prefix counts: a label merely *containing* the word
 /// (`my-session`, `sessions:foo`) is not a session label.
-fn session_labels(labels: &[String]) -> Vec<String> {
+pub fn session_labels(labels: &[String]) -> Vec<String> {
     labels
         .iter()
         .filter_map(|name| name.strip_prefix(SESSION_LABEL_PREFIX))

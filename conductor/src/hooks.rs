@@ -26,7 +26,7 @@ use axum::{extract::State, http::StatusCode, routing::post, Router};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::registry::{HookEvent, Registry};
+use crate::registry::{GroupKey, HookEvent, Registry};
 use crate::tmux::SessionRuntime;
 
 /// Default port of the loopback hook listener.
@@ -165,10 +165,41 @@ pub async fn process(state: &HookState, payload: &HookPayload) -> StatusCode {
     }
 }
 
-/// Records the branch checked out in the group's worktree after a turn.
+/// The default branch, which points at `HEAD` right after a sync and is never
+/// a set's own.
+const DEFAULT_BRANCH: &str = "main";
+
+/// Branch names from `git for-each-ref --format=%(refname) refs/remotes/origin`
+/// output: the `refs/remotes/origin/` prefix removed, without the default
+/// branch and `HEAD`.
+pub fn pushed_branches(refs: &str) -> Vec<String> {
+    refs.lines()
+        .filter_map(|line| line.trim().strip_prefix("refs/remotes/origin/"))
+        .filter(|b| !b.is_empty() && *b != "HEAD" && *b != DEFAULT_BRANCH)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether a set counts as a branch's owner, by the rule of
+/// [`crate::resolve::owning_set`]: never a review set or a per-pull-request
+/// fallback set.
+fn may_own(key: &GroupKey) -> bool {
+    match key {
+        GroupKey::Named(name) => !crate::resolve::is_pr_fallback_name(name),
+        GroupKey::Issue(_) => true,
+        GroupKey::Review(_) | GroupKey::Unresolved => false,
+    }
+}
+
+/// Records the branches of the group's worktree after a turn: the one checked
+/// out, and every branch whose remote-tracking ref points at `HEAD`, which is
+/// how a `git push origin HEAD:<branch>` shows. While `HEAD` is still on
+/// `origin/main` (a turn that committed nothing) no pushed branch is taken:
+/// other sets' fresh branches point at that same commit.
 ///
-/// Routing a pull request comment back to the group depends on every branch the
-/// session has worked on, and the agent may have switched during the turn.
+/// Routing a pull request comment or CI result back to the group depends on
+/// every branch the session has worked on, and the agent may have switched
+/// during the turn. A pushed branch another set already owns is not taken.
 async fn record_branch(state: &HookState, slug: &str) {
     let group = match state.registry.group_by_slug(slug).await {
         Ok(Some(g)) => g,
@@ -177,17 +208,74 @@ async fn record_branch(state: &HookState, slug: &str) {
     if group.worktree.as_os_str().is_empty() || group.key.is_review() {
         return;
     }
-    let Ok(out) = crate::dispatcher::run_git(&group.worktree, &["branch", "--show-current"]).await
-    else {
-        return;
+    let current = crate::dispatcher::run_git(&group.worktree, &["branch", "--show-current"])
+        .await
+        .map(|out| out.trim().to_string())
+        .unwrap_or_default();
+    let on_main = crate::dispatcher::run_git(
+        &group.worktree,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            "HEAD",
+            &format!("refs/remotes/origin/{DEFAULT_BRANCH}"),
+        ],
+    )
+    .await
+    .is_ok();
+    let pushed = if on_main {
+        Vec::new()
+    } else {
+        crate::dispatcher::run_git(
+            &group.worktree,
+            &[
+                "for-each-ref",
+                "--points-at",
+                "HEAD",
+                "--format=%(refname)",
+                "refs/remotes/origin",
+            ],
+        )
+        .await
+        .map(|out| pushed_branches(&out))
+        .unwrap_or_default()
     };
-    let branch = out.trim();
-    if branch.is_empty() {
+
+    let mut branches = Vec::new();
+    if !current.is_empty() {
+        branches.push(current.clone());
+    }
+    for branch in pushed {
+        if branch == current || branches.contains(&branch) {
+            continue;
+        }
+        match state.registry.groups_with_branch(&branch).await {
+            Ok(owners) => {
+                let others: Vec<String> = owners
+                    .iter()
+                    .map(|(key, _)| key)
+                    .filter(|key| **key != group.key && may_own(key))
+                    .map(GroupKey::slug)
+                    .collect();
+                if others.is_empty() {
+                    branches.push(branch);
+                } else {
+                    tracing::warn!(group = %slug, %branch, owners = ?others, "pushed branch is owned by another set; not recorded");
+                }
+            }
+            Err(e) => {
+                tracing::error!(group = %slug, %branch, error = %e, "cannot read the branch's owners");
+            }
+        }
+    }
+    if branches.is_empty() {
         return;
     }
     let result = async {
         let mut txn = state.registry.begin().await?;
-        txn.record_branch(&group.key, branch).await?;
+        for branch in &branches {
+            txn.record_branch(&group.key, branch).await?;
+        }
         txn.commit().await
     }
     .await;
@@ -252,6 +340,18 @@ mod tests {
             };
             assert_eq!(p.event(), ev, "{name}");
         }
+    }
+
+    #[test]
+    fn pushed_branches_drop_the_prefix_main_and_head() {
+        let refs = "refs/remotes/origin/HEAD\nrefs/remotes/origin/main\n\
+                    refs/remotes/origin/bug/NEX-1-thing\nrefs/remotes/origin/agent/linear-nex-1\n\
+                    refs/remotes/upstream/x\n";
+        assert_eq!(
+            pushed_branches(refs),
+            vec!["bug/NEX-1-thing", "agent/linear-nex-1"]
+        );
+        assert!(pushed_branches("").is_empty());
     }
 
     #[tokio::test]

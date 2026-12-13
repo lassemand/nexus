@@ -856,10 +856,11 @@ esac
             self.fake.clone(),
             Some(conductor::review::ReviewDeps {
                 config: self.config.review.clone(),
-                linear,
+                linear: linear.clone(),
                 github,
                 reviewer_labels,
                 threads,
+                notices: Some(linear),
             }),
         );
         self.fake.attach_hooks(dispatcher.hook_state());

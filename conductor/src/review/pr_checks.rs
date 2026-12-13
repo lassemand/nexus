@@ -18,18 +18,54 @@
 //! A head is promoted only when no review has sent it back and its checks
 //! completed after the issue entered its current state; see
 //! [`Reviews::promotable`].
+//!
+//! # The owning set
+//!
+//! The owner is the set that recorded the pull request's head branch. When no
+//! set has, the owner is found through the pull request's Linear issue (the
+//! `NEX-<n>` in its branch or body, else the issue that has the pull request
+//! as an attachment): the set that issue is dispatched to, by its `session:`
+//! label or `linear-<key>`, if that set exists. The branch is then recorded
+//! on the set, so the next lookup is direct. A pull request with finished
+//! checks and no owner is counted `no_owner` and logged once per head, and
+//! after [`UNOWNED_NOTICE_AFTER`] its open issue gets one Linear comment, once
+//! per pull request. An unowned head is looked up through Linear again only
+//! every [`UNOWNED_RECHECK`]; the branch lookup runs at every poll.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use super::ci_gate::{classify, closed_state, CheckRun, CommitChecks, IN_PROGRESS_STATE};
 use super::{issue_key_from_pr, store, PullRequest, ReviewIssue, Reviews};
-use crate::registry::GroupKey;
+use crate::registry::{issue_group_key, GroupKey};
 use crate::resolve::owning_set;
 use crate::InboundEvent;
 
 /// Linear state a send-back or a hand move leaves an issue in.
 pub const TODO_STATE: &str = "Todo";
+
+/// How long a pull request with finished checks stays without an owner
+/// before its issue gets the one Linear comment about it.
+pub const UNOWNED_NOTICE_AFTER: chrono::Duration = chrono::Duration::minutes(30);
+
+/// How often a head found unowned is looked up through Linear again. A branch
+/// a set records in the meantime is still found at the next poll.
+pub const UNOWNED_RECHECK: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Why a pull request's owning set and issue were not found.
+enum OwnerMiss {
+    /// No set owns the pull request; the issue, when one was found.
+    NoSet(Option<Box<ReviewIssue>>),
+    /// A set owns the branch, but no issue owns the pull request.
+    NoIssue,
+    /// This head was found unowned through Linear less than
+    /// [`UNOWNED_RECHECK`] ago; not looked up again yet.
+    Recent,
+    /// Linear could not be read.
+    Linear,
+    /// The database could not be read or written.
+    Database,
+}
 
 /// One failed check run, as the `pr_checks_failed` event carries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +125,12 @@ impl PrChecksOutcome {
     }
 }
 
+/// Counts an outcome. `no_owner` is not counted here: it is counted once per
+/// head, where it is logged.
 fn count(outcome: PrChecksOutcome) -> PrChecksOutcome {
+    if outcome == PrChecksOutcome::NoOwner {
+        return outcome;
+    }
     if let Some(label) = outcome.label() {
         metrics::counter!("conductor_pr_checks_total", "outcome" => label).increment(1);
     }
@@ -154,12 +195,12 @@ impl Reviews {
         count(self.check_loaded_pr(&pr, head_hint, ready_event).await)
     }
 
-    /// Checks every open pull request of the reviewed repository that a live
-    /// set owns and whose head has no recorded action, or is not a draft and
-    /// is recorded `woken_passed` or `woken_failed`: the fallback for a lost
-    /// webhook. One list call per hundred open pull requests, then one check
-    /// run read per such pull request, and a Linear read only once its checks
-    /// have finished and could still lead to a promotion.
+    /// Checks every open pull request of the reviewed repository whose head
+    /// has no recorded action, or is not a draft and is recorded
+    /// `woken_passed` or `woken_failed`: the fallback for a lost webhook, and
+    /// the retry of an owner lookup that found none or failed on Linear. One
+    /// list call per hundred open pull requests, then one check run read per
+    /// such pull request, and Linear reads only once its checks have finished.
     pub(super) async fn poll_pr_checks(&self) {
         let Some(repo) = self.config.repo.clone() else {
             return;
@@ -180,9 +221,6 @@ impl Reviews {
                     if !pr.draft && matches!(a.as_str(), "woken_passed" | "woken_failed") => {}
                 Ok(Some(_)) | Err(_) => continue,
             }
-            if owning_set(&self.registry, &pr.head_ref).await.is_none() {
-                continue;
-            }
             let _guard = self.pr_checks_lock.lock().await;
             let outcome = self.check_loaded_pr(&pr, None, false).await;
             if matches!(
@@ -191,10 +229,11 @@ impl Reviews {
                     | PrChecksOutcome::WokenFailed
                     | PrChecksOutcome::WokenPassed
                     | PrChecksOutcome::NotPromotable
+                    | PrChecksOutcome::LinearError
             ) {
                 count(outcome);
             }
-            if outcome != PrChecksOutcome::Idle {
+            if !matches!(outcome, PrChecksOutcome::Idle | PrChecksOutcome::NoOwner) {
                 tracing::info!(repo = %pr.repo, pr = pr.number, ?outcome, "pull request checks handled by the poll");
             }
         }
@@ -217,9 +256,6 @@ impl Reviews {
                 return PrChecksOutcome::Ignored;
             }
         }
-        let Some(set) = owning_set(&self.registry, &pr.head_ref).await else {
-            return PrChecksOutcome::NoOwner;
-        };
         let pool = self.registry.pool();
         let prior = match store::head_action(pool, &pr.repo, pr.number, &pr.head_sha).await {
             Ok(p) => p,
@@ -235,9 +271,6 @@ impl Reviews {
         if prior.is_some() && !may_promote_again {
             return PrChecksOutcome::Duplicate;
         }
-        let Some(key) = issue_key_from_pr(&pr.head_ref, &pr.body) else {
-            return PrChecksOutcome::NoOwner;
-        };
         let runs = match self.github.check_runs(&pr.repo, &pr.head_sha).await {
             Ok(runs) => runs,
             Err(e) => {
@@ -252,14 +285,23 @@ impl Reviews {
         if prior.is_some() && matches!(checks, CommitChecks::Failed(_)) {
             return PrChecksOutcome::Duplicate;
         }
-        let issue = match self.linear.issue(&key).await {
-            Ok(Some(issue)) => issue,
-            Ok(None) => return PrChecksOutcome::NoOwner,
-            Err(e) => {
-                tracing::warn!(issue = %key, error = %e, "cannot read the issue for its pull request's checks");
-                return PrChecksOutcome::LinearError;
+        let (set, issue) = match self.resolve_owner(pr).await {
+            Ok(found) => found,
+            Err(OwnerMiss::NoSet(issue)) => {
+                self.note_unowned(pr, issue.as_deref()).await;
+                return PrChecksOutcome::NoOwner;
             }
+            Err(OwnerMiss::NoIssue) => {
+                self.note_unowned(pr, None).await;
+                return PrChecksOutcome::NoOwner;
+            }
+            Err(OwnerMiss::Recent) => return PrChecksOutcome::NoOwner,
+            Err(OwnerMiss::Linear) => return PrChecksOutcome::LinearError,
+            Err(OwnerMiss::Database) => return PrChecksOutcome::Idle,
         };
+        if let Err(e) = store::clear_unowned(pool, &pr.repo, pr.number).await {
+            tracing::error!(error = %e, "cannot clear the unowned pull request");
+        }
         if closed_state(&issue.state_name) || self.in_review_state(&issue) {
             match prior.as_deref() {
                 None => {
@@ -335,6 +377,145 @@ impl Reviews {
                 .await
             }
             CommitChecks::Green => self.promote_ready(pr, &issue, &runs, prior).await,
+        }
+    }
+
+    /// The pull request's owning set and its issue; see the module docs.
+    async fn resolve_owner(&self, pr: &PullRequest) -> Result<(GroupKey, ReviewIssue), OwnerMiss> {
+        let by_branch = owning_set(&self.registry, &pr.head_ref).await;
+        let miss = |issue: Option<ReviewIssue>| match by_branch {
+            Some(_) => OwnerMiss::NoIssue,
+            None => OwnerMiss::NoSet(issue.map(Box::new)),
+        };
+        if by_branch.is_none() {
+            let since = Utc::now() - UNOWNED_RECHECK;
+            match store::unowned_checked_since(
+                self.registry.pool(),
+                &pr.repo,
+                pr.number,
+                &pr.head_sha,
+                since,
+            )
+            .await
+            {
+                Ok(true) => return Err(OwnerMiss::Recent),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot read the unowned pull request");
+                    return Err(OwnerMiss::Database);
+                }
+            }
+        }
+        let key = match issue_key_from_pr(&pr.head_ref, &pr.body) {
+            Some(key) => Some(key),
+            None => match self.linear.issue_for_pr_url(&pr.url).await {
+                Ok(key) => key,
+                Err(e) => {
+                    tracing::warn!(repo = %pr.repo, pr = pr.number, error = %e, "cannot look up the issue that has the pull request attached");
+                    return Err(OwnerMiss::Linear);
+                }
+            },
+        };
+        let Some(key) = key else {
+            return Err(miss(None));
+        };
+        let issue = match self.linear.issue(&key).await {
+            Ok(Some(issue)) => issue,
+            Ok(None) => return Err(miss(None)),
+            Err(e) => {
+                tracing::warn!(issue = %key, error = %e, "cannot read the issue for its pull request's checks");
+                return Err(OwnerMiss::Linear);
+            }
+        };
+        if let Some(set) = by_branch {
+            return Ok((set, issue));
+        }
+        if closed_state(&issue.state_name) {
+            return Err(OwnerMiss::NoSet(Some(Box::new(issue))));
+        }
+        let set = issue_group_key(&issue.identifier, &issue.labels);
+        match self.registry.group_by_slug(&set.slug()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(OwnerMiss::NoSet(Some(Box::new(issue)))),
+            Err(e) => {
+                tracing::error!(error = %e, group = %set.slug(), "cannot read the issue's set");
+                return Err(OwnerMiss::Database);
+            }
+        }
+        let recorded = async {
+            let mut txn = self.registry.begin().await?;
+            txn.record_branch(&set, &pr.head_ref).await?;
+            txn.commit().await
+        }
+        .await;
+        if let Err(e) = recorded {
+            tracing::error!(error = %e, group = %set.slug(), "cannot record the pull request's branch on its set");
+            return Err(OwnerMiss::Database);
+        }
+        tracing::info!(repo = %pr.repo, pr = pr.number, branch = %pr.head_ref, issue = %issue.identifier, group = %set.slug(), "owning set found through the issue; branch recorded");
+        Ok((set, issue))
+    }
+
+    /// Logs and counts an unowned head once, and comments on the open issue
+    /// once per pull request after [`UNOWNED_NOTICE_AFTER`].
+    async fn note_unowned(&self, pr: &PullRequest, issue: Option<&ReviewIssue>) {
+        let pool = self.registry.pool();
+        let now = Utc::now();
+        let note = match store::note_unowned(pool, &pr.repo, pr.number, &pr.head_sha, now).await {
+            Ok(note) => note,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot record the unowned pull request");
+                return;
+            }
+        };
+        if note.new_head {
+            metrics::counter!("conductor_pr_checks_total", "outcome" => "no_owner").increment(1);
+            tracing::warn!(
+                repo = %pr.repo,
+                pr = pr.number,
+                head = %pr.head_sha,
+                branch = %pr.head_ref,
+                issue = issue.map(|i| i.identifier.as_str()),
+                "pull request with finished checks has no owning set"
+            );
+        }
+        let Some(issue) = issue.filter(|i| !closed_state(&i.state_name)) else {
+            return;
+        };
+        if note.commented_at.is_some() || now - note.first_seen_at < UNOWNED_NOTICE_AFTER {
+            return;
+        }
+        let Some(notices) = &self.notices else {
+            if note.new_head {
+                tracing::warn!(issue = %issue.identifier, "no LINEAR_API_KEY client; the unowned pull request is not commented on");
+            }
+            return;
+        };
+        match store::claim_unowned_comment(
+            pool,
+            &pr.repo,
+            pr.number,
+            now - UNOWNED_NOTICE_AFTER,
+            now,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot claim the unowned pull request comment");
+                return;
+            }
+        }
+        let body = unowned_comment(pr);
+        match notices.comment(&issue.id, &body).await {
+            Ok(()) => {
+                tracing::info!(issue = %issue.identifier, repo = %pr.repo, pr = pr.number, "unowned pull request commented on");
+            }
+            Err(e) => {
+                tracing::warn!(issue = %issue.identifier, error = %e, "cannot comment on the unowned pull request; the next poll tries again");
+                let _ = store::release_unowned_comment(pool, &pr.repo, pr.number).await;
+            }
         }
     }
 
@@ -515,6 +696,18 @@ impl Reviews {
         };
         entered.is_some_and(|entered| completed > entered)
     }
+}
+
+/// The one Linear comment on an issue whose pull request no set owns.
+fn unowned_comment(pr: &PullRequest) -> String {
+    format!(
+        "Pull request {} (branch `{}`) has finished CI, but no conductor set owns it: no set has \
+         recorded its branch, and the set this issue is dispatched to does not exist. Conductor \
+         therefore neither moves this issue to In Review when CI is green nor wakes an agent when \
+         it fails. Move the issue to Todo to give it a set, which then owns the pull request \
+         through this issue, or move it to In Review by hand once CI is green.",
+        pr.url, pr.head_ref
+    )
 }
 
 #[cfg(test)]

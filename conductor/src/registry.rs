@@ -158,6 +158,12 @@ pub fn group_key_for(event: &InboundEvent) -> GroupKey {
     }
 }
 
+/// The set an issue's Todo dispatch goes to, from its label names (all of
+/// them; only `session:` labels count), by the same rules as the webhook.
+pub fn issue_group_key(identifier: &str, labels: &[String]) -> GroupKey {
+    linear_group_key(identifier, &crate::linear::session_labels(labels))
+}
+
 /// Group key for a Linear issue: one valid session label names the group,
 /// anything else falls back to a per-issue group.
 fn linear_group_key(identifier: &str, session_labels: &[String]) -> GroupKey {
@@ -2509,6 +2515,23 @@ mod tests {
         assert_eq!(
             linear_group_key("NEX-12", &["reviews".to_string()]),
             GroupKey::Named("reviews".into())
+        );
+    }
+
+    #[test]
+    fn an_issues_set_comes_from_its_session_label_among_all_its_labels() {
+        let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            issue_group_key("NEX-9", &labels(&["Bug", "session:Pr-Owner"])),
+            GroupKey::Named("pr-owner".into())
+        );
+        assert_eq!(
+            issue_group_key("NEX-9", &labels(&["Bug"])).slug(),
+            "linear-nex-9"
+        );
+        assert_eq!(
+            issue_group_key("NEX-9", &labels(&["session:a", "session:b"])),
+            GroupKey::Issue("NEX-9".into())
         );
     }
 

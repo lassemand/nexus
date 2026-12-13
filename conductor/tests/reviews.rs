@@ -37,6 +37,9 @@ struct FakeLinear {
     moves: Mutex<Vec<String>>,
     fail_writes: AtomicBool,
     fail_move: AtomicBool,
+    fail_reads: AtomicBool,
+    issue_reads: std::sync::atomic::AtomicUsize,
+    attached: Mutex<HashMap<String, String>>,
 }
 
 impl FakeLinear {
@@ -53,6 +56,10 @@ impl FakeLinear {
 #[async_trait::async_trait]
 impl ReviewLinear for FakeLinear {
     async fn issue(&self, id: &str) -> Result<Option<ReviewIssue>, LinearApiError> {
+        self.issue_reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(LinearApiError::Status(503));
+        }
         Ok(self
             .issues
             .lock()
@@ -60,6 +67,13 @@ impl ReviewLinear for FakeLinear {
             .iter()
             .find(|i| i.id == id || i.identifier.eq_ignore_ascii_case(id))
             .cloned())
+    }
+
+    async fn issue_for_pr_url(&self, url: &str) -> Result<Option<String>, LinearApiError> {
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(LinearApiError::Status(503));
+        }
+        Ok(self.attached.lock().unwrap().get(url).cloned())
     }
 
     async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError> {
@@ -253,6 +267,7 @@ fn setup(h: Harness) -> Setup {
             format!("https://github.com/{REPO}/pull/316"),
             format!("https://github.com/{REPO}/pull/300"),
         ],
+        labels: vec![],
     });
     let github = Arc::new(FakeGithub::default());
     for (number, open) in [(316, true), (300, false)] {
@@ -1101,6 +1116,7 @@ async fn a_review_waiting_for_a_slot_is_not_failed_as_stuck(pool: PgPool) {
         team_id: "team-1".into(),
         updated_at: None,
         attachment_urls: vec![format!("https://github.com/{REPO}/pull/316")],
+        labels: vec![],
     };
     s.linear.issues.lock().unwrap().push(issue);
 
@@ -2444,6 +2460,11 @@ async fn a_pr_no_set_owns_and_the_sets_that_may_not_own_one_get_nothing(pool: Pg
         "no checks result was queued: {delivered:?}"
     );
     assert_eq!(head_action(&s, &s.sha).await, None);
+    assert_eq!(
+        unowned_row(&s).await,
+        Some((s.sha.clone(), None)),
+        "the unowned head is noted, not skipped"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2610,6 +2631,222 @@ async fn a_woken_head_whose_issue_is_then_in_review_is_retargeted_to_ignored(poo
         .await
     );
     assert!(moves(&s).is_empty());
+}
+
+/// Creates `key` with only its worktree's own branch recorded, as a set looks
+/// whose agent pushed the pull request's branch as `HEAD:<branch>`.
+async fn set_without_the_branch(h: &Harness, key: &GroupKey) {
+    let mut txn = h.registry.begin().await.expect("begin");
+    txn.session_for_dispatch(key).await.expect("create the set");
+    txn.record_branch(key, &format!("agent/{}", key.slug()))
+        .await
+        .expect("record the worktree branch");
+    txn.commit().await.expect("commit");
+}
+
+async fn branches_of(h: &Harness, key: &GroupKey) -> Vec<String> {
+    h.registry
+        .group_by_slug(&key.slug())
+        .await
+        .unwrap()
+        .expect("the set exists")
+        .branches
+        .into_iter()
+        .collect()
+}
+
+async fn unowned_row(s: &Setup) -> Option<(String, Option<chrono::DateTime<chrono::Utc>>)> {
+    sqlx::query_as("SELECT last_head_sha, commented_at FROM pr_unowned WHERE pr_number = 316")
+        .fetch_optional(&s.h.pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_branch_the_set_never_checked_out_is_promoted_through_its_issue_and_recorded(
+    pool: PgPool,
+) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let set = GroupKey::Issue("NEX-1".into());
+    set_without_the_branch(&s.h, &set).await;
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    entered_state(&s, &sink, "In Progress", "e1").await;
+
+    sink.submit(pr_checks_done("c1", &s.sha, &[316]));
+
+    assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
+    assert_eq!(head_action(&s, &s.sha).await.as_deref(), Some("promoted"));
+    assert!(branches_of(&s.h, &set).await.contains(&BRANCH.to_string()));
+    assert_eq!(unowned_row(&s).await, None);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_poll_finds_a_session_label_set_through_the_attached_issue(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.repo = Some(REPO.into());
+    let s = setup(h);
+    s.github.prs.lock().unwrap().get_mut(&316).unwrap().head_ref = "fix-the-thing".into();
+    s.linear.issues.lock().unwrap()[0].labels = vec!["Bug".into(), "session:agent-set".into()];
+    s.linear.attached.lock().unwrap().insert(
+        format!("https://github.com/{REPO}/pull/316"),
+        "NEX-1".into(),
+    );
+    set_without_the_branch(&s.h, &agent_set()).await;
+    seed_state(&s, "In Progress").await;
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
+    assert!(branches_of(&s.h, &agent_set())
+        .await
+        .contains(&"fix-the-thing".to_string()));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_issue_lookup_that_fails_on_linear_is_retried_by_the_poll(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.repo = Some(REPO.into());
+    let s = setup(h);
+    let set = GroupKey::Issue("NEX-1".into());
+    set_without_the_branch(&s.h, &set).await;
+    seed_state(&s, "In Progress").await;
+    s.linear.fail_reads.store(true, Ordering::SeqCst);
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    settle().await;
+    assert!(moves(&s).is_empty());
+    assert_eq!(head_action(&s, &s.sha).await, None);
+    assert_eq!(
+        unowned_row(&s).await,
+        None,
+        "a Linear error is not no_owner"
+    );
+
+    s.linear.fail_reads.store(false, Ordering::SeqCst);
+    assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_unowned_pr_is_noted_per_head_and_commented_on_once_after_half_an_hour(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    entered_state(&s, &sink, "In Progress", "e1").await;
+    let comments = |s: &Setup| {
+        s.linear
+            .comments()
+            .into_iter()
+            .filter(|c| c.contains("no conductor set owns it"))
+            .count()
+    };
+
+    sink.submit(pr_checks_done("c1", &s.sha, &[316]));
+    assert!(wait_until_async(|| async { unowned_row(&s).await.is_some() }).await);
+    settle().await;
+    assert_eq!(unowned_row(&s).await, Some((s.sha.clone(), None)));
+    assert_eq!(comments(&s), 0, "no comment before 30 minutes");
+    assert!(moves(&s).is_empty());
+    assert_eq!(head_action(&s, &s.sha).await, None);
+
+    sqlx::query(
+        "UPDATE pr_unowned SET first_seen_at = now() - interval '31 minutes', \
+         issue_checked_at = now() - interval '11 minutes'",
+    )
+    .execute(&s.h.pool)
+    .await
+    .unwrap();
+    sink.submit(pr_checks_done("c2", &s.sha, &[316]));
+    assert!(wait_until(|| comments(&s) == 1).await);
+
+    let new_head = "b".repeat(40);
+    s.github.set_head(316, &new_head);
+    sink.submit(pr_checks_done("c3", &new_head, &[316]));
+    assert!(
+        wait_until_async(|| async {
+            unowned_row(&s).await.map(|(h, _)| h) == Some(new_head.clone())
+        })
+        .await
+    );
+    settle().await;
+    assert_eq!(
+        comments(&s),
+        1,
+        "one comment per pull request, not per head"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_unowned_head_is_looked_up_on_linear_again_only_after_ten_minutes(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    entered_state(&s, &sink, "In Progress", "e1").await;
+    let reads = |s: &Setup| s.linear.issue_reads.load(Ordering::SeqCst);
+
+    sink.submit(pr_checks_done("c1", &s.sha, &[316]));
+    assert!(wait_until_async(|| async { unowned_row(&s).await.is_some() }).await);
+    settle().await;
+    let after_first = reads(&s);
+
+    sink.submit(pr_checks_done("c2", &s.sha, &[316]));
+    settle().await;
+    assert_eq!(reads(&s), after_first, "no Linear read within ten minutes");
+
+    sqlx::query("UPDATE pr_unowned SET issue_checked_at = now() - interval '11 minutes'")
+        .execute(&s.h.pool)
+        .await
+        .unwrap();
+    sink.submit(pr_checks_done("c3", &s.sha, &[316]));
+    assert!(wait_until(|| reads(&s) > after_first).await);
+
+    own_branch(&s.h, &GroupKey::Issue("NEX-1".into())).await;
+    sink.submit(pr_checks_done("c4", &s.sha, &[316]));
+    assert!(
+        wait_until(|| moves(&s) == vec!["In Review"]).await,
+        "a branch recorded meanwhile is found at once"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn note_unowned_reports_each_head_once(pool: PgPool) {
+    let now = chrono::Utc::now();
+    let first = store::note_unowned(&pool, REPO, 7, "AAA", now)
+        .await
+        .unwrap();
+    assert!(first.new_head);
+    assert_eq!(first.commented_at, None);
+    let again = store::note_unowned(&pool, REPO, 7, "aaa", now)
+        .await
+        .unwrap();
+    assert!(!again.new_head);
+    let next = store::note_unowned(&pool, REPO, 7, "bbb", now + chrono::Duration::minutes(5))
+        .await
+        .unwrap();
+    assert!(next.new_head);
+    assert_eq!(
+        next.first_seen_at.timestamp_micros(),
+        first.first_seen_at.timestamp_micros(),
+        "the spell starts at the first head"
+    );
+
+    assert!(
+        !store::claim_unowned_comment(&pool, REPO, 7, now - chrono::Duration::minutes(1), now)
+            .await
+            .unwrap(),
+        "too early"
+    );
+    assert!(store::claim_unowned_comment(&pool, REPO, 7, now, now)
+        .await
+        .unwrap());
+    assert!(!store::claim_unowned_comment(&pool, REPO, 7, now, now)
+        .await
+        .unwrap());
+    store::clear_unowned(&pool, REPO, 7).await.unwrap();
+    assert!(
+        store::note_unowned(&pool, REPO, 7, "bbb", now)
+            .await
+            .unwrap()
+            .commented_at
+            .is_some(),
+        "a commented pull request keeps its row"
+    );
 }
 
 fn verdict_counts_cmd(

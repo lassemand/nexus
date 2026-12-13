@@ -3535,6 +3535,7 @@ mod resume_tests {
                 state_name: state.to_string(),
                 team_id: "team".into(),
                 attachment_urls: vec![],
+                labels: vec![],
                 updated_at: None,
             }))
         }
