@@ -50,9 +50,15 @@ fn dec(text: &str) -> Decimal {
     text.parse().expect("decimal")
 }
 
+/// The test kernel as wasm32: read from `VERDICT_TEST_KERNEL_WASM` when set (the
+/// nextest setup script `build-test-kernel` in `.config/nextest.toml` builds it once
+/// per run), else built here once per test process.
 fn test_kernel_wasm() -> Vec<u8> {
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
     WASM.get_or_init(|| {
+        if let Some(path) = std::env::var_os("VERDICT_TEST_KERNEL_WASM") {
+            return std::fs::read(&path).unwrap_or_else(|err| panic!("reading {path:?}: {err}"));
+        }
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
         let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
             .current_dir(&root)

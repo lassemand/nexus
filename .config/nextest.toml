@@ -2,8 +2,23 @@
 # nextest runs every test as its own process, in parallel across all test
 # binaries of a crate; `cargo test` ran the binaries one after another.
 
+# Setup scripts are still an experimental nextest feature (the version is
+# pinned in .github/workflows/ci.yml).
+experimental = ["setup-scripts"]
+
 [store]
 dir = "target/nextest"
+
+# The analyst's upload and test-run tests need the test kernel as wasm32.
+# Each test is its own process, so without this every one of them ran its
+# own `cargo build` and they queued on cargo's lock (8 to 12 s per test in
+# CI). The script builds it once per run and hands the path to the tests;
+# under `cargo test` they build it themselves.
+[scripts.setup.build-test-kernel]
+command = [
+    "sh", "-c",
+    "cargo build -q -p verdict-test-kernel --release --target wasm32-unknown-unknown && echo \"VERDICT_TEST_KERNEL_WASM=${CARGO_TARGET_DIR:-$PWD/target}/wasm32-unknown-unknown/release/verdict_test_kernel.wasm\" >> \"$NEXTEST_ENV\"",
+]
 
 # Tests whose assertion is an upper bound on wall time (a p50/p99 or an
 # elapsed time under a second), so CPU contention from other tests breaks
@@ -15,6 +30,10 @@ serial-timing = { max-threads = 1 }
 [profile.default]
 # A test over 60 s is reported as slow; none is ended for it.
 slow-timeout = { period = "60s" }
+
+[[profile.default.scripts]]
+filter = "package(analyst) & (binary(kernel_uploads) | binary(test_runs))"
+setup = "build-test-kernel"
 
 [[profile.default.overrides]]
 filter = """
