@@ -82,7 +82,9 @@ run_everything() {
   # changed files even with --force; on GitHub Actions it takes the base from
   # the pull request (or MOON_BASE), and in a shallow clone that git call
   # fails, so it is given HEAD against itself, which always works.
-  env -u MOON_BASE -u MOON_HEAD "${base_cmd[@]}" --force --base HEAD --head HEAD "$@"
+  # --upstream none: a shard (scripts/ci/shards.json) names its targets, and
+  # their `^:lint` deps belong to other shards.
+  env -u MOON_BASE -u MOON_HEAD "${base_cmd[@]}" --force --base HEAD --head HEAD --upstream none "$@"
   local status=$?
   keep_report
   exit "$status"

@@ -1,0 +1,53 @@
+{
+  "about": "CI shards: each runs as its own job of .github/workflows/ci.yml (matrix `shard`), with the affected moon targets of its projects. Every moon project with a task that runs in CI is in exactly one shard (scripts/ci/shards.py check). docs/guides/ci.md, \"Shards\".",
+  "default": "crates",
+  "shards": [
+    {
+      "name": "analyst",
+      "projects": ["analyst"],
+      "postgres": true,
+      "rust": true,
+      "why": "The longest crate: nightly 48999329852 (cargo test) analyst:test 243 s, analyst:lint 12 s."
+    },
+    {
+      "name": "conductor",
+      "projects": ["conductor", "conductor/deploy"],
+      "postgres": true,
+      "rust": true,
+      "why": "Nightly 48999329852: conductor:test 114 s, conductor:lint 10 s, conductor/deploy 5 s; its tests need tmux."
+    },
+    {
+      "name": "chronicle-signal",
+      "projects": ["chronicle", "signal"],
+      "postgres": true,
+      "rust": true,
+      "why": "Nightly 48999329852: chronicle:test 82 s, signal:test 37 s, lints 15 s; signal reads chronicle's recorded events."
+    },
+    {
+      "name": "crates",
+      "projects": [
+        "alpha",
+        "model",
+        "telemetry",
+        "insight",
+        "cli",
+        "verdict/sdk",
+        "verdict/kernels/sample",
+        "verdict/kernels/test-kernel",
+        "verdict/bench",
+        "verdict/template",
+        "verdict/prep"
+      ],
+      "postgres": true,
+      "rust": true,
+      "why": "The small crates, about 2 min together in nightly 48999329852: verdict/bench 43 s, verdict/prep:test 19 s, insight 16 s, telemetry 25 s, alpha 8 s, cli 11 s, the rest under 5 s; insight's tests need Postgres."
+    },
+    {
+      "name": "checks",
+      "projects": ["root", "infra/argocd", "infra/charts/nexus/prometheus"],
+      "postgres": false,
+      "rust": false,
+      "why": "No Rust build: rustfmt (root:fmt, 10 s), the ArgoCD chart coverage (1 s) and the promtool rule tests (20 s since NEX-339)."
+    }
+  ]
+}

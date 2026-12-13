@@ -40,15 +40,19 @@ env:
 jobs:
   # Light: no Postgres, no system packages, no Rust cache. Decides the range
   # (scripts/ci/ci-range.py: MOON_BASE, or MOON_CI_ALL with the reason) for
-  # every job, learns from moon what will run (scripts/ci/moon-plan.sh); when
-  # that is only fmt and the ArgoCD chart coverage, runs them here and the
-  # jobs below are skipped.
+  # every job, learns from moon what will run and splits it into shards
+  # (scripts/ci/moon-plan.sh, scripts/ci/shards.json); when that is only fmt
+  # and the ArgoCD chart coverage, runs them here and no shard starts.
   plan:
     name: plan / fmt
     runs-on: ubuntu-latest
     outputs:
       heavy: ${{ steps.plan.outputs.heavy }}
       isolation: ${{ steps.plan.outputs.isolation }}
+      mode: ${{ steps.plan.outputs.mode }}
+      shards: ${{ steps.plan.outputs.shards }}
+      cold: ${{ steps.plan.outputs.cold }}
+      started: ${{ steps.plan.outputs.started }}
       base: ${{ steps.range.outputs.base }}
       all: ${{ steps.range.outputs.all }}
     steps:
@@ -93,7 +97,9 @@ jobs:
             echo "## plan"
             echo
             echo "- mode: ${{ steps.plan.outputs.mode }}"
-            echo "- tasks beyond the light ones: ${{ steps.plan.outputs.heavy }} (job \`moon ci\`)"
+            echo "- tasks beyond the light ones: ${{ steps.plan.outputs.heavy }} (jobs \`moon ci (<shard>)\`)"
+            echo "- shards: \`${{ steps.plan.outputs.shards }}\`"
+            echo "- cold dependency build: ${{ steps.plan.outputs.cold }}"
             echo "- review isolation: ${{ steps.plan.outputs.isolation }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -124,6 +130,9 @@ jobs:
       - name: Cross-crate reads are declared inputs
         run: scripts/ci/check-cross-crate-inputs.py
 
+      - name: Every CI project is in exactly one shard
+        run: python3 scripts/ci/shards.py check
+
       - name: Affected selection
         run: bash scripts/ci/test-affected.sh
 
@@ -143,18 +152,27 @@ jobs:
           python3 scripts/ci/test_chart_image_compat.py
           scripts/ci/check-chart-image-compat.py
 
-  ci:
-    name: moon ci
+  # One job per shard of the plan (scripts/ci/shards.json, docs/guides/ci.md,
+  # "Shards"), each with only the affected targets of its projects. A shard
+  # with no target is not in the matrix and does not start.
+  shard:
+    name: moon ci (${{ matrix.name }})
     needs: plan
-    if: needs.plan.outputs.heavy == 'true'
+    if: needs.plan.outputs.heavy == 'true' && needs.plan.outputs.shards != '[]'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.shards) }}
     env:
       MOON_BASE: ${{ needs.plan.outputs.base }}
       MOON_CI_ALL: ${{ needs.plan.outputs.all }}
 
+    # Only for the shards whose tests need it (`postgres` in shards.json): an
+    # empty image starts no service.
     services:
       postgres:
-        image: postgres:16
+        image: ${{ matrix.postgres && 'postgres:16' || '' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -166,12 +184,16 @@ jobs:
           --health-retries 5
 
     steps:
+      - name: Start the clock
+        run: date +%s > "$RUNNER_TEMP/shard-start"
+
       - name: Checkout
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
       - name: Install system dependencies
+        if: matrix.rust
         run: |
           sudo apt-get update -y
           sudo apt-get install -y \
@@ -185,31 +207,25 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
-
-      # What moon-ci.sh will run, decided before the cache step so that only a
-      # run of every task saves the cache (below). moon-ci.sh only ever widens
-      # this choice later (a moon failure before any task runs everything).
-      - name: Mode
-        id: mode
-        run: |
-          MOON_CI_DECIDE_ONLY=1 scripts/ci/moon-ci.sh
-          echo "mode=$(cat .moon/cache/moon-ci/mode)" >> "$GITHUB_OUTPUT"
+          components: ${{ matrix.rust && 'rustfmt, clippy' || 'rustfmt' }}
+          targets: ${{ matrix.rust && 'wasm32-unknown-unknown' || '' }}
 
       # moon runs cargo per crate, which builds dependencies in other feature
-      # sets than `cargo test --all` did, so the cache has its own prefix. It is
-      # saved only by a run of every task on main (the nightly run, a manual
-      # run, a push that changes Cargo.lock or another run-everything file), so
-      # it holds every crate's dependencies; an affected-only run never saves a
-      # partial cache. rust-cache never overwrites an exact key hit, and the
-      # key changes with Cargo.lock and rustc, both of which run everything
-      # or wait for the nightly run.
+      # sets than `cargo test --all` did, so the cache has its own prefix, and
+      # each shard its own key: it restores only its crates' dependencies. It
+      # is saved only by a run of every task on main (the nightly run, a
+      # manual run, a push that changes Cargo.lock or another run-everything
+      # file), so it holds every dependency of the shard's crates; an
+      # affected-only run never saves a partial cache. rust-cache never
+      # overwrites an exact key hit, and the key changes with Cargo.lock and
+      # rustc, both of which run everything or wait for the nightly run.
       - name: Cache dependencies
+        if: matrix.rust
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: v1-moon
-          save-if: ${{ github.ref == 'refs/heads/main' && startsWith(steps.mode.outputs.mode, 'everything') }}
+          key: ${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' && startsWith(needs.plan.outputs.mode, 'everything') }}
 
       - name: Install moon
         uses: moonrepo/setup-toolchain@261c62cb5b0f580c7be7c8cd0f023a2e96756095 # v0.6.4
@@ -219,6 +235,7 @@ jobs:
       # promtool for infra/charts/nexus/prometheus:rules: scripts/ci/promtool.sh
       # downloads and checks it only when this directory has no copy.
       - name: Cache promtool
+        if: contains(matrix.targets, 'infra/charts/nexus/prometheus:rules')
         uses: actions/cache@v6
         with:
           path: ~/.cache/nexus/promtool
@@ -227,6 +244,7 @@ jobs:
       # The Rust `test` tasks run cargo-nextest (.config/nextest.toml); a
       # prebuilt, checksum-verified binary, not built from source.
       - name: Install cargo-nextest
+        if: matrix.rust
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.152
@@ -236,16 +254,35 @@ jobs:
       # cargo parallelises each build itself. nextest's serial-timing group
       # (.config/nextest.toml) keeps the other tests of the same crate away
       # from a timing test, not another moon task: with 2 (run 49084057184)
-      # and 4 (run 49085128341) tasks at a time the timing tests failed.
+      # and 4 (run 49085128341) tasks at a time the timing tests failed. The
+      # fallback shard `all` has no targets and runs what moon-ci.sh chooses,
+      # as before the shards.
       - name: moon ci
         env:
           MOON_CONCURRENCY: '1'
           NEXTEST_PROFILE: ci
-        run: scripts/ci/moon-ci.sh
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          date +%s > "$RUNNER_TEMP/shard-setup-end"
+          # shellcheck disable=SC2086
+          scripts/ci/moon-ci.sh $TARGETS
 
       - name: Summary
         if: always()
-        run: python3 scripts/ci/moon-summary.py "moon ci"
+        run: python3 scripts/ci/moon-summary.py "moon ci (${{ matrix.name }})" ${{ matrix.targets }}
+
+      # Wall time, setup time and the slowest task, for the table in ci-ok.
+      - name: Shard timing
+        if: always()
+        run: python3 scripts/ci/shard-report.py record "${{ matrix.name }}" "$RUNNER_TEMP/shard-timing.json"
+
+      - name: Upload shard timing
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shard-timing-${{ matrix.name }}
+          path: ${{ runner.temp }}/shard-timing.json
+          retention-days: 7
 
   # The review session's boundary (NEX-285), with the real mechanism: the
   # uid-switch helper is built with this runner's uids, given its file
@@ -326,10 +363,37 @@ jobs:
   # protection): succeeds only when every job above succeeded or was skipped.
   ci-ok:
     name: ci-ok
-    needs: [plan, moon-config, ci, review-isolation]
+    needs: [plan, moon-config, shard, review-isolation]
     if: always()
     runs-on: ubuntu-latest
     steps:
+      # The run's wall time and each shard's wall time, setup and slowest
+      # task; a run over 5 minutes without a cold dependency build gets a
+      # warning annotation (docs/guides/ci.md, "Shards"). Never fails.
+      - name: Checkout
+        if: needs.shard.result != 'skipped'
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts/ci
+
+      - name: Download shard timings
+        if: needs.shard.result != 'skipped'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: shard-timing-*
+          path: ${{ runner.temp }}/timings
+          merge-multiple: true
+
+      - name: Timing summary
+        if: needs.shard.result != 'skipped'
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          STARTED: ${{ needs.plan.outputs.started }}
+          COLD: ${{ needs.plan.outputs.cold }}
+        run: python3 scripts/ci/shard-report.py summary "$RUNNER_TEMP/timings"
+
       - name: Every job succeeded or was skipped
         env:
           NEEDS: ${{ toJSON(needs) }}

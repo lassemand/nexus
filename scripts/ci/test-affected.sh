@@ -73,6 +73,28 @@ check() {
     diff <(echo "$want") <(echo "$got") | sed -n 's/^</  missing:/p; s/^>/  extra:  /p'
     failures=$((failures + 1))
   fi
+  in_one_shard "$name" "$got"
+}
+
+# Every target moon runs lands in exactly one CI shard (scripts/ci/shards.json):
+# the shards' targets together are the planned ones, none twice, and none in
+# the default shard only because its project is in no shard.
+in_one_shard() {
+  local name="$1" got="$2" sharded
+  [[ -n "$got" ]] || return 0
+  if ! sharded="$(python3 "$repo/scripts/ci/shards.py" assign --strict <<< "$got" | python3 -c '
+import json, sys
+for shard in json.load(sys.stdin):
+    for target in shard["targets"].split():
+        print(target)
+' | sort)"; then
+    echo "FAIL $name: a target is in no shard"
+    failures=$((failures + 1))
+  elif [[ "$sharded" != "$(sort <<< "$got")" ]]; then
+    echo "FAIL $name: the shards do not hold each target exactly once"
+    diff <(sort <<< "$got") <(echo "$sharded") | sed -n 's/^</  missing:/p; s/^>/  twice:  /p'
+    failures=$((failures + 1))
+  fi
 }
 
 # lint, test and, for a crate with a library target, doctest.
