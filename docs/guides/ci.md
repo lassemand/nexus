@@ -13,12 +13,12 @@ commands to run.
 
 | Project | Where it comes from | Tasks |
 |---|---|---|
-| every Cargo package at `*/`, `verdict/*/`, `verdict/kernels/*/` | its `Cargo.toml` (`.moon/workspace.yml` globs) | `lint` (`cargo clippy -p <crate> --all-targets --all-features -- -D warnings`), `test` (`cargo test -p <crate>`), from `.moon/tasks/rust.yml` |
+| every Cargo package at `*/`, `verdict/*/`, `verdict/kernels/*/` | its `Cargo.toml` (`.moon/workspace.yml` globs) | `lint` (`cargo clippy -p <crate> --all-targets --all-features -- -D warnings`), `test` (`cargo nextest run -p <crate>`, below), `doctest` (`cargo test --doc -p <crate>`; not in the binary-only `signal`, `insight`, `cli`), from `.moon/tasks/rust.yml` |
 | `telemetry` | as above | also `test-kafka`, `test-collector-down` |
 | `analyst` | as above | `test` also needs signal's migrations as input; no task is retried. The latency test `the_latency_of_a_decision_stays_far_under_the_budget` warms up before measuring and asserts p99 < 10 ms locally; when `CI` is set it asserts p50 < 10 ms and p99 < 100 ms, because a runner still flushing a cold build stalls disk and CPU |
 | `verdict/kernels/sample` | as above | also `wasm`: clippy and release build of `verdict-sdk`/`verdict-sample` for `wasm32-unknown-unknown`; inputs `verdict/sdk/**`, `verdict/kernels/**` |
-| `verdict/bench` (own Cargo workspace) | as above | `fmt`, `lint`, `lint-wasm`, `build`, `build-wasm`, `test` |
-| `verdict/template` (own Cargo workspace) | as above | `fmt`, `lint`, `test`, `build-wasm` |
+| `verdict/bench` (own Cargo workspace) | as above | `fmt`, `lint`, `lint-wasm`, `build`, `build-wasm`, `test` (`cargo test --workspace`, doctests included) |
+| `verdict/template` (own Cargo workspace) | as above | `fmt`, `lint`, `test` (`cargo test`), `build-wasm` |
 | `root` | `moon.yml` at the root | `fmt` (`cargo fmt --all -- --check`), input: every file, so it runs on every change |
 | `verdict/prep` | listed in `.moon/workspace.yml` | `syntax` (`bash -n`), `test` (`test_entrypoint.sh`; also reads `verdict/sdk`, `verdict/template`, `infra/agents/analyst.md`) |
 | `conductor/deploy` | listed | `shellcheck`, `test` (`entrypoint-test.sh`), `isolation` (`review-isolation-test.sh`; needs the switch helper installed with sudo and setcap first, so `moon ci` leaves it out and a separate job runs it) |
@@ -110,10 +110,51 @@ manual run and every night:
   conductor's CI gate sees them.
 - `moon ci` runs one task at a time (`MOON_CONCURRENCY=1`): parallel cargo
   processes oversubscribe the 4-vCPU runner and break wall-clock tests, and
-  cargo parallelises each build itself.
+  cargo parallelises each build itself. nextest's `serial-timing` group
+  (below) only keeps the other tests of the same run away from a timing test;
+  with 2 and 4 moon tasks at a time (NEX-340) the analyst and chronicle
+  latency tests failed, so it stays at 1.
 - Each job's summary lists the mode (affected, or everything and why), the
   touched files, the tasks moon ran with result and time, and the tasks it did
   not run (`scripts/ci/moon-summary.py`).
+
+## Tests with nextest
+
+A crate's `test` task runs [cargo-nextest](https://nexte.st)
+(`cargo nextest run -p <crate>`): every test is its own process, and the tests
+of all the crate's binaries (unit tests, each `tests/*.rs`) run in parallel.
+`cargo test` ran the binaries one after another, so a crate with many
+integration-test files waited on each binary's slowest test in turn. Targets
+and features are the same as `cargo test -p <crate>` (default features; the
+`--all-features` runs are `telemetry:test-kafka` and clippy). nextest does not
+run doctests, so every crate with a library has a `doctest` task as well.
+
+Configuration: `.config/nextest.toml`, an input of every crate's `test` task, so
+a change to it runs all of them.
+
+- **`serial-timing`**: the tests whose assertion is an upper bound on wall
+  time (a p50/p99 or an elapsed time under a second). They run one at a time,
+  and each takes every test thread (`threads-required = "num-test-threads"`),
+  so nothing else of the run runs beside them. A new test like that goes into
+  the filter there; a test that only waits for something (an elapsed time of
+  5 s or more, a lower bound) does not need to.
+- **`ci` profile** (`NEXTEST_PROFILE=ci` in `ci.yml`): no fail-fast, no
+  retries (a flaky test fails), tests over 30 s reported as slow, JUnit in
+  `target/nextest/ci/junit.xml`.
+- Each test being a process also means a test cannot rely on a `static` that
+  another test set, and environment variables set by a test stay in its own
+  process. Databases are per test already (`#[sqlx::test]`, and chronicle's
+  `TestDb` names each database after the process id and a counter).
+
+CI installs a pinned nextest with `taiki-e/install-action` (a prebuilt,
+checksum-verified binary). Locally, `moon run <crate>:test` needs it too:
+
+```bash
+cargo install cargo-nextest --locked     # or the prebuilt binary: https://nexte.st/docs/installation/pre-built-binaries/
+cargo nextest run -p analyst             # what the moon task runs
+cargo nextest run -p analyst -E 'test(/latency/)'   # a filter
+cargo test -p analyst                    # still works, binaries one after another
+```
 
 ## What a push to main runs
 

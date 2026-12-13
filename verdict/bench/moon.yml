@@ -1,5 +1,10 @@
 $schema: '../../.moon/cache/schemas/project.json'
 
+# Its own Cargo workspace: its `test` (cargo test) runs the doctests.
+workspace:
+  inheritedTasks:
+    exclude: ['doctest']
+
 # Its own Cargo workspace (with the bench kernels); the same steps CI ran.
 # `lint` and `test` replace the inherited per-crate commands; the other cargo
 # tasks extend `lint`, so they keep its inputs and its deps on the crates the

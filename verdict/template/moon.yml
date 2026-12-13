@@ -1,5 +1,10 @@
 $schema: '../../.moon/cache/schemas/project.json'
 
+# Its own Cargo workspace: its `test` (cargo test) runs the doctests.
+workspace:
+  inheritedTasks:
+    exclude: ['doctest']
+
 # The kernel template, its own Cargo workspace; the same steps CI ran.
 taskOptions:
   cache: false

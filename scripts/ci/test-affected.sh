@@ -75,10 +75,14 @@ check() {
   fi
 }
 
+# lint, test and, for a crate with a library target, doctest.
 crate() {
   local c
   for c in "$@"; do
-    printf '%s:lint %s:test ' "$c" "$c"
+    case "$c" in
+      signal | insight | cli) printf '%s:lint %s:test ' "$c" "$c" ;;
+      *) printf '%s:lint %s:test %s:doctest ' "$c" "$c" "$c" ;;
+    esac
   done
   return 0
 }
@@ -108,6 +112,10 @@ check "recorded e2e events: chronicle and signal" \
   "$fmt $(crate chronicle signal)" -- chronicle/tests/fixtures/mfn/e2e/x.pb
 
 check "docs: only fmt" "$fmt" -- docs/guides/x.md
+
+check "nextest configuration: every crate's tests" \
+  "$fmt $(for c in $rust_crates; do printf '%s:test ' "$c"; done) $telemetry_extra verdict/bench:test verdict/template:test" \
+  -- .config/nextest.toml
 
 check "Cargo.lock: every Rust task" \
   "$fmt $(crate $rust_crates) $telemetry_extra $bench $template $wasm verdict/prep:test" -- Cargo.lock

@@ -1,0 +1,82 @@
+# cargo-nextest configuration (docs/guides/ci.md, "Tests with nextest").
+# nextest runs every test as its own process, in parallel across all test
+# binaries of a crate; `cargo test` ran the binaries one after another.
+
+# Setup scripts are still an experimental nextest feature (the version is
+# pinned in .github/workflows/ci.yml).
+experimental = ["setup-scripts"]
+
+[store]
+dir = "target/nextest"
+
+# The analyst's upload and test-run tests need the test kernel as wasm32.
+# Each test is its own process, so without this every one of them ran its
+# own `cargo build` and they queued on cargo's lock (8 to 12 s per test in
+# CI). The script builds it once per run and hands the path to the tests;
+# under `cargo test` they build it themselves. Setup scripts run in the
+# workspace root and tests in their package, so the path is made absolute.
+[scripts.setup.build-test-kernel]
+command = [
+    "sh", "-c",
+    """
+    set -e
+    cargo build -q -p verdict-test-kernel --release --target wasm32-unknown-unknown
+    target="${CARGO_TARGET_DIR:-target}"
+    case "$target" in /*) ;; *) target="$PWD/$target" ;; esac
+    echo "VERDICT_TEST_KERNEL_WASM=$target/wasm32-unknown-unknown/release/verdict_test_kernel.wasm" >> "$NEXTEST_ENV"
+    """,
+]
+
+# Tests whose assertion is an upper bound on wall time (a p50/p99 or an
+# elapsed time under a second), so CPU contention from other tests breaks
+# them. They run one at a time, and each takes every test thread
+# (threads-required below), so nothing else of the run runs beside them.
+[test-groups]
+serial-timing = { max-threads = 1 }
+
+[profile.default]
+# A test over 60 s is reported as slow; none is ended for it.
+slow-timeout = { period = "60s" }
+
+[[profile.default.scripts]]
+filter = "package(analyst) & (binary(kernel_uploads) | binary(test_runs))"
+setup = "build-test-kernel"
+
+[[profile.default.overrides]]
+filter = """
+    (package(analyst) & (
+        binary(latency_traced)
+        | (binary(releases) & test(=the_latency_of_a_decision_stays_far_under_the_budget))
+        | (binary(trading_overhead) & test(=tracing_adds_under_a_hundred_microseconds_to_the_entry_request))
+        | (binary(streamed_quotes) & test(=the_entry_price_is_read_before_hand_off_returns))
+        | (binary(hostile) & (
+            test(=an_infinite_loop_times_out_within_60_ms_and_the_kernel_recovers)
+            | test(=input_over_one_mebibyte_is_refused_without_calling_the_kernel)
+            | test(=two_kernels_run_concurrently_without_blocking_each_other)))
+        | (binary(profiles) & test(=a_point_in_time_read_stays_within_fifty_milliseconds))
+        | (binary(prep_profile) & test(=reading_the_profile_into_the_input_takes_under_200_milliseconds))))
+    | (package(chronicle) & kind(lib) & (
+        test(/::overhead_without_saxo_is_p99_under_5_ms$/)
+        | test(/::a_rate_limit_answers_503_with_the_wait_and_does_not_wait$/)
+        | test(/::a_slow_client_gets_coalesced_quotes_and_does_not_slow_the_fast_one$/)))
+    | (package(alpha) & kind(lib) & test(/::a_429_is_not_retried_and_reports_the_wait$/))
+    | (package(signal) & test(/::the_backoff_is_capped$/))
+    | (package(telemetry) & (
+        (kind(lib) & test(/::collector_down_never_blocks$/))
+        | binary(trace_init)))
+    | (package(conductor) & binary(sessions) & test(=attach_joins_a_busy_set_without_waiting_or_locking))
+"""
+test-group = "serial-timing"
+threads-required = "num-test-threads"
+
+# CI (NEXTEST_PROFILE=ci in .github/workflows/ci.yml): run every test even
+# after a failure, never retry (a flaky test fails the run), report tests
+# over 30 s, and write JUnit to target/nextest/ci/junit.xml.
+[profile.ci]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "30s" }
+failure-output = "immediate-final"
+
+[profile.ci.junit]
+path = "junit.xml"
