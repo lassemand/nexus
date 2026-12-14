@@ -23,7 +23,7 @@ pub struct Mappings {
     pub isin: Option<String>,
 }
 
-fn given(s: &str) -> Option<String> {
+pub(crate) fn given(s: &str) -> Option<String> {
     let s = s.trim();
     (!s.is_empty()).then(|| s.to_string())
 }

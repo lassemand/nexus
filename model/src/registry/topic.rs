@@ -1,6 +1,7 @@
 //! Replay of `company.tickers` into listings, shared by chronicle (which keeps
 //! its `companies` table in line with it) and the `nexus` CLI (which shows it).
 
+use super::{given, listing_key};
 use crate::generated::TickerRegistration;
 
 /// A listing as registered on `company.tickers`.
@@ -29,12 +30,8 @@ pub struct Mappings {
     pub isin: Option<String>,
 }
 
-pub fn given(s: &str) -> Option<String> {
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.to_string())
-}
-
 impl Mappings {
+    /// The mappings a registration gives; blank fields are not given.
     pub fn from_registration(r: &TickerRegistration) -> Self {
         Self {
             name: given(&r.name),
@@ -69,23 +66,8 @@ impl Mappings {
     }
 }
 
-/// Uppercase ticker and MIC (`XNAS` when none was sent) of a registration,
-/// or `None` without a ticker.
-pub fn listing_key(r: &TickerRegistration) -> Option<(String, String)> {
-    let ticker = r.ticker.trim().to_uppercase();
-    if ticker.is_empty() {
-        return None;
-    }
-    let exchange_mic = if r.exchange_mic.is_empty() {
-        crate::asset::mic::XNAS.to_string()
-    } else {
-        r.exchange_mic.clone()
-    };
-    Some((ticker, exchange_mic))
-}
-
 impl Listing {
-    pub fn is(&self, ticker: &str, exchange_mic: &str) -> bool {
+    fn is(&self, ticker: &str, exchange_mic: &str) -> bool {
         self.ticker == ticker && self.exchange_mic == exchange_mic
     }
 
@@ -142,16 +124,16 @@ impl Registrations {
 /// a repeated registration keeps the first one's currency and adds the
 /// mappings it gives.
 pub fn replay<I: IntoIterator<Item = TickerRegistration>>(messages: I) -> Registrations {
-    replay_stamped(messages.into_iter().map(|r| (0, r))).0
+    replay_stamped(messages.into_iter().map(|r| (None, r))).0
 }
 
 /// A withdrawn listing `(ticker, exchange_mic)` and the timestamp of its unregistration.
-pub type WithdrawnAt = ((String, String), i64);
+pub type WithdrawnAt = ((String, String), Option<i64>);
 
 /// [`replay`] over `(timestamp_ms, registration)` pairs. Also returns, for each
 /// withdrawn listing, the timestamp of the unregistering message that withdrew
 /// it. The registrations are identical to [`replay`]'s.
-pub fn replay_stamped<I: IntoIterator<Item = (i64, TickerRegistration)>>(
+pub fn replay_stamped<I: IntoIterator<Item = (Option<i64>, TickerRegistration)>>(
     messages: I,
 ) -> (Registrations, Vec<WithdrawnAt>) {
     let mut out = Registrations::default();
@@ -206,13 +188,13 @@ mod tests {
     #[test]
     fn stamps_record_the_unregistering_message_until_registered_again() {
         let (r, stamps) = replay_stamped([
-            (1, reg("AAA", "XSTO")),
-            (2, unreg("AAA", "XSTO")),
-            (3, reg("BBB", "XSTO")),
-            (4, unreg("BBB", "XSTO")),
-            (5, reg("BBB", "XSTO")),
+            (Some(1), reg("AAA", "XSTO")),
+            (Some(2), unreg("AAA", "XSTO")),
+            (Some(3), reg("BBB", "XSTO")),
+            (Some(4), unreg("BBB", "XSTO")),
+            (Some(5), reg("BBB", "XSTO")),
         ]);
         assert_eq!(r.tickers(), vec!["BBB"]);
-        assert_eq!(stamps, vec![(("AAA".into(), "XSTO".into()), 2)]);
+        assert_eq!(stamps, vec![(("AAA".into(), "XSTO".into()), Some(2))]);
     }
 }

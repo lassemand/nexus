@@ -792,10 +792,22 @@ async fn main() -> Result<()> {
                     topic,
                 },
         } => {
-            tokio::task::spawn_blocking(move || {
-                companies::list(mic, withdrawn, json, &brokers, &topic)
+            let result = tokio::task::spawn_blocking(move || {
+                companies::list(
+                    mic,
+                    withdrawn,
+                    json,
+                    &brokers,
+                    &topic,
+                    std::time::Duration::from_secs(10),
+                )
             })
-            .await?
+            .await?;
+            if let Err(e) = result {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            Ok(())
         }
 
         Commands::Completions {

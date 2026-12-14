@@ -4,12 +4,13 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
 use model::asset::mic;
 use model::generated::TickerRegistration;
 use model::registry::topic::{replay_stamped, Listing, Registrations};
 use prost::Message;
+use rdkafka::config::RDKafkaLogLevel;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::{ClientConfig, Message as _, Offset, TopicPartitionList};
 use serde::Serialize;
@@ -17,8 +18,8 @@ use serde::Serialize;
 /// One message read from the topic, or the offset of one that cannot be decoded.
 #[derive(Debug)]
 pub enum Read {
-    /// A decoded registration with its Kafka timestamp in milliseconds.
-    Message(i64, TickerRegistration),
+    /// A decoded registration with its Kafka timestamp in milliseconds, if it has one.
+    Message(Option<i64>, TickerRegistration),
     /// The offset of a message that is not a `TickerRegistration`.
     Undecodable(i64),
 }
@@ -76,8 +77,8 @@ fn row(l: &Listing) -> Row {
     }
 }
 
-fn stamp(ms: i64) -> Option<String> {
-    DateTime::<Utc>::from_timestamp_millis(ms).map(|t| t.to_rfc3339())
+fn stamp(ms: Option<i64>) -> Option<String> {
+    DateTime::<Utc>::from_timestamp_millis(ms?).map(|t| t.to_rfc3339())
 }
 
 /// Replays `messages` and builds the report, filtered to `only_mic` when given.
@@ -252,6 +253,7 @@ pub fn read_topic(brokers: &str, topic: &str, timeout: Duration) -> Result<Vec<R
             format!("nexus-companies-{}", std::process::id()),
         )
         .set("enable.auto.commit", "false")
+        .set_log_level(RDKafkaLogLevel::Emerg)
         .set(
             "socket.timeout.ms",
             timeout.as_millis().min(60_000).to_string(),
@@ -283,19 +285,15 @@ pub fn read_topic(brokers: &str, topic: &str, timeout: Duration) -> Result<Vec<R
                     continue;
                 };
                 match TickerRegistration::decode(payload) {
-                    Ok(r) => out.push(Read::Message(msg.timestamp().to_millis().unwrap_or(0), r)),
+                    Ok(r) => out.push(Read::Message(msg.timestamp().to_millis(), r)),
                     Err(_) => out.push(Read::Undecodable(msg.offset())),
                 }
             }
-            Some(Err(e)) => tracing_free_warn(&e),
+            Some(Err(e)) => eprintln!("warning: kafka poll error: {e}"),
             None => {}
         }
     }
     Ok(out)
-}
-
-fn tracing_free_warn(e: &dyn std::fmt::Display) {
-    eprintln!("warning: kafka poll error: {e}");
 }
 
 /// Runs `nexus companies list`.
@@ -305,6 +303,7 @@ pub fn list(
     json: bool,
     brokers: &str,
     topic: &str,
+    timeout: Duration,
 ) -> Result<()> {
     let mic_filter = mic_filter.map(|m| m.to_uppercase());
     if let Some(m) = &mic_filter {
@@ -313,8 +312,7 @@ pub fn list(
         }
     }
     eprintln!("reading {topic} from {brokers} ...");
-    let messages =
-        read_topic(brokers, topic, Duration::from_secs(10)).context("reading registrations")?;
+    let messages = read_topic(brokers, topic, timeout)?;
     let report = build(messages, mic_filter.as_deref());
     if json {
         println!("{}", render_json(&report, withdrawn)?);
@@ -351,7 +349,7 @@ mod tests {
     fn msgs(v: Vec<TickerRegistration>) -> Vec<Read> {
         v.into_iter()
             .enumerate()
-            .map(|(i, r)| Read::Message(1_700_000_000_000 + i as i64 * 1000, r))
+            .map(|(i, r)| Read::Message(Some(1_700_000_000_000 + i as i64 * 1000), r))
             .collect()
     }
 
@@ -472,11 +470,20 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("127.0.0.1:1"), "{msg}");
         assert!(!msg.contains('\n'));
+        assert!(msg.starts_with("cannot read"), "{msg}");
     }
 
     #[test]
     fn unknown_mic_is_refused_with_the_known_ones() {
-        let e = list(Some("ZZZZ".into()), false, false, "127.0.0.1:1", "t").unwrap_err();
+        let e = list(
+            Some("ZZZZ".into()),
+            false,
+            false,
+            "127.0.0.1:1",
+            "t",
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("known MICs: "));
         assert!(e.to_string().contains("XSTO"));
     }
