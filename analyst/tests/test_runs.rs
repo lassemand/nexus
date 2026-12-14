@@ -605,6 +605,46 @@ async fn a_company_without_a_released_report_or_unregistered_is_422(pool: PgPool
     assert_eq!(lab.count("test_runs").await, 0);
 }
 
+/// A company registered with a slug can be tested at once: the mappings of a
+/// `TickerRegistration` go into signal's `companies` row through the same
+/// `model::registry::store_mappings` signal's consumer calls (NEX-346).
+#[sqlx::test]
+async fn a_registration_with_a_slug_makes_a_company_testable(pool: PgPool) {
+    let lab = Lab::start(pool, Ok(good_bars()), 1).await;
+    lab.history().await;
+    sqlx::query("UPDATE companies SET name = NULL, mfn_slug = NULL WHERE ticker = 'AAA'")
+        .execute(&lab.w.signal_writer)
+        .await
+        .expect("clear the mappings");
+    match lab.tests.request("AAA", "XSTO").await {
+        Err(RequestError::Unprocessable(reason)) => {
+            assert!(reason.contains("has no mfn_slug"), "{reason}")
+        }
+        other => panic!("expected no mfn_slug, got {other:?}"),
+    }
+
+    let registration = model::generated::TickerRegistration {
+        ticker: "aaa".into(),
+        exchange_mic: "XSTO".into(),
+        name: "AAA Group AB".into(),
+        mfn_slug: "aaa-group".into(),
+        isin: "SE0000000001".into(),
+        ..Default::default()
+    };
+    let outcome = model::registry::store_mappings(
+        &lab.w.signal_writer,
+        "AAA",
+        "XSTO",
+        &model::registry::Mappings::from_registration(&registration),
+    )
+    .await
+    .expect("store mappings");
+    assert_eq!(outcome, model::registry::MappingOutcome::Updated);
+
+    let id = lab.tests.request("AAA", "XSTO").await.expect("test run");
+    assert_eq!(lab.status_of(id).await, "queued");
+}
+
 #[sqlx::test]
 async fn a_test_run_started_during_a_pause_fails_at_once_and_starts_no_job(pool: PgPool) {
     let lab = Lab::start(pool, Ok(good_bars()), 1).await;

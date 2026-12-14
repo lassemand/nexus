@@ -26,6 +26,17 @@ and syncs the table on every registration (and every `COMPANY_RELOAD_INTERVAL`,
 5 minutes, as the fallback); the `pdmr`, `nordic-reports` (daily at 22:00) and
 `nordic-calendar` runs sync it too.
 
+signal keeps its own `companies` table (database `backtest`) and stores `name`,
+`mfn_slug` and `isin` from every registration it consumes, with the same rules:
+an empty mapping never clears a stored one, and a mapping the table rejects (a
+slug or ISIN another row has, or a malformed one) is logged as a warning while
+the company row is still stored (`signal_company_mappings_total{outcome}`).
+At startup signal re-reads `company.tickers` from the beginning and fills the
+mappings of rows registered before it stored them. The analyst reads a
+company's name, MFN slug and ISIN from signal's table: without a slug there it
+neither prepares a kernel nor starts a test run (`has no mfn_slug`), so a
+company registered without one needs `nexus register <TICKER> --mfn-slug <slug>`.
+
 ## Source mappings
 
 For a listing on `FNSE`, `XSTO`, `XCSE`, `FNDK`, `XHEL` or `FNFI`
