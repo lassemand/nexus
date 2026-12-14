@@ -228,6 +228,18 @@ committed (`outcome="db_error_committed"`). The producer does not resend it, so 
 alert `SignalReportRejected` (`increase(signal_report_db_errors_total[15m]) > 0`,
 warning) means the report was dropped and must be replayed from MFN.
 
+## signal company mappings
+
+`signal` stores the `name`, `mfn_slug` and `isin` of every `TickerRegistration` on its
+`companies` row (`signal/src/companies.rs`, rules in `model::registry`), and once at startup
+re-reads `company.tickers` to fill rows registered before it did. Each registration or listing
+that gives at least one mapping counts `signal_company_mappings_total{outcome}`: `updated` (a
+stored mapping changed), `unchanged` (the row had them already, or there is no row) or
+`rejected` (a slug or ISIN another row has, or a malformed one: logged at `warn` with ticker,
+MIC and values; the row keeps its mappings and the message still counts as stored). A
+`rejected` count means a company the analyst may not be able to prepare or test; register it
+again with the right `--mfn-slug` / `--isin`.
+
 ## signal analyst backtest
 
 `signal` stores `analyst.decisions` and `analyst.trades` in `analyst_decisions`, `simulated_trades` and

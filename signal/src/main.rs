@@ -1,6 +1,7 @@
 mod analyst_store;
 mod announcements;
 mod calendar_sources;
+mod companies;
 mod daily_bars;
 mod db;
 #[cfg(test)]
@@ -93,12 +94,17 @@ struct Args {
 /// `company.tickers` Kafka topic.
 ///
 /// - Decodes the message; logs a warning and returns on malformed bytes.
-/// - Normalises the ticker to uppercase.
+/// - Normalises the ticker and MIC with [`model::registry::listing_key`]
+///   (trimmed, uppercase, `XNAS` without a MIC), the key the startup
+///   backfill uses too.
 /// - An unregistration deletes the listing from `companies`, so its later
 ///   events are skipped; the data already stored for it is kept.
 /// - Resolves the sector with [`resolve_sector`]; logs an error and returns
 ///   on API failure, but the caller should still commit the offset.
-/// - On success, persists the mapping to Postgres.
+/// - On success, persists the listing to Postgres, then the source mappings
+///   (`name`, `mfn_slug`, `isin`) it gives, with [`companies::store`]: an
+///   empty mapping keeps the stored one, a rejected one is logged and the
+///   message still counts as stored.
 ///
 /// Returns how the message ended, for the metrics.
 async fn handle_ticker_registration<P: CompanyProvider>(
@@ -114,12 +120,9 @@ async fn handle_ticker_registration<P: CompanyProvider>(
         }
     };
 
-    let ticker = msg.ticker.to_uppercase();
-    // Resolve exchange_mic: use the value from the proto if present, fall back to XNAS.
-    let exchange_mic = if msg.exchange_mic.is_empty() {
-        mic::XNAS.to_string()
-    } else {
-        msg.exchange_mic.clone()
+    let Some((ticker, exchange_mic)) = model::registry::listing_key(&msg) else {
+        warn!("TickerRegistration without a ticker, skipping");
+        return "skipped_invalid";
     };
     if msg.unregister {
         return match delete_company(pool, &ticker, &exchange_mic).await {
@@ -168,7 +171,18 @@ async fn handle_ticker_registration<P: CompanyProvider>(
         return "db_error_committed";
     }
 
+    let mappings = model::registry::Mappings::from_registration(&msg);
+    let mapping_outcome = match companies::store(pool, &ticker, &exchange_mic, &mappings).await {
+        Ok(outcome) => outcome.as_str(),
+        Err(e) => {
+            error!(ticker = %ticker, exchange_mic = %exchange_mic, error = %e,
+                   "failed to persist company mappings to DB");
+            return "db_error_committed";
+        }
+    };
+
     info!(ticker = %ticker, exchange_mic = %exchange_mic, currency = %currency,
+          mfn_slug = ?mappings.mfn_slug, isin = ?mappings.isin, mappings = mapping_outcome,
           "ticker registered and sector persisted");
     "stored"
 }
@@ -290,6 +304,8 @@ async fn main() {
         .run(&pool)
         .await
         .expect("migrations failed");
+
+    companies::backfill_from_topic(&pool, &args.brokers, &args.tickers_topic).await;
 
     let sector_provider = PolygonSectorProvider::new(&args.polygon_api_key);
 
@@ -772,6 +788,161 @@ mod tests {
             .unwrap();
         assert_eq!(sector, Some(Sector::Technology));
         assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+    }
+
+    mod registration_mappings {
+        use super::*;
+
+        fn registration(ticker: &str, name: &str, slug: &str, isin: &str) -> Vec<u8> {
+            TickerRegistration {
+                ticker: ticker.into(),
+                exchange_mic: "XSTO".into(),
+                currency: "SEK".into(),
+                name: name.into(),
+                mfn_slug: slug.into(),
+                isin: isin.into(),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        }
+
+        async fn row(
+            pool: &PgPool,
+            ticker: &str,
+        ) -> Option<(String, Option<String>, Option<String>, Option<String>)> {
+            sqlx::query_as(
+                "SELECT currency, name, mfn_slug, isin FROM companies \
+                 WHERE ticker = $1 AND exchange_mic = 'XSTO'",
+            )
+            .bind(ticker)
+            .fetch_optional(pool)
+            .await
+            .expect("query")
+        }
+
+        #[sqlx::test(migrations = "./migrations")]
+        async fn a_registration_stores_name_slug_and_isin(pool: PgPool) {
+            let outcome = handle_ticker_registration(
+                &registration("abc", "ABC Group AB", "abc-group", "SE0000000001"),
+                &pool,
+                &provider(),
+            )
+            .await;
+            assert_eq!(outcome, "stored");
+            assert_eq!(
+                row(&pool, "ABC").await,
+                Some((
+                    "SEK".into(),
+                    Some("ABC Group AB".into()),
+                    Some("abc-group".into()),
+                    Some("SE0000000001".into())
+                ))
+            );
+        }
+
+        #[sqlx::test(migrations = "./migrations")]
+        async fn a_later_registration_without_mappings_keeps_them(pool: PgPool) {
+            let p = provider();
+            handle_ticker_registration(
+                &registration("abc", "ABC Group AB", "abc-group", "SE0000000001"),
+                &pool,
+                &p,
+            )
+            .await;
+            let mut later =
+                TickerRegistration::decode(registration("abc", "", "", "SE0000000002").as_slice())
+                    .unwrap();
+            later.currency = "EUR".into();
+            let outcome = handle_ticker_registration(&later.encode_to_vec(), &pool, &p).await;
+            assert_eq!(outcome, "stored");
+            assert_eq!(
+                row(&pool, "ABC").await,
+                Some((
+                    "SEK".into(),
+                    Some("ABC Group AB".into()),
+                    Some("abc-group".into()),
+                    Some("SE0000000002".into())
+                ))
+            );
+        }
+
+        #[sqlx::test(migrations = "./migrations")]
+        async fn a_slug_another_row_has_is_rejected_but_the_company_is_stored(pool: PgPool) {
+            let p = provider();
+            handle_ticker_registration(&registration("abc", "", "abc-group", ""), &pool, &p).await;
+            let outcome = handle_ticker_registration(
+                &registration("def", "DEF AB", "abc-group", "SE0000000001"),
+                &pool,
+                &p,
+            )
+            .await;
+            assert_eq!(outcome, "stored");
+            assert_eq!(
+                row(&pool, "DEF").await,
+                Some(("SEK".into(), None, None, None))
+            );
+            assert_eq!(
+                row(&pool, "ABC").await.and_then(|r| r.2).as_deref(),
+                Some("abc-group")
+            );
+
+            let outcome =
+                handle_ticker_registration(&registration("ghi", "", "ghi", ""), &pool, &p).await;
+            assert_eq!(outcome, "stored");
+            assert_eq!(
+                row(&pool, "GHI").await.and_then(|r| r.2).as_deref(),
+                Some("ghi")
+            );
+        }
+
+        #[sqlx::test(migrations = "./migrations")]
+        async fn a_padded_ticker_gets_the_key_the_backfill_uses(pool: PgPool) {
+            let outcome =
+                handle_ticker_registration(&registration(" abc ", "", "", ""), &pool, &provider())
+                    .await;
+            assert_eq!(outcome, "stored");
+            let listings = model::registry::replay([TickerRegistration::decode(
+                registration(" abc ", "ABC", "abc-group", "").as_slice(),
+            )
+            .unwrap()]);
+            let summary = companies::backfill(&pool, &listings).await.unwrap();
+            assert_eq!(summary.updated, 1);
+            assert_eq!(
+                row(&pool, "ABC").await.and_then(|r| r.2).as_deref(),
+                Some("abc-group")
+            );
+        }
+
+        #[sqlx::test(migrations = "./migrations")]
+        async fn a_malformed_slug_is_rejected_but_the_company_is_stored(pool: PgPool) {
+            let outcome = handle_ticker_registration(
+                &registration("abc", "ABC", "Not A Slug", ""),
+                &pool,
+                &provider(),
+            )
+            .await;
+            assert_eq!(outcome, "stored");
+            assert_eq!(
+                row(&pool, "ABC").await,
+                Some(("SEK".into(), None, None, None))
+            );
+        }
+
+        #[sqlx::test(migrations = "./migrations")]
+        async fn an_unregistration_still_deletes_the_row(pool: PgPool) {
+            let p = provider();
+            handle_ticker_registration(&registration("abc", "ABC", "abc-group", ""), &pool, &p)
+                .await;
+            let gone = TickerRegistration {
+                ticker: "abc".into(),
+                exchange_mic: "XSTO".into(),
+                unregister: true,
+                ..Default::default()
+            };
+            let outcome = handle_ticker_registration(&gone.encode_to_vec(), &pool, &p).await;
+            assert_eq!(outcome, "stored");
+            assert_eq!(row(&pool, "ABC").await, None);
+        }
     }
 
     mod tracing_scope {
