@@ -254,9 +254,10 @@ pub fn read_topic(brokers: &str, topic: &str, timeout: Duration) -> Result<Vec<R
         )
         .set("enable.auto.commit", "false")
         .set_log_level(RDKafkaLogLevel::Emerg)
+        .set("fetch.wait.max.ms", "100")
         .set(
             "socket.timeout.ms",
-            timeout.as_millis().min(60_000).to_string(),
+            timeout.as_millis().clamp(1_100, 60_000).to_string(),
         )
         .create()
         .map_err(|e| fail(&e))?;
@@ -465,8 +466,15 @@ mod tests {
 
     #[test]
     fn an_unreachable_broker_is_one_error_naming_the_brokers() {
-        let e =
-            read_topic("127.0.0.1:1", "company.tickers", Duration::from_millis(500)).unwrap_err();
+        let e = list(
+            None,
+            false,
+            false,
+            "127.0.0.1:1",
+            "company.tickers",
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
         let msg = e.to_string();
         assert!(msg.contains("127.0.0.1:1"), "{msg}");
         assert!(!msg.contains('\n'));
