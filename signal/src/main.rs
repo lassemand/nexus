@@ -94,7 +94,9 @@ struct Args {
 /// `company.tickers` Kafka topic.
 ///
 /// - Decodes the message; logs a warning and returns on malformed bytes.
-/// - Normalises the ticker to uppercase.
+/// - Normalises the ticker and MIC with [`model::registry::listing_key`]
+///   (trimmed, uppercase, `XNAS` without a MIC), the key the startup
+///   backfill uses too.
 /// - An unregistration deletes the listing from `companies`, so its later
 ///   events are skipped; the data already stored for it is kept.
 /// - Resolves the sector with [`resolve_sector`]; logs an error and returns
@@ -118,12 +120,9 @@ async fn handle_ticker_registration<P: CompanyProvider>(
         }
     };
 
-    let ticker = msg.ticker.to_uppercase();
-    // Resolve exchange_mic: use the value from the proto if present, fall back to XNAS.
-    let exchange_mic = if msg.exchange_mic.is_empty() {
-        mic::XNAS.to_string()
-    } else {
-        msg.exchange_mic.clone()
+    let Some((ticker, exchange_mic)) = model::registry::listing_key(&msg) else {
+        warn!("TickerRegistration without a ticker, skipping");
+        return "skipped_invalid";
     };
     if msg.unregister {
         return match delete_company(pool, &ticker, &exchange_mic).await {
@@ -893,6 +892,24 @@ mod tests {
             assert_eq!(
                 row(&pool, "GHI").await.and_then(|r| r.2).as_deref(),
                 Some("ghi")
+            );
+        }
+
+        #[sqlx::test(migrations = "./migrations")]
+        async fn a_padded_ticker_gets_the_key_the_backfill_uses(pool: PgPool) {
+            let outcome =
+                handle_ticker_registration(&registration(" abc ", "", "", ""), &pool, &provider())
+                    .await;
+            assert_eq!(outcome, "stored");
+            let listings = model::registry::replay([TickerRegistration::decode(
+                registration(" abc ", "ABC", "abc-group", "").as_slice(),
+            )
+            .unwrap()]);
+            let summary = companies::backfill(&pool, &listings).await.unwrap();
+            assert_eq!(summary.updated, 1);
+            assert_eq!(
+                row(&pool, "ABC").await.and_then(|r| r.2).as_deref(),
+                Some("abc-group")
             );
         }
 
