@@ -376,6 +376,29 @@ done
 (`nordic-reports --insiders-only --mic XCSE --from 2016-07-03`, and the same for `FNDK`; add
 `--ticker <TICKER>` for one company.)
 
+## Listing the registrations
+
+`nexus companies list` shows what `company.tickers` holds, replayed by the
+same code chronicle uses (`model::registry::topic`): the last message per
+`<TICKER>:<MIC>` wins, a later registration adds the mappings it gives and
+keeps the rest, and an unregistration removes the listing until it is
+registered again. It needs only `KAFKA_BROKERS` (no database) and reads the
+topic from the start to its current end without a consumer group.
+
+```bash
+nexus companies list                    # one row per active listing, sorted by MIC, ticker
+nexus companies list --mic <MIC>        # one MIC only; an unknown MIC lists the known ones
+nexus companies list --withdrawn        # also the unregistered listings and when
+nexus companies list --json             # one JSON document on stdout
+nexus companies list --brokers <HOST:PORT> --topic <TOPIC>
+```
+
+Columns: ticker, MIC, currency, name, MFN slug, ISIN, FI issuer; `-` is a
+field no registration gave. Warnings go to stderr after the table (exit code
+stays 0): a Nordic listing without an MFN slug, the same MFN slug or ISIN on
+more than one active listing, and a message that cannot be decoded (with its
+offset). An unreachable broker is one error line naming the brokers, exit 1.
+
 ## Unregistering
 
 `nexus unregister <yahoo-symbol>` (or `nexus unregister <TICKER> --mic <MIC>`,

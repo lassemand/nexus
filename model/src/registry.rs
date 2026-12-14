@@ -7,6 +7,8 @@
 //! and (feature `postgres`) [`store_mappings`] writes one listing's mappings
 //! to a `companies` table that has the `name`, `mfn_slug` and `isin` columns.
 
+pub mod topic;
+
 use crate::asset::mic;
 use crate::generated::TickerRegistration;
 

@@ -2,6 +2,7 @@ mod analyst_profile;
 mod analyst_report;
 mod analyst_test;
 mod analyst_token;
+mod companies;
 mod conductor_token;
 mod lookup;
 mod saxo_auth;
@@ -184,6 +185,15 @@ enum Commands {
         action: ConductorAction,
     },
 
+    /// Registered companies, read from the `company.tickers` topic.
+    ///
+    /// Example: nexus companies list --mic <MIC>
+    #[command(subcommand_required = true)]
+    Companies {
+        #[command(subcommand)]
+        action: CompaniesAction,
+    },
+
     /// Analyst operator commands.
     ///
     /// Example: nexus analyst test <TICKER>
@@ -201,6 +211,38 @@ enum Commands {
     Completions {
         #[command(subcommand)]
         shell: CompletionsShell,
+    },
+}
+
+#[derive(Subcommand)]
+enum CompaniesAction {
+    /// List the active registrations.
+    ///
+    /// Replays `company.tickers` like chronicle does (the last message per
+    /// listing wins) and prints one row per active listing, sorted by MIC and
+    /// ticker. Needs only the Kafka brokers. Warnings (a Nordic listing without
+    /// an MFN slug, a slug or ISIN on several listings, an undecodable
+    /// message) go to stderr; the exit code stays 0.
+    List {
+        /// Only listings on this MIC.
+        #[arg(long)]
+        mic: Option<String>,
+
+        /// Also list unregistered listings, with the time they were withdrawn.
+        #[arg(long)]
+        withdrawn: bool,
+
+        /// Print one JSON document on stdout.
+        #[arg(long)]
+        json: bool,
+
+        /// Kafka broker addresses.
+        #[arg(long, env = "KAFKA_BROKERS", default_value = "localhost:9092")]
+        brokers: String,
+
+        /// Kafka topic for ticker registrations.
+        #[arg(long, env = "KAFKA_TICKERS_TOPIC", default_value = "company.tickers")]
+        topic: String,
     },
 }
 
@@ -532,6 +574,7 @@ _nexus() {
         'calendar:Fetch and store trading holiday data for an exchange'
         'saxo:Saxo Bank OAuth2 operations'
         'conductor:Conductor operator commands'
+        'companies:Registered companies from company.tickers'
         'completions:Print shell completion scripts'
       )
       _describe 'command' commands
@@ -551,6 +594,11 @@ _nexus() {
         conductor)
           local actions
           actions=('claude-token:Rotate conductor Claude token and register its expiry')
+          _describe 'action' actions
+          ;;
+        companies)
+          local actions
+          actions=('list:List the registered companies')
           _describe 'action' actions
           ;;
         analyst)
@@ -733,6 +781,22 @@ async fn main() -> Result<()> {
         Commands::Analyst {
             action: AnalystAction::Profile { action, common },
         } => cmd_analyst_profile(action, common).await,
+
+        Commands::Companies {
+            action:
+                CompaniesAction::List {
+                    mic,
+                    withdrawn,
+                    json,
+                    brokers,
+                    topic,
+                },
+        } => {
+            tokio::task::spawn_blocking(move || {
+                companies::list(mic, withdrawn, json, &brokers, &topic)
+            })
+            .await?
+        }
 
         Commands::Completions {
             shell: CompletionsShell::Zsh,
