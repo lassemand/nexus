@@ -1,0 +1,16 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "1100000000",
+      "currency": "SEK"
+    },
+    {
+      "amount": "95400000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "framework up to 527 MEUR plus a firm call-off of 95.4 MEUR (about 1.1 billion SEK)"
+}

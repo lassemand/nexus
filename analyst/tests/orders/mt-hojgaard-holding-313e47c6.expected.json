@@ -1,0 +1,12 @@
+{
+  "kind": "intent",
+  "values": [
+    {
+      "amount": "1950000000",
+      "currency": "DKK"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "tender won, contract after the standstill period"
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "89100000",
+      "currency": "SEK"
+    },
+    {
+      "amount": "8000000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": true,
+  "holdout": true,
+  "note": "8 MEUR (89.1 MSEK)"
+}

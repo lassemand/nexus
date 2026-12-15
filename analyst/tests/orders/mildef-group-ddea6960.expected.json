@@ -1,0 +1,12 @@
+{
+  "kind": "framework",
+  "values": [
+    {
+      "amount": "1500000000",
+      "currency": "SEK"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "framework up to 1,5 mdkr"
+}

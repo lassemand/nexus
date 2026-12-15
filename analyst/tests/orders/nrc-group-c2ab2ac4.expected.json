@@ -1,0 +1,12 @@
+{
+  "kind": "framework",
+  "values": [
+    {
+      "amount": "50000000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": false,
+  "holdout": true,
+  "note": "exercised option of a frame contract, estimated EUR 50-80 million"
+}

@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "7700000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "firm EUR 7.7 million plus options of EUR 13.1 million"
+}

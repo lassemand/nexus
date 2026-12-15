@@ -1,0 +1,12 @@
+{
+  "kind": "framework",
+  "values": [
+    {
+      "amount": "450000000",
+      "currency": "SEK"
+    }
+  ],
+  "stated_value": false,
+  "holdout": true,
+  "note": "standing offer up to 450 MSEK"
+}

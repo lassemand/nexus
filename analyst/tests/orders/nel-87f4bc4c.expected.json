@@ -1,0 +1,12 @@
+{
+  "kind": "negative",
+  "values": [
+    {
+      "amount": "12000000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "purchase order cancelled"
+}

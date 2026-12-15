@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "53000000",
+      "currency": "DKK"
+    }
+  ],
+  "stated_value": true,
+  "holdout": true,
+  "note": ""
+}

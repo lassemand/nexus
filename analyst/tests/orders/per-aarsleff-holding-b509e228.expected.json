@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "538000000",
+      "currency": "DKK"
+    }
+  ],
+  "stated_value": true,
+  "holdout": true,
+  "note": "joint venture: project 1,35 billion, Aarsleff share 538 million"
+}

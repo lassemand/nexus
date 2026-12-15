@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "2200000000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": true,
+  "holdout": true,
+  "note": "more than EUR 2,2 mia."
+}

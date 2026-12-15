@@ -1,0 +1,12 @@
+{
+  "kind": "framework",
+  "values": [
+    {
+      "amount": "200000000",
+      "currency": "SEK"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "framework, total volume about 200 MSEK"
+}

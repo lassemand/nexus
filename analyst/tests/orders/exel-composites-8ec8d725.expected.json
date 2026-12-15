@@ -1,0 +1,12 @@
+{
+  "kind": "framework",
+  "values": [
+    {
+      "amount": "100000000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "potential value over 100 M EUR"
+}

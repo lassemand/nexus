@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "175000000",
+      "currency": "SEK"
+    }
+  ],
+  "stated_value": true,
+  "holdout": true,
+  "note": "exercised option"
+}

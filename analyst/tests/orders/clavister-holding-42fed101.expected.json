@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "7000000",
+      "currency": "SEK"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "firm 7 MSEK plus a 15 MSEK option: the firm part only"
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "firm",
+  "values": [],
+  "stated_value": false,
+  "holdout": false,
+  "note": "base period plus an unexercised option are only given combined"
+}

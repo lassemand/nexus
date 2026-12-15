@@ -1,0 +1,12 @@
+{
+  "kind": "negative",
+  "values": [
+    {
+      "amount": "32000000",
+      "currency": "NOK"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "contract cancelled"
+}
