@@ -167,6 +167,20 @@ pub const PREP_MEMORY_BUCKETS: &[f64] = &[
     17_179_869_184.0,
 ];
 
+/// Gauge: companies taking part in order trading, labelled `state` (`disabled`,
+/// `no_limits`, `insufficient_history`, `rejected`, `active`, `override`).
+pub const ORDER_COMPANIES: &str = "analyst_order_companies";
+/// Counter: check runs of order limit versions, labelled `outcome` (`passed`,
+/// `failed`, `insufficient_history`, `override`).
+pub const ORDER_LIMIT_CHECKS_TOTAL: &str = "analyst_order_limit_checks_total";
+/// Counter: failed reads of the active order limits; the book keeps the last
+/// known limits.
+pub const ORDER_LIMITS_RELOAD_FAILURES_TOTAL: &str = "analyst_order_limits_reload_failures_total";
+/// Gauge: Unix time of the last successful read of the active order limits.
+pub const ORDER_LIMITS_LAST_RELOAD: &str = "analyst_order_limits_last_reload_timestamp_seconds";
+/// Gauge: companies with active order limits in memory.
+pub const ORDER_LIMITS_ACTIVE: &str = "analyst_order_limits_active";
+
 /// Counter: notes consumed, labelled `outcome` (`stored`, `duplicate`, `rejected_unregistered`,
 /// `rejected_too_large`, `rejected_invalid`).
 pub const NOTES_TOTAL: &str = "analyst_notes_total";
@@ -276,6 +290,27 @@ pub fn describe() {
     metrics::describe_histogram!(
         KERNEL_ACCEPT_SECONDS,
         "Seconds from a kernel upload's arrival to the kernel being in the registry"
+    );
+    metrics::describe_gauge!(ORDER_COMPANIES, "Order-trading companies, by state");
+    metrics::describe_counter!(
+        ORDER_LIMIT_CHECKS_TOTAL,
+        "Check runs of order limit versions, by outcome"
+    );
+    for outcome in ["passed", "failed", "insufficient_history", "override"] {
+        metrics::counter!(ORDER_LIMIT_CHECKS_TOTAL, "outcome" => outcome).absolute(0);
+    }
+    metrics::describe_counter!(
+        ORDER_LIMITS_RELOAD_FAILURES_TOTAL,
+        "Failed reads of the active order limits (the last known ones are kept)"
+    );
+    metrics::counter!(ORDER_LIMITS_RELOAD_FAILURES_TOTAL).absolute(0);
+    metrics::describe_gauge!(
+        ORDER_LIMITS_LAST_RELOAD,
+        "Unix time of the last successful read of the active order limits"
+    );
+    metrics::describe_gauge!(
+        ORDER_LIMITS_ACTIVE,
+        "Companies with active order limits in memory"
     );
     metrics::describe_counter!(TEST_RUNS_TOTAL, "Test runs that ended, by outcome");
     metrics::describe_histogram!(
@@ -624,4 +659,24 @@ pub fn quote_stream_connected(healthy: bool) {
 /// Counts one reconnect attempt.
 pub fn quote_stream_reconnect() {
     metrics::counter!(QUOTE_STREAM_RECONNECTS_TOTAL).increment(1);
+}
+
+pub(crate) fn order_companies(counts: &std::collections::BTreeMap<&'static str, usize>) {
+    for state in crate::orders::limits::CompanyState::ALL {
+        let count = counts.get(state.as_str()).copied().unwrap_or(0);
+        metrics::gauge!(ORDER_COMPANIES, "state" => state.as_str()).set(count as f64);
+    }
+}
+
+pub(crate) fn order_limit_checked(outcome: &'static str) {
+    metrics::counter!(ORDER_LIMIT_CHECKS_TOTAL, "outcome" => outcome).increment(1);
+}
+
+pub(crate) fn order_limits_reload_failed() {
+    metrics::counter!(ORDER_LIMITS_RELOAD_FAILURES_TOTAL).increment(1);
+}
+
+pub(crate) fn order_limits_reloaded(at: chrono::DateTime<chrono::Utc>, active: usize) {
+    metrics::gauge!(ORDER_LIMITS_LAST_RELOAD).set(at.timestamp() as f64);
+    metrics::gauge!(ORDER_LIMITS_ACTIVE).set(active as f64);
 }

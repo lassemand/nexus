@@ -1,0 +1,693 @@
+//! Per-company order limits against a real database: enabling, versions,
+//! checks, the override, the in-memory book, the history's "as of", the
+//! cached minute-bar moves, the database constraints and the admin API.
+
+mod common;
+
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use analyst::orders::checks::{CheckSettings, Outcome};
+use analyst::orders::decide::Limits;
+use analyst::orders::limits::{
+    CompanyState, OrderError, OrderLimits, OrderSettings, ProposedLimits,
+};
+use analyst::orders::Currency;
+use analyst::testrun::bars::{Bar, BarSource, Bars, BarsError, PriceKind};
+use analyst::SessionsCache;
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
+use common::{utc, World};
+use rust_decimal::Decimal;
+use sqlx::PgPool;
+
+type CheckRow = (
+    String,
+    bool,
+    i32,
+    i32,
+    Option<Decimal>,
+    Option<Decimal>,
+    Option<Decimal>,
+    Vec<String>,
+);
+
+fn dec(s: &str) -> Decimal {
+    Decimal::from_str(s).expect("decimal")
+}
+
+struct CountingBars {
+    asked: Mutex<usize>,
+}
+
+#[async_trait]
+impl BarSource for CountingBars {
+    async fn bars(
+        &self,
+        _ticker: &str,
+        _mic: &str,
+        from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> Result<Bars, BarsError> {
+        *self.asked.lock().expect("lock") += 1;
+        let bars = (0..200)
+            .map(|i| Bar {
+                time: from + ChronoDuration::minutes(i),
+                entry: Some(dec("100")),
+                exit: Some(dec("101")),
+            })
+            .collect();
+        Ok(Bars {
+            kind: PriceKind::Trade,
+            bars,
+        })
+    }
+}
+
+impl CountingBars {
+    fn asked(&self) -> usize {
+        *self.asked.lock().expect("lock")
+    }
+}
+
+const NOW: (i32, u32, u32, u32, u32) = (2026, 3, 20, 12, 0);
+
+fn now() -> DateTime<Utc> {
+    utc(NOW.0, NOW.1, NOW.2, NOW.3, NOW.4)
+}
+
+fn service(w: &World, bars: Option<Arc<dyn BarSource>>) -> OrderLimits {
+    OrderLimits::new(
+        w.analyst.clone(),
+        w.signal.clone(),
+        SessionsCache::new(common::trading::sessions()),
+        bars,
+        w.clock.clone(),
+        OrderSettings {
+            checks: CheckSettings::default(),
+            refresh: Duration::from_secs(1),
+            close_buffer: Duration::from_secs(5 * 60),
+        },
+    )
+}
+
+/// An announcement of an order worth `msek` MSEK, published 07:00 UTC (before
+/// the Stockholm open) on 2026-03-`day`, moving `pct` that day.
+async fn order(w: &World, id: &str, day: u32, msek: u32, pct: &str) {
+    announcement(
+        w,
+        id,
+        utc(2026, 3, day, 7, 0),
+        &format!("AAA erhåller order värd {msek} MSEK"),
+        &format!("AAA har erhållit en order från en kund. Ordervärdet uppgår till {msek} MSEK."),
+        Some(pct),
+    )
+    .await;
+}
+
+async fn announcement(
+    w: &World,
+    id: &str,
+    at: DateTime<Utc>,
+    title: &str,
+    text: &str,
+    pct: Option<&str>,
+) {
+    let day = at.date_naive();
+    sqlx::query(
+        "INSERT INTO special_events (ticker, exchange_mic, event_type, occurred_at, status, source,
+             source_id, lang, description, body_text, release_session, reaction_date, base_date,
+             move_pct, data_status, needs_review)
+         VALUES ('AAA', 'XSTO', 'company_announcement', $1, 'occurred', 'mfn', $2, 'sv', $3, $4,
+                 'pre_open', $5, $5 - 1, $6, $7, FALSE)",
+    )
+    .bind(at)
+    .bind(id)
+    .bind(title)
+    .bind(text)
+    .bind(day)
+    .bind(pct.map(dec))
+    .bind(if pct.is_some() {
+        "ok"
+    } else {
+        "missing_reaction_bar"
+    })
+    .execute(&w.signal_writer)
+    .await
+    .expect("announcement");
+}
+
+async fn report_on(w: &World, day: NaiveDate) {
+    sqlx::query(
+        "INSERT INTO special_events (ticker, exchange_mic, event_type, occurred_at, status, source,
+             source_id, lang, description, reaction_date)
+         VALUES ('AAA', 'XSTO', 'quarterly_report', $1::date + TIME '06:00', 'occurred', 'mfn',
+                 'report-' || $1::text, 'sv', 'Delårsrapport', $1)",
+    )
+    .bind(day)
+    .execute(&w.signal_writer)
+    .await
+    .expect("report");
+}
+
+/// Six orders on separate days: 10..60 MSEK, moving -1, 2, 3, 4, -2, 6 %.
+async fn six_orders(w: &World) {
+    for (day, msek, pct) in [
+        (2, 10, "-1"),
+        (3, 20, "2"),
+        (4, 30, "3"),
+        (5, 40, "4"),
+        (6, 50, "-2"),
+        (9, 60, "6"),
+    ] {
+        order(w, &format!("n{day}"), day, msek, pct).await;
+    }
+}
+
+fn limits(min_msek: &str) -> ProposedLimits {
+    ProposedLimits {
+        limits: Limits {
+            currency: Currency::SEK,
+            min_firm_value: dec(min_msek) * Decimal::from(1_000_000),
+            min_framework_value: None,
+            hold_minutes: 120,
+            fx_rates: Vec::new(),
+        },
+        rationale: "orders above 20 MSEK moved the share".into(),
+        sources: vec!["https://example.com/annual-report".into()],
+        proposed_by: Some("test".into()),
+    }
+}
+
+async fn enabled_world(pool: PgPool) -> (World, OrderLimits) {
+    let w = World::new(pool, now()).await;
+    w.add_company("AAA", "XSTO").await;
+    let orders = service(&w, None);
+    assert!(orders.enable("AAA", "XSTO").await.expect("enable"));
+    (w, orders)
+}
+
+async fn active_count(w: &World) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM order_limit_versions WHERE ticker = 'AAA' AND status = 'active'",
+    )
+    .fetch_one(&w.analyst)
+    .await
+    .expect("count")
+}
+
+#[sqlx::test]
+async fn enabling_needs_a_registered_company_and_is_idempotent(pool: PgPool) {
+    let w = World::new(pool, now()).await;
+    let orders = service(&w, None);
+    assert!(matches!(
+        orders.enable("AAA", "XSTO").await,
+        Err(OrderError::Unregistered(..))
+    ));
+    w.add_company("AAA", "XSTO").await;
+    assert!(orders.enable("AAA", "XSTO").await.expect("enable"));
+    assert!(!orders.enable("AAA", "XSTO").await.expect("again"));
+    let companies = orders.companies().await.expect("list");
+    assert_eq!(companies.len(), 1);
+    assert_eq!(companies[0].state, CompanyState::NoLimits);
+}
+
+#[sqlx::test]
+async fn passing_limits_become_active_and_failing_ones_leave_them(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    let first = orders
+        .propose("AAA", "XSTO", limits("20"))
+        .await
+        .expect("propose");
+    assert_eq!(
+        first.report.outcome,
+        Outcome::Passed,
+        "{:?}",
+        first.report.failed()
+    );
+    assert_eq!(first.version.status, "active");
+    assert_eq!(
+        orders.book().get("AAA", "XSTO").map(|a| a.version),
+        Some(first.version.version)
+    );
+
+    let second = orders
+        .propose("AAA", "XSTO", limits("70"))
+        .await
+        .expect("propose");
+    assert_eq!(second.report.outcome, Outcome::Failed);
+    assert_eq!(second.version.status, "rejected");
+    assert_eq!(active_count(&w).await, 1);
+    assert_eq!(
+        orders.book().get("AAA", "XSTO").map(|a| a.version),
+        Some(first.version.version),
+        "the previous version stays active"
+    );
+
+    let check: CheckRow = sqlx::query_as(
+        "SELECT c.outcome, c.in_sample, c.orders_with_value, c.orders_bought, c.mean_move_pct,
+                    c.median_move_pct, c.worst_move_pct, c.failed
+             FROM order_limit_checks c WHERE c.version_id = $1",
+    )
+    .bind(first.version.id)
+    .fetch_one(&w.analyst)
+    .await
+    .expect("check row");
+    assert_eq!(check.0, "passed");
+    assert!(check.1, "labelled in-sample");
+    assert_eq!((check.2, check.3), (6, 5));
+    assert_eq!(check.4, Some(dec("2.6")));
+    assert_eq!(check.5, Some(dec("3")));
+    assert_eq!(check.6, Some(dec("-2")));
+    assert!(check.7.is_empty());
+}
+
+#[sqlx::test]
+async fn too_few_orders_is_insufficient_history_but_the_owner_can_set_limits(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    order(&w, "n2", 2, 30, "2").await;
+    order(&w, "n3", 3, 40, "3").await;
+    let stored = orders
+        .propose("AAA", "XSTO", limits("20"))
+        .await
+        .expect("propose");
+    assert_eq!(stored.report.outcome, Outcome::InsufficientHistory);
+    let view = orders
+        .company("AAA", "XSTO")
+        .await
+        .expect("show")
+        .expect("enabled");
+    assert_eq!(view.summary.state, CompanyState::InsufficientHistory);
+    assert!(
+        orders.book().get("AAA", "XSTO").is_none(),
+        "nothing is bought"
+    );
+
+    let owner = orders
+        .set_override("AAA", "XSTO", limits("25"))
+        .await
+        .expect("override");
+    assert_eq!(owner.report.outcome, Outcome::Override);
+    assert_eq!(owner.version.status, "active");
+    let view = orders
+        .company("AAA", "XSTO")
+        .await
+        .expect("show")
+        .expect("enabled");
+    assert_eq!(view.summary.state, CompanyState::Override);
+    assert!(orders.book().get("AAA", "XSTO").is_some());
+}
+
+#[sqlx::test]
+async fn an_override_out_of_range_is_refused(pool: PgPool) {
+    let (_w, orders) = enabled_world(pool).await;
+    let mut bad = limits("20");
+    bad.limits.hold_minutes = 2;
+    match orders.set_override("AAA", "XSTO", bad).await {
+        Err(OrderError::OutOfRange(report)) => {
+            assert!(report
+                .failed()
+                .iter()
+                .any(|c| c.name == "hold_minutes_range"))
+        }
+        other => panic!("expected out of range, got {other:?}"),
+    }
+}
+
+#[sqlx::test]
+async fn agent_proposals_are_held_under_an_override_until_it_is_removed(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    let owner = orders
+        .set_override("AAA", "XSTO", limits("45"))
+        .await
+        .expect("override");
+    let agent = orders
+        .propose("AAA", "XSTO", limits("20"))
+        .await
+        .expect("propose");
+    assert_eq!(agent.version.status, "held");
+    assert_eq!(
+        orders.book().get("AAA", "XSTO").map(|a| a.version_id),
+        Some(owner.version.id)
+    );
+    let restored = orders
+        .remove_override("AAA", "XSTO")
+        .await
+        .expect("remove")
+        .expect("restored");
+    assert_eq!(restored.id, agent.version.id);
+    assert_eq!(
+        orders.book().get("AAA", "XSTO").map(|a| a.version_id),
+        Some(agent.version.id)
+    );
+    assert!(matches!(
+        orders.remove_override("AAA", "XSTO").await,
+        Err(OrderError::NoOverride(..))
+    ));
+    assert_eq!(active_count(&w).await, 1);
+}
+
+#[sqlx::test]
+async fn two_activations_at_once_leave_one_active(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    let other = orders.clone();
+    let (a, b) = tokio::join!(
+        orders.propose("AAA", "XSTO", limits("20")),
+        other.propose("AAA", "XSTO", limits("30")),
+    );
+    let (a, b) = (a.expect("first"), b.expect("second"));
+    assert_eq!(a.report.outcome, Outcome::Passed);
+    assert_eq!(b.report.outcome, Outcome::Passed);
+    assert_eq!(active_count(&w).await, 1);
+    let overrides = tokio::join!(
+        orders.set_override("AAA", "XSTO", limits("25")),
+        other.set_override("AAA", "XSTO", limits("35")),
+    );
+    assert!(overrides.0.is_ok() && overrides.1.is_ok());
+    assert_eq!(active_count(&w).await, 1);
+}
+
+#[sqlx::test]
+async fn versions_are_never_edited_or_deleted_and_only_one_is_active(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    let stored = orders
+        .propose("AAA", "XSTO", limits("20"))
+        .await
+        .expect("propose");
+    let edit = sqlx::query("UPDATE order_limit_versions SET min_firm_value = 1 WHERE id = $1")
+        .bind(stored.version.id)
+        .execute(&w.analyst)
+        .await;
+    assert!(edit.is_err(), "edited a version");
+    let delete = sqlx::query("DELETE FROM order_limit_versions WHERE id = $1")
+        .bind(stored.version.id)
+        .execute(&w.analyst)
+        .await;
+    assert!(delete.is_err(), "deleted a version");
+    let second = orders
+        .propose("AAA", "XSTO", limits("70"))
+        .await
+        .expect("rejected one");
+    let two_active = sqlx::query(
+        "UPDATE order_limit_versions SET status = 'active', status_changed_at = now() WHERE id = $1",
+    )
+    .bind(second.version.id)
+    .execute(&w.analyst)
+    .await;
+    assert!(two_active.is_err(), "two active versions");
+    let check_edit = sqlx::query("UPDATE order_limit_checks SET orders_bought = 0")
+        .execute(&w.analyst)
+        .await;
+    assert!(check_edit.is_err(), "edited a check");
+}
+
+#[sqlx::test]
+async fn disabling_and_unregistering_take_the_limits_out_of_the_book(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    orders
+        .propose("AAA", "XSTO", limits("20"))
+        .await
+        .expect("propose");
+    assert!(orders
+        .disable("AAA", "XSTO", "owner")
+        .await
+        .expect("disable"));
+    assert!(orders.book().get("AAA", "XSTO").is_none());
+    assert!(orders.enable("AAA", "XSTO").await.expect("enable again"));
+    assert!(
+        orders.book().get("AAA", "XSTO").is_some(),
+        "the version stayed"
+    );
+
+    sqlx::query("DELETE FROM companies WHERE ticker = 'AAA'")
+        .execute(&w.signal_writer)
+        .await
+        .expect("unregister");
+    orders.sweep().await.expect("sweep");
+    let reason: (bool, Option<String>) =
+        sqlx::query_as("SELECT enabled, disabled_reason FROM order_companies WHERE ticker = 'AAA'")
+            .fetch_one(&w.analyst)
+            .await
+            .expect("company");
+    assert_eq!(reason, (false, Some("unregistered".into())));
+    assert!(orders.book().get("AAA", "XSTO").is_none());
+}
+
+#[sqlx::test]
+async fn a_failed_read_keeps_the_last_known_limits(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    orders
+        .propose("AAA", "XSTO", limits("20"))
+        .await
+        .expect("propose");
+    let other_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(w.analyst.connect_options().as_ref().clone())
+        .await
+        .expect("pool");
+    let reader = OrderLimits::new(
+        other_pool.clone(),
+        w.signal.clone(),
+        SessionsCache::new(common::trading::sessions()),
+        None,
+        w.clock.clone(),
+        OrderSettings {
+            checks: CheckSettings::default(),
+            refresh: Duration::from_secs(1),
+            close_buffer: Duration::from_secs(300),
+        },
+    );
+    assert_eq!(reader.reload().await.expect("first read"), 1);
+    other_pool.close().await;
+    assert!(reader.reload().await.is_err());
+    assert!(
+        reader.book().get("AAA", "XSTO").is_some(),
+        "last known limits kept"
+    );
+}
+
+#[sqlx::test]
+async fn the_history_uses_nothing_after_as_of(pool: PgPool) {
+    let (w, _) = enabled_world(pool).await;
+    let bars = Arc::new(CountingBars {
+        asked: Mutex::new(0),
+    });
+    let orders = service(&w, Some(bars.clone() as Arc<dyn BarSource>));
+    six_orders(&w).await;
+    order(&w, "late", 18, 90, "9").await;
+    let as_of = utc(2026, 3, 9, 9, 0);
+    let history = orders
+        .history("AAA", "XSTO", as_of, true)
+        .await
+        .expect("history");
+    assert!(history.rows.iter().all(|r| r.published_at <= as_of));
+    assert!(!history.rows.iter().any(|r| r.news_id == "late"));
+    let last = history
+        .rows
+        .iter()
+        .find(|r| r.news_id == "n9")
+        .expect("the 9th is published at 07:00");
+    assert_eq!(last.move_pct, None, "the 9th had not closed at 09:00");
+    assert!(
+        last.moves.iter().all(|m| m.at <= as_of),
+        "no minute price after as_of: {:?}",
+        last.moves
+    );
+    assert!(history.rows.iter().any(|r| !r.moves.is_empty()));
+}
+
+#[sqlx::test]
+async fn minute_bar_moves_are_cached(pool: PgPool) {
+    let (w, _) = enabled_world(pool).await;
+    let bars = Arc::new(CountingBars {
+        asked: Mutex::new(0),
+    });
+    let orders = service(&w, Some(bars.clone() as Arc<dyn BarSource>));
+    six_orders(&w).await;
+    orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("history");
+    let asked = bars.asked();
+    assert_eq!(asked, 6, "one request per included order");
+    let history = orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("again");
+    assert_eq!(bars.asked(), asked, "not requested again");
+    let row = &history.rows[0];
+    assert_eq!(row.move_at("5m"), Some(dec("1")));
+}
+
+#[sqlx::test]
+async fn report_days_and_busy_days_are_excluded(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    report_on(&w, NaiveDate::from_ymd_opt(2026, 3, 4).expect("date")).await;
+    announcement(
+        &w,
+        "other",
+        utc(2026, 3, 5, 9, 30),
+        "AAA kallar till årsstämma",
+        "Aktieägarna kallas till årsstämma.",
+        Some("4"),
+    )
+    .await;
+    announcement(
+        &w,
+        "no-reaction",
+        utc(2026, 3, 11, 7, 0),
+        "AAA erhåller order värd 25 MSEK",
+        "AAA har erhållit en order. Ordervärdet uppgår till 25 MSEK.",
+        None,
+    )
+    .await;
+    let history = orders
+        .history("AAA", "XSTO", now(), false)
+        .await
+        .expect("history");
+    assert_eq!(history.exclusions.get("report_day"), Some(&1));
+    assert_eq!(history.exclusions.get("several_announcements"), Some(&1));
+    assert_eq!(history.exclusions.get("reaction_not_ok"), Some(&1));
+    assert_eq!(history.included().count(), 4);
+}
+
+struct Admin {
+    base: String,
+    client: reqwest::Client,
+}
+
+async fn admin(orders: OrderLimits) -> Admin {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let app = analyst::orders::admin::router(orders);
+    tokio::spawn(async move {
+        analyst::testrun::admin::serve_router(listener, app, std::future::pending())
+            .await
+            .expect("serve");
+    });
+    Admin {
+        base: format!("http://{address}"),
+        client: reqwest::Client::new(),
+    }
+}
+
+#[sqlx::test]
+async fn the_admin_api(pool: PgPool) {
+    let w = World::new(pool, now()).await;
+    let orders = service(&w, None);
+    let api = admin(orders.clone()).await;
+    let url = |path: &str| format!("{}/orders/companies{path}", api.base);
+
+    let refused = api
+        .client
+        .post(url("/AAA/XSTO/enable"))
+        .send()
+        .await
+        .expect("enable");
+    assert_eq!(refused.status(), 422);
+    w.add_company("AAA", "XSTO").await;
+    for changed in [true, false] {
+        let response = api
+            .client
+            .post(url("/AAA/XSTO/enable"))
+            .send()
+            .await
+            .expect("enable");
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value = response.json().await.expect("json");
+        assert_eq!(body["changed"], changed);
+    }
+    six_orders(&w).await;
+
+    let body = serde_json::json!({
+        "currency": "SEK",
+        "min_firm_value": "30000000",
+        "min_framework_value": null,
+        "hold_minutes": 120,
+        "fx_rates": [],
+        "rationale": "set by hand",
+        "sources": []
+    });
+    let created = api
+        .client
+        .put(url("/AAA/XSTO/override"))
+        .json(&body)
+        .send()
+        .await
+        .expect("override");
+    assert_eq!(created.status(), 201);
+    let mut bad = body.clone();
+    bad["hold_minutes"] = 999.into();
+    let refused = api
+        .client
+        .put(url("/AAA/XSTO/override"))
+        .json(&bad)
+        .send()
+        .await
+        .expect("bad override");
+    assert_eq!(refused.status(), 422);
+
+    let shown: serde_json::Value = api
+        .client
+        .get(url("/AAA/XSTO"))
+        .send()
+        .await
+        .expect("show")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(shown["state"], "override");
+    assert_eq!(shown["active"]["limits"]["min_firm_value"], "30000000");
+    assert_eq!(shown["history"]["rows"].as_array().map(Vec::len), Some(6));
+    assert!(shown["latest_check"].is_object());
+
+    let listed: serde_json::Value = api
+        .client
+        .get(url(""))
+        .send()
+        .await
+        .expect("list")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(listed["companies"][0]["state"], "override");
+
+    let removed = api
+        .client
+        .delete(url("/AAA/XSTO/override"))
+        .send()
+        .await
+        .expect("remove");
+    assert_eq!(removed.status(), 200);
+    let again = api
+        .client
+        .delete(url("/AAA/XSTO/override"))
+        .send()
+        .await
+        .expect("remove again");
+    assert_eq!(again.status(), 404);
+    let disabled = api
+        .client
+        .post(url("/AAA/XSTO/disable"))
+        .send()
+        .await
+        .expect("disable");
+    assert_eq!(disabled.status(), 200);
+    let missing = api
+        .client
+        .get(url("/BBB/XSTO"))
+        .send()
+        .await
+        .expect("unknown");
+    assert_eq!(missing.status(), 404);
+}

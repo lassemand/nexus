@@ -1,0 +1,1058 @@
+//! Which companies take part in order trading, their versioned limits, and the
+//! in-memory book of the active ones.
+//!
+//! A proposal is stored as a new version, checked against the company's
+//! history ([`super::checks`]) and activated when the checks pass; the
+//! previous active version is then superseded, in one transaction that locks
+//! the company's row, so two activations at the same time leave one active.
+//! The owner's override activates at once after the value-range checks, and
+//! agent proposals that pass while it is active are `held`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use model::session::Day;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use tracing::{info, warn};
+
+use super::checks::{check, check_ranges, CheckReport, CheckSettings, MoveBasis};
+use super::decide::{FxRate, Limits};
+use super::history::{assemble, History, PostMove, PostMoves};
+use super::money::Currency;
+use crate::calendar::SessionsCache;
+use crate::clock::Clock;
+use crate::config::Horizon;
+use crate::schedule::SignalSchedule;
+use crate::testrun::bars::BarSource;
+use crate::testrun::sim::{simulate, SimSettings, TradeOutcome};
+
+/// Settings of the order limits.
+#[derive(Debug, Clone)]
+pub struct OrderSettings {
+    /// The check thresholds.
+    pub checks: CheckSettings,
+    /// How often the book of active limits is read again (`ORDER_LIMITS_REFRESH`).
+    pub refresh: Duration,
+    /// Continuous trading ends this long before the close (`CLOSE_BUFFER`).
+    pub close_buffer: Duration,
+}
+
+/// A company's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanyState {
+    /// Not enabled: nothing is bought.
+    Disabled,
+    /// Enabled, no version yet: nothing is bought.
+    NoLimits,
+    /// The latest proposal had too few past orders: nothing is bought.
+    InsufficientHistory,
+    /// The latest proposal failed its checks and nothing else is active.
+    Rejected,
+    /// Agent limits that passed their checks are active.
+    Active,
+    /// The owner's override is active.
+    Override,
+}
+
+impl CompanyState {
+    /// Every state, for the metrics.
+    pub const ALL: [CompanyState; 6] = [
+        CompanyState::Disabled,
+        CompanyState::NoLimits,
+        CompanyState::InsufficientHistory,
+        CompanyState::Rejected,
+        CompanyState::Active,
+        CompanyState::Override,
+    ];
+
+    /// The state as shown and counted.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CompanyState::Disabled => "disabled",
+            CompanyState::NoLimits => "no_limits",
+            CompanyState::InsufficientHistory => "insufficient_history",
+            CompanyState::Rejected => "rejected",
+            CompanyState::Active => "active",
+            CompanyState::Override => "override",
+        }
+    }
+}
+
+/// Limits proposed by the agent or set by the owner, with why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedLimits {
+    /// The limits.
+    #[serde(flatten)]
+    pub limits: Limits,
+    /// Why these limits.
+    pub rationale: String,
+    /// What they are based on (URLs, documents, notes).
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// Who proposed them.
+    #[serde(default)]
+    pub proposed_by: Option<String>,
+}
+
+/// Where a version came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// Proposed by the preparing agent; checked against the history.
+    Agent,
+    /// Set by the owner; only the value ranges are checked.
+    Override,
+}
+
+impl Origin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Origin::Agent => "agent",
+            Origin::Override => "override",
+        }
+    }
+}
+
+/// A stored version of a company's limits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Version {
+    /// The row id.
+    pub id: i64,
+    /// The company's version number, from 1.
+    pub version: i32,
+    /// `agent` or `override`.
+    pub origin: String,
+    /// The limits.
+    pub limits: Limits,
+    /// Why.
+    pub rationale: String,
+    /// What they are based on.
+    pub sources: Value,
+    /// Who proposed them.
+    pub proposed_by: Option<String>,
+    /// When stored.
+    pub created_at: DateTime<Utc>,
+    /// `active`, `superseded`, `rejected`, `held` or `removed`.
+    pub status: String,
+    /// When the status last changed.
+    pub status_changed_at: DateTime<Utc>,
+}
+
+/// The result of storing a version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Stored {
+    /// The version.
+    pub version: Version,
+    /// Its checks.
+    pub report: CheckReport,
+}
+
+/// The active limits of one company, as the live path reads them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActiveLimits {
+    /// The version's row id.
+    pub version_id: i64,
+    /// The company's version number.
+    pub version: i32,
+    /// `agent` or `override`.
+    pub origin: String,
+    /// The limits.
+    pub limits: Limits,
+}
+
+/// Why a request about a company cannot be done.
+#[derive(Debug, thiserror::Error)]
+pub enum OrderError {
+    /// The company is not registered in signal.
+    #[error("{0}:{1} is not a registered company")]
+    Unregistered(String, String),
+    /// The company is not enabled for order trading.
+    #[error("{0}:{1} is not enabled")]
+    NotEnabled(String, String),
+    /// The company has no active override to remove.
+    #[error("{0}:{1} has no active override")]
+    NoOverride(String, String),
+    /// The limits fail the value-range checks.
+    #[error("the limits fail the value-range checks")]
+    OutOfRange(Box<CheckReport>),
+    /// A database failed.
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+/// The active limits by `(ticker, exchange_mic)`.
+pub type ActiveMap = HashMap<(String, String), ActiveLimits>;
+
+/// The active limits of every enabled company, in memory.
+#[derive(Debug, Clone, Default)]
+pub struct LimitsBook(Arc<RwLock<Arc<ActiveMap>>>);
+
+impl LimitsBook {
+    /// An empty book.
+    pub fn new() -> LimitsBook {
+        LimitsBook::default()
+    }
+
+    /// The active limits of `(ticker, exchange_mic)`, if the company is
+    /// enabled and has some.
+    pub fn get(&self, ticker: &str, exchange_mic: &str) -> Option<ActiveLimits> {
+        self.snapshot()
+            .get(&(ticker.to_owned(), exchange_mic.to_owned()))
+            .cloned()
+    }
+
+    /// Every company's active limits.
+    pub fn snapshot(&self) -> Arc<ActiveMap> {
+        Arc::clone(&self.0.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn set(&self, map: ActiveMap) {
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(map);
+    }
+}
+
+/// A company in the listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompanySummary {
+    /// The ticker.
+    pub ticker: String,
+    /// The exchange.
+    pub exchange_mic: String,
+    /// Whether it takes part.
+    pub enabled: bool,
+    /// Its state.
+    pub state: CompanyState,
+    /// Its active limits.
+    pub active: Option<Version>,
+}
+
+/// Everything about one company.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CompanyView {
+    /// The listing's fields.
+    #[serde(flatten)]
+    pub summary: CompanySummary,
+    /// Why it was disabled.
+    pub disabled_reason: Option<String>,
+    /// The newest version, whatever its status.
+    pub latest: Option<Version>,
+    /// The newest check of the newest version.
+    pub latest_check: Option<Value>,
+    /// The history as of now, with the cached minute-bar moves only.
+    pub history: History,
+}
+
+/// The order limits service.
+#[derive(Clone)]
+pub struct OrderLimits {
+    pool: PgPool,
+    signal: SignalSchedule,
+    sessions: SessionsCache,
+    bars: Option<Arc<dyn BarSource>>,
+    clock: Arc<dyn Clock>,
+    settings: OrderSettings,
+    book: LimitsBook,
+}
+
+const VERSION_COLUMNS: &str =
+    "id, ticker, exchange_mic, version, origin, currency, min_firm_value, \
+     min_framework_value, hold_minutes, fx_rates, rationale, sources, proposed_by, created_at, \
+     status, status_changed_at";
+
+fn version_of(row: &sqlx::postgres::PgRow) -> Result<Version, sqlx::Error> {
+    let currency: String = row.try_get("currency")?;
+    let fx: Value = row.try_get("fx_rates")?;
+    let fx_rates: Vec<FxRate> =
+        serde_json::from_value(fx).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    let hold: i32 = row.try_get("hold_minutes")?;
+    Ok(Version {
+        id: row.try_get("id")?,
+        version: row.try_get("version")?,
+        origin: row.try_get("origin")?,
+        limits: Limits {
+            currency: Currency::new(&currency)
+                .ok_or_else(|| sqlx::Error::Decode(format!("bad currency {currency}").into()))?,
+            min_firm_value: row.try_get("min_firm_value")?,
+            min_framework_value: row.try_get("min_framework_value")?,
+            hold_minutes: u32::try_from(hold).unwrap_or(0),
+            fx_rates,
+        },
+        rationale: row.try_get("rationale")?,
+        sources: row.try_get("sources")?,
+        proposed_by: row.try_get("proposed_by")?,
+        created_at: row.try_get("created_at")?,
+        status: row.try_get("status")?,
+        status_changed_at: row.try_get("status_changed_at")?,
+    })
+}
+
+fn move_horizons() -> Vec<Horizon> {
+    super::checks::HORIZONS
+        .iter()
+        .map(|(_, minutes)| Horizon::After(Duration::from_secs(u64::from(*minutes) * 60)))
+        .chain([Horizon::Close])
+        .collect()
+}
+
+impl OrderLimits {
+    /// The service on the analyst's `pool` and signal's read-only `signal`.
+    /// Without `bars`, histories use only the moves already cached.
+    pub fn new(
+        pool: PgPool,
+        signal: SignalSchedule,
+        sessions: SessionsCache,
+        bars: Option<Arc<dyn BarSource>>,
+        clock: Arc<dyn Clock>,
+        settings: OrderSettings,
+    ) -> OrderLimits {
+        OrderLimits {
+            pool,
+            signal,
+            sessions,
+            bars,
+            clock,
+            settings,
+            book: LimitsBook::new(),
+        }
+    }
+
+    /// The in-memory book of active limits.
+    pub fn book(&self) -> LimitsBook {
+        self.book.clone()
+    }
+
+    /// The settings.
+    pub fn settings(&self) -> &OrderSettings {
+        &self.settings
+    }
+
+    /// Reads the active limits of every enabled company into the book. On a
+    /// failed read the book keeps the last known limits.
+    pub async fn reload(&self) -> Result<usize, sqlx::Error> {
+        let sql = "SELECT v.* FROM order_limit_versions v
+             JOIN order_companies c ON c.ticker = v.ticker AND c.exchange_mic = v.exchange_mic
+             WHERE v.status = 'active' AND c.enabled";
+        let rows = match sqlx::query(sql).fetch_all(&self.pool).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                crate::metrics::order_limits_reload_failed();
+                return Err(error);
+            }
+        };
+        let mut map = HashMap::new();
+        for row in &rows {
+            let ticker: String = row.try_get("ticker")?;
+            let mic: String = row.try_get("exchange_mic")?;
+            match version_of(row) {
+                Ok(version) => {
+                    map.insert(
+                        (ticker, mic),
+                        ActiveLimits {
+                            version_id: version.id,
+                            version: version.version,
+                            origin: version.origin,
+                            limits: version.limits,
+                        },
+                    );
+                }
+                Err(error) => {
+                    warn!(%ticker, exchange_mic = %mic, %error, "cannot read active order limits; the company is left out");
+                }
+            }
+        }
+        let loaded = map.len();
+        self.book.set(map);
+        crate::metrics::order_limits_reloaded(self.clock.now(), loaded);
+        Ok(loaded)
+    }
+
+    /// Reloads the book every `refresh` until `shutdown` completes, and counts
+    /// the companies by state every minute.
+    pub async fn run_refresh(&self, shutdown: impl std::future::Future<Output = ()>) {
+        let mut shutdown = std::pin::pin!(shutdown);
+        let mut ticks: u64 = 0;
+        let per_minute = (60 / self.settings.refresh.as_secs().max(1)).max(1);
+        loop {
+            if let Err(error) = self.reload().await {
+                warn!(%error, "cannot read the active order limits; keeping the last known ones");
+            }
+            if ticks.is_multiple_of(per_minute) {
+                if let Err(error) = self.sweep().await {
+                    warn!(%error, "cannot count or sweep the order-trading companies");
+                }
+            }
+            ticks += 1;
+            tokio::select! {
+                () = &mut shutdown => return,
+                () = tokio::time::sleep(self.settings.refresh) => {}
+            }
+        }
+    }
+
+    /// Disables enabled companies that are no longer registered and updates
+    /// the companies-by-state gauge.
+    pub async fn sweep(&self) -> Result<(), OrderError> {
+        let enabled: Vec<(String, String)> =
+            sqlx::query_as("SELECT ticker, exchange_mic FROM order_companies WHERE enabled")
+                .fetch_all(&self.pool)
+                .await?;
+        for (ticker, mic) in enabled {
+            if !self.signal.is_registered(&ticker, &mic).await? {
+                self.disable(&ticker, &mic, "unregistered").await?;
+            }
+        }
+        let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        for company in self.companies().await? {
+            *counts.entry(company.state.as_str()).or_default() += 1;
+        }
+        crate::metrics::order_companies(&counts);
+        Ok(())
+    }
+
+    /// Enables a registered company. `Ok(false)` when it already was.
+    pub async fn enable(&self, ticker: &str, exchange_mic: &str) -> Result<bool, OrderError> {
+        if !self.signal.is_registered(ticker, exchange_mic).await? {
+            return Err(OrderError::Unregistered(ticker.into(), exchange_mic.into()));
+        }
+        let now = self.clock.now();
+        let changed = sqlx::query(
+            "INSERT INTO order_companies (ticker, exchange_mic, enabled, enabled_at, updated_at)
+             VALUES ($1, $2, TRUE, $3, $3)
+             ON CONFLICT (ticker, exchange_mic) DO UPDATE
+                 SET enabled = TRUE, enabled_at = $3, disabled_at = NULL,
+                     disabled_reason = NULL, updated_at = $3
+                 WHERE NOT order_companies.enabled",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(now)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0;
+        if changed {
+            info!(%ticker, %exchange_mic, "order trading enabled");
+            self.refresh_after_write().await;
+        }
+        Ok(changed)
+    }
+
+    /// Disables a company (`reason` `owner` or `unregistered`). Its versions
+    /// stay; its limits leave the book. `Ok(false)` when it was not enabled.
+    pub async fn disable(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        reason: &str,
+    ) -> Result<bool, OrderError> {
+        let now = self.clock.now();
+        let changed = sqlx::query(
+            "UPDATE order_companies
+             SET enabled = FALSE, disabled_at = $3, disabled_reason = $4, updated_at = $3
+             WHERE ticker = $1 AND exchange_mic = $2 AND enabled",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(now)
+        .bind(reason)
+        .execute(&self.pool)
+        .await?
+        .rows_affected()
+            > 0;
+        if changed {
+            info!(%ticker, %exchange_mic, %reason, "order trading disabled");
+            self.refresh_after_write().await;
+        }
+        Ok(changed)
+    }
+
+    async fn refresh_after_write(&self) {
+        if let Err(error) = self.reload().await {
+            warn!(%error, "cannot read the active order limits after a change; the refresh loop will");
+        }
+    }
+
+    async fn enabled(&self, ticker: &str, exchange_mic: &str) -> Result<bool, sqlx::Error> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT enabled FROM order_companies WHERE ticker = $1 AND exchange_mic = $2",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_optional(&self.pool)
+        .await?
+        .unwrap_or(false))
+    }
+
+    /// The company's order history as of `as_of`. With `fetch_moves`, the
+    /// minute-bar moves of included orders that are not cached yet are read
+    /// from the bar source and cached (a transient failure is not cached).
+    pub async fn history(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        as_of: DateTime<Utc>,
+        fetch_moves: bool,
+    ) -> Result<History, OrderError> {
+        let company = self.signal.company(ticker, exchange_mic).await?;
+        let home = company
+            .as_ref()
+            .and_then(|c| Currency::new(&c.currency))
+            .unwrap_or(Currency::SEK);
+        let announcements = self
+            .signal
+            .order_announcements(ticker, exchange_mic, as_of)
+            .await?;
+        let report_days = self
+            .signal
+            .report_reaction_days(ticker, exchange_mic, as_of)
+            .await?;
+        let mut moves = self.cached_moves(ticker, exchange_mic).await?;
+        let sessions = self.sessions.get();
+        let closed_by = |day| match sessions.day(exchange_mic, day) {
+            Day::Trading(window) => window.close <= as_of,
+            Day::Closed | Day::Unknown => false,
+        };
+        let history = assemble(as_of, home, &announcements, &report_days, &moves, closed_by);
+        let Some(bars) = self.bars.as_ref().filter(|_| fetch_moves) else {
+            return Ok(history);
+        };
+        let missing: Vec<(String, DateTime<Utc>)> = history
+            .included()
+            .filter(|row| row.value.is_some() && !moves.contains_key(&row.news_id))
+            .map(|row| (row.news_id.clone(), row.published_at))
+            .collect();
+        if missing.is_empty() {
+            return Ok(history);
+        }
+        let settings = SimSettings {
+            hold: Duration::from_secs(120 * 60),
+            horizons: move_horizons(),
+            close_buffer: self.settings.close_buffer,
+            retry_pause: Duration::from_secs(1),
+        };
+        for (news_id, published_at) in missing {
+            let trade = simulate(
+                bars.as_ref(),
+                &sessions,
+                ticker,
+                exchange_mic,
+                published_at,
+                &settings,
+            )
+            .await;
+            if trade.outcome == TradeOutcome::BarsError {
+                warn!(%ticker, %exchange_mic, %news_id, detail = ?trade.detail, "cannot read the minute bars after an order; tried again next time");
+                continue;
+            }
+            let post = PostMoves {
+                outcome: trade.outcome.as_str().to_owned(),
+                entry_at: trade.entry.map(|e| e.at),
+                moves: trade
+                    .observations
+                    .iter()
+                    .filter_map(|o| {
+                        Some(PostMove {
+                            horizon: o.horizon.clone(),
+                            at: o.observed_at?,
+                            pct: o.pnl_pct?,
+                        })
+                    })
+                    .collect(),
+            };
+            self.cache_moves(ticker, exchange_mic, &news_id, published_at, &post)
+                .await?;
+            moves.insert(news_id, post);
+        }
+        Ok(assemble(
+            as_of,
+            home,
+            &announcements,
+            &report_days,
+            &moves,
+            |day| match sessions.day(exchange_mic, day) {
+                Day::Trading(window) => window.close <= as_of,
+                Day::Closed | Day::Unknown => false,
+            },
+        ))
+    }
+
+    async fn cached_moves(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<HashMap<String, PostMoves>, sqlx::Error> {
+        let rows: Vec<(String, String, Option<DateTime<Utc>>, Value)> = sqlx::query_as(
+            "SELECT news_id, outcome, entry_at, moves FROM order_announcement_moves
+             WHERE ticker = $1 AND exchange_mic = $2",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(news_id, outcome, entry_at, moves)| {
+                let moves: Vec<PostMove> = serde_json::from_value(moves).ok()?;
+                Some((
+                    news_id,
+                    PostMoves {
+                        outcome,
+                        entry_at,
+                        moves,
+                    },
+                ))
+            })
+            .collect())
+    }
+
+    async fn cache_moves(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        news_id: &str,
+        published_at: DateTime<Utc>,
+        moves: &PostMoves,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO order_announcement_moves
+                 (news_id, ticker, exchange_mic, published_at, outcome, entry_at, moves, computed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (news_id) DO NOTHING",
+        )
+        .bind(news_id)
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(published_at)
+        .bind(&moves.outcome)
+        .bind(moves.entry_at)
+        .bind(serde_json::to_value(&moves.moves).unwrap_or(Value::Null))
+        .bind(self.clock.now())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Stores and checks limits the agent proposes for an enabled company;
+    /// they become active when every check passes (held while the owner's
+    /// override is active), else they are rejected and the active version
+    /// stays.
+    pub async fn propose(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        proposed: ProposedLimits,
+    ) -> Result<Stored, OrderError> {
+        if !self.enabled(ticker, exchange_mic).await? {
+            return Err(OrderError::NotEnabled(ticker.into(), exchange_mic.into()));
+        }
+        let now = self.clock.now();
+        let history = self.history(ticker, exchange_mic, now, true).await?;
+        let report = check(&proposed.limits, &history, &self.settings.checks);
+        self.store(ticker, exchange_mic, Origin::Agent, proposed, report)
+            .await
+    }
+
+    /// Sets the owner's override: it activates at once after the value-range
+    /// checks, without the history checks.
+    pub async fn set_override(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        proposed: ProposedLimits,
+    ) -> Result<Stored, OrderError> {
+        if !self.enabled(ticker, exchange_mic).await? {
+            return Err(OrderError::NotEnabled(ticker.into(), exchange_mic.into()));
+        }
+        let report = check_ranges(
+            &proposed.limits,
+            &self.settings.checks,
+            self.clock.now().date_naive(),
+        );
+        if !report.outcome.activates() {
+            crate::metrics::order_limit_checked(report.outcome.as_str());
+            return Err(OrderError::OutOfRange(Box::new(report)));
+        }
+        self.store(ticker, exchange_mic, Origin::Override, proposed, report)
+            .await
+    }
+
+    async fn lock_company(
+        tx: &mut Transaction<'_, Postgres>,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "SELECT 1 FROM order_companies WHERE ticker = $1 AND exchange_mic = $2 FOR UPDATE",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn store(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        origin: Origin,
+        proposed: ProposedLimits,
+        report: CheckReport,
+    ) -> Result<Stored, OrderError> {
+        let now = self.clock.now();
+        let mut tx = self.pool.begin().await?;
+        Self::lock_company(&mut tx, ticker, exchange_mic).await?;
+        let active_origin: Option<String> = sqlx::query_scalar(
+            "SELECT origin FROM order_limit_versions
+             WHERE ticker = $1 AND exchange_mic = $2 AND status = 'active'",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let status = if !report.outcome.activates() {
+            "rejected"
+        } else if origin == Origin::Agent && active_origin.as_deref() == Some("override") {
+            "held"
+        } else {
+            "active"
+        };
+        if status == "active" {
+            sqlx::query(
+                "UPDATE order_limit_versions SET status = 'superseded', status_changed_at = $3
+                 WHERE ticker = $1 AND exchange_mic = $2 AND status = 'active'",
+            )
+            .bind(ticker)
+            .bind(exchange_mic)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let next: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM order_limit_versions
+             WHERE ticker = $1 AND exchange_mic = $2",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_one(&mut *tx)
+        .await?;
+        let limits = &proposed.limits;
+        let row = sqlx::query(&format!(
+            "INSERT INTO order_limit_versions
+                 (ticker, exchange_mic, version, origin, currency, min_firm_value,
+                  min_framework_value, hold_minutes, fx_rates, rationale, sources, proposed_by,
+                  created_at, status, status_changed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $13)
+             RETURNING {VERSION_COLUMNS}"
+        ))
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(next)
+        .bind(origin.as_str())
+        .bind(limits.currency.as_str())
+        .bind(limits.min_firm_value)
+        .bind(limits.min_framework_value)
+        .bind(i32::try_from(limits.hold_minutes).unwrap_or(i32::MAX))
+        .bind(serde_json::to_value(&limits.fx_rates).unwrap_or(Value::Null))
+        .bind(&proposed.rationale)
+        .bind(serde_json::to_value(&proposed.sources).unwrap_or(Value::Null))
+        .bind(&proposed.proposed_by)
+        .bind(now)
+        .bind(status)
+        .fetch_one(&mut *tx)
+        .await?;
+        let version = version_of(&row)?;
+        Self::insert_check(&mut tx, version.id, now, &report).await?;
+        tx.commit().await?;
+        crate::metrics::order_limit_checked(report.outcome.as_str());
+        info!(
+            %ticker, %exchange_mic, version = version.version, origin = origin.as_str(),
+            outcome = report.outcome.as_str(), %status,
+            failed = ?report.failed().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            "order limits stored"
+        );
+        self.refresh_after_write().await;
+        Ok(Stored { version, report })
+    }
+
+    async fn insert_check(
+        tx: &mut Transaction<'_, Postgres>,
+        version_id: i64,
+        now: DateTime<Utc>,
+        report: &CheckReport,
+    ) -> Result<(), sqlx::Error> {
+        let count = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+        let (basis, horizon) = match &report.move_basis {
+            Some(MoveBasis::PostEntry { horizon }) => (Some("post_entry"), Some(horizon.clone())),
+            Some(MoveBasis::Daily) => (Some("daily"), None),
+            None => (None, None),
+        };
+        let failed: Vec<String> = report.failed().iter().map(|c| c.name.clone()).collect();
+        sqlx::query(
+            "INSERT INTO order_limit_checks
+                 (version_id, checked_at, as_of, outcome, in_sample, orders_total,
+                  orders_with_value, orders_bought, bar_orders, move_basis, move_horizon, moves,
+                  mean_move_pct, median_move_pct, worst_move_pct, largest_order, unconverted,
+                  exclusions, checks, failed)
+             VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                     $16, $17, $18, $19)",
+        )
+        .bind(version_id)
+        .bind(now)
+        .bind(report.as_of)
+        .bind(report.outcome.as_str())
+        .bind(count(report.orders_total))
+        .bind(count(report.orders_with_value))
+        .bind(count(report.orders_bought))
+        .bind(count(report.bar_orders))
+        .bind(basis)
+        .bind(horizon)
+        .bind(count(report.moves))
+        .bind(report.mean_move)
+        .bind(report.median_move)
+        .bind(report.worst_move)
+        .bind(report.largest_order)
+        .bind(count(report.unconverted))
+        .bind(serde_json::to_value(&report.exclusions).unwrap_or(Value::Null))
+        .bind(serde_json::to_value(&report.checks).unwrap_or(Value::Null))
+        .bind(&failed)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes the owner's override. The newest agent version whose checks
+    /// passed becomes active again; without one, nothing is active.
+    pub async fn remove_override(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<Option<Version>, OrderError> {
+        let now = self.clock.now();
+        let mut tx = self.pool.begin().await?;
+        Self::lock_company(&mut tx, ticker, exchange_mic).await?;
+        let removed = sqlx::query(
+            "UPDATE order_limit_versions SET status = 'removed', status_changed_at = $3
+             WHERE ticker = $1 AND exchange_mic = $2 AND status = 'active' AND origin = 'override'",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if removed == 0 {
+            return Err(OrderError::NoOverride(ticker.into(), exchange_mic.into()));
+        }
+        let restored = sqlx::query(&format!(
+            "UPDATE order_limit_versions SET status = 'active', status_changed_at = $3
+             WHERE id = (
+                 SELECT v.id FROM order_limit_versions v
+                 WHERE v.ticker = $1 AND v.exchange_mic = $2 AND v.origin = 'agent'
+                   AND v.status IN ('held', 'superseded')
+                   AND (SELECT c.outcome FROM order_limit_checks c WHERE c.version_id = v.id
+                        ORDER BY c.checked_at DESC, c.id DESC LIMIT 1) = 'passed'
+                 ORDER BY v.version DESC LIMIT 1)
+             RETURNING {VERSION_COLUMNS}"
+        ))
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let restored = restored.as_ref().map(version_of).transpose()?;
+        tx.commit().await?;
+        info!(%ticker, %exchange_mic, restored = ?restored.as_ref().map(|v| v.version), "order limits override removed");
+        self.refresh_after_write().await;
+        Ok(restored)
+    }
+
+    async fn versions(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<Vec<Version>, sqlx::Error> {
+        let rows = sqlx::query(&format!(
+            "SELECT {VERSION_COLUMNS} FROM order_limit_versions
+             WHERE ticker = $1 AND exchange_mic = $2 ORDER BY version DESC"
+        ))
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(version_of).collect()
+    }
+
+    async fn latest_check(&self, version_id: i64) -> Result<Option<Value>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT to_jsonb(c) FROM order_limit_checks c WHERE version_id = $1
+             ORDER BY checked_at DESC, id DESC LIMIT 1",
+        )
+        .bind(version_id)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    fn state(enabled: bool, versions: &[Version], latest_outcome: Option<&str>) -> CompanyState {
+        if !enabled {
+            return CompanyState::Disabled;
+        }
+        if let Some(active) = versions.iter().find(|v| v.status == "active") {
+            return if active.origin == "override" {
+                CompanyState::Override
+            } else {
+                CompanyState::Active
+            };
+        }
+        match latest_outcome {
+            None => CompanyState::NoLimits,
+            Some("insufficient_history") => CompanyState::InsufficientHistory,
+            Some(_) => CompanyState::Rejected,
+        }
+    }
+
+    async fn summary(
+        &self,
+        ticker: String,
+        exchange_mic: String,
+        enabled: bool,
+    ) -> Result<(CompanySummary, Option<Version>, Option<Value>), sqlx::Error> {
+        let versions = self.versions(&ticker, &exchange_mic).await?;
+        let latest = versions.first().cloned();
+        let latest_check = match &latest {
+            Some(version) => self.latest_check(version.id).await?,
+            None => None,
+        };
+        let outcome = latest_check
+            .as_ref()
+            .and_then(|c| c.get("outcome"))
+            .and_then(Value::as_str);
+        let state = Self::state(enabled, &versions, outcome);
+        let active = versions.into_iter().find(|v| v.status == "active");
+        Ok((
+            CompanySummary {
+                ticker,
+                exchange_mic,
+                enabled,
+                state,
+                active,
+            },
+            latest,
+            latest_check,
+        ))
+    }
+
+    /// Every company that was ever enabled, with its state.
+    pub async fn companies(&self) -> Result<Vec<CompanySummary>, sqlx::Error> {
+        let rows: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT ticker, exchange_mic, enabled FROM order_companies ORDER BY ticker, exchange_mic",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (ticker, mic, enabled) in rows {
+            out.push(self.summary(ticker, mic, enabled).await?.0);
+        }
+        Ok(out)
+    }
+
+    /// One company: state, active limits, latest checks and history (with
+    /// the cached minute-bar moves only). `None` if it was never enabled.
+    pub async fn company(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<Option<CompanyView>, OrderError> {
+        let row: Option<(bool, Option<String>)> = sqlx::query_as(
+            "SELECT enabled, disabled_reason FROM order_companies
+             WHERE ticker = $1 AND exchange_mic = $2",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((enabled, disabled_reason)) = row else {
+            return Ok(None);
+        };
+        let (summary, latest, latest_check) = self
+            .summary(ticker.to_owned(), exchange_mic.to_owned(), enabled)
+            .await?;
+        let history = self
+            .history(ticker, exchange_mic, self.clock.now(), false)
+            .await?;
+        Ok(Some(CompanyView {
+            summary,
+            disabled_reason,
+            latest,
+            latest_check,
+            history,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal::Decimal;
+
+    use super::*;
+
+    fn version(status: &str, origin: &str) -> Version {
+        Version {
+            id: 1,
+            version: 1,
+            origin: origin.into(),
+            limits: Limits {
+                currency: Currency::SEK,
+                min_firm_value: Decimal::ONE,
+                min_framework_value: None,
+                hold_minutes: 120,
+                fx_rates: Vec::new(),
+            },
+            rationale: String::new(),
+            sources: Value::Null,
+            proposed_by: None,
+            created_at: Utc::now(),
+            status: status.into(),
+            status_changed_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn states() {
+        let state = OrderLimits::state;
+        assert_eq!(
+            state(false, &[version("active", "agent")], None),
+            CompanyState::Disabled
+        );
+        assert_eq!(state(true, &[], None), CompanyState::NoLimits);
+        assert_eq!(
+            state(
+                true,
+                &[version("rejected", "agent")],
+                Some("insufficient_history")
+            ),
+            CompanyState::InsufficientHistory
+        );
+        assert_eq!(
+            state(true, &[version("rejected", "agent")], Some("failed")),
+            CompanyState::Rejected
+        );
+        assert_eq!(
+            state(
+                true,
+                &[version("rejected", "agent"), version("active", "agent")],
+                Some("failed")
+            ),
+            CompanyState::Active
+        );
+        assert_eq!(
+            state(true, &[version("active", "override")], None),
+            CompanyState::Override
+        );
+    }
+}
