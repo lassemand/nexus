@@ -7,6 +7,8 @@
 //! and (feature `postgres`) [`store_mappings`] writes one listing's mappings
 //! to a `companies` table that has the `name`, `mfn_slug` and `isin` columns.
 
+pub mod topic;
+
 use crate::asset::mic;
 use crate::generated::TickerRegistration;
 
@@ -21,7 +23,7 @@ pub struct Mappings {
     pub isin: Option<String>,
 }
 
-fn given(s: &str) -> Option<String> {
+pub(crate) fn given(s: &str) -> Option<String> {
     let s = s.trim();
     (!s.is_empty()).then(|| s.to_string())
 }
