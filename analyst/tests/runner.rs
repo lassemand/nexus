@@ -425,7 +425,8 @@ async fn every_state_change_emits_the_full_trade_with_a_rising_version() {
 fn open_trade(entry_at: DateTime<Utc>) -> StoredTrade {
     StoredTrade {
         id: 1,
-        decision_id: 1,
+        decision_id: Some(1),
+        order_decision_id: None,
         news_id: "n1".into(),
         ticker: "AAA".into(),
         exchange_mic: "XSTO".into(),

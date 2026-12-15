@@ -25,7 +25,9 @@ use analyst::metrics::{
     RUN_BUCKETS, RUN_SECONDS, TEST_RUN_BUCKETS, TEST_RUN_SECONDS,
 };
 use analyst::notes::run_consumer;
+use analyst::orders::consumer::run_order_consumer;
 use analyst::orders::limits::{OrderLimits, OrderSettings};
+use analyst::orders::live::{OrderProcessor, PgOrderStore};
 use analyst::pause::{ClaudePause, PauseSettings};
 use analyst::profile::admin as profile_admin;
 use analyst::profile::dynamic::DynamicPlanner;
@@ -105,6 +107,14 @@ async fn main() -> Result<()> {
             (LOAD_SECONDS, LOAD_BUCKETS),
             (RELEASE_TO_DECISION_SECONDS, RELEASE_BUCKETS),
             (PUBLISH_TO_DECISION_SECONDS, PUBLISH_BUCKETS),
+            (
+                analyst::metrics::ORDER_PUBLISH_TO_DECISION_SECONDS,
+                PUBLISH_BUCKETS,
+            ),
+            (
+                analyst::metrics::ORDER_RECEIPT_TO_ENTRY_SECONDS,
+                analyst::metrics::ORDER_ENTRY_BUCKETS,
+            ),
             (ENTRY_DELAY_SECONDS, ENTRY_DELAY_BUCKETS),
             (QUOTE_LATENESS_SECONDS, LATENESS_BUCKETS),
             (QUOTE_AGE_SECONDS, QUOTE_AGE_BUCKETS),
@@ -119,6 +129,7 @@ async fn main() -> Result<()> {
     .await?;
     analyst::metrics::describe();
     analyst::metrics::describe_releases();
+    analyst::metrics::describe_orders();
     analyst::metrics::describe_trades();
     analyst::metrics::quote_stream_connected(false);
     analyst::metrics::watched_instruments(0);
@@ -218,6 +229,8 @@ async fn main() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("cannot create the bars client: {error}"))?;
     let order_bars = HttpBarSource::new(&config.saxo_quotes_url)
         .map_err(|error| anyhow::anyhow!("cannot create the bars client: {error}"))?;
+    let book = QuoteBook::new(clock.clone(), config.quote_stream_heartbeat_timeout);
+    let order_store_pool = order_pool.clone();
     let order_limits = OrderLimits::new(
         order_pool,
         signal.clone(),
@@ -229,7 +242,8 @@ async fn main() -> Result<()> {
             refresh: config.order_limits_refresh,
             close_buffer: config.close_buffer,
         },
-    );
+    )
+    .with_quote_book(book.clone());
     let pause = Arc::new(ClaudePause::new(
         store.clone(),
         clock.clone(),
@@ -425,6 +439,9 @@ async fn main() -> Result<()> {
     let sink = KafkaDecisionSink::new(&config.kafka_brokers, &config.decisions_topic)
         .context("cannot create the decisions producer")?;
     sessions.reload(&calendar_pool).await;
+    if let Err(error) = order_limits.sweep().await {
+        error!(%error, "cannot read the order-trading companies at startup; the refresh loop retries");
+    }
     match order_limits.reload().await {
         Ok(active) => info!(active, "active order limits loaded"),
         Err(error) => {
@@ -435,7 +452,6 @@ async fn main() -> Result<()> {
         .context("cannot create the trades producer")?;
     let quotes = HttpQuoteSource::new(&config.saxo_quotes_url)
         .map_err(|error| anyhow::anyhow!("cannot create the quote client: {error}"))?;
-    let book = QuoteBook::new(clock.clone(), config.quote_stream_heartbeat_timeout);
     let runner = TradeRunner::new(
         Arc::new(store.clone()),
         sessions.clone(),
@@ -457,6 +473,19 @@ async fn main() -> Result<()> {
         .await
         .context("cannot reschedule the open simulated trades")?;
     info!(resumed, "open simulated trades rescheduled");
+    let orders = Arc::new(OrderProcessor::new(
+        order_limits.book(),
+        Arc::new(PgOrderStore::new(order_store_pool)),
+        Arc::new(runner.clone()),
+        clock.clone(),
+        config.max_release_age,
+        config.hold,
+    ));
+    let recent = orders
+        .load_recent()
+        .await
+        .context("cannot read the recent order decisions")?;
+    info!(recent, "recent order decisions loaded");
     let releases = Arc::new(
         ReleaseProcessor::new(
             store,
@@ -520,6 +549,18 @@ async fn main() -> Result<()> {
         .await
         {
             error!(%error, "release consumer stopped");
+        }
+    };
+    let order_consumer = async {
+        if let Err(error) = run_order_consumer(
+            &config.kafka_brokers,
+            &config.special_events_topic,
+            Arc::clone(&orders),
+            stopped(stop_rx.clone()),
+        )
+        .await
+        {
+            error!(%error, "order consumer stopped");
         }
     };
     let calendars = sessions.run_reload(calendar_pool, stopped(stop_rx.clone()));
@@ -619,6 +660,7 @@ async fn main() -> Result<()> {
         release_consumer,
         calendars,
         order_limits.run_refresh(stopped(stop_rx.clone())),
+        order_consumer,
         quote_stream,
         watch_list
     );

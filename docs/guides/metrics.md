@@ -416,6 +416,21 @@ state: `disabled`, `no_limits`, `insufficient_history`, `rejected`, `active` and
 companies with active limits in memory, and `analyst_order_limits_reload_failures_total` counts failed reads (the last known
 limits are kept). See `analyst/README.md`, "Order limits".
 
+## analyst order trades
+
+The order path (NEX-351, `analyst/README.md`, "Order trades"), kept apart from the report metrics.
+`analyst_order_decisions_total{decision}` counts the stored order decisions (`buy`, `no_buy`,
+`undetermined`, `no_limits`, `stale`, `language_version`). `analyst_order_events_total{outcome}`
+counts the `special.events` messages the order consumer saw: `decided`, `upgraded`, `duplicate`,
+`not_an_order` and `ignored_<reason>`. `analyst_order_publish_to_decision_seconds` (histogram, 0.5 s to
+30 min) is the time from MFN publishing an announcement to its decision;
+`analyst_order_receipt_to_entry_seconds` (histogram, 0.1 ms to 1 s; budget 50 ms at p99) the time
+from consuming the message to the hand-off returning, which is when the entry quote is read from
+the quote book for an announcement inside trading hours with a healthy stream.
+`analyst_order_trades_total{status,shadow}` counts order trades by final status; they are never in
+`analyst_sim_trades_total` or `analyst_entry_delay_seconds`. Quote metrics (`analyst_quotes_total`,
+quote age and lateness) describe the quote feed and include order trades.
+
 ## conductor Claude credential
 
 | Metric | Labels | Meaning |

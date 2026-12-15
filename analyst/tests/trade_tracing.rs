@@ -279,7 +279,8 @@ async fn an_entry_that_never_comes_is_an_error_span_with_every_attempt() {
 fn open_trade(entry_at: DateTime<Utc>, traceparent: &str) -> StoredTrade {
     StoredTrade {
         id: 1,
-        decision_id: 1,
+        decision_id: Some(1),
+        order_decision_id: None,
         news_id: "n1".into(),
         ticker: "AAA".into(),
         exchange_mic: "XSTO".into(),

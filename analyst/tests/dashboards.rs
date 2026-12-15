@@ -276,3 +276,45 @@ async fn test_rows_never_reach_the_live_prep_dashboard(pool: PgPool) {
         }
     }
 }
+
+/// An order announcement's trade (NEX-351) never reaches the report
+/// dashboard: every panel joins `sim_trades` on its report `decision_id`.
+#[sqlx::test]
+async fn order_trades_never_reach_the_report_dashboard(pool: PgPool) {
+    let order: i64 = sqlx::query_scalar(
+        "INSERT INTO order_decisions (news_id, ticker, exchange_mic, published_at, received_at,
+            decided_at, decision, reason)
+         VALUES ('order-1', 'AAA', 'XSTO', now(), now(), now(), 'buy', 'at_or_above_limit')
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("order decision");
+    sqlx::query(
+        "INSERT INTO sim_trades (order_decision_id, ticker, exchange_mic, decision, shadow,
+            published_at, hold_minutes, status, entry_ask, exit_bid, pnl_per_share, pnl_pct)
+         VALUES ($1, 'AAA', 'XSTO', 'buy', false, now(), 60, 'closed', 100, 110, 10, 10)",
+    )
+    .bind(order)
+    .execute(&pool)
+    .await
+    .expect("order trade");
+    for (title, sql) in queries(&dashboard(PREP)) {
+        let rows = sqlx::query(&plain(&sql, 0))
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{title}: {e}"));
+        let count_panel = rows.len() == 1 && rows[0].columns().len() == 1;
+        if count_panel {
+            if let Ok(Some(count)) = rows[0].try_get::<Option<i64>, _>(0) {
+                assert_eq!(count, 0, "{title} counts an order trade");
+            }
+        } else {
+            assert!(
+                rows.is_empty(),
+                "{title} shows an order trade: {} rows",
+                rows.len()
+            );
+        }
+    }
+}
