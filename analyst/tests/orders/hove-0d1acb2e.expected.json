@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "4000000",
+      "currency": "DKK"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "six orders of the week, total more than DKK 4.000.000"
+}

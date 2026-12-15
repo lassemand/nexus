@@ -1,0 +1,12 @@
+{
+  "kind": "intent",
+  "values": [
+    {
+      "amount": "2600000000",
+      "currency": "DKK"
+    }
+  ],
+  "stated_value": false,
+  "holdout": true,
+  "note": "awarded, voluntary standstill period"
+}

@@ -1,0 +1,12 @@
+{
+  "kind": "negative",
+  "values": [
+    {
+      "amount": "467500000",
+      "currency": "SEK"
+    }
+  ],
+  "stated_value": false,
+  "holdout": true,
+  "note": "order backlog reduced by 467,5 MSEK"
+}

@@ -1,0 +1,16 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "23000000",
+      "currency": "SEK"
+    },
+    {
+      "amount": "2100000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": true,
+  "holdout": true,
+  "note": "signed contract extensions"
+}

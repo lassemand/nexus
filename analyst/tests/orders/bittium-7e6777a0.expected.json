@@ -1,0 +1,12 @@
+{
+  "kind": "intent",
+  "values": [
+    {
+      "amount": "25600000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "authorisation to start the procurement"
+}

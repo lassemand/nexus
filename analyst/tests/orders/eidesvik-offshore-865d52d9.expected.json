@@ -1,0 +1,7 @@
+{
+  "kind": "option",
+  "values": [],
+  "stated_value": false,
+  "holdout": false,
+  "note": "expects the customer to exercise an extension option"
+}

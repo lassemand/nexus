@@ -30,6 +30,7 @@ pub mod matching;
 pub mod metrics;
 pub mod notes;
 pub mod offsets;
+pub mod orders;
 pub mod pause;
 pub mod pnl;
 pub mod prep_watch;

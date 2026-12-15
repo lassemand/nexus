@@ -1,0 +1,12 @@
+{
+  "kind": "intent",
+  "values": [
+    {
+      "amount": "30000000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "preparing a framework agreement"
+}

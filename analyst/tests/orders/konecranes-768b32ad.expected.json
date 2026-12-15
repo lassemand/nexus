@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "51200000",
+      "currency": "USD"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "\"dollaria\" without a currency code: the currency is not certain, so no stated value"
+}

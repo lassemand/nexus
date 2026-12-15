@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "450000000",
+      "currency": "DKK"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "first phase signed without a value; the 450 mio. is an intended second phase"
+}

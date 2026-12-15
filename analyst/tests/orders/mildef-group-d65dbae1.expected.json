@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "320000000",
+      "currency": "SEK"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "call-off 320 MSEK under an earlier 2.8 billion framework"
+}

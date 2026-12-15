@@ -1,0 +1,16 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "10400000",
+      "currency": "SEK"
+    },
+    {
+      "amount": "10000000",
+      "currency": "SEK"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "tagged sv, written in English; title 10 MSEK, text 10,4 MSEK"
+}

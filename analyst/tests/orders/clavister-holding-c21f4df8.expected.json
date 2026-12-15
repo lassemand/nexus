@@ -1,0 +1,12 @@
+{
+  "kind": "intent",
+  "values": [
+    {
+      "amount": "20000000",
+      "currency": "SEK"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "final negotiations, estimated 20-40 MSEK: lower end"
+}

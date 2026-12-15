@@ -19,6 +19,8 @@ This crate holds:
   `nexus expect` and wakes the scheduler;
 * the **launcher** (`KubeLauncher`) and the **Job watcher** (`PrepWatcher`): start each
   preparation as a Kubernetes Job and tell the scheduler how it ended (below);
+* the **order parser** (`orders::parse_order`): reads an order announcement's kind and value,
+  deterministically (below, "Order announcements");
 * the **API** (`api`, on `API_PORT`): `/healthz`, `/readyz` and `POST /kernels`, where a
   Job uploads its kernel, and the **validator** (`acceptance`) that accepts or rejects it
   (below).
@@ -714,6 +716,141 @@ Metrics: `analyst_test_runs_total{outcome}` (`done`, `rejected`, `failed`, `rate
 preparation that hit the Claude usage limit) and `analyst_test_run_seconds`.
 Every step runs in its own root span with `nexus.test_run_id`, never linked to a live release's trace; a
 test upload is not counted in the live `analyst_kernel_*` metrics.
+
+## Order announcements
+
+`analyst::orders::parse_order` reads a company announcement (title, text, language tag and
+the listing country's currency) and says whether it is an order, of what kind, and its
+value. It is plain code, no AI: the same function reads past announcements when a company's
+limits are prepared and live ones when deciding, so the two cannot differ. It is pure (no
+I/O, no clock, no database) and amounts are `rust_decimal::Decimal`, never floats. Of a
+`company_announcement` on `special.events`, the title is `description` and the body `text`;
+both are read, because the value is often only in the title. At most 2 KiB of the title and
+64 KiB of the text are read.
+
+A wrong value is worse than no value (a value read a thousand times too large causes a false
+buy), so anything unclear gives `value: None` with a `reason`.
+
+```rust
+use analyst::orders::{parse_order, Currency, OrderInput, Parsed};
+
+let parsed = parse_order(&OrderInput { title, text, lang: Some("sv"), home_currency: Currency::SEK });
+// Parsed::NotAnOrder, or Parsed::Order(Order { kind, value: Option<Money>, evidence, reason })
+```
+
+| Kind | Meaning |
+|---|---|
+| `firm` | A signed or received order or contract with committed value; also an exercised option or option year. |
+| `framework` | A framework agreement or a maximum ("up to", "potential value", a standing offer). Customers need not buy the full amount. |
+| `option` | Only options or extensions that are not yet exercised ("expected contract extension"). |
+| `intent` | Letter of intent, selected or preferred supplier, negotiations, an award still in its standstill or appeal period, an authorisation to start a procurement. |
+| `negative` | A cancelled, reduced or postponed order (the value is the cancelled amount). |
+
+`reason` is one of `no_amount`, `ambiguous_value`, `unclear_number`, `unknown_currency`,
+`option_included`, `invalid_amount`, `languages_disagree`. `evidence` is the sentence the value
+came from. `Parsed` serialises to JSON with `"result": "not_an_order" | "order"` and the amount
+as a decimal string.
+
+### Rules
+
+Code: `src/orders/` (`money.rs` numbers and currencies, `text.rs` sentences and words,
+`parse.rs` the rules, `sv.rs`, `da.rs`, `fi.rs`, `en.rs` the word lists, in the stem style of
+`profile/events.rs`, plus `~stem` for a part of a compound such as `ordervärdet`). Nothing in
+it names a company.
+
+* **Numbers.** `1,8` and `1.8` are decimals; `1 800 000` (also with non-breaking or thin
+  spaces), `1.800.000` and `1,800,000` are thousands; `1.800,5` and `1 351,4` mix the two. A
+  separator followed by exactly three digits is a thousands separator only if the rest of the
+  number agrees: a lone `1,800` or `1.950` is unclear, and gives `unclear_number` unless the
+  same amount is also written clearly (`1,95 mia. kr.` in the title and `1.950 mio. kr.` in the
+  text). Scales: `MSEK`, `SEKm`, `mkr`, `mdkr`, `miljoner kronor`, `mio. kr.`, `mia.`,
+  `milliarder`, `milj. euroa`, `miljoonaa`, `Me`, `MEUR`, `MUSD`, `TSEK`, `million`, `billion`,
+  `bn`, `miljard`, and "one/en/yksi ... billion". Zero, negative (`-3,2 MSEK`) and overflowing
+  amounts are `invalid_amount`; nothing panics (a property test feeds arbitrary strings).
+* **Currencies.** ISO codes, `€`, `£`, `euro`/`euroa`/`euron`. `kr`, `kronor`, `kroner` mean the
+  caller's `home_currency` if it is a krona (SEK, DKK, NOK, ISK), else `unknown_currency`;
+  `svenska kronor`/`danske kroner` name theirs. `$` and `dollars`/`dollaria` are USD only when
+  the text also writes `USD` (or `US dollar`); otherwise `unknown_currency`.
+* **Ranges and qualifiers.** `20 till 40 MSEK`, `EUR 50-80 million`, `between 50 and 80`: the
+  lower end. `more than`/`över`/`over`/`yli`/`drygt` X: X. `up to`/`upp till`/`op til`/`enintään`
+  X: X, and the order is a `framework`.
+* **Which amount.** Every amount gets a role from the nearest telling word before it (within
+  the sentence): the order (`order`, `kontrakt`, `ordre`, `tilaus`, `sopimus`, `uppdrag`, ...),
+  the company's own share of a joint contract (`andel`, `osuus`), a framework, an option,
+  revenue, backlog or order intake, earlier or original orders, profit/prices/costs/budgets, or a
+  yearly rate (`årsvolym`, `per year`). Words right after it count too (`10,4 M€ sisältäen ...
+  option`, `4,4 M€:n suuruisen option`). Equal amounts, the same amount in two currencies
+  (`8 MEUR (89.1 MSEK)`, `USD 10 million, approximately SEK 105 million`) and a title amount
+  within 5% of a text amount (`10 MSEK` / `10,4 MSEK`) are one candidate; a candidate any of whose
+  mentions is an option, includes options, is revenue, backlog, a financial figure or a yearly
+  rate is dropped. The candidates left are the order's (and, in the title, amounts with no
+  telling word); amounts in sentences about value or in the lead count only if there are no
+  others. An own share beats the project total; a committed amount beats an "up to" one in a
+  firm order. One candidate is the value, in the caller's currency when it is given in two;
+  two or more are `ambiguous_value`. So a firm part plus an option part returns the firm part,
+  and a total that only includes options gives `option_included`.
+* **Not orders.** Titles about reports (interim, quarterly, annual, Q1-Q4, business reviews),
+  order intake or backlog figures, buybacks, share issues, loans and financing, acquisitions
+  and divestments, court cases, judgements and arbitration, incentive programmes and
+  meetings; releases where the company is the buyer (it exercises a charter option itself,
+  "security of supply"); partnerships and licences without an order word; and anything with
+  no order word in the title or the first three sentences of at least 8 words.
+* **Kind**, in this order: cancelled/reduced/postponed next to an order word in the title or
+  first sentence is `negative`; an intent word in the title or lead, or a standstill or appeal
+  period anywhere, is `intent`, unless the title or lead names the final contract; an expected
+  extension or option not yet exercised is `option`; a received order (`order`, `ordre`,
+  `tilaus`, `beställning`, `avrop`, `call-off`) in the title is `firm`; a framework word in the
+  title is `framework`; a received order in the first sentence is `firm`; a framework word in the
+  lead is `framework`; anything else is `firm`. An exercised option (`exercised`, `utnyttjat`,
+  `lösts ut`, `udnyttet`, `lunastettu`, "continues") makes its option amounts the order's.
+* **Language.** The tag is only a hint: the language is detected from stop words, because
+  tags are sometimes wrong (an English release tagged `fi`). Its word lists are read together
+  with the English ones. With no stop words at all, the tagged language is used, or, with no
+  tag, each language alone; if they disagree, the order has no value (`languages_disagree`).
+
+**Latency.** Under 5 ms on a 20 KB release in a release build
+(`cargo test --release -p analyst --test orders a_20_kb -- --nocapture`): 0.4 ms (worst of 20 runs;
+1.5 ms while other builds ran on the machine); 2.5 ms in a debug build, where the test allows 250 ms.
+
+### Accuracy
+
+`tests/orders/` holds 91 real announcements from 43 companies, taken from MFN's public feed
+(`mfn.se/all/a/<slug>.json`), each trimmed of its attachment list, with the hand-checked result
+beside it (`<company>-<id>.release.json`, `<company>-<id>.expected.json`: kind, the accepted
+values, whether the release states the order's value, holdout). By the language of the text:
+26 Swedish, 21 Danish, 21 Finnish and 23 English (three are tagged with the wrong language on
+MFN); 24 are not orders; kinds: 38 firm, 9 framework, 10 intent, 9 negative, 1 option. A
+"stated value" is one order value in a certain currency (31 firm orders); two separate orders in
+one release, or an amount in "dollars" without `USD`, are not.
+
+`tests/orders.rs` asserts that **no value is wrong** (every value read is one of the accepted
+ones) and that **at least 80% of the firm orders with a stated value are read**; it prints the
+report (`cargo test -p analyst --test orders -- --nocapture`).
+
+The fixtures were chosen and labelled before the rules were written (commit "order announcement
+fixtures ..."), and a third of them, by SHA-256 of the news id, was set aside:
+
+| Set | Releases | Kind right | Not-orders right | Wrong values | Firm with a stated value read |
+|---|---|---|---|---|---|
+| Tuned on | 58 | 58 | 15/15 | 0 | 16/17 (94%) |
+| Holdout, first run | 33 | 31 | 9/9 | 0 | 11/14 (79%) |
+| Holdout, after two general fixes | 33 | 33 | 9/9 | 0 | 13/14 (93%) |
+| All | 91 | 91 | 24/24 | 0 | 29/31 (94%) |
+
+The first holdout run is the honest figure. Its misses were releases that name the order only
+with a weak word (`sopimus`, `projekt`) and the amount in the title or lead, and an MFN header
+(`date | Company | Investor news`) that took the place of the lead; both fixes are general, but
+the holdout was seen. During tuning one label was corrected (a Danish contract sum written
+`3,7 milliarder` that the labelling search missed), and two firm orders were marked as having
+no stated value when that definition was written down (two separate orders in one release;
+"dollaria" without `USD`); both are still asserted to give no wrong value. The two firm orders not read are both left
+undetermined, never wrong: six orders of a week with a combined total, and a value given with a
+second figure "at standard metal prices".
+
+Known limits: real announcements of an option that is not yet exercised are rare (one in
+about 75,000 MFN releases searched), so the `option` kind rests on one real release and the unit
+tests. Norwegian releases are read with the Danish and English lists. PDFs and attachments are
+not read.
 
 ## Notes
 

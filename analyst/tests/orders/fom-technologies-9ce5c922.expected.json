@@ -1,0 +1,7 @@
+{
+  "kind": "firm",
+  "values": [],
+  "stated_value": false,
+  "holdout": false,
+  "note": "orders without a value"
+}

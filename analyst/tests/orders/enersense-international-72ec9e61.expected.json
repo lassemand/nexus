@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "4000000",
+      "currency": "EUR"
+    }
+  ],
+  "stated_value": true,
+  "holdout": true,
+  "note": "tagged en, written in Finnish; exercised option year"
+}

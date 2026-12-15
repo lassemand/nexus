@@ -1,0 +1,16 @@
+{
+  "kind": "negative",
+  "values": [
+    {
+      "amount": "3700000000",
+      "currency": "SEK"
+    },
+    {
+      "amount": "297000000",
+      "currency": "GBP"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "contract cancelled"
+}

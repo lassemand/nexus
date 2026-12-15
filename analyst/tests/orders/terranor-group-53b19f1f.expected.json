@@ -1,0 +1,12 @@
+{
+  "kind": "framework",
+  "values": [
+    {
+      "amount": "400000000",
+      "currency": "SEK"
+    }
+  ],
+  "stated_value": false,
+  "holdout": false,
+  "note": "framework, 400-600 total and 50-75 a year"
+}

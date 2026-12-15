@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "1000000000",
+      "currency": "DKK"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "expected to exceed one billion kroner"
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "intent",
+  "values": [],
+  "stated_value": false,
+  "holdout": false,
+  "note": "selected as supplier"
+}
