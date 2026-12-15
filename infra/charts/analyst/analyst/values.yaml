@@ -1,6 +1,6 @@
 image:
   repository: "lmapwns/nexus"
-  tag: "0.32.6"
+  tag: "0.33.0"
 # Never more than 1: the trade timers are in-process, so a second replica would double
 # the quotes. 0 stops the analyst (its Jobs, releases and trades).
 replicaCount: 1
