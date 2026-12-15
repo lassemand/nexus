@@ -841,7 +841,9 @@ The first holdout run is the honest figure. Its misses were releases that name t
 with a weak word (`sopimus`, `projekt`) and the amount in the title or lead, and an MFN header
 (`date | Company | Investor news`) that took the place of the lead; both fixes are general, but
 the holdout was seen. During tuning one label was corrected (a Danish contract sum written
-`3,7 milliarder` that the labelling search missed). The two firm orders not read are both left
+`3,7 milliarder` that the labelling search missed), and two firm orders were marked as having
+no stated value when that definition was written down (two separate orders in one release;
+"dollaria" without `USD`); both are still asserted to give no wrong value. The two firm orders not read are both left
 undetermined, never wrong: six orders of a week with a combined total, and a value given with a
 second figure "at standard metal prices".
 
