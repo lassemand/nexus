@@ -108,6 +108,7 @@ pub struct ProfileTriggers {
     dynamic_enabled: bool,
     pause: Option<Arc<crate::pause::ClaudePause>>,
     launcher: Option<Arc<dyn ProfileLauncher>>,
+    order_limits: Option<crate::orders::limits::OrderLimits>,
 }
 
 /// The `detail` of a run cancelled because its company was unregistered.
@@ -133,7 +134,17 @@ impl ProfileTriggers {
             dynamic_enabled: false,
             pause: None,
             launcher: None,
+            order_limits: None,
         }
+    }
+
+    /// Lets an unregistration also disable the company's order trading.
+    pub fn with_order_limits(
+        mut self,
+        order_limits: crate::orders::limits::OrderLimits,
+    ) -> ProfileTriggers {
+        self.order_limits = Some(order_limits);
+        self
     }
 
     /// Lets an unregistration delete the Jobs of the company's running runs.
@@ -254,6 +265,14 @@ impl ProfileTriggers {
         exchange_mic: &str,
     ) -> Result<RegistrationOutcome, sqlx::Error> {
         let now = self.clock.now();
+        if let Some(order_limits) = &self.order_limits {
+            if let Err(error) = order_limits
+                .disable(ticker, exchange_mic, "unregistered")
+                .await
+            {
+                warn!(%ticker, %exchange_mic, %error, "cannot disable the order trading of an unregistered company; the sweep will");
+            }
+        }
         let cancelled = self
             .store
             .cancel_company_profile_runs(ticker, exchange_mic, COMPANY_UNREGISTERED, now)

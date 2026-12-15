@@ -315,6 +315,61 @@ impl SignalSchedule {
         .await
     }
 
+    /// The company's announcements published at or before `as_of`, oldest
+    /// first, with their text and stored daily reaction, for the order history
+    /// (language twins are one row, English preferred).
+    pub async fn order_announcements(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        as_of: DateTime<Utc>,
+    ) -> Result<Vec<crate::orders::history::PastAnnouncement>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT source_id AS news_id, COALESCE(lang, '') AS lang,
+                    COALESCE(description, '') AS title, COALESCE(body_text, '') AS text,
+                    occurred_at AS published_at, release_session, reaction_date,
+                    move_pct, data_status, needs_review
+             FROM special_events
+             WHERE ticker = $1 AND exchange_mic = $2
+               AND status = 'occurred'
+               AND event_type = 'company_announcement'
+               AND source = 'mfn'
+               AND source_id IS NOT NULL
+               AND occurred_at <= $3
+             ORDER BY occurred_at, id",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(as_of)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// The reaction days of the company's quarterly and annual reports
+    /// published at or before `as_of` (corrections too: they move the price
+    /// the same day).
+    pub async fn report_reaction_days(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        as_of: DateTime<Utc>,
+    ) -> Result<Vec<NaiveDate>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT reaction_date FROM special_events
+             WHERE ticker = $1 AND exchange_mic = $2
+               AND status = 'occurred'
+               AND event_type IN ('quarterly_report', 'annual_report')
+               AND reaction_date IS NOT NULL
+               AND occurred_at <= $3
+             ORDER BY reaction_date",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(as_of)
+        .fetch_all(&self.pool)
+        .await
+    }
+
     /// The company's newest annual and newest interim report release (no
     /// corrections): every language copy published on the newest day of its kind.
     pub async fn latest_reports(

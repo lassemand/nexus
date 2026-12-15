@@ -25,6 +25,7 @@ use analyst::metrics::{
     RUN_BUCKETS, RUN_SECONDS, TEST_RUN_BUCKETS, TEST_RUN_SECONDS,
 };
 use analyst::notes::run_consumer;
+use analyst::orders::limits::{OrderLimits, OrderSettings};
 use analyst::pause::{ClaudePause, PauseSettings};
 use analyst::profile::admin as profile_admin;
 use analyst::profile::dynamic::DynamicPlanner;
@@ -145,6 +146,7 @@ async fn main() -> Result<()> {
 
     let clock = Arc::new(SystemClock);
     let wake = Arc::new(Notify::new());
+    let order_pool = pool.clone();
     let store = Store::new(pool);
     let retention_store = store.clone();
     let retention_clock = clock.clone();
@@ -214,6 +216,20 @@ async fn main() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("cannot create the MFN client: {error}"))?;
     let bars = HttpBarSource::new(&config.saxo_quotes_url)
         .map_err(|error| anyhow::anyhow!("cannot create the bars client: {error}"))?;
+    let order_bars = HttpBarSource::new(&config.saxo_quotes_url)
+        .map_err(|error| anyhow::anyhow!("cannot create the bars client: {error}"))?;
+    let order_limits = OrderLimits::new(
+        order_pool,
+        signal.clone(),
+        sessions.clone(),
+        Some(Arc::new(order_bars)),
+        clock.clone(),
+        OrderSettings {
+            checks: config.order_checks.clone(),
+            refresh: config.order_limits_refresh,
+            close_buffer: config.close_buffer,
+        },
+    );
     let pause = Arc::new(ClaudePause::new(
         store.clone(),
         clock.clone(),
@@ -273,6 +289,7 @@ async fn main() -> Result<()> {
         .with_dynamic_enabled(config.profile_dynamic_enabled)
         .with_pause(Arc::clone(&pause))
         .with_launcher(Arc::clone(&profile_launcher))
+        .with_order_limits(order_limits.clone())
     });
     let dynamic_profiles = profile_triggers.is_some() && config.profile_dynamic_enabled;
     let profile_planner = if dynamic_profiles {
@@ -391,6 +408,7 @@ async fn main() -> Result<()> {
                 store.clone(),
             ));
     }
+    let admin_router = admin_router.merge(analyst::orders::admin::router(order_limits.clone()));
     let admin_shutdown = stopped(stop_rx.clone());
     let admin = tokio::spawn(async move {
         if let Err(error) =
@@ -407,6 +425,12 @@ async fn main() -> Result<()> {
     let sink = KafkaDecisionSink::new(&config.kafka_brokers, &config.decisions_topic)
         .context("cannot create the decisions producer")?;
     sessions.reload(&calendar_pool).await;
+    match order_limits.reload().await {
+        Ok(active) => info!(active, "active order limits loaded"),
+        Err(error) => {
+            error!(%error, "cannot load the active order limits; the refresh loop retries")
+        }
+    }
     let trade_sink = KafkaTradeSink::new(&config.kafka_brokers, &config.trades_topic)
         .context("cannot create the trades producer")?;
     let quotes = HttpQuoteSource::new(&config.saxo_quotes_url)
@@ -594,6 +618,7 @@ async fn main() -> Result<()> {
         consumer,
         release_consumer,
         calendars,
+        order_limits.run_refresh(stopped(stop_rx.clone())),
         quote_stream,
         watch_list
     );

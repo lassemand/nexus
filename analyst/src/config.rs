@@ -218,6 +218,10 @@ pub struct Config {
     /// Over how long the refreshes missed during downtime are spread
     /// (`PROFILE_CATCHUP_SPREAD`).
     pub profile_catchup_spread: Duration,
+    /// The thresholds of the order limit checks (`ORDER_*`).
+    pub order_checks: crate::orders::checks::CheckSettings,
+    /// How often the active order limits are read again (`ORDER_LIMITS_REFRESH`).
+    pub order_limits_refresh: Duration,
 }
 
 /// The warnings to log once at startup about retired settings that are still
@@ -505,6 +509,41 @@ impl Config {
                 "PROFILE_CATCHUP_SPREAD",
                 duration("PROFILE_CATCHUP_SPREAD", "4h")?,
             )?,
+            order_checks: {
+                let decimal = |name: &'static str| match text(name) {
+                    None => Ok(rust_decimal::Decimal::ZERO),
+                    Some(value) => value
+                        .parse::<rust_decimal::Decimal>()
+                        .map_err(|_| ConfigError::Number { name, value }),
+                };
+                let hold_min = number("ORDER_HOLD_MIN_MINUTES", 5)?;
+                let hold_max = number("ORDER_HOLD_MAX_MINUTES", 480)?;
+                if hold_max < hold_min {
+                    return Err(ConfigError::Number {
+                        name: "ORDER_HOLD_MAX_MINUTES",
+                        value: hold_max.to_string(),
+                    });
+                }
+                let fx_max_age = duration("ORDER_FX_MAX_AGE", "7d")?;
+                crate::orders::checks::CheckSettings {
+                    min_past_orders: number("ORDER_MIN_PAST_ORDERS", 5)?,
+                    min_bought: number("ORDER_MIN_BOUGHT", 3)?,
+                    min_mean_move_pct: decimal("ORDER_MIN_MEAN_MOVE_PCT")?,
+                    min_median_move_pct: decimal("ORDER_MIN_MEDIAN_MOVE_PCT")?,
+                    hold_min_minutes: hold_min,
+                    hold_max_minutes: hold_max,
+                    default_hold_minutes: u32::try_from(duration("HOLD", "2h")?.as_secs() / 60)
+                        .unwrap_or(u32::MAX),
+                    min_bar_orders: number("ORDER_MIN_BAR_ORDERS", 5)?,
+                    fx_max_age_days: i64::try_from(fx_max_age.as_secs() / 86_400)
+                        .unwrap_or(i64::MAX),
+                    min_post_entry_moves: number("ORDER_MIN_POST_ENTRY_MOVES", 5)?,
+                }
+            },
+            order_limits_refresh: positive(
+                "ORDER_LIMITS_REFRESH",
+                duration("ORDER_LIMITS_REFRESH", "1s")?,
+            )?,
         })
     }
 }
@@ -521,6 +560,63 @@ pub fn parse_tickers(text: &str) -> Result<Vec<(String, String)>, ConfigError> {
             _ => Err(ConfigError::Ticker(entry.to_owned())),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod order_settings_tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn with(pairs: &[(&'static str, &'static str)]) -> Result<Config, ConfigError> {
+        let mut map: HashMap<&str, &str> = [
+            ("DATABASE_URL", "postgres://a"),
+            ("SIGNAL_DATABASE_URL", "postgres://b"),
+            ("KAFKA_BROKERS", "kafka:9092"),
+        ]
+        .into_iter()
+        .collect();
+        map.extend(pairs.iter().copied());
+        Config::from_lookup(move |name| map.get(name).map(|v| (*v).to_owned()))
+    }
+
+    #[test]
+    fn every_order_threshold_is_a_setting() {
+        let config = with(&[
+            ("ORDER_MIN_PAST_ORDERS", "8"),
+            ("ORDER_MIN_BOUGHT", "4"),
+            ("ORDER_MIN_MEAN_MOVE_PCT", "0.5"),
+            ("ORDER_MIN_MEDIAN_MOVE_PCT", "-1"),
+            ("ORDER_HOLD_MIN_MINUTES", "10"),
+            ("ORDER_HOLD_MAX_MINUTES", "300"),
+            ("ORDER_MIN_BAR_ORDERS", "6"),
+            ("ORDER_FX_MAX_AGE", "14d"),
+            ("ORDER_MIN_POST_ENTRY_MOVES", "7"),
+            ("ORDER_LIMITS_REFRESH", "2s"),
+            ("HOLD", "90m"),
+        ])
+        .expect("valid");
+        let c = &config.order_checks;
+        assert_eq!((c.min_past_orders, c.min_bought), (8, 4));
+        assert_eq!(c.min_mean_move_pct.to_string(), "0.5");
+        assert_eq!(c.min_median_move_pct.to_string(), "-1");
+        assert_eq!((c.hold_min_minutes, c.hold_max_minutes), (10, 300));
+        assert_eq!((c.min_bar_orders, c.fx_max_age_days), (6, 14));
+        assert_eq!((c.min_post_entry_moves, c.default_hold_minutes), (7, 90));
+        assert_eq!(config.order_limits_refresh, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn bad_order_settings_are_refused() {
+        assert!(with(&[("ORDER_MIN_MEAN_MOVE_PCT", "abc")]).is_err());
+        assert!(with(&[
+            ("ORDER_HOLD_MIN_MINUTES", "60"),
+            ("ORDER_HOLD_MAX_MINUTES", "30")
+        ])
+        .is_err());
+        assert!(with(&[("ORDER_LIMITS_REFRESH", "0s")]).is_err());
+        assert!(with(&[("ORDER_MIN_BOUGHT", "0")]).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -593,6 +689,11 @@ mod tests {
         assert_eq!(config.tickers_topic, "company.tickers");
         assert_eq!(config.admin_port, 8082);
         assert_eq!(config.test_max_concurrent, 1);
+        assert_eq!(
+            config.order_checks,
+            crate::orders::checks::CheckSettings::default()
+        );
+        assert_eq!(config.order_limits_refresh, Duration::from_secs(1));
         assert_eq!(config.mfn_base_url, "https://mfn.se");
         assert_eq!(
             config.kernel_code_retention,

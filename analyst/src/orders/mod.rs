@@ -9,10 +9,15 @@
 //! cause a false buy. The rules and the accuracy on real releases are in the
 //! crate README, "Order announcements".
 
+pub mod admin;
+pub mod checks;
 mod da;
+pub mod decide;
 mod en;
 mod fi;
+pub mod history;
 mod lexicon;
+pub mod limits;
 mod money;
 mod parse;
 mod sv;

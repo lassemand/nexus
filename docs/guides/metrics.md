@@ -405,6 +405,17 @@ only `source="request"` quotes (stream reads must not dilute it) and only outcom
 request-source quote was taken in the last 15 minutes, Mon-Fri 07:00-16:00 UTC; the fallback should be rare. Panels: the Analyst
 dashboard and its "Quote stream" panels.
 
+## analyst order limits
+
+`analyst_order_companies{state}` (gauge, refreshed every minute) counts the companies ever enabled for order trading by
+state: `disabled`, `no_limits`, `insufficient_history`, `rejected`, `active` and `override`.
+`analyst_order_limit_checks_total{outcome}` counts the check runs of order limit versions: `passed`, `failed`,
+`insufficient_history` and `override` (an owner's override that passed the value ranges; one that fails them is counted
+`failed` and not stored). The active limits are read into memory every `ORDER_LIMITS_REFRESH` (1 s) and after every change:
+`analyst_order_limits_last_reload_timestamp_seconds` is the last successful read, `analyst_order_limits_active` the
+companies with active limits in memory, and `analyst_order_limits_reload_failures_total` counts failed reads (the last known
+limits are kept). See `analyst/README.md`, "Order limits".
+
 ## conductor Claude credential
 
 | Metric | Labels | Meaning |

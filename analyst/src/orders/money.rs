@@ -98,7 +98,7 @@ pub struct Money {
     pub currency: Currency,
 }
 
-mod decimal_string {
+pub(crate) mod decimal_string {
     use std::str::FromStr;
 
     use rust_decimal::Decimal;
@@ -110,7 +110,32 @@ mod decimal_string {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        Decimal::from_str(&raw).map_err(serde::de::Error::custom)
+        Decimal::from_str(raw.trim()).map_err(serde::de::Error::custom)
+    }
+}
+
+pub(crate) mod optional_decimal_string {
+    use std::str::FromStr;
+
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<Decimal>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => serializer.serialize_some(&value.normalize().to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Decimal>, D::Error> {
+        let raw = Option::<String>::deserialize(deserializer)?;
+        raw.map(|raw| Decimal::from_str(raw.trim()).map_err(serde::de::Error::custom))
+            .transpose()
     }
 }
 

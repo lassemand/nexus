@@ -21,6 +21,9 @@ This crate holds:
   preparation as a Kubernetes Job and tell the scheduler how it ended (below);
 * the **order parser** (`orders::parse_order`): reads an order announcement's kind and value,
   deterministically (below, "Order announcements");
+* the **order limits** (`orders::limits::OrderLimits`): which companies take part, their
+  versioned limits, the order history and the checks that activate limits (below, "Order
+  limits");
 * the **API** (`api`, on `API_PORT`): `/healthz`, `/readyz` and `POST /kernels`, where a
   Job uploads its kernel, and the **validator** (`acceptance`) that accepts or rejects it
   (below).
@@ -49,6 +52,8 @@ crate: `12h`, `1h30m`, `50ms`.
 | `DECISIONS_TOPIC` | `analyst.decisions` | Kafka topic the decisions (`AnalystDecision`) are produced on, keyed `ticker:mic`. |
 | `MAX_RELEASE_AGE` | `15m` | A release published longer ago than this when it is consumed is recorded as `stale` and never traded. |
 | `HOLD` | `2h` | How long a simulated trade is held, in trading minutes (above zero, at most 24h). |
+| `ORDER_MIN_PAST_ORDERS`, `ORDER_MIN_BOUGHT`, `ORDER_MIN_MEAN_MOVE_PCT`, `ORDER_MIN_MEDIAN_MOVE_PCT`, `ORDER_HOLD_MIN_MINUTES`, `ORDER_HOLD_MAX_MINUTES`, `ORDER_MIN_BAR_ORDERS`, `ORDER_FX_MAX_AGE`, `ORDER_MIN_POST_ENTRY_MOVES` | `5`, `3`, `0`, `0`, `5`, `480`, `5`, `7d`, `5` | The thresholds of the order limit checks; see "Order limits". |
+| `ORDER_LIMITS_REFRESH` | `1s` | How often the active order limits are read into memory (also right after every change). |
 | `OBS_HORIZONS` | `1m,5m,15m,30m,60m,close` | When after entry the bid is observed; ascending durations, `close` (the session cutoff) only last. |
 | `CLOSE_BUFFER` | `5m` | Continuous trading ends this long before the close (the closing auction). |
 | `ENTRY_MAX_WAIT` | `5m` | How long the entry waits for a tradable quote (on the stream: for the next update; on the fallback: retried). |
@@ -851,6 +856,121 @@ Known limits: real announcements of an option that is not yet exercised are rare
 about 75,000 MFN releases searched), so the `option` kind rests on one real release and the unit
 tests. Norwegian releases are read with the Danish and English lists. PDFs and attachments are
 not read.
+
+## Order limits
+
+Which companies take part in simulated order trading, the limits that say how big an order
+must be before it is bought, the history the limits are judged on, and the fixed checks that
+decide whether proposed limits become active (`src/orders/`: `decide.rs`, `history.rs`,
+`checks.rs`, `limits.rs`, `admin.rs`). An agent proposes limits (a later task); the owner chose
+automatic activation after these checks, so the checks are the only guard against bad limits.
+Nothing here is on the live path: the live path reads the active limits from memory
+(`OrderLimits::book`) and calls `decide`.
+
+**Companies.** Only companies enabled through the admin API take part (`order_companies`).
+Enabling a company that is not registered in signal is refused (422); enabling twice changes
+nothing. Disabling keeps the versions; the limits leave the in-memory book. Unregistering a
+company disables it (`disabled_reason = 'unregistered'`): at once through the
+`company.tickers` consumer (`ProfileTriggers::unregister`, when profile runs are on) and, in any
+case, through a sweep every minute that disables enabled companies signal no longer has.
+
+**Limits.** One version (`order_limit_versions`) holds `currency`, `min_firm_value` (buy a
+`firm` order at least this big), `min_framework_value` (the same for `framework`, or null:
+never), `hold_minutes` (trading minutes, capped at the session close, so 480 in practice
+means "until the close"), `fx_rates` (fixed rates from other order currencies to `currency`,
+each `{from, rate, as_of, source}`: nexus has no exchange-rate source), `rationale` and
+`sources`. `option`, `intent` and `negative` orders are never bought.
+
+**The decision** is one pure function, `orders::decide::decide(limits, parsed) -> Buy {value} |
+NoBuy {reason} | Undetermined {reason}`, used by the checks and the live path. A value exactly
+at the limit is a buy. `NoBuy` reasons: `not_an_order`, `kind_not_bought`,
+`framework_not_bought`, `below_limit`. `Undetermined`: `no_value` (the parser's reason) and
+`no_fx_rate` (the order is in a currency the version has no rate for).
+
+**History.** One row per past order announcement of the company (signal's `special_events`,
+`company_announcement`, language twins merged, English preferred), read through the
+read-only signal pool and the order parser: publish time, title, kind, value, the stored daily
+reaction (`move_pct`), release session, reaction day, and the moves after 5, 15, 30, 60 and 120
+minutes and at the close, where minute bars exist. The minute moves use the test runs'
+convention (`testrun/sim.rs`, saxo-stream's `GET /bars`): entry at the high of the release
+minute, or of the next open; each horizon at the low of its minute. They are computed once
+per announcement and cached in `order_announcement_moves`; a horizon without a bar is absent,
+never 0, and a transient bars error is not cached, so it is tried again. Excluded, and counted
+by reason: announcements on the reaction day of a quarterly or annual report (`report_day`),
+days with several announcements of the company (`several_announcements`), reactions that are
+not `ok` (`reaction_not_ok`) or need review (`needs_review`), and reactions whose day had not
+closed at the "as of" instant (`after_as_of`). The history takes an "as of" instant and uses
+nothing published, and no price, after it. Old foreign-currency orders are converted with the
+version's fixed rates, which is an approximation: the rate of today, not of the order's day.
+
+**Checks** replay a proposed version over the history as of now with `decide`. Thresholds
+are settings:
+
+| Check (`checks[].name`) | Passes when | Setting (default) |
+|---|---|---|
+| `past_orders` | included past orders with a readable value are at least ... | `ORDER_MIN_PAST_ORDERS` (5) |
+| `orders_bought` | of those, the ones the version would have bought are at least ... | `ORDER_MIN_BOUGHT` (3) |
+| `mean_move` | their mean move is above ... (percent) | `ORDER_MIN_MEAN_MOVE_PCT` (0) |
+| `median_move` | their median move is above ... | `ORDER_MIN_MEDIAN_MOVE_PCT` (0) |
+| `min_firm_value_positive`, `min_framework_value_positive` | above 0 | |
+| `min_firm_value_at_most_largest_order` | no more than the largest past order (in the limits' currency) | |
+| `hold_minutes_range` | from ... to ... | `ORDER_HOLD_MIN_MINUTES` (5), `ORDER_HOLD_MAX_MINUTES` (480) |
+| `hold_minutes_with_bars` | only for a hold other than `HOLD`: past orders with minute bars at least ... | `ORDER_MIN_BAR_ORDERS` (5) |
+| `fx_rates` | positive, one per currency, dated at most ... before today | `ORDER_FX_MAX_AGE` (`7d`) |
+
+The moves are the minute-bar moves at the hold's horizon (the close for a hold of
+`ORDER_HOLD_MAX_MINUTES` or more, else the longest of 5, 15, 30, 60, 120 minutes not longer
+than the hold) when at least `ORDER_MIN_POST_ENTRY_MOVES` (5) bought orders have one, else the
+daily `move_pct`, which runs from the previous close to the reaction day's close and so
+includes whatever happened before an intraday release; `move_basis` and `move_horizon` say
+which was used. Each check run is stored in `order_limit_checks` (counts, mean, median, worst
+move, largest order, exclusions, every check with what was found and required) and labelled
+**in-sample** (`in_sample = true`): the limits were chosen on the same history, so the numbers
+describe it and are no forecast.
+
+**Activation.** A version that passes every check becomes `active` and the previous active one
+`superseded`, in one transaction that locks the company's row; a partial unique index allows
+at most one active version per company, so two activations at the same time leave exactly
+one. A version that fails is `rejected` with its failed checks, and the previous one stays
+active. Too few past orders gives the outcome and company state `insufficient_history`:
+nothing is bought, and it is shown by the API. Versions are never deleted or edited (a trigger
+allows only the status to change); checks are append-only.
+
+**Owner's override.** Limits set through the admin API activate at once after only the value
+ranges (`min_*_positive`, `hold_minutes_range`, `fx_rates`; outcome `override`), with or
+without history. Agent proposals that pass while an override is active are stored as `held` and
+replace nothing. Removing the override marks it `removed`; the newest agent version becomes
+active again only if its own checks passed and it still passes the value ranges on the day of
+the removal (`check_ranges`, so fixed rates older than `ORDER_FX_MAX_AGE` stop it; that failed
+range check is stored). Otherwise nothing is active (state `rejected`): an older version never
+comes back over a newer rejected proposal.
+
+**States** (`GET /orders/companies`, metric `analyst_order_companies{state}`): `disabled`,
+`no_limits`, `insufficient_history`, `rejected`, `active`, `override`.
+
+**In memory.** `OrderLimits::book()` holds the active limits of every enabled company. It is
+read at startup, every `ORDER_LIMITS_REFRESH` (`1s`) and right after every change this service
+makes, so a change reaches memory within a second of its commit. A failed read keeps the last
+known limits and counts `analyst_order_limits_reload_failures_total`.
+
+**Admin API** (loopback-only `ADMIN_PORT`, never the API port):
+
+* `GET /orders/companies`: every company ever enabled, with state and active version.
+* `GET /orders/companies/<ticker>/<mic>`: state, active and newest version, the newest version's
+  latest check, and the history as of now (cached minute moves only); 404 if never enabled.
+* `POST /orders/companies/<ticker>/<mic>/enable` and `.../disable`: 200 `{"enabled", "changed"}`;
+  enable gives 422 for a company that is not registered.
+* `PUT /orders/companies/<ticker>/<mic>/override` with `{"currency", "min_firm_value",
+  "min_framework_value", "hold_minutes", "fx_rates", "rationale", "sources"}` (amounts as
+  decimal strings): 201 with the version and its checks; 422 with the failed range checks; 409
+  when the company is not enabled.
+* `DELETE /orders/companies/<ticker>/<mic>/override`: 200 with the restored agent version, if
+  any; 404 without an active override.
+
+**Tables** (keep the names stable: the dashboard grants `SELECT` on them to
+`grafana_analyst`): `order_companies`, `order_limit_versions`, `order_limit_checks`,
+`order_announcement_moves`. Money is `NUMERIC`. Metrics: `docs/guides/metrics.md`, "analyst
+order limits".
 
 ## Notes
 
