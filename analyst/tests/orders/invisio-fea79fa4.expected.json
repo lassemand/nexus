@@ -1,7 +1,7 @@
 {
   "kind": "firm",
   "values": [],
-  "stated_value": true,
+  "stated_value": false,
   "holdout": false,
-  "note": "two orders, 230 and 235 MSEK: ambiguous_value"
+  "note": "two separate orders (230 and 235 MSEK), no single order value: ambiguous_value"
 }

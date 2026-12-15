@@ -1,7 +1,12 @@
 {
   "kind": "intent",
-  "values": [],
+  "values": [
+    {
+      "amount": "3700000000",
+      "currency": "DKK"
+    }
+  ],
   "stated_value": false,
   "holdout": false,
-  "note": "awarded, ten-day standstill period, no value"
+  "note": "awarded, ten-day standstill period; contract sum 3,7 milliarder kroner (label corrected during tuning: the first labelling search missed \"milliarder\")"
 }

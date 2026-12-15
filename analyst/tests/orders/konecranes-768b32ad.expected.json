@@ -6,7 +6,7 @@
       "currency": "USD"
     }
   ],
-  "stated_value": true,
+  "stated_value": false,
   "holdout": false,
-  "note": "\"dollaria\" without a currency code"
+  "note": "\"dollaria\" without a currency code: the currency is not certain, so no stated value"
 }

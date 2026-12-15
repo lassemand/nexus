@@ -1,0 +1,24 @@
+//! A deterministic reader of order announcements in Swedish, Danish, Finnish
+//! and English: is it an order, what kind, and what value.
+//!
+//! [`parse_order`] is a pure function (no I/O, no clock, no database). The
+//! same function reads past announcements when a company's limits are
+//! prepared and live ones when deciding, so the two cannot differ. Amounts
+//! are [`rust_decimal::Decimal`], never floating point. A value that is not
+//! certain is not returned: a value read a thousand times too large would
+//! cause a false buy. The rules and the accuracy on real releases are in the
+//! crate README, "Order announcements".
+
+mod da;
+mod en;
+mod fi;
+mod lexicon;
+mod money;
+mod parse;
+mod sv;
+mod text;
+
+pub use money::{Currency, Money};
+pub use parse::{
+    parse_order, NoValue, Order, OrderInput, OrderKind, Parsed, MAX_TEXT_BYTES, MAX_TITLE_BYTES,
+};
