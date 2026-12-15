@@ -691,3 +691,58 @@ async fn the_admin_api(pool: PgPool) {
         .expect("unknown");
     assert_eq!(missing.status(), 404);
 }
+
+#[sqlx::test]
+async fn a_restored_version_must_still_pass_its_value_ranges(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    let mut with_rate = limits("20");
+    with_rate.limits.fx_rates = vec![analyst::orders::decide::FxRate {
+        from: Currency::EUR,
+        rate: dec("11.5"),
+        as_of: NaiveDate::from_ymd_opt(2026, 3, 18).expect("date"),
+        source: "test".into(),
+    }];
+    let agent = orders
+        .propose("AAA", "XSTO", with_rate)
+        .await
+        .expect("propose");
+    assert_eq!(agent.version.status, "active");
+    orders
+        .set_override("AAA", "XSTO", limits("45"))
+        .await
+        .expect("override");
+    w.clock.advance(ChronoDuration::days(30));
+    let restored = orders.remove_override("AAA", "XSTO").await.expect("remove");
+    assert!(restored.is_none(), "a 40-day-old rate is not restored");
+    assert!(orders.book().get("AAA", "XSTO").is_none());
+    assert_eq!(active_count(&w).await, 0);
+    let view = orders
+        .company("AAA", "XSTO")
+        .await
+        .expect("show")
+        .expect("enabled");
+    assert_eq!(view.summary.state, CompanyState::Rejected);
+}
+
+#[sqlx::test]
+async fn an_older_version_is_not_restored_over_a_newer_rejection(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    orders
+        .propose("AAA", "XSTO", limits("20"))
+        .await
+        .expect("propose");
+    orders
+        .set_override("AAA", "XSTO", limits("45"))
+        .await
+        .expect("override");
+    let rejected = orders
+        .propose("AAA", "XSTO", limits("70"))
+        .await
+        .expect("rejected");
+    assert_eq!(rejected.version.status, "rejected");
+    let restored = orders.remove_override("AAA", "XSTO").await.expect("remove");
+    assert!(restored.is_none());
+    assert_eq!(active_count(&w).await, 0);
+}

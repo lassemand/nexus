@@ -826,8 +826,10 @@ impl OrderLimits {
         Ok(())
     }
 
-    /// Removes the owner's override. The newest agent version whose checks
-    /// passed becomes active again; without one, nothing is active.
+    /// Removes the owner's override. The newest agent version becomes active
+    /// again if its checks passed and it still passes the value ranges today
+    /// (`check_ranges`, the fixed rates' age included); otherwise nothing is
+    /// active, and a failed range check is stored with it.
     pub async fn remove_override(
         &self,
         ticker: &str,
@@ -849,23 +851,51 @@ impl OrderLimits {
         if removed == 0 {
             return Err(OrderError::NoOverride(ticker.into(), exchange_mic.into()));
         }
-        let restored = sqlx::query(&format!(
-            "UPDATE order_limit_versions SET status = 'active', status_changed_at = $3
-             WHERE id = (
-                 SELECT v.id FROM order_limit_versions v
-                 WHERE v.ticker = $1 AND v.exchange_mic = $2 AND v.origin = 'agent'
-                   AND v.status IN ('held', 'superseded')
-                   AND (SELECT c.outcome FROM order_limit_checks c WHERE c.version_id = v.id
-                        ORDER BY c.checked_at DESC, c.id DESC LIMIT 1) = 'passed'
-                 ORDER BY v.version DESC LIMIT 1)
-             RETURNING {VERSION_COLUMNS}"
+        let candidate = sqlx::query(&format!(
+            "SELECT {VERSION_COLUMNS},
+                    (SELECT c.outcome FROM order_limit_checks c WHERE c.version_id = v.id
+                     ORDER BY c.checked_at DESC, c.id DESC LIMIT 1) AS last_outcome
+             FROM order_limit_versions v
+             WHERE v.ticker = $1 AND v.exchange_mic = $2 AND v.origin = 'agent'
+             ORDER BY v.version DESC LIMIT 1"
         ))
         .bind(ticker)
         .bind(exchange_mic)
-        .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
-        let restored = restored.as_ref().map(version_of).transpose()?;
+        let mut restored = None;
+        if let Some(row) = candidate {
+            let version = version_of(&row)?;
+            let last_outcome: Option<String> = row.try_get("last_outcome")?;
+            let restorable = matches!(version.status.as_str(), "held" | "superseded")
+                && last_outcome.as_deref() == Some("passed");
+            if restorable {
+                let ranges = check_ranges(&version.limits, &self.settings.checks, now.date_naive());
+                if ranges.outcome.activates() {
+                    sqlx::query(
+                        "UPDATE order_limit_versions SET status = 'active', status_changed_at = $2
+                         WHERE id = $1",
+                    )
+                    .bind(version.id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                    restored = Some(Version {
+                        status: "active".to_owned(),
+                        status_changed_at: now,
+                        ..version
+                    });
+                } else {
+                    Self::insert_check(&mut tx, version.id, now, &ranges).await?;
+                    crate::metrics::order_limit_checked(ranges.outcome.as_str());
+                    info!(
+                        %ticker, %exchange_mic, version = version.version,
+                        failed = ?ranges.failed().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                        "the agent version under the removed override fails its value ranges now; nothing is active"
+                    );
+                }
+            }
+        }
         tx.commit().await?;
         info!(%ticker, %exchange_mic, restored = ?restored.as_ref().map(|v| v.version), "order limits override removed");
         self.refresh_after_write().await;

@@ -939,8 +939,11 @@ allows only the status to change); checks are append-only.
 **Owner's override.** Limits set through the admin API activate at once after only the value
 ranges (`min_*_positive`, `hold_minutes_range`, `fx_rates`; outcome `override`), with or
 without history. Agent proposals that pass while an override is active are stored as `held` and
-replace nothing. Removing the override marks it `removed` and makes the newest agent version
-whose checks passed active again (none: nothing is active).
+replace nothing. Removing the override marks it `removed`; the newest agent version becomes
+active again only if its own checks passed and it still passes the value ranges on the day of
+the removal (`check_ranges`, so fixed rates older than `ORDER_FX_MAX_AGE` stop it; that failed
+range check is stored). Otherwise nothing is active (state `rejected`): an older version never
+comes back over a newer rejected proposal.
 
 **States** (`GET /orders/companies`, metric `analyst_order_companies{state}`): `disabled`,
 `no_limits`, `insufficient_history`, `rejected`, `active`, `override`.
