@@ -57,11 +57,16 @@ class H(http.server.BaseHTTPRequestHandler):
         open(os.path.join(uploads, f"{k}.json"), "wb").write(body)
         open(os.path.join(uploads, f"{k}.auth"), "w").write(self.headers.get("Authorization", ""))
         lines = open(mode_file).read().split() or ["200"]
-        status = int(lines[0])
+        code, _, answer = lines[0].partition(":")
+        status = int(code)
         if len(lines) > 1:
             open(mode_file, "w").write("\n".join(lines[1:]))
         self.send_response(status); self.end_headers()
-        self.wfile.write(b'{"status":"x","problems":[{"path":"facts[0].value","problem":"bad shape"}]}')
+        self.wfile.write(json.dumps({"status": answer or "x",
+            "problems": [{"path": "facts[0].value", "problem": "bad shape"}],
+            "failed": [{"check": "mean_move", "expected": "> 2", "actual": "1.1"}],
+            "uploads_left": 1 if answer == "failed_checks" else 0,
+            "error": "unknown fields", "fields": ["limits.colour"]}).encode())
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
 open(sys.argv[4], "w").write(str(srv.server_port))
 srv.serve_forever()
@@ -96,11 +101,39 @@ limited() {
   exit 1
 }
 case "${FAKE_MODE:-}" in
-  rate_limited|profile_rate_limited) limited rate_limit ;;
+  rate_limited|profile_rate_limited|orders_rate_limited) limited rate_limit ;;
   rate_limit_event) limited event ;;
   text_only_limit) limited text_only ;;
 esac
 args=" $* "
+if [[ "$args" == *" --agent order-limits "* ]]; then
+  n="$(ls "$FAKE_ARGS_DIR" 2>/dev/null | wc -l)"
+  printf '%s\n' "$@" > "$FAKE_ARGS_DIR/args-$n.txt"
+  [[ "$PWD" == */orders ]] || { echo "fake claude: started in $PWD, not the order directory" >&2; exit 64; }
+  [[ -f "$HOME/.claude/agents/order-limits.md" ]] || { echo "fake claude: the order-limits agent is not installed under HOME" >&2; exit 64; }
+  jq -e '.mode == "order_limits" and (.history.rows | length) == 1' input.json >/dev/null || { echo "fake claude: input.json is not the order input" >&2; exit 64; }
+  [[ "$args" != *"Bash"* ]] || { echo "fake claude: an order-limit run must have no shell" >&2; exit 64; }
+  good='{"limits":{"currency":"SEK","min_firm_value":"40000000","min_framework_value":null,"hold_minutes":120,"fx_rates":[],"rationale":"10 % of revenue; in-sample checks only","sources":["reports/annual__en__id-1.txt"]}}'
+  case "${FAKE_MODE:-orders_ok}" in
+    orders_none) printf '{"no_limits":"orders of every size moved both ways"}' > no_limits.json ;;
+    orders_abort) printf '{"abort":"the input is empty"}' > abort.json ;;
+    orders_nothing) ;;
+    orders_retry)
+      if [[ "$n" -eq 0 ]]; then echo "$good" | jq -c '.limits.min_firm_value = "1000"' > limits.json
+      else
+        [[ "$args" == *"# Correction"* && "$args" == *"mean_move"* ]] || { echo "fake claude: the failed checks were not fed back" >&2; exit 64; }
+        echo "$good" > limits.json
+      fi ;;
+    orders_give_up)
+      if [[ "$n" -eq 0 ]]; then echo "$good" > limits.json
+      else rm -f limits.json; printf '{"no_limits":"only fitted limits pass"}' > no_limits.json
+      fi ;;
+    *) echo "$good" > limits.json ;;
+  esac
+  echo '{"type":"system","subtype":"init","model":"claude-opus-5-5-fake","claude_code_version":"2.1.285","session_id":"s1"}'
+  echo '{"type":"result","is_error":false,"total_cost_usd":0.2,"num_turns":5,"duration_ms":1000,"result":"done","usage":{"input_tokens":800,"output_tokens":100}}'
+  exit 0
+fi
 if [[ "$args" == *" --agent profiler "* ]]; then
   n="$(ls "$FAKE_ARGS_DIR" 2>/dev/null | wc -l)"
   printf '%s\n' "$@" > "$FAKE_ARGS_DIR/args-$n.txt"
@@ -499,5 +532,95 @@ PROFILE_MODE_FOR_TEST=dynamic PROFILE_INPUT_FOR_TEST="$dynamic_input" run_profil
 [[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 2 ]] || fail "expected two dynamic uploads"
 grep -q "Refresh the dynamic profile" "$tmp/fake-args/args-1.txt" || fail "the correction run lost the dynamic prompt"
 echo 201 > "$tmp/status"
+
+# ---- the order-limit flow (ORDER_LIMITS_INPUT set)
+
+order_input="$(jq -n '{mode: "order_limits", run_id: 9, trigger: "enabled", now: "2026-12-07T08:00:00Z",
+   company: {ticker: "ACM", exchange_mic: "XSTO", name: "Acme", mfn_slug: "acme", isin: null, currency: "SEK"},
+   history: {as_of: "2026-12-07T08:00:00Z", rows: [{news_id: "o1", title: "Acme wins order worth 50 MSEK", kind: "firm",
+             value: {amount: "50000000", currency: "SEK"}, move_pct: "4.2"}], rows_left_out: 0, exclusions: {}, not_orders: 3},
+   current: {state: "no_limits", active: null, latest_version: null, latest_check: null},
+   checks: {min_past_orders: 5}, profile: null,
+   reports: [{kind: "annual", news_id: "id-1", lang: "en"}, {kind: "annual", news_id: "gone", lang: "en"}],
+   uploads_allowed: 3}')"
+
+run_orders() {
+  local mode="$1" work="$tmp/work-o-$1"
+  rm -rf "$tmp/uploads"/* "$tmp/fake-args"; mkdir -p "$tmp/fake-args"
+  env -i PATH="$PATH" HOME="$tmp/realhome" \
+    VERDICT_DIR="$repo/verdict" WORK="$work" ORDER_AGENT_SRC="$repo/infra/agents/order-limits.md" \
+    MFN_BASE="http://127.0.0.1:$port" CLAUDE_BIN="$tmp/fake-claude" FAKE_MODE="$mode" FAKE_ARGS_DIR="$tmp/fake-args" \
+    CGROUP_DIR="$tmp/cg-full" ${ORDER_ENV:-} \
+    CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-test" PREP_UPLOAD_URL="http://127.0.0.1:$port/order-limits" PREP_UPLOAD_TOKEN="secret-token" \
+    ORDER_LIMITS_INPUT="${ORDER_INPUT_FOR_TEST:-$order_input}" \
+    bash "$repo/verdict/prep/entrypoint.sh" > "$tmp/out-o-$mode.log" 2>&1
+}
+
+echo "== an order-limit run uploads the limits with its numbers"
+echo 201 > "$tmp/status"
+run_orders orders_ok || { cat "$tmp/out-o-orders_ok.log" >&2; fail "entrypoint failed in the order-limit run"; }
+up="$tmp/uploads/0.json"
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 1 ]] || fail "expected one order-limit upload"
+[[ "$(cat "$tmp/uploads/0.auth")" == "Bearer secret-token" ]] || fail "wrong Authorization header on the order-limit upload"
+jq -e 'keys | sort == ["limits", "stats", "transcript"]' "$up" >/dev/null || fail "unexpected order-limit upload keys: $(jq -c keys "$up")"
+jq -e '.limits.min_firm_value == "40000000" and .limits.sources == ["reports/annual__en__id-1.txt"]' "$up" >/dev/null || fail "limits not uploaded as written: $(jq -c .limits "$up")"
+jq -e '.stats | .model == "claude-opus-5-5-fake" and .turns == 5 and .build_seconds == null' "$up" >/dev/null || fail "order-limit stats wrong: $(jq -c .stats "$up")"
+args="$(cat "$tmp/fake-args/args-0.txt")"
+for want in "--agent" "order-limits" "--model" "opus" "--max-turns" "60" "--max-budget-usd" "5" "--permission-mode" "dontAsk" "--no-session-persistence" "WebSearch" "WebFetch"; do
+  grep -qxF -- "$want" <<<"$args" || grep -qF -- "$want" <<<"$args" || fail "order-limit run is missing $want"
+done
+grep -q "Bash" <<<"$args" && fail "an order-limit run was given a shell"
+grep -q "fitting a limit tightly\|Do not fit a limit tightly" <<<"$args" || fail "the order-limit prompt was not given"
+[[ "$(ls "$tmp/work-o-orders_ok/orders/reports")" == "annual__en__id-1.txt" ]] || fail "reports not downloaded: $(ls "$tmp/work-o-orders_ok/orders/reports")"
+grep -q "reports not found in the feed: gone" "$tmp/out-o-orders_ok.log" || fail "a missing report was not reported"
+[[ ! -e "$tmp/work-o-orders_ok/kernel" && ! -e "$tmp/work-o-orders_ok/profile" ]] || fail "an order-limit run set up another workspace"
+
+echo "== the order-limit settings reach Claude Code"
+ORDER_ENV="ORDER_LIMITS_MODEL=sonnet ORDER_LIMITS_MAX_TURNS=20 ORDER_LIMITS_MAX_BUDGET_USD=2.5" run_orders orders_ok || fail "entrypoint failed with order-limit overrides"
+args="$(cat "$tmp/fake-args/args-0.txt")"
+for want in sonnet 20 2.5; do grep -qxF -- "$want" <<<"$args" || fail "override $want did not reach Claude Code"; done
+
+echo "== no limits and an abort are uploaded as they are"
+run_orders orders_none || { cat "$tmp/out-o-orders_none.log" >&2; fail "entrypoint failed on no limits"; }
+jq -e '.no_limits == "orders of every size moved both ways" and (keys | sort == ["no_limits", "stats", "transcript"])' "$tmp/uploads/0.json" >/dev/null || fail "no-limits body wrong: $(jq -c 'del(.transcript)' "$tmp/uploads/0.json")"
+run_orders orders_abort || { cat "$tmp/out-o-orders_abort.log" >&2; fail "entrypoint failed on an order-limit abort"; }
+jq -e '.abort == "the input is empty" and (keys | sort == ["abort", "stats", "transcript"])' "$tmp/uploads/0.json" >/dev/null || fail "order-limit abort body wrong"
+
+echo "== failed checks are fed back and the corrected limits uploaded"
+printf '422:failed_checks\n201\n' > "$tmp/status"
+run_orders orders_retry || { cat "$tmp/out-o-orders_retry.log" >&2; fail "entrypoint failed on the order-limit retry"; }
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 2 ]] || fail "expected two order-limit uploads"
+second="$(ls "$tmp/uploads"/*.json | sort -V | tail -n1)"
+jq -e '.limits.min_firm_value == "1000"' "$tmp/uploads/0.json" >/dev/null || fail "the first upload should carry the first limits"
+jq -e '.limits.min_firm_value == "40000000" and .stats.turns == 10' "$second" >/dev/null || fail "the second upload should carry the corrected limits and both runs' turns: $(jq -c 'del(.transcript)' "$second")"
+
+echo "== the agent may answer failed checks with no limits"
+printf '422:failed_checks\n201\n' > "$tmp/status"
+run_orders orders_give_up || { cat "$tmp/out-o-orders_give_up.log" >&2; fail "entrypoint failed when the agent gave up"; }
+jq -e 'has("no_limits") and (has("limits") | not)' "$(ls "$tmp/uploads"/*.json | sort -V | tail -n1)" >/dev/null || fail "the second upload should be no limits"
+
+echo "== the analyst's last failed upload ends the run without another Claude Code run"
+printf '422:failed_checks\n422:rejected\n' > "$tmp/status"
+run_orders orders_ok || { cat "$tmp/out-o-orders_ok.log" >&2; fail "a rejected run should end the Job cleanly"; }
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 2 && "$(ls "$tmp/fake-args" | wc -l)" -eq 2 ]] || fail "expected two runs and two uploads before the rejection"
+grep -q "the run is rejected" "$tmp/out-o-orders_ok.log" || fail "the rejection was not logged"
+
+echo "== an answer the analyst cannot read gets one more run; other errors fail"
+printf '400\n201\n' > "$tmp/status"
+run_orders orders_ok || fail "entrypoint failed after a 400"
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 2 ]] || fail "expected a second upload after a 400"
+grep -q "limits.colour" "$tmp/fake-args/args-1.txt" || fail "the unknown fields were not fed back"
+echo 409 > "$tmp/status"
+if run_orders orders_ok; then fail "expected a failure on HTTP 409"; fi
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 1 ]] || fail "an HTTP 409 must not be retried"
+
+echo "== no answer, a usage limit, or a broken input fail the Job"
+echo 201 > "$tmp/status"
+if run_orders orders_nothing; then fail "expected a failure without an answer file"; fi
+[[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded without an answer"
+if run_orders orders_rate_limited; then fail "expected the order-limit Job to fail on a usage limit"; fi
+jq -e '.failure_reason == "rate_limited"' "$tmp/uploads/0.json" >/dev/null || fail "order-limit rate limit not reported"
+if ORDER_INPUT_FOR_TEST='{"mode":"static"}' run_orders orders_ok; then fail "expected a failure for an input that is not an order input"; fi
+[[ -z "$(ls "$tmp/uploads")" ]] || fail "uploaded for a broken order input"
 
 echo "All entrypoint checks passed."

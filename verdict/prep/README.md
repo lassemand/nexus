@@ -254,6 +254,58 @@ change is sent again with its original `as_of` and stores nothing.
 | 200 `{"status":"aborted"}` | An abort: the run fails with the reason. |
 | 401, 409, 413, 400 | As for `POST /kernels`. |
 
+## The order-limit flow
+
+With `ORDER_LIMITS_INPUT` set the same image proposes one company's **order limits** (NEX-350,
+`order_limits.sh`; `analyst/README.md`, "Order-limit runs"). Like the profile flow it needs no kernel crate,
+SDK, cargo or pre-built target: `/work/orders` is the working directory and `HOME` is `/work/home`, with the
+agent `order-limits` (`infra/agents/order-limits.md`) installed.
+
+1. `ORDER_LIMITS_INPUT` is written to `/work/orders/input.json`.
+2. The reports named in `reports` are downloaded from MFN's feed into `reports/<kind>__<lang>__<news_id>.txt`,
+   as for a static profile. The past order announcements are only in the input (title, the parser's reading,
+   the moves), as data.
+3. Claude Code runs with the prompt `ORDER_LIMITS.md` and `--agent order-limits` (the same flags as the
+   profile flow, with `ORDER_LIMITS_MODEL`, `ORDER_LIMITS_MAX_TURNS`, `ORDER_LIMITS_MAX_BUDGET_USD`; no shell,
+   web access kept). The agent writes `limits.json` (`{"limits": {...}}`), `no_limits.json`
+   (`{"no_limits": "<reason>"}`) or `abort.json`.
+4. `POST $PREP_UPLOAD_URL` (the analyst's `/order-limits`) with the answer, `stats` and `transcript`. On
+   **422** `{"status": "failed_checks", "failed": [{check, expected, actual}], "uploads_left"}` the agent runs
+   again with the failed checks and may correct the limits or answer `no_limits`; a 422 with
+   `"status": "rejected"` (the analyst's third failed upload) ends the Job cleanly, the run being over. A 400
+   (fields the analyst does not know) also gets one more run with the field names. At most four Claude Code
+   runs; any other status fails the Job. A usage limit is reported as for the other flows
+   (`failure_reason: "rate_limited"`).
+
+Settings: `ORDER_LIMITS_MODEL` (`opus`), `ORDER_LIMITS_MAX_TURNS` (60), `ORDER_LIMITS_MAX_BUDGET_USD` (5, per
+Claude Code run); the analyst sets them (`ORDER_LIMITS_*`). `ORDER_LIMITS_INPUT`:
+
+```json
+{
+  "mode": "order_limits",
+  "run_id": 0,
+  "trigger": "enabled|report|manual|retry",
+  "now": "RFC 3339",
+  "company": {"ticker": "", "exchange_mic": "", "name": "", "mfn_slug": null, "isin": null, "currency": ""},
+  "history": {"as_of": "RFC 3339", "rows": [{"news_id": "", "published_at": "", "title": "", "kind": "firm|framework|option|intent|negative",
+              "value": {"amount": "decimal", "currency": ""}, "move_pct": "decimal", "release_session": "", "reaction_date": "",
+              "moves": [{"horizon": "5m|15m|30m|60m|120m|close", "at": "RFC 3339", "pct": "decimal"}], "excluded": null}],
+              "rows_left_out": 0, "exclusions": {}, "not_orders": 0},
+  "current": {"state": "", "active": null, "latest_version": null, "latest_check": null},
+  "checks": {"min_past_orders": 5, "min_bought": 3, "min_mean_move_pct": "0", "min_median_move_pct": "0",
+             "hold_min_minutes": 5, "hold_max_minutes": 480, "default_hold_minutes": 120, "min_bar_orders": 5,
+             "fx_max_age_days": 7, "min_post_entry_moves": 5, "in_sample": "..."},
+  "profile": null,
+  "reports": [{"kind": "annual|interim", "news_id": "", "lang": "", "title": "", "published_at": "", "url": ""}],
+  "uploads_allowed": 3
+}
+```
+
+`history.rows` holds at most 300 rows, newest first (`rows_left_out` counts the rest). `checks` are the
+analyst's fixed thresholds; the agent cannot change them. `profile` is the company profile as of `now`, or
+`null`. The checks replay the limits over the same history, so their numbers are in-sample; the prompt says
+so and forbids fitting the limits around a few past winners.
+
 ## Checks
 
 * `bash verdict/prep/test_entrypoint.sh` (needs bash, curl, jq, python3, cargo with the wasm32 target); it covers both the kernel flow and `PROFILE_MODE=static`.

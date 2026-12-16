@@ -14,6 +14,11 @@
 //!   when they fail the ranges, 409 when the company is not enabled.
 //! * `DELETE /orders/companies/<ticker>/<mic>/override`: 200 with the agent
 //!   version restored, if any; 404 without an active override.
+//! * `POST /orders/companies/<ticker>/<mic>/runs`: queues an order-limit run
+//!   (NEX-350): 202 `{"run_id"}`, 200 `{"status": "already_active"}` while one
+//!   is queued or running, 409 when the company is not enabled, 503 when
+//!   order-limit runs are off (no `PREP_IMAGE`).
+//! * `GET /orders/companies/<ticker>/<mic>/runs`: its 20 newest runs.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -36,7 +41,42 @@ pub fn router(limits: OrderLimits) -> Router {
             "/orders/companies/{ticker}/{mic}/override",
             axum::routing::put(set_override).delete(remove_override),
         )
+        .route(
+            "/orders/companies/{ticker}/{mic}/runs",
+            post(request_run).get(list_runs),
+        )
         .with_state(limits)
+}
+
+const RUNS_OFF: &str = "order-limit runs are off (PREP_IMAGE is not set)";
+
+async fn request_run(
+    State(limits): State<OrderLimits>,
+    Path((ticker, mic)): Path<(String, String)>,
+) -> Response {
+    use super::runs::{Queued, RunTrigger};
+    match limits
+        .request_run(&ticker, &mic, RunTrigger::Manual, None)
+        .await
+    {
+        Ok(Some(Queued::Queued(id))) => reply(StatusCode::ACCEPTED, json!({"run_id": id})),
+        Ok(Some(Queued::AlreadyActive | Queued::AlreadyFired)) => {
+            reply(StatusCode::OK, json!({"status": "already_active"}))
+        }
+        Ok(None) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": RUNS_OFF})),
+        Err(error) => failure(error),
+    }
+}
+
+async fn list_runs(
+    State(limits): State<OrderLimits>,
+    Path((ticker, mic)): Path<(String, String)>,
+) -> Response {
+    match limits.runs(&ticker, &mic, 20).await {
+        Ok(Some(runs)) => reply(StatusCode::OK, json!({"runs": runs})),
+        Ok(None) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": RUNS_OFF})),
+        Err(error) => failure(OrderError::Database(error)),
+    }
 }
 
 fn reply(status: StatusCode, body: Value) -> Response {

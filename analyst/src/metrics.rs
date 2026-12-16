@@ -168,7 +168,8 @@ pub const PREP_MEMORY_BUCKETS: &[f64] = &[
 ];
 
 /// Gauge: companies taking part in order trading, labelled `state` (`disabled`,
-/// `no_limits`, `insufficient_history`, `rejected`, `active`, `override`).
+/// `no_limits`, `insufficient_history`, `rejected`, `active`, `override`,
+/// `declined`).
 pub const ORDER_COMPANIES: &str = "analyst_order_companies";
 /// Counter: check runs of order limit versions, labelled `outcome` (`passed`,
 /// `failed`, `insufficient_history`, `override`).
@@ -180,6 +181,39 @@ pub const ORDER_LIMITS_RELOAD_FAILURES_TOTAL: &str = "analyst_order_limits_reloa
 pub const ORDER_LIMITS_LAST_RELOAD: &str = "analyst_order_limits_last_reload_timestamp_seconds";
 /// Gauge: companies with active order limits in memory.
 pub const ORDER_LIMITS_ACTIVE: &str = "analyst_order_limits_active";
+/// Counter: order-limit runs that ended, labelled `trigger` and `outcome`
+/// (`succeeded`, `no_limits`, `rejected`, `failed`, `timed_out`,
+/// `rate_limited`, `launch_failed`, `no_upload`).
+pub const ORDER_LIMIT_RUNS_TOTAL: &str = "analyst_order_limit_runs_total";
+/// Histogram: seconds from an order-limit run's start to its end, labelled
+/// `outcome`.
+pub const ORDER_LIMIT_RUN_SECONDS: &str = "analyst_order_limit_run_seconds";
+/// Counter: order-limit runs cancelled because their company was disabled or
+/// unregistered.
+pub const ORDER_LIMIT_RUNS_CANCELLED_TOTAL: &str = "analyst_order_limit_runs_cancelled_total";
+/// Counter: order-limit Jobs created.
+pub const ORDER_LIMIT_JOBS_STARTED_TOTAL: &str = "analyst_order_limit_jobs_started_total";
+/// Gauge: order-limit runs due and waiting for a slot.
+pub const ORDER_LIMIT_QUEUE_DEPTH: &str = "analyst_order_limit_queue_depth";
+/// Counter: uploads to `POST /order-limits`, labelled `outcome` (`accepted`,
+/// `no_limits`, `failed_checks`, `rejected`, `aborted`, `bad_request`,
+/// `conflict`, `unauthorized`).
+pub const ORDER_LIMIT_UPLOADS_TOTAL: &str = "analyst_order_limit_uploads_total";
+/// Counter: reports seen by the order-limit trigger, labelled `result`
+/// (`queued`, `already_active`, `already_fired`, `not_enabled`, `ignored`).
+pub const ORDER_LIMIT_REPORT_TRIGGERS_TOTAL: &str = "analyst_order_limit_report_triggers_total";
+/// Gauge: Unix time of a company's last successful order-limit run
+/// (`succeeded` or `no_limits`), else of its enabling, labelled `ticker`,
+/// `exchange_mic`.
+pub const ORDER_LIMIT_LAST_SUCCESS: &str = "analyst_order_limit_last_success_timestamp_seconds";
+/// Gauge: 1 while a company is enabled without an owner's override (its
+/// limits are expected to be refreshed), 0 once it is not; labelled `ticker`,
+/// `exchange_mic`. The staleness alert joins on it.
+pub const ORDER_LIMIT_WATCHED: &str = "analyst_order_limit_watched";
+/// Bucket bounds (seconds) for [`ORDER_LIMIT_RUN_SECONDS`]: up to an hour.
+pub const ORDER_LIMIT_RUN_BUCKETS: &[f64] = &[
+    30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1200.0, 1800.0, 2400.0, 3600.0,
+];
 
 /// Counter: notes consumed, labelled `outcome` (`stored`, `duplicate`, `rejected_unregistered`,
 /// `rejected_too_large`, `rejected_invalid`).
@@ -311,6 +345,41 @@ pub fn describe() {
     metrics::describe_gauge!(
         ORDER_LIMITS_ACTIVE,
         "Companies with active order limits in memory"
+    );
+    metrics::describe_counter!(
+        ORDER_LIMIT_RUNS_TOTAL,
+        "Order-limit runs that ended, by trigger and outcome"
+    );
+    metrics::describe_histogram!(
+        ORDER_LIMIT_RUN_SECONDS,
+        "Seconds from an order-limit run's start to its end, by outcome"
+    );
+    metrics::describe_counter!(
+        ORDER_LIMIT_RUNS_CANCELLED_TOTAL,
+        "Order-limit runs cancelled because their company was disabled or unregistered"
+    );
+    metrics::counter!(ORDER_LIMIT_RUNS_CANCELLED_TOTAL).absolute(0);
+    metrics::describe_counter!(ORDER_LIMIT_JOBS_STARTED_TOTAL, "Order-limit Jobs created");
+    metrics::counter!(ORDER_LIMIT_JOBS_STARTED_TOTAL).absolute(0);
+    metrics::describe_gauge!(
+        ORDER_LIMIT_QUEUE_DEPTH,
+        "Order-limit runs due and waiting for a slot"
+    );
+    metrics::describe_counter!(
+        ORDER_LIMIT_UPLOADS_TOTAL,
+        "Uploads to POST /order-limits, by outcome"
+    );
+    metrics::describe_counter!(
+        ORDER_LIMIT_REPORT_TRIGGERS_TOTAL,
+        "Reports seen by the order-limit trigger, by result"
+    );
+    metrics::describe_gauge!(
+        ORDER_LIMIT_LAST_SUCCESS,
+        "Unix time of a company's last successful order-limit run, else of its enabling"
+    );
+    metrics::describe_gauge!(
+        ORDER_LIMIT_WATCHED,
+        "1 while a company is enabled without an owner's override, else 0"
     );
     metrics::describe_counter!(TEST_RUNS_TOTAL, "Test runs that ended, by outcome");
     metrics::describe_histogram!(
@@ -679,4 +748,67 @@ pub(crate) fn order_limits_reload_failed() {
 pub(crate) fn order_limits_reloaded(at: chrono::DateTime<chrono::Utc>, active: usize) {
     metrics::gauge!(ORDER_LIMITS_LAST_RELOAD).set(at.timestamp() as f64);
     metrics::gauge!(ORDER_LIMITS_ACTIVE).set(active as f64);
+}
+
+pub(crate) fn order_limit_run_ended(
+    run: &crate::orders::runs::OrderRun,
+    outcome: &'static str,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    metrics::counter!(
+        ORDER_LIMIT_RUNS_TOTAL,
+        "trigger" => run.trigger.clone(),
+        "outcome" => outcome
+    )
+    .increment(1);
+    let seconds = (now - run.started_at).num_milliseconds() as f64 / 1000.0;
+    if seconds >= 0.0 && outcome != "launch_failed" {
+        metrics::histogram!(ORDER_LIMIT_RUN_SECONDS, "outcome" => outcome).record(seconds);
+    }
+}
+
+pub(crate) fn order_limit_runs_cancelled(count: usize) {
+    metrics::counter!(ORDER_LIMIT_RUNS_CANCELLED_TOTAL).increment(count as u64);
+}
+
+pub(crate) fn order_limit_job_started() {
+    metrics::counter!(ORDER_LIMIT_JOBS_STARTED_TOTAL).increment(1);
+}
+
+pub(crate) fn order_limit_queue_depth(depth: i64) {
+    metrics::gauge!(ORDER_LIMIT_QUEUE_DEPTH).set(depth as f64);
+}
+
+pub(crate) fn order_limit_upload(outcome: &'static str) {
+    metrics::counter!(ORDER_LIMIT_UPLOADS_TOTAL, "outcome" => outcome).increment(1);
+}
+
+pub(crate) fn order_limit_report_trigger(result: &'static str) {
+    metrics::counter!(ORDER_LIMIT_REPORT_TRIGGERS_TOTAL, "result" => result).increment(1);
+}
+
+static ORDER_LIMIT_WATCHED_PAIRS: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Publishes the last successful order-limit run of every enabled company
+/// without an override, and sets [`ORDER_LIMIT_WATCHED`] to 0 for a company
+/// that left that set.
+pub(crate) fn order_limit_last_success(rows: &[(String, String, chrono::DateTime<chrono::Utc>)]) {
+    let now: std::collections::BTreeSet<(String, String)> = rows
+        .iter()
+        .map(|(ticker, mic, _)| (ticker.clone(), mic.clone()))
+        .collect();
+    for (ticker, mic, at) in rows {
+        let labels = [("ticker", ticker.clone()), ("exchange_mic", mic.clone())];
+        metrics::gauge!(ORDER_LIMIT_LAST_SUCCESS, &labels).set(at.timestamp() as f64);
+        metrics::gauge!(ORDER_LIMIT_WATCHED, &labels).set(1.0);
+    }
+    let mut watched = ORDER_LIMIT_WATCHED_PAIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (ticker, mic) in watched.difference(&now) {
+        let labels = [("ticker", ticker.clone()), ("exchange_mic", mic.clone())];
+        metrics::gauge!(ORDER_LIMIT_WATCHED, &labels).set(0.0);
+    }
+    *watched = now;
 }

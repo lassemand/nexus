@@ -10,7 +10,9 @@
 //!
 //! The transcript of a profile run (`profile_transcripts`) is deleted
 //! [`KERNEL_CODE_RETENTION`] after the run finished; the run's numbers and
-//! its facts are kept forever.
+//! its facts are kept forever. So is the transcript of an order-limit run
+//! (`order_limit_transcripts`, NEX-350); its numbers and its limit versions are
+//! kept forever.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -37,6 +39,8 @@ pub struct Cleared {
     pub transcripts: u64,
     /// Profile run transcripts deleted.
     pub profile_transcripts: u64,
+    /// Order-limit run transcripts deleted.
+    pub order_limit_transcripts: u64,
 }
 
 impl Store {
@@ -83,11 +87,20 @@ impl Store {
         .execute(&mut *tx)
         .await?
         .rows_affected();
+        let order_limit_transcripts = sqlx::query(
+            "DELETE FROM order_limit_transcripts t USING order_limit_runs r
+             WHERE r.id = t.run_id AND r.finished_at IS NOT NULL AND r.finished_at <= $1",
+        )
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
         Ok(Cleared {
             kernels: ids.len() as u64,
             transcripts,
             profile_transcripts,
+            order_limit_transcripts,
         })
     }
 }
@@ -108,12 +121,12 @@ pub async fn run(
             Ok(cleared) => {
                 metrics::kernel_code_cleared(cleared.kernels);
                 metrics::retention_succeeded(now);
-                if cleared.kernels > 0 || cleared.transcripts > 0 || cleared.profile_transcripts > 0
-                {
+                if cleared != Cleared::default() {
                     info!(
                         kernels = cleared.kernels,
                         transcripts = cleared.transcripts,
                         profile_transcripts = cleared.profile_transcripts,
+                        order_limit_transcripts = cleared.order_limit_transcripts,
                         ?retention,
                         "kernel code cleared"
                     );

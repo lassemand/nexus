@@ -57,17 +57,21 @@ pub enum CompanyState {
     Active,
     /// The owner's override is active.
     Override,
+    /// The order-limit agent found no usable link between the company's
+    /// orders and its share price: nothing is bought (NEX-350).
+    Declined,
 }
 
 impl CompanyState {
     /// Every state, for the metrics.
-    pub const ALL: [CompanyState; 6] = [
+    pub const ALL: [CompanyState; 7] = [
         CompanyState::Disabled,
         CompanyState::NoLimits,
         CompanyState::InsufficientHistory,
         CompanyState::Rejected,
         CompanyState::Active,
         CompanyState::Override,
+        CompanyState::Declined,
     ];
 
     /// The state as shown and counted.
@@ -79,6 +83,7 @@ impl CompanyState {
             CompanyState::Rejected => "rejected",
             CompanyState::Active => "active",
             CompanyState::Override => "override",
+            CompanyState::Declined => "declined",
         }
     }
 }
@@ -137,7 +142,8 @@ pub struct Version {
     pub proposed_by: Option<String>,
     /// When stored.
     pub created_at: DateTime<Utc>,
-    /// `active`, `superseded`, `rejected`, `held` or `removed`.
+    /// `active`, `superseded`, `rejected`, `held`, `removed` or `withdrawn` (the
+    /// agent then proposed no limits).
     pub status: String,
     /// When the status last changed.
     pub status_changed_at: DateTime<Utc>,
@@ -239,6 +245,8 @@ pub struct CompanyView {
     pub summary: CompanySummary,
     /// Why it was disabled.
     pub disabled_reason: Option<String>,
+    /// Why the order-limit agent proposed no limits, while that stands.
+    pub declined_reason: Option<String>,
     /// The newest version, whatever its status.
     pub latest: Option<Version>,
     /// The newest check of the newest version.
@@ -257,6 +265,7 @@ pub struct OrderLimits {
     clock: Arc<dyn Clock>,
     settings: OrderSettings,
     book: LimitsBook,
+    hooks: Option<RunHooks>,
 }
 
 const VERSION_COLUMNS: &str =
@@ -299,7 +308,144 @@ fn move_horizons() -> Vec<Horizon> {
         .collect()
 }
 
+/// What enabling, disabling and the owner's request do to the order-limit
+/// runs (NEX-350).
+#[derive(Clone)]
+pub struct RunHooks {
+    /// The run queue.
+    pub runs: super::runs::OrderRuns,
+    /// Wakes the order-limit scheduler.
+    pub wake: Arc<tokio::sync::Notify>,
+    /// Deletes the Jobs of cancelled runs.
+    pub launcher: Arc<dyn super::job::OrderJobLauncher>,
+}
+
 impl OrderLimits {
+    /// Queues an order-limit run when a company is enabled or the owner asks,
+    /// and cancels a company's runs (deleting their Jobs) when it is disabled.
+    pub fn with_runs(mut self, hooks: RunHooks) -> OrderLimits {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    /// Queues an order-limit run for an enabled company.
+    pub async fn request_run(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        trigger: super::runs::RunTrigger,
+        trigger_key: Option<&str>,
+    ) -> Result<Option<super::runs::Queued>, OrderError> {
+        let Some(hooks) = &self.hooks else {
+            return Ok(None);
+        };
+        if !self.enabled(ticker, exchange_mic).await? {
+            return Err(OrderError::NotEnabled(ticker.into(), exchange_mic.into()));
+        }
+        let queued = hooks
+            .runs
+            .enqueue(ticker, exchange_mic, trigger, trigger_key, self.clock.now())
+            .await?;
+        if matches!(queued, super::runs::Queued::Queued(_)) {
+            info!(%ticker, %exchange_mic, trigger = trigger.as_str(), "order-limit run queued");
+            hooks.wake.notify_one();
+        }
+        Ok(Some(queued))
+    }
+
+    /// The company's newest order-limit runs; `None` when runs are off.
+    pub async fn runs(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        limit: i64,
+    ) -> Result<Option<Vec<super::runs::OrderRun>>, sqlx::Error> {
+        match &self.hooks {
+            Some(hooks) => Ok(Some(
+                hooks.runs.company_runs(ticker, exchange_mic, limit).await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    async fn cancel_runs(&self, ticker: &str, exchange_mic: &str, why: &str) {
+        let Some(hooks) = &self.hooks else {
+            return;
+        };
+        let cancelled = match hooks
+            .runs
+            .cancel_company(ticker, exchange_mic, why, self.clock.now())
+            .await
+        {
+            Ok(cancelled) => cancelled,
+            Err(error) => {
+                warn!(%ticker, %exchange_mic, %error, "cannot cancel the order-limit runs of a disabled company; the scheduler will not start them");
+                return;
+            }
+        };
+        crate::metrics::order_limit_runs_cancelled(cancelled.len());
+        for (run, was_running) in cancelled {
+            let Some(name) = run.job_name.as_deref().filter(|_| was_running) else {
+                continue;
+            };
+            match hooks.launcher.delete(name).await {
+                Ok(()) => {
+                    info!(run_id = run.id, job_name = %name, "order-limit run cancelled: Job deleted")
+                }
+                Err(error) => {
+                    warn!(run_id = run.id, job_name = %name, %error, "cannot delete the Job of a cancelled order-limit run; the watcher's sweep will")
+                }
+            }
+        }
+    }
+
+    /// Stores the agent's "no limits": the company's active and held agent
+    /// versions, and its newest agent version if an override superseded it,
+    /// are withdrawn, so removing the owner's override (which stays) restores
+    /// nothing. The reason is kept on the company until a newer version.
+    pub async fn decline(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        reason: &str,
+    ) -> Result<(), OrderError> {
+        if !self.enabled(ticker, exchange_mic).await? {
+            return Err(OrderError::NotEnabled(ticker.into(), exchange_mic.into()));
+        }
+        let now = self.clock.now();
+        let mut tx = self.pool.begin().await?;
+        Self::lock_company(&mut tx, ticker, exchange_mic).await?;
+        let withdrawn = sqlx::query(
+            "UPDATE order_limit_versions SET status = 'withdrawn', status_changed_at = $3
+             WHERE ticker = $1 AND exchange_mic = $2 AND origin = 'agent'
+               AND (status IN ('active', 'held')
+                    OR (status = 'superseded'
+                        AND version = (SELECT max(version) FROM order_limit_versions
+                                       WHERE ticker = $1 AND exchange_mic = $2
+                                         AND origin = 'agent')))",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        sqlx::query(
+            "UPDATE order_companies SET declined_at = $3, declined_reason = $4, updated_at = $3
+             WHERE ticker = $1 AND exchange_mic = $2",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(now)
+        .bind(reason)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        info!(%ticker, %exchange_mic, withdrawn, %reason, "no order limits: agent limits withdrawn");
+        self.refresh_after_write().await;
+        Ok(())
+    }
+
     /// The service on the analyst's `pool` and signal's read-only `signal`.
     /// Without `bars`, histories use only the moves already cached.
     pub fn new(
@@ -318,6 +464,7 @@ impl OrderLimits {
             clock,
             settings,
             book: LimitsBook::new(),
+            hooks: None,
         }
     }
 
@@ -438,6 +585,12 @@ impl OrderLimits {
         if changed {
             info!(%ticker, %exchange_mic, "order trading enabled");
             self.refresh_after_write().await;
+            if let Err(error) = self
+                .request_run(ticker, exchange_mic, super::runs::RunTrigger::Enabled, None)
+                .await
+            {
+                warn!(%ticker, %exchange_mic, %error, "cannot queue the first order-limit run");
+            }
         }
         Ok(changed)
     }
@@ -468,6 +621,8 @@ impl OrderLimits {
             info!(%ticker, %exchange_mic, %reason, "order trading disabled");
             self.refresh_after_write().await;
         }
+        self.cancel_runs(ticker, exchange_mic, &format!("company_{reason}"))
+            .await;
         Ok(changed)
     }
 
@@ -475,6 +630,11 @@ impl OrderLimits {
         if let Err(error) = self.reload().await {
             warn!(%error, "cannot read the active order limits after a change; the refresh loop will");
         }
+    }
+
+    /// Whether the company is enabled for order trading.
+    pub async fn is_enabled(&self, ticker: &str, exchange_mic: &str) -> Result<bool, sqlx::Error> {
+        self.enabled(ticker, exchange_mic).await
     }
 
     async fn enabled(&self, ticker: &str, exchange_mic: &str) -> Result<bool, sqlx::Error> {
@@ -928,7 +1088,12 @@ impl OrderLimits {
         .await
     }
 
-    fn state(enabled: bool, versions: &[Version], latest_outcome: Option<&str>) -> CompanyState {
+    fn state(
+        enabled: bool,
+        versions: &[Version],
+        latest_outcome: Option<&str>,
+        declined_at: Option<DateTime<Utc>>,
+    ) -> CompanyState {
         if !enabled {
             return CompanyState::Disabled;
         }
@@ -938,6 +1103,10 @@ impl OrderLimits {
             } else {
                 CompanyState::Active
             };
+        }
+        let newest = versions.first().map(|v| v.created_at);
+        if declined_at.is_some_and(|declined| newest.is_none_or(|created| declined >= created)) {
+            return CompanyState::Declined;
         }
         match latest_outcome {
             None => CompanyState::NoLimits,
@@ -951,6 +1120,7 @@ impl OrderLimits {
         ticker: String,
         exchange_mic: String,
         enabled: bool,
+        declined_at: Option<DateTime<Utc>>,
     ) -> Result<(CompanySummary, Option<Version>, Option<Value>), sqlx::Error> {
         let versions = self.versions(&ticker, &exchange_mic).await?;
         let latest = versions.first().cloned();
@@ -962,7 +1132,7 @@ impl OrderLimits {
             .as_ref()
             .and_then(|c| c.get("outcome"))
             .and_then(Value::as_str);
-        let state = Self::state(enabled, &versions, outcome);
+        let state = Self::state(enabled, &versions, outcome, declined_at);
         let active = versions.into_iter().find(|v| v.status == "active");
         Ok((
             CompanySummary {
@@ -979,14 +1149,15 @@ impl OrderLimits {
 
     /// Every company that was ever enabled, with its state.
     pub async fn companies(&self) -> Result<Vec<CompanySummary>, sqlx::Error> {
-        let rows: Vec<(String, String, bool)> = sqlx::query_as(
-            "SELECT ticker, exchange_mic, enabled FROM order_companies ORDER BY ticker, exchange_mic",
+        let rows: Vec<(String, String, bool, Option<DateTime<Utc>>)> = sqlx::query_as(
+            "SELECT ticker, exchange_mic, enabled, declined_at FROM order_companies
+             ORDER BY ticker, exchange_mic",
         )
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
-        for (ticker, mic, enabled) in rows {
-            out.push(self.summary(ticker, mic, enabled).await?.0);
+        for (ticker, mic, enabled, declined_at) in rows {
+            out.push(self.summary(ticker, mic, enabled, declined_at).await?.0);
         }
         Ok(out)
     }
@@ -998,26 +1169,34 @@ impl OrderLimits {
         ticker: &str,
         exchange_mic: &str,
     ) -> Result<Option<CompanyView>, OrderError> {
-        let row: Option<(bool, Option<String>)> = sqlx::query_as(
-            "SELECT enabled, disabled_reason FROM order_companies
+        type CompanyRow = (bool, Option<String>, Option<DateTime<Utc>>, Option<String>);
+        let row: Option<CompanyRow> = sqlx::query_as(
+            "SELECT enabled, disabled_reason, declined_at, declined_reason FROM order_companies
              WHERE ticker = $1 AND exchange_mic = $2",
         )
         .bind(ticker)
         .bind(exchange_mic)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((enabled, disabled_reason)) = row else {
+        let Some((enabled, disabled_reason, declined_at, declined_reason)) = row else {
             return Ok(None);
         };
         let (summary, latest, latest_check) = self
-            .summary(ticker.to_owned(), exchange_mic.to_owned(), enabled)
+            .summary(
+                ticker.to_owned(),
+                exchange_mic.to_owned(),
+                enabled,
+                declined_at,
+            )
             .await?;
+        let declined_reason = declined_reason.filter(|_| summary.state == CompanyState::Declined);
         let history = self
             .history(ticker, exchange_mic, self.clock.now(), false)
             .await?;
         Ok(Some(CompanyView {
             summary,
             disabled_reason,
+            declined_reason,
             latest,
             latest_check,
             history,
@@ -1054,7 +1233,9 @@ mod tests {
 
     #[test]
     fn states() {
-        let state = OrderLimits::state;
+        let state = |enabled, versions: &[Version], outcome| {
+            OrderLimits::state(enabled, versions, outcome, None)
+        };
         assert_eq!(
             state(false, &[version("active", "agent")], None),
             CompanyState::Disabled
@@ -1084,5 +1265,38 @@ mod tests {
             state(true, &[version("active", "override")], None),
             CompanyState::Override
         );
+    }
+
+    #[test]
+    fn no_limits_from_the_agent_stands_until_a_newer_version() {
+        let withdrawn = version("withdrawn", "agent");
+        let after = Some(withdrawn.created_at + chrono::Duration::seconds(1));
+        let before = Some(withdrawn.created_at - chrono::Duration::seconds(1));
+        let state = OrderLimits::state;
+        assert_eq!(state(true, &[], None, after), CompanyState::Declined);
+        assert_eq!(
+            state(
+                true,
+                std::slice::from_ref(&withdrawn),
+                Some("passed"),
+                after
+            ),
+            CompanyState::Declined
+        );
+        assert_eq!(
+            state(
+                true,
+                &[version("rejected", "agent")],
+                Some("failed"),
+                before
+            ),
+            CompanyState::Rejected
+        );
+        assert_eq!(
+            state(true, &[version("active", "override")], None, after),
+            CompanyState::Override,
+            "the owner's override outlives a no-limits answer"
+        );
+        assert_eq!(state(false, &[], None, after), CompanyState::Disabled);
     }
 }

@@ -10,6 +10,7 @@ VERDICT_DIR="${VERDICT_DIR:-/verdict}"
 WORK="${WORK:-/work}"
 AGENT_SRC="${AGENT_SRC:-/home/prep/.claude/agents/analyst.md}"
 PROFILER_AGENT_SRC="${PROFILER_AGENT_SRC:-/home/prep/.claude/agents/profiler.md}"
+ORDER_AGENT_SRC="${ORDER_AGENT_SRC:-/home/prep/.claude/agents/order-limits.md}"
 PROFILE_SCHEMA_SRC="${PROFILE_SCHEMA_SRC:-$VERDICT_DIR/profile/schema.json}"
 CARGO_CONFIG_SRC="${CARGO_CONFIG_SRC:-/opt/cargo-config.toml}"
 PREBUILT_TARGET="${PREBUILT_TARGET:-/opt/prebuilt/target}"
@@ -52,4 +53,17 @@ prepare_profile_workspace() {
   export HOME="$WORK/home"
   mkdir -p "$HOME/.claude/agents"
   cp "$PROFILER_AGENT_SRC" "$HOME/.claude/agents/profiler.md"
+}
+
+# The workspace of an order-limit run: like a profile run's, with the
+# order-limits agent and a directory for the input and the reports.
+prepare_order_workspace() {
+  mkdir -p "$WORK"
+  rm -rf "$WORK/orders"
+  mkdir -p "$WORK/orders/reports"
+
+  export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  export HOME="$WORK/home"
+  mkdir -p "$HOME/.claude/agents"
+  cp "$ORDER_AGENT_SRC" "$HOME/.claude/agents/order-limits.md"
 }

@@ -160,7 +160,7 @@ for every other run; an unknown value is logged and ignored) and counts it under
 **The shared pause** (NEX-335, `src/pause.rs`, table `claude_pause`, one row). The conductor agents
 use the same subscription, so a limit is not a failure of the run but of the subscription. When any
 Job ends rate-limited the analyst starts **no new Claude Job of any kind** (preparation, test run,
-profile) until the pause ends; Jobs already running are left alone. The pause is persisted: a
+order-limit run, profile) until the pause ends; Jobs already running are left alone. The pause is persisted: a
 restart during it starts no burst.
 
 * *When it ends.* The reset time Claude Code reports (the last `rate_limit_event`'s
@@ -168,13 +168,14 @@ restart during it starts no burst.
   beyond `RATE_LIMIT_PAUSE_MAX` (a weekly limit resets days later; capped at 7 days). Without one:
   `RATE_LIMIT_PAUSE` (30 min), doubling per consecutive limit (1 h, 2 h, 4 h), at most
   `RATE_LIMIT_PAUSE_MAX` (5 h).
-* *The probe.* After the pause exactly one Job starts, claimed atomically across the three
+* *The probe.* After the pause exactly one Job starts, claimed atomically across the four
   schedulers (within one scheduler tick of the pause end). A Job that gets a result (a kernel
   accepted or rejected, profile facts stored) resumes normal running and resets the backoff; a
   rate-limited probe pauses again with the next step; any other end gives the probe slot back.
 * *Only the probe escalates.* A run that started before the current pause began and ends
   rate-limited (several Jobs hit the limit together) is put back but takes no step.
-* *Not a failure.* A rate-limited **profile** run goes back to `queued` with `run_after` at the
+* *Not a failure.* A rate-limited **order-limit** run goes back to `queued` the same way as a
+  profile run (`order_limit_runs.rate_limited_count`, no attempt used). A rate-limited **profile** run goes back to `queued` with `run_after` at the
   pause end, keeping its queue time, and `profile_runs.rate_limited_count` counts how often (the
   Job and token are forgotten, `failure_reason` stays `rate_limited`). A rate-limited
   **preparation** goes back to `waiting` with `retry_after` at the pause end and gives its attempt
@@ -184,8 +185,10 @@ restart during it starts no burst.
   `analyst_prep_missed_rate_limited_total` counts it (alert `AnalystPrepMissedRateLimited`).
 * *Preparations first.* A profile never starts while a preparation is waiting to start (`waiting`,
   start time reached, still able to finish before `PREP_MIN_LEAD`), paused or not; so the static
-  backfill cannot take a slot of the probe from a due preparation. While recovering a test run also
-  waits for it, and the probe order is preparation, test run, profile. This holds a profile only as
+  backfill cannot take a slot of the probe from a due preparation. The same holds for an
+  order-limit run, which also waits while a test run is queued; a profile waits while an
+  order-limit run is queued. While recovering a test run also waits for a preparation, and the
+  probe order is preparation, test run, order-limit run, profile. This holds a profile only as
   long as a preparation waits for a free slot or the next tick.
 * *Test runs.* A test run runs once: started while paused it fails at once with `Claude paused
   until <time>` and starts no Job, as does one whose Job ends rate-limited (outcome `rate_limited`).
@@ -946,7 +949,9 @@ range check is stored). Otherwise nothing is active (state `rejected`): an older
 comes back over a newer rejected proposal.
 
 **States** (`GET /orders/companies`, metric `analyst_order_companies{state}`): `disabled`,
-`no_limits`, `insufficient_history`, `rejected`, `active`, `override`.
+`no_limits`, `insufficient_history`, `rejected`, `active`, `override`, and `declined` (the
+order-limit agent answered "no limits" and no agent version is newer; `declined_reason` on the
+company view).
 
 **In memory.** `OrderLimits::book()` holds the active limits of every enabled company. It is
 read at startup, every `ORDER_LIMITS_REFRESH` (`1s`) and right after every change this service
@@ -966,11 +971,96 @@ known limits and counts `analyst_order_limits_reload_failures_total`.
   when the company is not enabled.
 * `DELETE /orders/companies/<ticker>/<mic>/override`: 200 with the restored agent version, if
   any; 404 without an active override.
+* `POST /orders/companies/<ticker>/<mic>/runs`: queues an order-limit run (below): 202
+  `{"run_id"}`, 200 `{"status": "already_active"}`, 409 when the company is not enabled, 503 when
+  order-limit runs are off. `GET` on the same path lists the company's 20 newest runs.
 
 **Tables** (keep the names stable: the dashboard grants `SELECT` on them to
 `grafana_analyst`): `order_companies`, `order_limit_versions`, `order_limit_checks`,
 `order_announcement_moves`. Money is `NUMERIC`. Metrics: `docs/guides/metrics.md`, "analyst
 order limits".
+
+### Order-limit runs
+
+A Kubernetes Job of the prep image proposes a company's limits (NEX-350, `src/orders/`:
+`runs.rs`, `setup.rs`, `job.rs`, `upload.rs`, `watch.rs`, `triggers.rs`). It works only in
+advance: no agent runs when an announcement arrives. On with `PREP_IMAGE` and an upload URL
+(`ORDER_LIMITS_UPLOAD_URL`, by default `PREP_UPLOAD_URL` with `/kernels` replaced by
+`/order-limits`); off, enabling a company queues nothing and the admin route answers 503.
+
+**Storage.** A sibling of `profile_runs`, `order_limit_runs`, rather than a new kind in it: the
+profile queue's indexes, planner and `last_profile_success` all assume profile kinds, and an
+order-limit run must never count as a profile success. The run's numbers (Claude Code version,
+model, CPU, peak memory, wall and Claude seconds, turns, tokens), outcome, uploads, the version it
+stored and `failure_reason` are kept forever; its gzip transcript in `order_limit_transcripts` is
+deleted 30 days after the run ended by the hourly retention sweep (`KERNEL_CODE_RETENTION`).
+
+**Triggers.** Each queues a run (`trigger`), at most one queued or running per company (a
+unique index; a second request answers `already_active`):
+
+* `enabled`: enabling a company (`POST /orders/companies/<ticker>/<mic>/enable`).
+* `report`: a quarterly or annual report of an enabled company, from `special.events` in the
+  consumer group `analyst-order-limits` (latest offset on a first start). Its key is
+  `period:<fiscal_period>`, else `day:<publish day in the exchange's time zone>`, and a unique
+  index lets each key fire once, so the language versions of one report queue one run.
+  Corrections queue nothing. The active limits stay in force until the new run's limits pass.
+* `manual`: the owner (`POST /orders/companies/<ticker>/<mic>/runs`); claimed before the others.
+* `retry`: a run that failed or timed out (abort, a Job that ended or vanished without an
+  upload, a launch error) is retried `RETRY_AFTER` (10 min) later, as a new row naming the run it
+  retries (`retry_of`, `attempt`), at most twice (`MAX_ATTEMPTS` 3). A rejected run is not retried.
+
+**Scheduling.** `OrderLimitScheduler` starts at most `ORDER_LIMITS_MAX_CONCURRENT` (1) Jobs at a
+time, apart from the preparation, test and profile slots, every `ORDER_LIMITS_TICK` (10 s) and
+when a run is queued. Under the shared pause (above) it is the third in line: a waiting
+preparation and a queued test run go first, a profile after it. The input is built when the run
+starts: the company, its order history as of now (at most 300 rows, newest first, with the
+minute-bar moves), the active limits with the newest version's latest check, the check
+thresholds (fixed; the agent cannot change them), the company profile as of now, and its newest
+annual and interim reports (`ORDER_LIMITS_INPUT`, `verdict/prep/README.md`). A company that is
+no longer enabled or registered cancels its run instead.
+
+**The Job** is the prep image with `ORDER_LIMITS_INPUT` set, agent `order-limits`
+(`infra/agents/order-limits.md`, prompt `verdict/prep/ORDER_LIMITS.md`), the preparation Jobs'
+sandbox and NetworkPolicy, and labels `analyst-prep/kind=order-limits` and
+`analyst-prep/order-limits-run-id`, which neither the preparation nor the profile watcher
+matches. Its environment is exactly `PREP_UPLOAD_URL`, `PREP_UPLOAD_TOKEN`,
+`ORDER_LIMITS_INPUT`, `ORDER_LIMITS_MODEL`, `ORDER_LIMITS_MAX_BUDGET_USD`,
+`ORDER_LIMITS_MAX_TURNS` and `CLAUDE_CODE_OAUTH_TOKEN`. Settings: `ORDER_LIMITS_MODEL` (default
+`PROFILE_STATIC_MODEL`, else `opus`), `ORDER_LIMITS_BUDGET_USD` (5), `ORDER_LIMITS_MAX_TURNS` (60),
+`ORDER_LIMITS_TIMEOUT` (`40m`, the Job's deadline). `OrderLimitWatcher` closes a run whose Job
+ended without a final upload (`failed`, `timed_out`, `no_upload`, `job_missing`) and deletes the
+Jobs of cancelled runs it still finds.
+
+**Upload** (`POST /order-limits` on `API_PORT`, bearer token per run, SHA-256 stored, compared in
+constant time; 401 for any other token, 409 for a run that is not running, 413 over 32 MiB).
+Exactly one of:
+
+| Body | Answer |
+|---|---|
+| `{"limits": {currency, min_firm_value, min_framework_value?, hold_minutes, fx_rates?, rationale, sources}}` | The checks of "Order limits" run. Passed: 201 `{"status", "version", "checks"}`, the run `succeeded` (`active`, or `held` under the owner's override). Failed: 422 `{"status": "failed_checks", "outcome", "failed": [{check, expected, actual}], "uploads_left"}` and the run keeps running; the third failed upload answers `"status": "rejected"` and ends the run `rejected`. The active limits never change on a failed upload. |
+| `{"no_limits": "<reason>"}` | 201; the run ends `no_limits`, a success. The company's active and held agent versions (and its newest agent version if an override superseded it, so removing the override restores nothing) become `withdrawn`, the reason is kept on the company (`declined_at`, `declined_reason`) and its state is `declined` until a newer version. An owner's override stays active. |
+| `{"abort": "<reason>"}` | 200 `{"status": "aborted", "retry"}`; the run `failed` and is retried. With `failure_reason: "rate_limited"` (and optionally `rate_limit_resets_at`) it starts the shared pause and goes back to the queue without using an attempt. |
+
+Each may carry `stats`, `transcript`, `failure_reason` and `rate_limit_resets_at`, as the other
+Jobs send them. Anything else (bad JSON, an unknown field at the top level, in `limits` or in an
+`fx_rates` entry, a missing field, two answers at once) is 400 `{"error", "fields"}` naming the
+fields, and does not count as an upload.
+
+**Cancellation.** Disabling a company (by the owner, or because it was unregistered) cancels its
+queued and running runs (`cancelled`, detail `company_owner` or `company_unregistered`) and
+deletes the running run's Job; its token no longer uploads (409).
+
+Metrics (`docs/guides/metrics.md`, "analyst order limits"): `analyst_order_limit_runs_total{trigger,
+outcome}`, `analyst_order_limit_run_seconds{outcome}`, `analyst_order_limit_queue_depth`,
+`analyst_order_limit_uploads_total{outcome}`, `analyst_order_limit_report_triggers_total{result}`,
+`analyst_order_limit_runs_cancelled_total`, `analyst_order_limit_jobs_started_total`, and per
+company `analyst_order_limit_last_success_timestamp_seconds` and `analyst_order_limit_watched`;
+alert `AnalystOrderLimitsStale` (an enabled company without an override and no successful run
+for 200 days).
+
+**Rollout** takes two steps: release the analyst and the prep image first, and make sure the
+chart points at both before the first company is enabled (an older prep image without
+`order_limits.sh` runs the kernel flow and fails).
 
 ## Notes
 
@@ -984,8 +1074,10 @@ applies to the company's next report after it arrived. Storing a note wakes the 
 
 ## Database
 
-`report_targets`, `kernels`, `prep_runs` and `notes`, and the profile tables `profile_runs`,
-`profile_transcripts` and `profile_facts` (`migrations/`). The database
+`report_targets`, `kernels`, `prep_runs` and `notes`, the profile tables `profile_runs`,
+`profile_transcripts` and `profile_facts`, and the order tables (`order_companies`,
+`order_limit_versions`, `order_limit_checks`, `order_announcement_moves`, `order_limit_runs`,
+`order_limit_transcripts`) (`migrations/`). The database
 enforces at most one `accepted` kernel per target, one live target per report, and that
 kernels are never deleted: a kernel becomes `spent` once its report is decided. Queries are
 plain `sqlx::query` / `query_as`.

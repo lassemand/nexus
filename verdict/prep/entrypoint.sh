@@ -21,6 +21,9 @@
 # before the cutoff, and the agent is told not to abort as already released.
 # Profile Jobs: PROFILE_MODE (static), PROFILE_INPUT, PROFILE_MODEL (opus),
 # PROFILE_MAX_TURNS (80), PROFILE_MAX_BUDGET_USD (10); see profile.sh.
+# Order-limit Jobs: ORDER_LIMITS_INPUT, ORDER_LIMITS_MODEL (opus),
+# ORDER_LIMITS_MAX_TURNS (60), ORDER_LIMITS_MAX_BUDGET_USD (5); see
+# order_limits.sh.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,6 +52,15 @@ else
 fi
 CGROUP_DIR="${CGROUP_DIR:-/sys/fs/cgroup}"
 TRANSCRIPT_MAX_BYTES="${PREP_TRANSCRIPT_MAX_BYTES:-8388608}"
+
+if [[ -n "${ORDER_LIMITS_INPUT:-}" ]]; then
+  # shellcheck source=profile.sh
+  source "$here/profile.sh"
+  # shellcheck source=order_limits.sh
+  source "$here/order_limits.sh"
+  order_limits_main
+  exit 0
+fi
 
 if [[ -n "${PROFILE_MODE:-}" ]]; then
   # shellcheck source=profile.sh
