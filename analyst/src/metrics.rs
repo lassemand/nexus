@@ -196,9 +196,9 @@ pub const ORDER_EVENTS_TOTAL: &str = "analyst_order_events_total";
 pub const ORDER_DECISIONS_TOTAL: &str = "analyst_order_decisions_total";
 /// Histogram: seconds from MFN publishing an order announcement to its decision.
 pub const ORDER_PUBLISH_TO_DECISION_SECONDS: &str = "analyst_order_publish_to_decision_seconds";
-/// Histogram: seconds from consuming an order announcement to the hand-off
-/// returning, which is when the entry quote is read from the quote book for
-/// an announcement inside trading hours with a healthy stream.
+/// Histogram: seconds from consuming an order announcement to its entry quote
+/// being read from the quote book; recorded only when that read happens at
+/// once (inside trading hours, healthy stream, instrument watched).
 pub const ORDER_RECEIPT_TO_ENTRY_SECONDS: &str = "analyst_order_receipt_to_entry_seconds";
 /// Bucket bounds (seconds) for [`ORDER_RECEIPT_TO_ENTRY_SECONDS`]: 0.1 ms to 1 s
 /// (the budget is 50 ms at p99).

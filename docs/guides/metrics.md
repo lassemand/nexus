@@ -425,8 +425,10 @@ counts the `special.events` messages the order consumer saw: `decided`, `upgrade
 `not_an_order` and `ignored_<reason>`. `analyst_order_publish_to_decision_seconds` (histogram, 0.5 s to
 30 min) is the time from MFN publishing an announcement to its decision;
 `analyst_order_receipt_to_entry_seconds` (histogram, 0.1 ms to 1 s; budget 50 ms at p99) the time
-from consuming the message to the hand-off returning, which is when the entry quote is read from
-the quote book for an announcement inside trading hours with a healthy stream.
+from consuming the message to the entry quote being read from the quote book. It is recorded only
+when that read happens at once (inside trading hours, healthy stream, instrument watched); an
+announcement entered later, at the open or through the `GET /quote` fallback, records nothing, so
+it cannot dilute the p99.
 `analyst_order_trades_total{status,shadow}` counts order trades by final status; they are never in
 `analyst_sim_trades_total` or `analyst_entry_delay_seconds`. Quote metrics (`analyst_quotes_total`,
 quote age and lateness) describe the quote feed and include order trades.

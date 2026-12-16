@@ -998,7 +998,8 @@ from the quote book at once (inside trading hours with a healthy stream). Only t
 decision written to `order_decisions`, in its own task. Budget: at most 50 ms at p99 from
 consuming the message to reading the entry price; `tests/order_trades.rs` measures it with a
 fake quote book and asserts that no database call comes first. Metric
-`analyst_order_receipt_to_entry_seconds`.
+`analyst_order_receipt_to_entry_seconds`, recorded by the runner only when it reads the entry
+quote from the book at once (not for an entry at the next open or through the fallback).
 
 **Decisions** (`order_decisions`, one row per news id: the row alone explains the decision):
 `buy` (at or above the limit; a value exactly at the limit is a buy), `no_buy` (below, or a kind

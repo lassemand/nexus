@@ -508,6 +508,9 @@ impl Inner {
             _ => Feed::Deferred,
         };
         let read_elapsed = real.elapsed();
+        if let (Some(order), Feed::Stream(_)) = (&signal.order, &feed) {
+            metrics::order_receipt_to_entry(order.received.elapsed());
+        }
         let pin = self.book.pin(pair);
         PreRead {
             started,

@@ -732,7 +732,12 @@ impl OrderProcessor {
     /// to write: [`OrderProcessed::NotAnOrder`] or
     /// [`OrderProcessed::Duplicate`] (seen already).
     pub fn decide(&self, input: &OrderInput, receipt: Receipt) -> Result<Pending, OrderProcessed> {
-        if !self.tracker().first_sight(&input.news_id, receipt.at) {
+        let first = {
+            let mut tracker = self.tracker();
+            tracker.prune(receipt.at);
+            tracker.first_sight(&input.news_id, receipt.at)
+        };
+        if !first {
             metrics::order_event("duplicate");
             return Err(OrderProcessed::Duplicate);
         }
@@ -879,12 +884,11 @@ impl OrderProcessor {
                 order: Some(OrderTrade {
                     decision: new.decision,
                     hold,
+                    received: receipt.started,
                 }),
             });
         });
-        metrics::order_receipt_to_entry(receipt.started.elapsed());
         let mut tracker = self.tracker();
-        tracker.prune(receipt.at);
         tracker.remember(input, new.decision, new.value, handle);
         slot
     }
@@ -1134,6 +1138,67 @@ mod tests {
         assert!(!t.first_sight("a", at(5)));
         t.prune(at(2 * 24 * 3600));
         assert!(t.first_sight("a", at(2 * 24 * 3600)));
+    }
+
+    struct NoStore;
+
+    #[async_trait]
+    impl OrderStore for NoStore {
+        async fn insert(
+            &self,
+            _decision: &NewOrderDecision,
+            _of: Option<i64>,
+        ) -> Result<Stored, sqlx::Error> {
+            Ok(Stored::Duplicate)
+        }
+
+        async fn upgrade(
+            &self,
+            _first: i64,
+            _upgraded: &NewOrderDecision,
+            _version: &NewOrderDecision,
+        ) -> Result<Upgraded, sqlx::Error> {
+            Ok(Upgraded::Duplicate)
+        }
+
+        async fn recent(&self, _since: DateTime<Utc>) -> Result<Vec<RecentDecision>, sqlx::Error> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn announcements_that_are_not_traded_are_pruned_too() {
+        let processor = OrderProcessor::new(
+            LimitsBook::new(),
+            Arc::new(NoStore),
+            Arc::new(crate::handoff::NoopHandOff),
+            Arc::new(crate::clock::ManualClock::new(at(0))),
+            Duration::from_secs(900),
+            Duration::from_secs(7200),
+        );
+        let receipt = |s: i64| Receipt {
+            at: at(s),
+            started: std::time::Instant::now(),
+        };
+        let mut not_an_order = input("report", "sv", 0);
+        not_an_order.title = "Bolaget offentliggör delårsrapport".into();
+        not_an_order.text = "Delårsrapport januari-september.".into();
+        assert_eq!(
+            processor.decide(&not_an_order, receipt(0)).err(),
+            Some(OrderProcessed::NotAnOrder)
+        );
+        assert!(processor.tracker().seen.contains_key("report"));
+        let later = 2 * 24 * 3600;
+        let mut other = not_an_order.clone();
+        other.news_id = "other".into();
+        other.published_at = at(later);
+        let _ = processor.decide(&other, receipt(later));
+        let tracker = processor.tracker();
+        assert!(
+            !tracker.seen.contains_key("report"),
+            "pruned without a trade"
+        );
+        assert!(tracker.seen.contains_key("other"));
     }
 
     fn event(event_type: &str, source: &str, ticker: &str) -> SpecialEvent {

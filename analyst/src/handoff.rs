@@ -102,6 +102,9 @@ pub struct OrderTrade {
     pub decision: crate::orders::live::OrderDecision,
     /// How long the position is held: the limits' `hold_minutes`, else `HOLD`.
     pub hold: Duration,
+    /// When the announcement was consumed (monotonic): the runner records the
+    /// time to the entry quote read from the book from it.
+    pub received: std::time::Instant,
 }
 
 impl TradeSignal {
