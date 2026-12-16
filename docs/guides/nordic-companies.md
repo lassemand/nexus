@@ -542,13 +542,12 @@ kubectl --context orbstack -n signal exec deploy/signal -- signal reclassify-nor
 kubectl --context orbstack -n signal exec deploy/signal -- signal reclassify-nordic --apply
 ```
 
-Afterwards, for each affected company (the summary's `companies`), refresh its calendar with `--force` (an unchanged calendar is not sent again without it) and, for a company whose rows became announcements, backfill its feed to fill in their `body_text`. `--ticker`/`--mic` limit both jobs to one company; a backfill sends the company's old announcements again on `special.events`, which the analyst's profile consumer can take for board changes, so keep it to the affected companies:
+Afterwards refresh every calendar once with `--force` (an unchanged calendar is not sent again without it; signal applies an unchanged snapshot as a no-op) and, for each company whose rows became announcements (the summary's `companies`), backfill its feed to fill in their `body_text`. `--ticker`/`--mic` limit the backfill to one company: a backfill sends the company's old announcements again on `special.events`, which the analyst's profile consumer can take for board changes, so keep it to the affected companies:
 
 ```bash
-kubectl --context orbstack -n chronicle create job nordic-calendar-<ticker> --from=cronjob/nordic-calendar \
+kubectl --context orbstack -n chronicle create job nordic-calendar-force --from=cronjob/nordic-calendar \
   --dry-run=client -o json | jq '.spec.template.spec.containers[0].env += [
-    {"name":"NORDIC_CALENDAR_FORCE","value":"true"},
-    {"name":"NORDIC_TICKER","value":"<TICKER>"},{"name":"NORDIC_MIC","value":"<MIC>"}]' \
+    {"name":"NORDIC_CALENDAR_FORCE","value":"true"}]' \
   | kubectl --context orbstack apply -f -
 kubectl --context orbstack -n chronicle create job nordic-backfill-<ticker> --from=cronjob/nordic-reports \
   --dry-run=client -o json | jq '.spec.template.spec.containers[0].env += [
@@ -557,7 +556,7 @@ kubectl --context orbstack -n chronicle create job nordic-backfill-<ticker> --fr
   | kubectl --context orbstack apply -f -
 ```
 
-A filtered run pushes its metrics as `nordic-calendar-manual` / `nordic-reports-backfill`, never over the daily job's. Check: both counts are 0.
+A filtered backfill pushes its metrics as `nordic-reports-backfill`, never over the daily job's. Check: both counts are 0.
 
 ```sql
 SELECT
