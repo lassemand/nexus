@@ -5,6 +5,7 @@ mod analyst_token;
 mod companies;
 mod conductor_token;
 mod lookup;
+mod orders;
 mod saxo_auth;
 #[cfg(test)]
 mod test_support {
@@ -203,6 +204,26 @@ enum Commands {
         action: AnalystAction,
     },
 
+    /// Simulated order trading: choose the companies, see and set their order limits.
+    ///
+    /// The analyst buys a share on **simulated** money when its company
+    /// announces an order at or above the company's limit; no real order is
+    /// ever placed. Companies take part only once enabled; an agent then
+    /// proposes their limits, which become active once they pass fixed checks.
+    /// The owner's own limits (`set`) win over the agent's. Runs through the
+    /// analyst's loopback-only admin API (a `kubectl port-forward` to
+    /// deploy/analyst for the command's duration).
+    ///
+    /// Example: nexus orders enable <TICKER> <TICKER>
+    #[command(subcommand_required = true)]
+    Orders {
+        #[command(subcommand)]
+        action: OrdersAction,
+
+        #[command(flatten)]
+        common: AnalystCommon,
+    },
+
     /// Print shell completion scripts.
     ///
     /// Install with:
@@ -305,6 +326,104 @@ enum AnalystAction {
 
         #[command(flatten)]
         common: AnalystCommon,
+    },
+}
+
+#[derive(Subcommand)]
+enum OrdersAction {
+    /// Enable simulated order trading for companies and queue their setup runs.
+    Enable {
+        /// Tickers of registered companies; every one is tried.
+        #[arg(required = true)]
+        tickers: Vec<String>,
+
+        /// Exchange MIC, needed for a ticker listed on two exchanges.
+        #[arg(long)]
+        mic: Option<String>,
+    },
+
+    /// Stop new simulated trades for companies; open simulated trades finish.
+    Disable {
+        /// Tickers of enabled companies; every one is tried.
+        #[arg(required = true)]
+        tickers: Vec<String>,
+
+        /// Exchange MIC, needed for a ticker listed on two exchanges.
+        #[arg(long)]
+        mic: Option<String>,
+    },
+
+    /// List the enabled companies with state, limits, hold, age and who set them.
+    List {
+        /// Also list companies that were enabled once and are disabled now.
+        #[arg(long)]
+        all: bool,
+    },
+
+    /// Show a company's limits, why it is (not) trading, checks, past orders, run and decisions.
+    Show {
+        /// Ticker of an enabled company.
+        ticker: String,
+
+        /// Exchange MIC, needed for a ticker listed on two exchanges.
+        #[arg(long)]
+        mic: Option<String>,
+    },
+
+    /// Queue a new setup run of a company's limits and follow it (Ctrl-C stops following, not the run).
+    Refresh {
+        /// Ticker of an enabled company.
+        ticker: String,
+
+        /// Exchange MIC, needed for a ticker listed on two exchanges.
+        #[arg(long)]
+        mic: Option<String>,
+
+        /// Print the run id and return at once.
+        #[arg(long)]
+        no_follow: bool,
+    },
+
+    /// Set the owner's own limits; they win over the agent's.
+    ///
+    /// Amounts in whole units of the currency: 50m, 1.2bn, 500k or 50000000.
+    Set {
+        /// Ticker of an enabled company.
+        ticker: String,
+
+        /// Exchange MIC, needed for a ticker listed on two exchanges.
+        #[arg(long)]
+        mic: Option<String>,
+
+        /// Buy on a firm order of at least this value, e.g. 50m.
+        #[arg(long)]
+        min_value: String,
+
+        /// The ISO currency of the amounts, e.g. SEK.
+        #[arg(long)]
+        currency: String,
+
+        /// Buy on a framework agreement of at least this value; without it, never.
+        #[arg(long)]
+        min_framework_value: Option<String>,
+
+        /// How long to hold, in trading minutes: 90m, 2h, 1h30m (default 2h).
+        #[arg(long)]
+        hold: Option<String>,
+
+        /// Why, stored with the limits.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// Remove the owner's limits; the newest agent limits that passed their checks apply again.
+    Unset {
+        /// Ticker of an enabled company.
+        ticker: String,
+
+        /// Exchange MIC, needed for a ticker listed on two exchanges.
+        #[arg(long)]
+        mic: Option<String>,
     },
 }
 
@@ -575,6 +694,7 @@ _nexus() {
         'saxo:Saxo Bank OAuth2 operations'
         'conductor:Conductor operator commands'
         'companies:Registered companies from company.tickers'
+        'orders:Simulated order trading: companies and their order limits'
         'completions:Print shell completion scripts'
       )
       _describe 'command' commands
@@ -599,6 +719,11 @@ _nexus() {
         companies)
           local actions
           actions=('list:List the registered companies')
+          _describe 'action' actions
+          ;;
+        orders)
+          local actions
+          actions=('enable:Enable simulated order trading for companies' 'disable:Stop new simulated trades for companies' 'list:List the enabled companies and their limits' 'show:Show a company'"'"'s limits, checks, orders and decisions' 'refresh:Queue and follow a new setup run' 'set:Set the owner'"'"'s own limits' 'unset:Remove the owner'"'"'s limits')
           _describe 'action' actions
           ;;
         analyst)
@@ -809,6 +934,8 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+
+        Commands::Orders { action, common } => cmd_orders(action, common).await,
 
         Commands::Completions {
             shell: CompletionsShell::Zsh,
@@ -1197,6 +1324,98 @@ async fn cmd_analyst_profile(action: ProfileAction, common: AnalystCommon) -> Re
     }
 }
 
+/// `nexus orders`: opens the port-forward and runs the subcommand against the
+/// analyst's admin API. An unreachable analyst is one error line and exit 1.
+async fn cmd_orders(action: OrdersAction, common: AnalystCommon) -> Result<()> {
+    use orders::{HttpApi, Outcome, POLL_INTERVAL};
+
+    let forward = match analyst_test::Forward::open(&common.context).await {
+        Ok(forward) => forward,
+        Err(e) => {
+            eprintln!("✗ {e}");
+            std::process::exit(1);
+        }
+    };
+    let api = HttpApi::new(forward.base.clone());
+    let json = common.json;
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let outcome = async {
+        match action {
+            OrdersAction::Enable { tickers, mic } => {
+                orders::set_enabled(&api, &tickers, mic.as_deref(), true, json, &mut stdout).await
+            }
+            OrdersAction::Disable { tickers, mic } => {
+                orders::set_enabled(&api, &tickers, mic.as_deref(), false, json, &mut stdout).await
+            }
+            OrdersAction::List { all } => orders::list(&api, all, json, &mut stdout).await,
+            OrdersAction::Show { ticker, mic } => {
+                let (ticker, mic) = orders::resolve(&api, &ticker, mic.as_deref()).await?;
+                orders::show(&api, &ticker, &mic, json, &mut stdout).await
+            }
+            OrdersAction::Refresh {
+                ticker,
+                mic,
+                no_follow,
+            } => {
+                let (ticker, mic) = orders::resolve(&api, &ticker, mic.as_deref()).await?;
+                let stop = async {
+                    let _ = tokio::signal::ctrl_c().await;
+                };
+                let progress: &mut dyn std::io::Write =
+                    if json { &mut stderr } else { &mut stdout };
+                let mut result = std::io::stdout();
+                orders::refresh(
+                    &api,
+                    &ticker,
+                    &mic,
+                    !no_follow,
+                    POLL_INTERVAL,
+                    json,
+                    progress,
+                    &mut result,
+                    stop,
+                )
+                .await
+            }
+            OrdersAction::Set {
+                ticker,
+                mic,
+                min_value,
+                currency,
+                min_framework_value,
+                hold,
+                reason,
+            } => {
+                let (ticker, mic) = orders::resolve(&api, &ticker, mic.as_deref()).await?;
+                let args = orders::SetArgs {
+                    min_value,
+                    min_framework_value,
+                    currency,
+                    hold,
+                    reason,
+                };
+                orders::set(&api, &ticker, &mic, &args, json, &mut stdout).await
+            }
+            OrdersAction::Unset { ticker, mic } => {
+                let (ticker, mic) = orders::resolve(&api, &ticker, mic.as_deref()).await?;
+                orders::unset(&api, &ticker, &mic, json, &mut stdout).await
+            }
+        }
+    }
+    .await;
+    drop(forward);
+    match outcome {
+        Ok(Outcome::Ok) => Ok(()),
+        Ok(Outcome::Failed) => std::process::exit(1),
+        Ok(Outcome::Interrupted) => std::process::exit(130),
+        Err(e) => {
+            eprintln!("✗ {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Publish an unregistration for each ticker, so every reader of the topic
 /// drops the listing. Data already stored for it is kept.
 async fn cmd_unregister(
@@ -1529,6 +1748,111 @@ mod tests {
         let error = check_single_ticker_overrides(2, &isin).unwrap_err();
         assert!(error.to_string().contains("--isin"), "{error}");
         assert!(check_single_ticker_overrides(2, &lookup::Overrides::default()).is_ok());
+    }
+
+    #[test]
+    fn orders_parses_every_subcommand_with_context_and_json() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied()))
+        };
+        let Commands::Orders {
+            action: OrdersAction::Enable { tickers, mic },
+            common,
+        } = parse(&[
+            "orders",
+            "enable",
+            "<A>",
+            "<B>",
+            "--mic",
+            "XSTO",
+            "--json",
+            "--context",
+            "x",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not orders enable")
+        };
+        assert_eq!(tickers, ["<A>", "<B>"]);
+        assert_eq!(mic.as_deref(), Some("XSTO"));
+        assert!(common.json && common.context == "x");
+
+        let Commands::Orders {
+            action:
+                OrdersAction::Set {
+                    min_value,
+                    currency,
+                    min_framework_value,
+                    hold,
+                    ..
+                },
+            common,
+        } = parse(&[
+            "orders",
+            "set",
+            "<A>",
+            "--min-value",
+            "50m",
+            "--currency",
+            "SEK",
+            "--min-framework-value",
+            "1.2bn",
+            "--hold",
+            "90m",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not orders set")
+        };
+        assert_eq!((min_value.as_str(), currency.as_str()), ("50m", "SEK"));
+        assert_eq!(min_framework_value.as_deref(), Some("1.2bn"));
+        assert_eq!(hold.as_deref(), Some("90m"));
+        assert_eq!(common.context, "orbstack");
+
+        assert!(matches!(
+            parse(&["orders", "refresh", "<A>", "--no-follow"])
+                .unwrap()
+                .command,
+            Commands::Orders {
+                action: OrdersAction::Refresh {
+                    no_follow: true,
+                    ..
+                },
+                ..
+            }
+        ));
+        for ok in [
+            &["orders", "disable", "<A>"][..],
+            &["orders", "list", "--all"],
+            &["orders", "show", "<A>", "--json"],
+            &["orders", "unset", "<A>", "--mic", "XSTO"],
+        ] {
+            assert!(parse(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            &["orders"][..],
+            &["orders", "enable"],
+            &["orders", "set", "<A>", "--min-value", "50m"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_completions_name_every_orders_subcommand() {
+        for action in [
+            "enable:", "disable:", "list:", "show:", "refresh:", "set:", "unset:",
+        ] {
+            let line = ZSH_COMPLETION_SCRIPT
+                .lines()
+                .find(|l| l.contains("'enable:Enable simulated order trading"))
+                .expect("the orders actions line");
+            assert!(line.contains(&format!("'{action}")), "{action}");
+        }
+        assert!(ZSH_COMPLETION_SCRIPT.contains("'orders:Simulated order trading"));
     }
 
     #[test]

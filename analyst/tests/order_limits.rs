@@ -690,6 +690,74 @@ async fn the_admin_api(pool: PgPool) {
         .await
         .expect("unknown");
     assert_eq!(missing.status(), 404);
+
+    let preview: serde_json::Value = api
+        .client
+        .post(url("/AAA/XSTO/check"))
+        .json(&serde_json::json!({"currency": "SEK", "min_firm_value": "20000000", "hold_minutes": 120}))
+        .send()
+        .await
+        .expect("check")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(preview["in_sample"], true);
+    assert_eq!(preview["orders_bought"], 5);
+    assert_eq!(
+        preview["mean_move"].as_str().map(dec),
+        Some(dec("2.6")),
+        "{preview}"
+    );
+    let unregistered = api
+        .client
+        .post(url("/ZZZ/XSTO/check"))
+        .json(&serde_json::json!({"currency": "SEK", "min_firm_value": "1", "hold_minutes": 120}))
+        .send()
+        .await
+        .expect("check");
+    assert_eq!(unregistered.status(), 422);
+
+    w.add_company("AAA", "XCSE").await;
+    let listings: serde_json::Value = api
+        .client
+        .get(format!("{}/orders/listings/aaa", api.base))
+        .send()
+        .await
+        .expect("listings")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        listings["listings"],
+        serde_json::json!([{"ticker": "AAA", "exchange_mic": "XCSE"}, {"ticker": "AAA", "exchange_mic": "XSTO"}])
+    );
+    let status: serde_json::Value = api
+        .client
+        .get(format!("{}/orders/status", api.base))
+        .send()
+        .await
+        .expect("status")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(status, serde_json::json!({"paused_until": null}));
+    let decisions: serde_json::Value = api
+        .client
+        .get(url("/AAA/XSTO/decisions?limit=5"))
+        .send()
+        .await
+        .expect("decisions")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(decisions, serde_json::json!({"decisions": []}));
+    let no_runs = api
+        .client
+        .get(format!("{}/orders/runs/1", api.base))
+        .send()
+        .await
+        .expect("run");
+    assert_eq!(no_runs.status(), 404);
 }
 
 #[sqlx::test]
@@ -726,10 +794,10 @@ async fn a_restored_version_must_still_pass_its_value_ranges(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn an_older_version_is_not_restored_over_a_newer_rejection(pool: PgPool) {
+async fn a_rejection_under_an_override_leaves_the_version_active_before(pool: PgPool) {
     let (w, orders) = enabled_world(pool).await;
     six_orders(&w).await;
-    orders
+    let before = orders
         .propose("AAA", "XSTO", limits("20"))
         .await
         .expect("propose");
@@ -742,7 +810,71 @@ async fn an_older_version_is_not_restored_over_a_newer_rejection(pool: PgPool) {
         .await
         .expect("rejected");
     assert_eq!(rejected.version.status, "rejected");
+    let restored = orders
+        .remove_override("AAA", "XSTO")
+        .await
+        .expect("remove")
+        .expect("the version active before the override");
+    assert_eq!(
+        restored.id, before.version.id,
+        "as without an override, a rejection leaves it"
+    );
+    assert_eq!(active_count(&w).await, 1);
+}
+
+#[sqlx::test]
+async fn a_version_that_passed_under_the_override_wins_over_the_one_before(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    orders
+        .propose("AAA", "XSTO", limits("20"))
+        .await
+        .expect("propose");
+    orders
+        .set_override("AAA", "XSTO", limits("45"))
+        .await
+        .expect("override");
+    let held = orders
+        .propose("AAA", "XSTO", limits("30"))
+        .await
+        .expect("held");
+    assert_eq!(held.version.status, "held");
+    orders
+        .propose("AAA", "XSTO", limits("70"))
+        .await
+        .expect("rejected");
+    let restored = orders
+        .remove_override("AAA", "XSTO")
+        .await
+        .expect("remove")
+        .expect("restored");
+    assert_eq!(restored.id, held.version.id);
+    assert_eq!(active_count(&w).await, 1);
+}
+
+#[sqlx::test]
+async fn nothing_from_before_a_no_limits_answer_is_restored(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    orders
+        .propose("AAA", "XSTO", limits("20"))
+        .await
+        .expect("first");
+    orders
+        .propose("AAA", "XSTO", limits("30"))
+        .await
+        .expect("second");
+    orders
+        .set_override("AAA", "XSTO", limits("45"))
+        .await
+        .expect("override");
+    w.clock.advance(ChronoDuration::minutes(1));
+    orders
+        .decline("AAA", "XSTO", "no usable link")
+        .await
+        .expect("decline");
+    w.clock.advance(ChronoDuration::minutes(1));
     let restored = orders.remove_override("AAA", "XSTO").await.expect("remove");
-    assert!(restored.is_none());
+    assert!(restored.is_none(), "{restored:?}");
     assert_eq!(active_count(&w).await, 0);
 }

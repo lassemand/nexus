@@ -270,6 +270,33 @@ analyst keeps `saxo-stream`'s Saxo connection open all day. Order trades are nev
 dashboards or `insight`. How the language versions of one announcement give one trade:
 `analyst/README.md`, "Order trades".
 
+### The `nexus orders` command
+
+The owner chooses the companies and sees or sets their limits with `nexus orders` (NEX-352,
+`cli/src/orders.rs`). Every subcommand opens a `kubectl port-forward` to deploy/analyst's
+loopback-only admin port for its duration (`--context`, default `orbstack`), and takes `--json` (one
+JSON document on stdout, progress on stderr). Everything is simulated: no command places an order.
+
+| Command | Effect |
+|---|---|
+| `nexus orders enable <TICKER>... [--mic <MIC>]` | Enables the companies and queues each one's setup run. Every ticker is tried, one line each; exit 1 if any failed. |
+| `nexus orders disable <TICKER>... [--mic <MIC>]` | No new simulated trades; open ones finish. Same output and exit code. |
+| `nexus orders list [--all]` | The enabled companies (`--all`: also the disabled ones) with state, firm and framework limit, hold, age of the limits and who set them (`owner`, or `agent` with its run). |
+| `nexus orders show <TICKER> [--mic <MIC>]` | In plain words why it is (not) trading, then the active limits with the agent's reasons and sources, the newest version's checks (labelled in-sample), the past orders with their moves (20 newest; `--json` has all), the latest setup run and the latest decisions. |
+| `nexus orders refresh <TICKER> [--mic <MIC>] [--no-follow]` | Queues a setup run (or follows the one already queued or running), prints its id and follows it every 5 s until it ends. Ctrl-C stops following, not the run; `--no-follow` returns at once. Exit 1 for a rejected, failed, timed-out or cancelled run. |
+| `nexus orders set <TICKER> --min-value 50m --currency <CUR> [--min-framework-value <AMOUNT>] [--hold 90m] [--reason <TEXT>]` | The owner's limits, which win over the agent's. The amounts are shown back in full first, then what the limits would have bought on the company's past orders (in-sample: the same history, no forecast), then they are set. |
+| `nexus orders unset <TICKER> [--mic <MIC>]` | Removes the owner's limits. The newest agent version that passed its checks while they were set applies again, else the one active before them, never one from before the agent's last "no limits". |
+
+A ticker listed on two exchanges needs `--mic`; the error names both. Amounts are whole units
+of the currency and accept `50m`, `500k`, `1.2bn`, `50 000 000` and `50000000`, read as exact
+decimals; a plain number under 1000 (`50`) is taken as it is, with a warning that it means 50
+`<CUR>`, not 50 million. `--hold` accepts `90m`, `90`, `2h` and `1h30m` (trading minutes,
+default 2 h). `show` gives one of: trading on the agent's or the owner's limits; disabled; too few
+past orders (how many, how many needed); the newest limits failed their checks (which, with what
+was found and required); the agent proposed no limits (its reason); waiting for setup run `<ID>`
+(and until when Claude is paused, if it is); or no limits with the last run's outcome. An
+unreachable analyst, or a port-forward that cannot be opened, is one error line and exit 1.
+
 ## Limitations
 
 Forward-only (no history is replayed); simulated, with no fees, spread beyond the quotes or market impact;

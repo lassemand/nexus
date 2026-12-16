@@ -945,11 +945,14 @@ allows only the status to change); checks are append-only.
 **Owner's override.** Limits set through the admin API activate at once after only the value
 ranges (`min_*_positive`, `hold_minutes_range`, `fx_rates`; outcome `override`), with or
 without history. Agent proposals that pass while an override is active are stored as `held` and
-replace nothing. Removing the override marks it `removed`; the newest agent version becomes
-active again only if its own checks passed and it still passes the value ranges on the day of
-the removal (`check_ranges`, so fixed rates older than `ORDER_FX_MAX_AGE` stop it; that failed
-range check is stored). Otherwise nothing is active (state `rejected`): an older version never
-comes back over a newer rejected proposal.
+replace nothing. Removing the override marks it `removed` and restores an agent version
+(NEX-352): the newest one that passed its checks while the override was in place (`held`), else
+the one that was active before the override (the newest `superseded` one that passed), never
+one created before the agent's last "no limits". A proposal rejected under the override neither
+restores nor blocks anything, as a rejection without an override leaves the active version. The
+restored version must still pass the value ranges on the day of the removal (`check_ranges`, so
+fixed rates older than `ORDER_FX_MAX_AGE` stop it; that failed range check is stored); otherwise
+nothing is active (state `rejected`).
 
 **States** (`GET /orders/companies`, metric `analyst_order_companies{state}`): `disabled`,
 `no_limits`, `insufficient_history`, `rejected`, `active`, `override`, and `declined` (the
@@ -976,7 +979,21 @@ known limits and counts `analyst_order_limits_reload_failures_total`.
   any; 404 without an active override.
 * `POST /orders/companies/<ticker>/<mic>/runs`: queues an order-limit run (below): 202
   `{"run_id"}`, 200 `{"status": "already_active"}`, 409 when the company is not enabled, 503 when
-  order-limit runs are off. `GET` on the same path lists the company's 20 newest runs.
+  order-limit runs are off. `GET` on the same path lists the company's 20 newest runs. While a
+  run is queued or running, the 200 also carries its `run_id`.
+* `GET /orders/runs/<id>`: one order-limit run; 404 for an unknown id.
+* `GET /orders/companies/<ticker>/<mic>/decisions?limit=`: its newest live order decisions
+  (default 10, at most 100).
+* `POST /orders/companies/<ticker>/<mic>/check` with limits (`{currency, min_firm_value,
+  min_framework_value?, hold_minutes, fx_rates?}`): the checks against the history as of now,
+  stored nowhere: what the limits would have bought, in-sample (`nexus orders set` shows it);
+  422 for a company that is not registered.
+* `GET /orders/listings/<ticker>`: the registered listings of a ticker, case-insensitive
+  (`{"listings": [{ticker, exchange_mic}]}`), to resolve a ticker without `--mic`.
+* `GET /orders/status`: `{"paused_until"}`, the end of the shared Claude pause while one runs.
+
+The CLI on top of these routes is `nexus orders` (`docs/guides/analyst.md`, "The `nexus orders`
+command").
 
 **Tables** (keep the names stable: the dashboard grants `SELECT` on them to
 `grafana_analyst`): `order_companies`, `order_limit_versions`, `order_limit_checks`,

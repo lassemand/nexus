@@ -289,6 +289,7 @@ pub struct OrderLimits {
     settings: OrderSettings,
     book: LimitsBook,
     hooks: Option<RunHooks>,
+    pause: Option<Arc<crate::pause::ClaudePause>>,
     currencies: Arc<RwLock<HashMap<(String, String), Currency>>>,
     quote_book: Option<Arc<crate::quote_book::QuoteBook>>,
 }
@@ -351,6 +352,70 @@ impl OrderLimits {
     pub fn with_runs(mut self, hooks: RunHooks) -> OrderLimits {
         self.hooks = Some(hooks);
         self
+    }
+
+    /// Lets the admin API say until when the Claude Jobs are paused.
+    pub fn with_pause(mut self, pause: Arc<crate::pause::ClaudePause>) -> OrderLimits {
+        self.pause = Some(pause);
+        self
+    }
+
+    /// Until when the Claude Jobs are paused, if they are now.
+    pub async fn paused_until(&self) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+        match &self.pause {
+            Some(pause) => pause.paused_until().await,
+            None => Ok(None),
+        }
+    }
+
+    /// The registered listings of `ticker` (any exchange, case-insensitive).
+    pub async fn listings(&self, ticker: &str) -> Result<Vec<(String, String)>, sqlx::Error> {
+        self.signal.listings(ticker).await
+    }
+
+    /// Runs the checks on `limits` against the company's history as of now,
+    /// and stores nothing: what the limits would have bought, in-sample.
+    pub async fn preview(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        limits: &Limits,
+    ) -> Result<CheckReport, OrderError> {
+        if !self.signal.is_registered(ticker, exchange_mic).await? {
+            return Err(OrderError::Unregistered(ticker.into(), exchange_mic.into()));
+        }
+        let history = self
+            .history(ticker, exchange_mic, self.clock.now(), true)
+            .await?;
+        Ok(check(limits, &history, &self.settings.checks))
+    }
+
+    /// The company's newest live order decisions, newest first.
+    pub async fn decisions(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        limit: i64,
+    ) -> Result<Vec<Value>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT to_jsonb(d) - 'evidence' || jsonb_build_object('evidence', d.evidence)
+             FROM order_decisions d
+             WHERE d.ticker = $1 AND d.exchange_mic = $2
+             ORDER BY d.published_at DESC, d.id DESC LIMIT $3",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// One order-limit run; `None` when runs are off or there is no such run.
+    pub async fn run(&self, id: i64) -> Result<Option<super::runs::OrderRun>, sqlx::Error> {
+        match &self.hooks {
+            Some(hooks) => hooks.runs.run(id).await,
+            None => Ok(None),
+        }
     }
 
     /// Queues an order-limit run for an enabled company.
@@ -490,6 +555,7 @@ impl OrderLimits {
             settings,
             book: LimitsBook::new(),
             hooks: None,
+            pause: None,
             currencies: Arc::default(),
             quote_book: None,
         }
@@ -1064,10 +1130,15 @@ impl OrderLimits {
         Ok(())
     }
 
-    /// Removes the owner's override. The newest agent version becomes active
-    /// again if its checks passed and it still passes the value ranges today
+    /// Removes the owner's override and restores an agent version: the
+    /// newest one that passed its checks while the override was in place
+    /// (`held`), else the one that was active before the override (the newest
+    /// `superseded` one that passed), never one from before the agent's last
+    /// "no limits". It must still pass the value ranges today
     /// (`check_ranges`, the fixed rates' age included); otherwise nothing is
-    /// active, and a failed range check is stored with it.
+    /// active, and the failed range check is stored with it. A proposal
+    /// rejected under the override restores nothing and blocks nothing, as a
+    /// rejection without an override leaves the active version.
     pub async fn remove_override(
         &self,
         ticker: &str,
@@ -1089,49 +1160,55 @@ impl OrderLimits {
         if removed == 0 {
             return Err(OrderError::NoOverride(ticker.into(), exchange_mic.into()));
         }
-        let candidate = sqlx::query(&format!(
+        let candidates = sqlx::query(&format!(
             "SELECT {VERSION_COLUMNS},
                     (SELECT c.outcome FROM order_limit_checks c WHERE c.version_id = v.id
                      ORDER BY c.checked_at DESC, c.id DESC LIMIT 1) AS last_outcome
              FROM order_limit_versions v
              WHERE v.ticker = $1 AND v.exchange_mic = $2 AND v.origin = 'agent'
-             ORDER BY v.version DESC LIMIT 1"
+               AND v.status IN ('held', 'superseded')
+               AND v.created_at > COALESCE(
+                   (SELECT c.declined_at FROM order_companies c
+                    WHERE c.ticker = $1 AND c.exchange_mic = $2), '-infinity')
+             ORDER BY (v.status = 'held') DESC, v.version DESC"
         ))
         .bind(ticker)
         .bind(exchange_mic)
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        let mut restored = None;
-        if let Some(row) = candidate {
-            let version = version_of(&row)?;
+        let mut candidate = None;
+        for row in &candidates {
             let last_outcome: Option<String> = row.try_get("last_outcome")?;
-            let restorable = matches!(version.status.as_str(), "held" | "superseded")
-                && last_outcome.as_deref() == Some("passed");
-            if restorable {
-                let ranges = check_ranges(&version.limits, &self.settings.checks, now.date_naive());
-                if ranges.outcome.activates() {
-                    sqlx::query(
-                        "UPDATE order_limit_versions SET status = 'active', status_changed_at = $2
-                         WHERE id = $1",
-                    )
-                    .bind(version.id)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?;
-                    restored = Some(Version {
-                        status: "active".to_owned(),
-                        status_changed_at: now,
-                        ..version
-                    });
-                } else {
-                    Self::insert_check(&mut tx, version.id, now, &ranges).await?;
-                    crate::metrics::order_limit_checked(ranges.outcome.as_str());
-                    info!(
-                        %ticker, %exchange_mic, version = version.version,
-                        failed = ?ranges.failed().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-                        "the agent version under the removed override fails its value ranges now; nothing is active"
-                    );
-                }
+            if last_outcome.as_deref() == Some("passed") {
+                candidate = Some(version_of(row)?);
+                break;
+            }
+        }
+        let mut restored = None;
+        if let Some(version) = candidate {
+            let ranges = check_ranges(&version.limits, &self.settings.checks, now.date_naive());
+            if ranges.outcome.activates() {
+                sqlx::query(
+                    "UPDATE order_limit_versions SET status = 'active', status_changed_at = $2
+                     WHERE id = $1",
+                )
+                .bind(version.id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                restored = Some(Version {
+                    status: "active".to_owned(),
+                    status_changed_at: now,
+                    ..version
+                });
+            } else {
+                Self::insert_check(&mut tx, version.id, now, &ranges).await?;
+                crate::metrics::order_limit_checked(ranges.outcome.as_str());
+                info!(
+                    %ticker, %exchange_mic, version = version.version,
+                    failed = ?ranges.failed().iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                    "the agent version to restore under the removed override fails its value ranges now; nothing is active"
+                );
             }
         }
         tx.commit().await?;
