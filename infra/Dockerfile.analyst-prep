@@ -126,6 +126,9 @@ COPY --chown=1000:1000 infra/agents/analyst.md /home/prep/.claude/agents/analyst
 # file, `analyst/profile/schema.json`).
 COPY --chown=1000:1000 infra/agents/profiler.md /home/prep/.claude/agents/profiler.md
 COPY --chown=1000:1000 analyst/profile/schema.json /verdict/profile/schema.json
+# The order-limit agent (`claude --agent order-limits`, ORDER_LIMITS_INPUT set,
+# verdict/prep/order_limits.sh), installed the same way.
+COPY --chown=1000:1000 infra/agents/order-limits.md /home/prep/.claude/agents/order-limits.md
 
 # The SDK, the template, and the prompt and scripts of the preparation.
 COPY verdict/sdk      /verdict/sdk

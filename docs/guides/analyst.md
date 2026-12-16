@@ -62,6 +62,11 @@ Environment variables of the Deployment (chart `values.yaml`, `analyst.*`). Dura
 | `SPECIAL_EVENTS_TOPIC` | `special.events` | Releases. |
 | `SAXO_QUOTES_URL` | `http://saxo-quotes.chronicle.svc.cluster.local:8080` | Only namespace `analyst` may reach it; the fallback `GET /quote`. |
 | `PREP_UPLOAD_URL`, `PREP_IMAGE`, `PREP_NAMESPACE` | see values | Where Jobs upload; their image; their namespace. |
+| `ORDER_LIMITS_MAX_CONCURRENT` | `1` | Order-limit Jobs at once, apart from the other Jobs. |
+| `ORDER_LIMITS_MODEL` | `PROFILE_STATIC_MODEL` | Model of an order-limit Job. |
+| `ORDER_LIMITS_BUDGET_USD` / `ORDER_LIMITS_MAX_TURNS` / `ORDER_LIMITS_TIMEOUT` | `5` / `60` / `40m` | Claude Code budget and turns, and the Job's deadline. |
+| `ORDER_LIMITS_UPLOAD_URL` | `PREP_UPLOAD_URL` with `/order-limits` | Where an order-limit Job uploads. |
+| `ORDER_LIMITS_TICK` | `10s` | How often the order-limit scheduler looks for a free slot. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` | Alloy `:4318`, `analyst` | Empty endpoint disables export. |
 
 Settings the crate reads but the chart leaves at their defaults: `METRICS_PORT` (`9464`).
@@ -92,6 +97,14 @@ for 30 days after the run (`analyst/README.md`, "Company profiles"). The runs th
 profiles queue in `profile_runs` and run as Jobs `analyst-profile-*`, always when `PREP_IMAGE` is set,
 one at a time by default (`PROFILE_MAX_CONCURRENT`, 1; `analyst/README.md`, "Static profile runs"); so do the dynamic refreshes, which each company runs at its stored phase in
 `profile_phases` every `PROFILE_DYNAMIC_INTERVAL` (`analyst/README.md`, "Dynamic profile refreshes").
+Order limits (NEX-350): the runs that propose them queue in `order_limit_runs` and run as Jobs
+`analyst-order-limits-*` when a company is enabled, after each of its quarterly and annual reports, and on
+the owner's request (`POST /orders/companies/<ticker>/<mic>/runs` on the admin port), one at a time; a run's
+numbers and outcome are kept for ever, its transcript in `order_limit_transcripts` for 30 days after the run,
+and the limits it proposed in `order_limit_versions` (never deleted). A failed run is retried at most twice; a
+run that fails its checks three times, or fails, leaves the active limits as they were; "no limits" switches
+the agent's limits off but never the owner's override (`analyst/README.md`, "Order-limit runs"). Its check
+numbers are in-sample, and the agent can see later price moves on the web, so they are no evidence of profit.
 
 ## The backtest
 

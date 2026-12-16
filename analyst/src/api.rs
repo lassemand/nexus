@@ -416,6 +416,19 @@ pub async fn serve(
         .await
 }
 
+/// Serves the API with `extra` routes merged in (the order-limit upload,
+/// [`crate::orders::upload::router`]), on `listener` until `shutdown`.
+pub async fn serve_with(
+    listener: tokio::net::TcpListener,
+    state: ApiState,
+    extra: Router,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, router(state).merge(extra))
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

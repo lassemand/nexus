@@ -997,6 +997,32 @@ groups:
             Claude subscription's usage limit), the profile Jobs analyst-profile-* in
             namespace analyst and the token in analyst-prep-secret.
 
+      # An enabled company without an owner's override whose order limits have
+      # not been refreshed for 200 days: no order-limit run succeeded (limits or
+      # no limits) since it was enabled or since the last success. The analyst
+      # sets analyst_order_limit_watched to 0 for a company that was disabled or
+      # got an override, which the join leaves out.
+      - alert: AnalystOrderLimitsStale
+        expr: >
+          (
+            time() - max by (ticker, exchange_mic) (analyst_order_limit_last_success_timestamp_seconds{job="analyst"})
+              > 200 * 86400
+          )
+          and on (ticker, exchange_mic)
+          (max by (ticker, exchange_mic) (analyst_order_limit_watched{job="analyst"}) == 1)
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No order-limit run of {{ $labels.ticker }}:{{ $labels.exchange_mic }} has succeeded for {{ $value | humanizeDuration }}"
+          description: >-
+            This company is enabled for order trading without an owner's override, and no
+            order-limit run has proposed limits or no limits for more than 200 days, so its
+            limits may no longer fit its size. See analyst_order_limit_runs_total by outcome
+            (rate_limited: the Claude subscription's usage limit), the Jobs
+            analyst-order-limits-* in namespace analyst, and queue a run with
+            POST /orders/companies/<ticker>/<mic>/runs on the admin port.
+
       - alert: AnalystClaudeRateLimited
         expr: analyst_claude_paused{job="analyst"} == 1
         for: 2h

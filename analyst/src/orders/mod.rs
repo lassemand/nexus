@@ -17,13 +17,19 @@ pub mod decide;
 mod en;
 mod fi;
 pub mod history;
+pub mod job;
 mod lexicon;
 pub mod limits;
 pub mod live;
 mod money;
 mod parse;
+pub mod runs;
+pub mod setup;
 mod sv;
 mod text;
+pub mod triggers;
+pub mod upload;
+pub mod watch;
 
 pub use money::{Currency, Money};
 pub use parse::{

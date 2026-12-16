@@ -222,6 +222,25 @@ pub struct Config {
     pub order_checks: crate::orders::checks::CheckSettings,
     /// How often the active order limits are read again (`ORDER_LIMITS_REFRESH`).
     pub order_limits_refresh: Duration,
+    /// The most order-limit Jobs at once, apart from the other Jobs
+    /// (`ORDER_LIMITS_MAX_CONCURRENT`).
+    pub order_limits_max_concurrent: u32,
+    /// The model of an order-limit Job (`ORDER_LIMITS_MODEL`; by default the
+    /// static profile's, `PROFILE_STATIC_MODEL`).
+    pub order_limits_model: String,
+    /// The Claude Code budget of an order-limit Job, in USD
+    /// (`ORDER_LIMITS_BUDGET_USD`).
+    pub order_limits_budget_usd: String,
+    /// The turn limit of an order-limit Job (`ORDER_LIMITS_MAX_TURNS`).
+    pub order_limits_max_turns: u32,
+    /// How long an order-limit Job may run (`ORDER_LIMITS_TIMEOUT`).
+    pub order_limits_timeout: Duration,
+    /// Where an order-limit Job uploads (`ORDER_LIMITS_UPLOAD_URL`); by
+    /// default `PREP_UPLOAD_URL` with `/kernels` replaced by `/order-limits`.
+    pub order_limits_upload_url: Option<String>,
+    /// How often the order-limit scheduler looks for a free slot
+    /// (`ORDER_LIMITS_TICK`), besides when a run is queued.
+    pub order_limits_tick: Duration,
 }
 
 /// The warnings to log once at startup about retired settings that are still
@@ -316,6 +335,13 @@ impl Config {
             } else {
                 Ok(value)
             }
+        };
+        let budget = |name: &'static str, default: &str| match text(name) {
+            None => Ok(default.to_owned()),
+            Some(value) => match value.parse::<f64>() {
+                Ok(usd) if usd.is_finite() && usd > 0.0 => Ok(value),
+                _ => Err(ConfigError::Number { name, value }),
+            },
         };
         let number = |name: &'static str, default: u32| match text(name) {
             None => Ok(default),
@@ -544,6 +570,26 @@ impl Config {
                 "ORDER_LIMITS_REFRESH",
                 duration("ORDER_LIMITS_REFRESH", "1s")?,
             )?,
+            order_limits_max_concurrent: number("ORDER_LIMITS_MAX_CONCURRENT", 1)?,
+            order_limits_model: text("ORDER_LIMITS_MODEL")
+                .or_else(|| text("PROFILE_STATIC_MODEL"))
+                .unwrap_or_else(|| "opus".to_owned()),
+            order_limits_budget_usd: budget("ORDER_LIMITS_BUDGET_USD", "5")?,
+            order_limits_max_turns: number("ORDER_LIMITS_MAX_TURNS", 60)?,
+            order_limits_timeout: positive(
+                "ORDER_LIMITS_TIMEOUT",
+                duration("ORDER_LIMITS_TIMEOUT", "40m")?,
+            )?,
+            order_limits_upload_url: text("ORDER_LIMITS_UPLOAD_URL").or_else(|| {
+                text("PREP_UPLOAD_URL").map(|url| match url.strip_suffix("/kernels") {
+                    Some(base) => format!("{base}/order-limits"),
+                    None => url,
+                })
+            }),
+            order_limits_tick: positive(
+                "ORDER_LIMITS_TICK",
+                duration("ORDER_LIMITS_TICK", "10s")?,
+            )?,
         })
     }
 }
@@ -694,6 +740,13 @@ mod tests {
             crate::orders::checks::CheckSettings::default()
         );
         assert_eq!(config.order_limits_refresh, Duration::from_secs(1));
+        assert_eq!(config.order_limits_max_concurrent, 1);
+        assert_eq!(config.order_limits_model, "opus");
+        assert_eq!(config.order_limits_budget_usd, "5");
+        assert_eq!(config.order_limits_max_turns, 60);
+        assert_eq!(config.order_limits_timeout, Duration::from_secs(40 * 60));
+        assert_eq!(config.order_limits_upload_url, None);
+        assert_eq!(config.order_limits_tick, Duration::from_secs(10));
         assert_eq!(config.mfn_base_url, "https://mfn.se");
         assert_eq!(
             config.kernel_code_retention,
@@ -863,6 +916,43 @@ mod tests {
             let mut pairs = REQUIRED.to_vec();
             pairs.push(bad);
             assert!(Config::from_lookup(lookup(&pairs)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn order_limit_settings_follow_the_static_profile_and_the_kernel_upload_url() {
+        let config = |extra: &[(&'static str, &'static str)]| {
+            let mut pairs = REQUIRED.to_vec();
+            pairs.extend_from_slice(extra);
+            Config::from_lookup(lookup(&pairs))
+        };
+        let c = config(&[
+            ("PROFILE_STATIC_MODEL", "sonnet"),
+            ("PREP_UPLOAD_URL", "http://analyst:8081/kernels"),
+        ])
+        .expect("valid");
+        assert_eq!(c.order_limits_model, "sonnet");
+        assert_eq!(
+            c.order_limits_upload_url.as_deref(),
+            Some("http://analyst:8081/order-limits")
+        );
+        let c = config(&[
+            ("PROFILE_STATIC_MODEL", "sonnet"),
+            ("ORDER_LIMITS_MODEL", "opus"),
+            ("ORDER_LIMITS_UPLOAD_URL", "http://other/o"),
+            ("ORDER_LIMITS_MAX_CONCURRENT", "2"),
+            ("ORDER_LIMITS_TIMEOUT", "1h"),
+        ])
+        .expect("valid");
+        assert_eq!(c.order_limits_model, "opus");
+        assert_eq!(c.order_limits_upload_url.as_deref(), Some("http://other/o"));
+        assert_eq!(c.order_limits_max_concurrent, 2);
+        assert_eq!(c.order_limits_timeout, Duration::from_secs(3600));
+        for bad in [
+            ("ORDER_LIMITS_BUDGET_USD", "-1"),
+            ("ORDER_LIMITS_TIMEOUT", "0s"),
+        ] {
+            assert!(config(&[bad]).is_err(), "{bad:?}");
         }
     }
 

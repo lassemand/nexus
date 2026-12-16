@@ -12,9 +12,11 @@
 //!   facts) resumes normal running and resets the backoff; a rate-limited end
 //!   pauses again with the next step.
 //! * Preparations go first. The probe goes to the most urgent waiting Job: a
-//!   due preparation, then a test run, then a profile. A profile never starts
-//!   while a preparation is waiting to start, paused or not; a test run waits
-//!   for it while recovering.
+//!   due preparation, then a test run, then an order-limit run, then a
+//!   profile. A profile or an order-limit run never starts while a preparation
+//!   is waiting to start, paused or not; an order-limit run never starts while
+//!   a test run is queued, and a profile never while an order-limit run is; a
+//!   test run waits for a preparation while recovering.
 //! * Only the probe escalates the backoff. A Job that started before the
 //!   current pause began and ends rate-limited is put back but takes no step.
 //!
@@ -50,6 +52,9 @@ pub enum JobKind {
     Test,
     /// A company profile run.
     Profile,
+    /// An order-limit run (NEX-350): after due preparations and test runs,
+    /// before profiles.
+    OrderLimits,
 }
 
 impl JobKind {
@@ -59,6 +64,7 @@ impl JobKind {
             JobKind::Preparation => "preparation",
             JobKind::Test => "test",
             JobKind::Profile => "profile",
+            JobKind::OrderLimits => "order_limits",
         }
     }
 }
@@ -96,10 +102,13 @@ pub enum Admission {
     Paused(DateTime<Utc>),
     /// A preparation is waiting to start: it goes first.
     PreparationFirst,
-    /// Recovering, and a test run is queued: it goes before a profile.
+    /// A test run is queued: it goes before an order-limit run (always) and
+    /// before a profile (while recovering).
     TestFirst,
     /// Recovering, and the probe Job is still running.
     ProbeInFlight,
+    /// An order-limit run is queued: it goes before a profile.
+    OrderLimitsFirst,
 }
 
 impl Admission {
@@ -165,6 +174,16 @@ impl ClaudePause {
         Ok(count > 0)
     }
 
+    async fn order_limits_queued(&self, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
+        let (count,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM order_limit_runs WHERE status = 'queued' AND run_after <= $1",
+        )
+        .bind(now)
+        .fetch_one(&self.store.pool)
+        .await?;
+        Ok(count > 0)
+    }
+
     async fn test_queued(&self) -> Result<bool, sqlx::Error> {
         let (count,): (i64,) =
             sqlx::query_as("SELECT count(*) FROM test_runs WHERE status = 'queued'")
@@ -193,8 +212,16 @@ impl ClaudePause {
         if let Some(until) = state.paused_until.filter(|until| now < *until) {
             return Ok(Admission::Paused(until));
         }
-        if kind == JobKind::Profile && self.preparation_waiting(now).await? {
+        if matches!(kind, JobKind::Profile | JobKind::OrderLimits)
+            && self.preparation_waiting(now).await?
+        {
             return Ok(Admission::PreparationFirst);
+        }
+        if kind == JobKind::OrderLimits && self.test_queued().await? {
+            return Ok(Admission::TestFirst);
+        }
+        if kind == JobKind::Profile && self.order_limits_queued(now).await? {
+            return Ok(Admission::OrderLimitsFirst);
         }
         if state.step == 0 {
             return Ok(Admission::Admitted);

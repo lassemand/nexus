@@ -4,8 +4,8 @@ $schema: '../../../.moon/cache/schemas/project.json'
 # .github/workflows/release-analyst-prep.yml, tags `analyst-prep-v*`): the
 # kernel SDK (its code, through `^:code`), the whole kernel template (the
 # agent edits its tests and kernel.json too, and its Cargo.lock decides the
-# vendored crates), the prep scripts and prompts, the analyst and profiler
-# agents, the profile schema and the pinned toolchain. Not the root Cargo.lock: the image builds nothing from the
+# vendored crates), the prep scripts and prompts, the analyst, profiler and
+# order-limits agents, the profile schema and the pinned toolchain. Not the root Cargo.lock: the image builds nothing from the
 # root workspace. See infra/release/nexus/moon.yml.
 dependsOn:
   - 'verdict/sdk'
@@ -22,6 +22,7 @@ tasks:
       - '/rust-toolchain.toml'
       - '/infra/agents/analyst.md'
       - '/infra/agents/profiler.md'
+      - '/infra/agents/order-limits.md'
       - '/analyst/profile/schema.json'
       - '/verdict/template/**/*'
       - '!/verdict/template/moon.yml'

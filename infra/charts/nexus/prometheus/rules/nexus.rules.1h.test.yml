@@ -338,6 +338,44 @@ tests:
         alertname: AnalystProfileStale
         exp_alerts: []
 
+  # ── AnalystOrderLimitsStale: no successful order-limit run for 200 days ──
+  # The series are timestamps, so the tests start an hour before 4802h
+  # (17287200 s); 200 days are 17280000 s.
+  - name: AnalystOrderLimitsStale fires for a watched company without a success for 200 days
+    start_timestamp: 17283600 # 4801h
+    input_series:
+      - series: 'analyst_order_limit_last_success_timestamp_seconds{job="analyst",ticker="OLD",exchange_mic="XSTO"}'
+        values: '100+0x2'
+      - series: 'analyst_order_limit_watched{job="analyst",ticker="OLD",exchange_mic="XSTO"}'
+        values: '1+0x2'
+      - series: 'analyst_order_limit_last_success_timestamp_seconds{job="analyst",ticker="NEW",exchange_mic="XSTO"}'
+        values: '17000000+0x2'
+      - series: 'analyst_order_limit_watched{job="analyst",ticker="NEW",exchange_mic="XSTO"}'
+        values: '1+0x2'
+    alert_rule_test:
+      - eval_time: 1h # 4802h
+        alertname: AnalystOrderLimitsStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              ticker: OLD
+              exchange_mic: XSTO
+            exp_annotations:
+              summary: "No order-limit run of OLD:XSTO has succeeded for 200d 1h 58m 20s"
+              description: "This company is enabled for order trading without an owner's override, and no order-limit run has proposed limits or no limits for more than 200 days, so its limits may no longer fit its size. See analyst_order_limit_runs_total by outcome (rate_limited: the Claude subscription's usage limit), the Jobs analyst-order-limits-* in namespace analyst, and queue a run with POST /orders/companies/<ticker>/<mic>/runs on the admin port."
+
+  - name: AnalystOrderLimitsStale is silent for a company that is disabled or has an override
+    start_timestamp: 17283600 # 4801h
+    input_series:
+      - series: 'analyst_order_limit_last_success_timestamp_seconds{job="analyst",ticker="OFF",exchange_mic="XSTO"}'
+        values: '100+0x2'
+      - series: 'analyst_order_limit_watched{job="analyst",ticker="OFF",exchange_mic="XSTO"}'
+        values: '0+0x2'
+    alert_rule_test:
+      - eval_time: 1h # 4802h
+        alertname: AnalystOrderLimitsStale
+        exp_alerts: []
+
   - name: AnalystProfileStale is silent before the interval is known and just inside twice the interval
     start_timestamp: 356400 # 99h
     input_series:

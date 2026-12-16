@@ -408,13 +408,28 @@ dashboard and its "Quote stream" panels.
 ## analyst order limits
 
 `analyst_order_companies{state}` (gauge, refreshed every minute) counts the companies ever enabled for order trading by
-state: `disabled`, `no_limits`, `insufficient_history`, `rejected`, `active` and `override`.
+state: `disabled`, `no_limits`, `insufficient_history`, `rejected`, `active`, `override` and `declined` (the order-limit
+agent answered "no limits").
 `analyst_order_limit_checks_total{outcome}` counts the check runs of order limit versions: `passed`, `failed`,
 `insufficient_history` and `override` (an owner's override that passed the value ranges; one that fails them is counted
 `failed` and not stored). The active limits are read into memory every `ORDER_LIMITS_REFRESH` (1 s) and after every change:
 `analyst_order_limits_last_reload_timestamp_seconds` is the last successful read, `analyst_order_limits_active` the
 companies with active limits in memory, and `analyst_order_limits_reload_failures_total` counts failed reads (the last known
 limits are kept). See `analyst/README.md`, "Order limits".
+
+The order-limit Jobs (NEX-350): `analyst_order_limit_runs_total{trigger,outcome}` counts the runs that ended, by trigger
+(`enabled`, `report`, `manual`, `retry`) and outcome (`succeeded`, `no_limits`, `rejected`, `failed`, `timed_out`,
+`rate_limited`, `launch_failed`, `no_upload`, `job_missing`); `analyst_order_limit_run_seconds{outcome}` (histogram, 30 s to
+1 h) their duration from start to end. `analyst_order_limit_queue_depth` is the runs due and waiting for a slot,
+`analyst_order_limit_jobs_started_total` the Jobs created, `analyst_order_limit_runs_cancelled_total` the runs cancelled by a
+disabled or unregistered company. `analyst_order_limit_uploads_total{outcome}` counts the uploads to `POST /order-limits`
+(`accepted`, `no_limits`, `failed_checks`, `rejected`, `aborted`, `bad_request`, `conflict`, `unauthorized`) and
+`analyst_order_limit_report_triggers_total{result}` the reports the trigger saw (`queued`, `already_active`, `already_fired`,
+`follow_up` (queued when the running run ends), `not_enabled`, `ignored`). Per company: `analyst_order_limit_last_success_timestamp_seconds{ticker,exchange_mic}` is the later of the end
+of its last successful run (`succeeded` or `no_limits`) and when it was last enabled, and `analyst_order_limit_watched` is 1
+while the company is enabled without an owner's override and 0 once it is not (a gauge cannot be removed). Alert
+`AnalystOrderLimitsStale` (warning): a watched company whose last success is more than 200 days old. See
+`analyst/README.md`, "Order-limit runs".
 
 ## analyst order trades
 

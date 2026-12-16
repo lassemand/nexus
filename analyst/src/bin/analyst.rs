@@ -18,16 +18,23 @@ use analyst::credential;
 use analyst::launcher::{JOB_TTL, PREP_SECRET};
 use analyst::metrics::{
     ACCEPT_BUCKETS, ENTRY_DELAY_BUCKETS, ENTRY_DELAY_SECONDS, KERNEL_ACCEPT_SECONDS,
-    LATENESS_BUCKETS, LOAD_BUCKETS, LOAD_SECONDS, PREP_CPU_SECONDS, PREP_MEMORY_BUCKETS,
-    PREP_MEMORY_PEAK_BYTES, PREP_SECONDS_BUCKETS, PREP_WALL_SECONDS, PROFILE_RUN_SECONDS,
-    PROFILE_SECONDS_BUCKETS, PUBLISH_BUCKETS, PUBLISH_TO_DECISION_SECONDS, QUOTE_AGE_BUCKETS,
-    QUOTE_AGE_SECONDS, QUOTE_LATENESS_SECONDS, RELEASE_BUCKETS, RELEASE_TO_DECISION_SECONDS,
-    RUN_BUCKETS, RUN_SECONDS, TEST_RUN_BUCKETS, TEST_RUN_SECONDS,
+    LATENESS_BUCKETS, LOAD_BUCKETS, LOAD_SECONDS, ORDER_LIMIT_RUN_BUCKETS, ORDER_LIMIT_RUN_SECONDS,
+    PREP_CPU_SECONDS, PREP_MEMORY_BUCKETS, PREP_MEMORY_PEAK_BYTES, PREP_SECONDS_BUCKETS,
+    PREP_WALL_SECONDS, PROFILE_RUN_SECONDS, PROFILE_SECONDS_BUCKETS, PUBLISH_BUCKETS,
+    PUBLISH_TO_DECISION_SECONDS, QUOTE_AGE_BUCKETS, QUOTE_AGE_SECONDS, QUOTE_LATENESS_SECONDS,
+    RELEASE_BUCKETS, RELEASE_TO_DECISION_SECONDS, RUN_BUCKETS, RUN_SECONDS, TEST_RUN_BUCKETS,
+    TEST_RUN_SECONDS,
 };
 use analyst::notes::run_consumer;
 use analyst::orders::consumer::run_order_consumer;
-use analyst::orders::limits::{OrderLimits, OrderSettings};
+use analyst::orders::job::{KubeOrderJobLauncher, OrderJobLauncher, OrderJobSettings};
+use analyst::orders::limits::{OrderLimits, OrderSettings, RunHooks};
 use analyst::orders::live::{OrderProcessor, PgOrderStore};
+use analyst::orders::runs::OrderRuns;
+use analyst::orders::setup::OrderLimitScheduler;
+use analyst::orders::triggers::run_report_consumer;
+use analyst::orders::upload::UploadState;
+use analyst::orders::watch::OrderLimitWatcher;
 use analyst::pause::{ClaudePause, PauseSettings};
 use analyst::profile::admin as profile_admin;
 use analyst::profile::dynamic::DynamicPlanner;
@@ -124,6 +131,7 @@ async fn main() -> Result<()> {
             (PREP_MEMORY_PEAK_BYTES, PREP_MEMORY_BUCKETS),
             (TEST_RUN_SECONDS, TEST_RUN_BUCKETS),
             (PROFILE_RUN_SECONDS, PROFILE_SECONDS_BUCKETS),
+            (ORDER_LIMIT_RUN_SECONDS, ORDER_LIMIT_RUN_BUCKETS),
         ],
     )
     .await?;
@@ -158,6 +166,7 @@ async fn main() -> Result<()> {
     let clock = Arc::new(SystemClock);
     let wake = Arc::new(Notify::new());
     let order_pool = pool.clone();
+    let order_runs = OrderRuns::new(pool.clone());
     let store = Store::new(pool);
     let retention_store = store.clone();
     let retention_clock = clock.clone();
@@ -211,6 +220,26 @@ async fn main() -> Result<()> {
         }
         _ => Arc::new(NoopProfileLauncher),
     };
+    let order_launcher: Option<Arc<dyn OrderJobLauncher>> =
+        match (&kube, &config.order_limits_upload_url) {
+            (Some((client, settings)), Some(upload_url)) => {
+                Some(Arc::new(KubeOrderJobLauncher::new(
+                    client.clone(),
+                    settings.clone(),
+                    OrderJobSettings {
+                        upload_url: upload_url.clone(),
+                        model: config.order_limits_model.clone(),
+                        budget_usd: config.order_limits_budget_usd.clone(),
+                        max_turns: config.order_limits_max_turns,
+                        timeout: config.order_limits_timeout,
+                    },
+                )))
+            }
+            _ => {
+                info!("PREP_IMAGE or the upload URL is not set: order-limit runs are off");
+                None
+            }
+        };
     let profile_client = kube
         .as_ref()
         .map(|(client, settings)| (client.clone(), settings.namespace.clone()));
@@ -244,6 +273,15 @@ async fn main() -> Result<()> {
         },
     )
     .with_quote_book(book.clone());
+    let order_wake = Arc::new(Notify::new());
+    let order_limits = match &order_launcher {
+        Some(launcher) => order_limits.with_runs(RunHooks {
+            runs: order_runs.clone(),
+            wake: order_wake.clone(),
+            launcher: Arc::clone(launcher),
+        }),
+        None => order_limits,
+    };
     let pause = Arc::new(ClaudePause::new(
         store.clone(),
         clock.clone(),
@@ -351,6 +389,48 @@ async fn main() -> Result<()> {
         }
         _ => None,
     };
+    let order_scheduler = order_launcher.as_ref().map(|launcher| {
+        OrderLimitScheduler::new(
+            order_runs.clone(),
+            order_limits.clone(),
+            signal.clone(),
+            Some(Profiles::new(
+                store.clone(),
+                signal.pool().clone(),
+                clock.clone(),
+            )),
+            Arc::clone(launcher),
+            clock.clone(),
+            config.order_limits_max_concurrent,
+            config.order_limits_tick,
+        )
+        .with_pause(Arc::clone(&pause))
+    });
+    let order_watcher = match (&profile_client, order_launcher.is_some()) {
+        (Some((client, namespace)), true) => {
+            let watcher = OrderLimitWatcher::new(
+                client.clone(),
+                namespace,
+                order_runs.clone(),
+                clock.clone(),
+            )
+            .with_pause(Arc::clone(&pause));
+            if let Err(error) = watcher.reconcile().await {
+                error!(%error, "cannot reconcile the running order-limit runs at startup; the re-list will");
+            }
+            Some(watcher)
+        }
+        _ => None,
+    };
+    let order_upload = match &order_launcher {
+        Some(_) => analyst::orders::upload::router(UploadState {
+            runs: order_runs.clone(),
+            limits: order_limits.clone(),
+            pause: Some(Arc::clone(&pause)),
+            clock: clock.clone(),
+        }),
+        None => axum::Router::new(),
+    };
     let filing_worker = match &config.linear_api_key {
         Some(key) => {
             let client = LinearClient::new(&config.linear_api_url, key)
@@ -406,7 +486,9 @@ async fn main() -> Result<()> {
         .with_context(|| format!("cannot listen on API_PORT {}", config.api_port))?;
     let api_shutdown = stopped(stop_rx.clone());
     let api = tokio::spawn(async move {
-        if let Err(error) = analyst::api::serve(api_listener, api_state, api_shutdown).await {
+        if let Err(error) =
+            analyst::api::serve_with(api_listener, api_state, order_upload, api_shutdown).await
+        {
             error!(%error, "the API stopped");
         }
     });
@@ -644,8 +726,37 @@ async fn main() -> Result<()> {
             }
         }
     };
+    let order_jobs = async {
+        if let Some(watcher) = &order_watcher {
+            watcher.run(stopped(stop_rx.clone())).await;
+        }
+    };
+    let order_runs_loop = async {
+        if let Some(scheduler) = &order_scheduler {
+            scheduler
+                .run(order_wake.clone(), stopped(stop_rx.clone()))
+                .await;
+        }
+    };
+    let order_report_consumer = async {
+        if order_scheduler.is_some() {
+            if let Err(error) = run_report_consumer(
+                &config.kafka_brokers,
+                &config.special_events_topic,
+                order_limits.clone(),
+                stopped(stop_rx.clone()),
+            )
+            .await
+            {
+                error!(%error, "order-limit report consumer stopped");
+            }
+        }
+    };
     tokio::join!(
         scheduler.run(wake, stopped(stop_rx.clone())),
+        order_jobs,
+        order_runs_loop,
+        order_report_consumer,
         test_runs.run(stopped(stop_rx.clone())),
         retention,
         jobs,
