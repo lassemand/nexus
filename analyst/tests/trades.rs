@@ -37,7 +37,8 @@ async fn decision(pool: &PgPool, news_id: &str, kind: &str) -> i64 {
 
 fn new_trade(decision_id: i64, kind: &str) -> NewTrade {
     NewTrade {
-        decision_id,
+        decision_id: Some(decision_id),
+        order_decision_id: None,
         ticker: "AAA".into(),
         exchange_mic: "XSTO".into(),
         decision: kind.into(),

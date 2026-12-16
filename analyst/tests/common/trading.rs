@@ -265,17 +265,21 @@ impl MemStore {
 impl TradeStore for MemStore {
     async fn create_trade(&self, new: &NewTrade) -> Result<Option<StoredTrade>, sqlx::Error> {
         let mut state = self.0.lock().expect("lock");
-        if state
-            .trades
-            .iter()
-            .any(|t| t.decision_id == new.decision_id)
-        {
+        if state.trades.iter().any(|t| {
+            t.decision_id == new.decision_id && t.order_decision_id == new.order_decision_id
+        }) {
             return Ok(None);
         }
         let trade = StoredTrade {
             id: i64::try_from(state.trades.len()).expect("small") + 1,
             decision_id: new.decision_id,
-            news_id: format!("n{}", new.decision_id),
+            order_decision_id: new.order_decision_id,
+            news_id: format!(
+                "n{}",
+                new.decision_id
+                    .or(new.order_decision_id)
+                    .unwrap_or_default()
+            ),
             ticker: new.ticker.clone(),
             exchange_mic: new.exchange_mic.clone(),
             decision: new.decision.clone(),
@@ -487,6 +491,7 @@ pub fn signal(
         decided_at,
         context: Context::new(),
         persisted: DecisionHandle::ready(Persisted { id, kind }),
+        order: None,
     }
 }
 

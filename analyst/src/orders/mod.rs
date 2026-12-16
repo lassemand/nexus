@@ -11,6 +11,7 @@
 
 pub mod admin;
 pub mod checks;
+pub mod consumer;
 mod da;
 pub mod decide;
 mod en;
@@ -18,6 +19,7 @@ mod fi;
 pub mod history;
 mod lexicon;
 pub mod limits;
+pub mod live;
 mod money;
 mod parse;
 mod sv;

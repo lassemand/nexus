@@ -148,8 +148,12 @@ impl QuoteInfo {
 /// A trade to create from a decision.
 #[derive(Debug, Clone)]
 pub struct NewTrade {
-    /// The decision this trade simulates.
-    pub decision_id: i64,
+    /// The report decision this trade simulates; `None` for an order trade.
+    pub decision_id: Option<i64>,
+    /// The order decision this trade simulates (NEX-351); `None` for a report
+    /// trade. Its decision and `shadow` are read from the `order_decisions` row
+    /// when the trade is created, so an upgrade racing with it is never lost.
+    pub order_decision_id: Option<i64>,
     /// The company's ticker.
     pub ticker: String,
     /// The company's exchange.
@@ -232,8 +236,10 @@ pub struct NewObservation {
 pub struct StoredTrade {
     /// The row id.
     pub id: i64,
-    /// The decision simulated.
-    pub decision_id: i64,
+    /// The report decision simulated; `None` for an order trade.
+    pub decision_id: Option<i64>,
+    /// The order decision simulated; `None` for a report trade.
+    pub order_decision_id: Option<i64>,
     /// MFN's news id of the decision's release, read from the decision.
     pub news_id: String,
     /// The company's ticker.
@@ -339,12 +345,14 @@ pub struct StoredObservation {
     pub quote_age_ms: Option<i64>,
 }
 
-const TRADE_COLUMNS: &str = "id, decision_id, ticker, exchange_mic, decision, shadow, published_at, hold_minutes, \
+const TRADE_COLUMNS: &str = "id, decision_id, order_decision_id, ticker, exchange_mic, decision, shadow, published_at, hold_minutes, \
      entry_target_at, entry_at, entry_ask, entry_bid, entry_saxo_at, exit_target_at, exit_at, exit_bid, exit_ask, \
      pnl_per_share, pnl_pct, currency, release_to_entry_ms, status, version, trace_id, release_traceparent, \
      trade_trace_id, entry_quote_source, entry_quote_saxo_time, entry_quote_age_ms, exit_quote_source, \
      exit_quote_saxo_time, exit_quote_age_ms, \
-     (SELECT d.news_id FROM decisions d WHERE d.id = sim_trades.decision_id) AS news_id";
+     COALESCE((SELECT d.news_id FROM decisions d WHERE d.id = sim_trades.decision_id), \
+              (SELECT o.news_id FROM order_decisions o WHERE o.id = sim_trades.order_decision_id), '') \
+         AS news_id";
 
 const OBSERVATION_COLUMNS: &str =
     "trade_id, horizon, scheduled_at, fetched_at, bid, ask, bid_type, ask_type, delayed_minutes, late, status, \
@@ -354,6 +362,27 @@ impl Store {
     /// Creates the trade of a decision. `None` when the decision already has one
     /// (a redelivery), so nothing is scheduled twice.
     pub async fn create_trade(&self, new: &NewTrade) -> Result<Option<StoredTrade>, sqlx::Error> {
+        if let Some(order_decision_id) = new.order_decision_id {
+            return sqlx::query_as(&format!(
+                "WITH d AS (SELECT decision FROM order_decisions WHERE id = $1 FOR SHARE) \
+                 INSERT INTO sim_trades (order_decision_id, ticker, exchange_mic, decision, shadow, \
+                     published_at, hold_minutes, entry_target_at, status, trace_id, release_traceparent) \
+                 SELECT $1, $2, $3, d.decision, d.decision <> 'buy', $4, $5, $6, $7, $8, $9 FROM d \
+                 WHERE d.decision IN ('buy', 'no_buy', 'undetermined', 'no_limits') \
+                 ON CONFLICT (order_decision_id) DO NOTHING RETURNING {TRADE_COLUMNS}"
+            ))
+            .bind(order_decision_id)
+            .bind(&new.ticker)
+            .bind(&new.exchange_mic)
+            .bind(new.published_at)
+            .bind(new.hold_minutes)
+            .bind(new.entry_target_at)
+            .bind(new.status.as_str())
+            .bind(&new.trace_id)
+            .bind(&new.release_traceparent)
+            .fetch_optional(&self.pool)
+            .await;
+        }
         sqlx::query_as(&format!(
             "INSERT INTO sim_trades (decision_id, ticker, exchange_mic, decision, shadow, published_at, \
                  hold_minutes, entry_target_at, status, trace_id, release_traceparent) \
@@ -544,12 +573,15 @@ impl Store {
         Ok(trade)
     }
 
-    /// The number of rows in `sim_trades` with each status, for tests and audits.
+    /// The number of report trades (not order trades) with each status, for
+    /// tests and audits.
     pub async fn trade_count(&self, status: TradeStatus) -> Result<i64, sqlx::Error> {
-        let row = sqlx::query("SELECT COUNT(*) AS n FROM sim_trades WHERE status = $1")
-            .bind(status.as_str())
-            .fetch_one(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM sim_trades WHERE status = $1 AND order_decision_id IS NULL",
+        )
+        .bind(status.as_str())
+        .fetch_one(&self.pool)
+        .await?;
         row.try_get("n")
     }
 }
@@ -567,7 +599,7 @@ fn text(value: Option<Decimal>) -> String {
 pub fn to_proto(trade: &StoredTrade, observations: &[StoredObservation]) -> AnalystTrade {
     AnalystTrade {
         trade_id: trade.id,
-        decision_id: trade.decision_id,
+        decision_id: trade.decision_id.unwrap_or_default(),
         news_id: trade.news_id.clone(),
         ticker: trade.ticker.clone(),
         exchange_mic: trade.exchange_mic.clone(),

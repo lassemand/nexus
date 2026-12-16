@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use chrono::{DateTime, Utc};
 use telemetry::trace::opentelemetry::Context;
 use tokio::sync::{mpsc, watch};
@@ -7,7 +9,8 @@ use crate::decision::DecisionKind;
 /// The decision row as it was stored, told to the trade after the write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Persisted {
-    /// The `decisions` row id.
+    /// The `decisions` row id, or the `order_decisions` row id of an order
+    /// trade.
     pub id: i64,
     /// The decision as stored: a version that lost a race is `twin_ignored`, and
     /// then there is no trade.
@@ -85,6 +88,38 @@ pub struct TradeSignal {
     pub context: Context,
     /// Resolves to the stored decision row once the database write is done.
     pub persisted: DecisionHandle,
+    /// Set for the trade of an order announcement (NEX-351), `None` for a
+    /// report release. An order trade is stored with `order_decision_id`, held
+    /// for its own `hold`, and never emitted or counted as a report trade;
+    /// `decision` and `Persisted::kind` are then not used.
+    pub order: Option<OrderTrade>,
+}
+
+/// What the trade of an order announcement needs beyond a report's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderTrade {
+    /// The decision as handed over (the stored row is what counts).
+    pub decision: crate::orders::live::OrderDecision,
+    /// How long the position is held: the limits' `hold_minutes`, else `HOLD`.
+    pub hold: Duration,
+    /// When the announcement was consumed (monotonic): the runner records the
+    /// time to the entry quote read from the book from it.
+    pub received: std::time::Instant,
+}
+
+impl TradeSignal {
+    /// The decision's label: the order decision for an order trade.
+    pub fn label(&self) -> &'static str {
+        match &self.order {
+            Some(order) => order.decision.as_str(),
+            None => self.decision.as_str(),
+        }
+    }
+
+    /// True for a shadow trade: every decision but `buy`.
+    pub fn shadow(&self) -> bool {
+        self.label() != "buy"
+    }
 }
 
 /// Where a decision goes the moment it is made, before the database write, so
