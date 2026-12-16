@@ -47,10 +47,9 @@ use std::time::Duration;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Hand-written from the fixtures. `Annual Report 2025: ...` (tagged
-/// `sub:report:annual`, a full annual report) is classified by the existing title
-/// rule as the annual-report *document*, not a results release, so it is an
-/// announcement here, not a report.
+/// Hand-written from the fixtures. `Annual Report 2025: ...` and its Danish copy
+/// (tagged `sub:report:annual`, the annual report document) are reports since
+/// NEX-357, because the tag decides, so they are in [`FIRSTFARMS_REPORTS`].
 const FIRSTFARMS_ANNOUNCEMENTS: &[(&str, &str, &[&str], &str)] = &[
     ("b18b9719-0289-4462-b33c-981138f45a47", "da", &[":regulatory"], "FirstFarms nedjusterer forventningerne til året grundet tørke i Slovakiet samt fald i grisepriser"),
     ("71d331d0-4f1c-431b-97dc-3120f05bbcb2", "en", &[":regulatory"], "FirstFarms adjusts downwards the expectations for the year based on drought in Slovakia and decrease in pig prices"),
@@ -60,8 +59,6 @@ const FIRSTFARMS_ANNOUNCEMENTS: &[(&str, &str, &[&str], &str)] = &[
     ("8eb5b950-ba4e-495b-82c6-5d38965a0c80", "en", &[":regulatory"], "Progress of annual general meeting in FirstFarms A/S"),
     ("4b3ec349-deda-4c44-a597-b7e3f24c0100", "da", &[":regulatory"], "Indkaldelse til ordinær generalforsamling i FirstFarms A/S"),
     ("192ce53a-e2cc-44a3-a0b2-f9d8504dc82c", "en", &[":regulatory"], "Notice to convene the annual general meeting in FirstFarms A/S"),
-    ("e48dcb50-ee01-4650-bedd-c8ea5982b50c", "da", &[":regulatory", "sub:report", "sub:report:annual"], "Årsrapport 2025: Et særdeles udfordrende år for FirstFarms A/S"),
-    ("4f3c5894-2efa-493b-a724-d85e2f5c2e9d", "en", &[":regulatory", "sub:report", "sub:report:annual"], "Annual Report 2025: An exceptionally challenging year for FirstFarms A/S"),
     ("288f1d30-d18e-4c42-9f11-7345e8029127", "da", &[":regulatory", "sub:ci", "sub:ci:shareholder-announcement"], "Storaktionærmeddelelse – AIC A/S"),
     ("7beb8ef5-1fd4-4afa-8264-2ec0ebd0b758", "en", &[":regulatory", "sub:ci", "sub:ci:shareholder-announcement"], "Major shareholder announcement - AIC A/S"),
     ("18105d66-53c7-4bc9-a3cb-cf5c100b7f97", "en", &[":regulatory", "sub:ci", "sub:ci:insider"], "Reporting of transactions made by members of the Board of Directors or Executive Management or their closely associated persons"),
@@ -70,6 +67,8 @@ const FIRSTFARMS_ANNOUNCEMENTS: &[(&str, &str, &[&str], &str)] = &[
     ("2fe666e2-c2e9-4be3-aeb0-cbfb3cc3725b", "en", &[":regulatory"], "FirstFarms adjusts the expectation for the year based on decreasing pig prices"),
 ];
 const FIRSTFARMS_REPORTS: &[&str] = &[
+    "e48dcb50-ee01-4650-bedd-c8ea5982b50c",
+    "4f3c5894-2efa-493b-a724-d85e2f5c2e9d",
     "25851072-6ccc-422d-bd3a-ed9c3dfedd7f",
     "597cb006-bf61-4f75-90d1-3dc8f5015e87",
     "da00914d-a87f-4b48-9a24-1d595fa5462d",

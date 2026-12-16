@@ -359,7 +359,8 @@ async fn metso_publishes_exactly_its_reports_including_the_earlier_names() {
             );
         }
     }
-    // No managers' transactions, no annual report document, nothing from Neles.
+    // No managers' transactions and nothing from Neles; the annual report
+    // document is a report (NEX-357).
     let burst_ids: BTreeSet<String> = items_of(NEWS_METSO)
         .iter()
         .filter(|i| i.published_at.to_rfc3339().starts_with(&BURST_AT[..16]))
@@ -367,9 +368,6 @@ async fn metso_publishes_exactly_its_reports_including_the_earlier_names() {
         .collect();
     assert_eq!(burst_ids.len(), 18);
     assert!(sent.iter().all(|(_, e)| !burst_ids.contains(&e.source_id)));
-    assert!(sent
-        .iter()
-        .all(|(_, e)| !e.description.to_lowercase().contains("vuosikertomus")));
     assert!(sent
         .iter()
         .all(|(_, e)| !e.description.to_lowercase().contains("neles")));

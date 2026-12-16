@@ -417,6 +417,11 @@ async fn first_run_publishes_reports_and_corrections_and_a_rerun_only_the_overla
                 "en".into()
             ),
             (
+                "annual_report".into(),
+                "2019-03-29T14:30:00Z".into(),
+                "en".into()
+            ),
+            (
                 "quarterly_report".into(),
                 "2025-08-27T06:00:00Z".into(),
                 "en".into()
@@ -437,7 +442,7 @@ async fn first_run_publishes_reports_and_corrections_and_a_rerun_only_the_overla
                 "en".into()
             ),
         ],
-        "AGM notices, calendar notices and report documents are not published"
+        "AGM and calendar notices are not published; the annual report document is (NEX-357)"
     );
     let calendar: Vec<_> = sent
         .iter()
@@ -466,7 +471,7 @@ async fn first_run_publishes_reports_and_corrections_and_a_rerun_only_the_overla
     // --backfill ignores the cursor.
     run(&db, &server, &sink, true).await;
     assert_eq!(requests_to(&server, "/all/").await, 3 + 1 + 3);
-    assert_eq!(releases(&sink.take()).len(), 6);
+    assert_eq!(releases(&sink.take()).len(), 7);
     db.drop_db().await;
 }
 
@@ -486,7 +491,7 @@ async fn a_failed_publish_leaves_the_cursor_and_the_next_run_resends() {
 
     let ok = VecSink::default();
     assert!(run(&db, &server, &ok, false).await.is_success());
-    assert_eq!(releases(&ok.take()).len(), 6, "everything re-sent");
+    assert_eq!(releases(&ok.take()).len(), 7, "everything re-sent");
     assert!(cursor(&db, "GOMX").await.is_some());
     db.drop_db().await;
 }
@@ -542,10 +547,11 @@ async fn both_languages_are_published_and_a_failing_company_does_not_stop_the_ot
     assert_eq!((summary.attempted, summary.failed), (2, 1));
     let sent = sink.take();
     assert!(sent.iter().all(|(key, _)| key == "VOLV B:XSTO"));
-    // sv and en of both reports; signal merges the twins.
+    // sv and en of both reports and of the annual report document (NEX-357);
+    // signal merges the twins.
     let langs: Vec<String> = releases(&sent).into_iter().map(|r| r.2).collect();
-    assert_eq!(langs.len(), 4);
-    assert_eq!(langs.iter().filter(|l| *l == "en").count(), 2);
+    assert_eq!(langs.len(), 6);
+    assert_eq!(langs.iter().filter(|l| *l == "en").count(), 3);
     db.drop_db().await;
 }
 
@@ -569,7 +575,7 @@ async fn rate_limited_request_is_retried() {
     assert!(run(&db, &server, &sink, false).await.is_success());
     assert!(started.elapsed() >= Duration::from_secs(1));
     assert_eq!(requests_to(&server, "/all/").await, 2);
-    assert_eq!(releases(&sink.take()).len(), 6);
+    assert_eq!(releases(&sink.take()).len(), 7);
     db.drop_db().await;
 }
 
@@ -618,7 +624,22 @@ async fn danish_company_publishes_exactly_its_reports() {
             ),
             (
                 "annual_report".into(),
+                "2026-02-02T15:43:01Z".into(),
+                "en".into()
+            ),
+            (
+                "annual_report".into(),
                 "2026-02-03T16:38:42Z".into(),
+                "en".into()
+            ),
+            (
+                "annual_report".into(),
+                "2026-02-04T06:30:58Z".into(),
+                "en".into()
+            ),
+            (
+                "annual_report".into(),
+                "2026-02-04T14:53:59Z".into(),
                 "en".into()
             ),
             (
@@ -632,7 +653,7 @@ async fn danish_company_publishes_exactly_its_reports() {
                 "en".into()
             ),
         ],
-        "buy-backs, insider trades, AGM, the annual report document and news are not published"
+        "buy-backs, insider trades, AGM and news are not published; everything tagged sub:report:annual is (NEX-357)"
     );
     // The stored ISIN stays: MFN lists the same one.
     let isin: Option<String> =

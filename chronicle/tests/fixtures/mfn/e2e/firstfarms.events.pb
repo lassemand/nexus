@@ -1122,10 +1122,12 @@ knr_cs9SWaf8ueyLt8QCiOTF0_-OWvc2igyRsV7WYulKP515kzvLH3yi2TBhbDMvTi4PQgcJ6IE=
 [9]: https://www.globenewswire.com/Tracker?data=gqQd463k4h0u62fdFlfEyCXiLO4BU9Li
 dBZ0HkJ_NU6Z7EyN7ux2FgSMxulboTKEq9JM4lxJUPvTRID9JVyIMZ5yASVVFamC5GiGycvvkFI=
 [10]: https://ml-eu.globenewswire.com/Resource/Download/ba855171-3061-4cf1-b3cc-
-ac1f3ceb7fcf∆ 
-FFARMScompany_announcementíùéŒ"A√Örsrapport 2025: Et s√¶rdeles udfordrende √•r for FirstFarms A/S*XCSE2mfn:$e48dcb50-ee01-4650-bedd-c8ea5982b50cBghttps://mfn.se/one/a/firstfarms/arsrapport-2025-et-saerdeles-udfordrende-ar-for-firstfarms-a-s-e48dcb50JdaR:regulatoryR
-sub:reportRsub:report:annualr
-firstfarmsÇÖGode udbytter og h√∏j effektivitet tynges af mund- og klovesyge (FMD) og lave
+ac1f3ceb7fcfä!
+FFARMSannual_reportíùéŒ"A√Örsrapport 2025: Et s√¶rdeles udfordrende √•r for FirstFarms A/S*XCSE2mfn:$e48dcb50-ee01-4650-bedd-c8ea5982b50cBghttps://mfn.se/one/a/firstfarms/arsrapport-2025-et-saerdeles-udfordrende-ar-for-firstfarms-a-s-e48dcb50JdaR:regulatoryR
+sub:reportRsub:report:annualZannualr
+firstfarmsÇ»√Örsrapport 2025: Et s√¶rdeles udfordrende √•r for FirstFarms A/S
+
+Gode udbytter og h√∏j effektivitet tynges af mund- og klovesyge (FMD) og lave
 salgspriser. Oms√¶tning og indtjening er ikke tilfredsstillende, men er st√¶rkt
 p√•virket af FMD i Slovakiet og lavere priser p√• grise, m√¶lk og afgr√∏der end
 oprindelig forventet.
@@ -1208,10 +1210,12 @@ b84e4fedba5
 [3]: https://ml-eu.globenewswire.com/Resource/Download/7299a8fa-5e4b-4c43-8498-6
 ad9d4923961
 [4]: https://ml-eu.globenewswire.com/Resource/Download/3e8ab189-b595-43f5-9430-a
-c6fa04784a3ç
-FFARMScompany_announcementíùéŒ"HAnnual Report 2025: An exceptionally challenging year for FirstFarms A/S*XCSE2mfn:$4f3c5894-2efa-493b-a724-d85e2f5c2e9dBphttps://mfn.se/one/a/firstfarms/annual-report-2025-an-exceptionally-challenging-year-for-firstfarms-a-s-4f3c5894JenR:regulatoryR
-sub:reportRsub:report:annualr
-firstfarmsÇºGood yields and high efficiency impacted by foot and mouth disease (FMD) and low
+c6fa04784a3ÿ
+FFARMSannual_reportíùéŒ"HAnnual Report 2025: An exceptionally challenging year for FirstFarms A/S*XCSE2mfn:$4f3c5894-2efa-493b-a724-d85e2f5c2e9dBphttps://mfn.se/one/a/firstfarms/annual-report-2025-an-exceptionally-challenging-year-for-firstfarms-a-s-4f3c5894JenR:regulatoryR
+sub:reportRsub:report:annualZannualr
+firstfarmsÇÜAnnual Report 2025: An exceptionally challenging year for FirstFarms A/S
+
+Good yields and high efficiency impacted by foot and mouth disease (FMD) and low
 sales prices. Revenue and earnings are not satisfactory but significantly
 affected by FMD in Slovakia and lower prices on pigs, milk and crops than
 originally expected.
