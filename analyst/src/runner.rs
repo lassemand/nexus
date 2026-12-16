@@ -139,6 +139,18 @@ fn chrono(d: Duration) -> ChronoDuration {
     ChronoDuration::from_std(d).unwrap_or(ChronoDuration::MAX)
 }
 
+/// The hold of a stored trade: its `hold_minutes` (the limits' hold for an
+/// order trade, `HOLD` for a report trade), so a trade keeps its own hold when
+/// the settings or the limits change, also across a restart.
+fn hold_of(trade: &StoredTrade, default: Duration) -> Duration {
+    use rust_decimal::prelude::ToPrimitive;
+    (trade.hold_minutes * Decimal::from(60))
+        .round()
+        .to_u64()
+        .filter(|secs| *secs > 0)
+        .map_or(default, Duration::from_secs)
+}
+
 fn tradable(kind: DecisionKind) -> bool {
     matches!(
         kind,
@@ -211,7 +223,7 @@ impl TradeRunner {
 
 impl TradeHandOff for TradeRunner {
     fn hand_off(&self, signal: TradeSignal) {
-        if !tradable(signal.decision) {
+        if signal.order.is_none() && !tradable(signal.decision) {
             return;
         }
         let inner = Arc::clone(&self.inner);
@@ -496,6 +508,9 @@ impl Inner {
             _ => Feed::Deferred,
         };
         let read_elapsed = real.elapsed();
+        if let (Some(order), Feed::Stream(_)) = (&signal.order, &feed) {
+            metrics::order_receipt_to_entry(order.received.elapsed());
+        }
         let pin = self.book.pin(pair);
         PreRead {
             started,
@@ -532,8 +547,9 @@ impl Inner {
             vec![
                 KeyValue::new("nexus.ticker", signal.ticker.clone()),
                 KeyValue::new("nexus.exchange_mic", signal.exchange_mic.clone()),
-                KeyValue::new("nexus.decision", signal.decision.as_str()),
-                KeyValue::new("analyst.shadow", signal.decision != DecisionKind::Buy),
+                KeyValue::new("nexus.decision", signal.label()),
+                KeyValue::new("analyst.shadow", signal.shadow()),
+                KeyValue::new("analyst.order", signal.order.is_some()),
             ],
         );
         let release = Release {
@@ -591,17 +607,23 @@ impl Inner {
             warn!(news_id = %signal.news_id, "the decision was never stored, no simulated trade");
             return None;
         };
-        if persisted.kind != signal.decision {
+        if signal.order.is_none() && persisted.kind != signal.decision {
             info!(news_id = %signal.news_id, handed = signal.decision.as_str(), stored = persisted.kind.as_str(),
                   "another version of the report settled it, no simulated trade");
             return None;
         }
-        let hold_secs = Decimal::from(self.settings.hold.as_secs());
+        let hold = signal.order.map_or(self.settings.hold, |order| order.hold);
+        let hold_secs = Decimal::from(hold.as_secs());
+        let (decision_id, order_decision_id) = match signal.order {
+            Some(_) => (None, Some(persisted.id)),
+            None => (Some(persisted.id), None),
+        };
         let new = NewTrade {
-            decision_id: persisted.id,
+            decision_id,
+            order_decision_id,
             ticker: signal.ticker.clone(),
             exchange_mic: signal.exchange_mic.clone(),
-            decision: signal.decision.as_str().to_owned(),
+            decision: signal.label().to_owned(),
             published_at: signal.published_at,
             hold_minutes: (hold_secs / Decimal::from(60)).round_dp(3),
             entry_target_at,
@@ -1028,7 +1050,7 @@ impl Inner {
             }
         };
         self.record_lateness(target, at);
-        if in_session && info.source == Origin::Request {
+        if in_session && info.source == Origin::Request && trade.order_decision_id.is_none() {
             metrics::entry_delay((at - target).to_std().unwrap_or(Duration::ZERO));
         }
         let sessions = self.sessions.get();
@@ -1038,8 +1060,8 @@ impl Inner {
             at,
             self.settings.close_buffer,
         );
-        let Some((cutoff, exit_at)) =
-            cutoff.and_then(|c| exit_target(at, self.settings.hold, c).map(|e| (c, e)))
+        let Some((cutoff, exit_at)) = cutoff
+            .and_then(|c| exit_target(at, hold_of(&trade, self.settings.hold), c).map(|e| (c, e)))
         else {
             entry_span.set_attribute("analyst.trade_status", TradeStatus::InvalidEntry.as_str());
             end_span(&entry_span, at);
@@ -1617,7 +1639,11 @@ impl Inner {
 
     async fn finish(&self, trade: &StoredTrade, cause: &Span) {
         let status = trade.status();
-        metrics::sim_trade(status.as_str(), trade.shadow);
+        if trade.order_decision_id.is_some() {
+            metrics::order_trade(status.as_str(), trade.shadow);
+        } else {
+            metrics::sim_trade(status.as_str(), trade.shadow);
+        }
         info!(
             ticker = %trade.ticker,
             exchange_mic = %trade.exchange_mic,
@@ -1634,6 +1660,9 @@ impl Inner {
     }
 
     async fn emit(&self, trade: &StoredTrade, cause: &Span) {
+        if trade.order_decision_id.is_some() {
+            return;
+        }
         let observations = self
             .db("observations", || self.store.observations(trade.id))
             .await

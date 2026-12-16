@@ -803,6 +803,43 @@ mod tests {
         assert!(abstain["trade"].is_null());
     }
 
+    /// An order announcement's trade (NEX-351) has no report decision, so it
+    /// never shows among a kernel's results.
+    #[sqlx::test(migrations = "../analyst/migrations")]
+    async fn order_trades_never_show_among_kernel_results(pool: PgPool) {
+        let a = target(&pool, "AAA", "XSTO", 1).await;
+        let k = kernel(&pool, a, 1, "accepted", "2026-04-30T10:00:00Z").await;
+        let d = decision(&pool, k, a, "news-1", "buy").await;
+        trade(&pool, d, "1.5000").await;
+        let order: i64 = sqlx::query_scalar(
+            "INSERT INTO order_decisions (news_id, ticker, exchange_mic, published_at, received_at,
+                decided_at, decision, reason)
+             VALUES ('order-1', 'AAA', 'XSTO', '2026-05-01T06:00:00Z', '2026-05-01T06:00:01Z',
+                '2026-05-01T06:00:01Z', 'buy', 'at_or_above_limit')
+             RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("order decision");
+        sqlx::query(
+            "INSERT INTO sim_trades (order_decision_id, ticker, exchange_mic, decision, shadow,
+                published_at, hold_minutes, status, pnl_pct)
+             VALUES ($1, 'AAA', 'XSTO', 'buy', false, '2026-05-01T06:00:00Z', 60, 'closed', 9.0)",
+        )
+        .bind(order)
+        .execute(&pool)
+        .await
+        .expect("order trade");
+        let results = kernel_results(&pool, k, false)
+            .await
+            .expect("results")
+            .expect("found");
+        let decisions = results["decisions"].as_array().expect("array");
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["trade"]["pnl_pct"], "1.5000");
+        assert!(!results.to_string().contains("order-1"));
+    }
+
     #[sqlx::test(migrations = "../analyst/migrations")]
     async fn a_kernel_without_decisions_has_an_empty_list(pool: PgPool) {
         let a = target(&pool, "AAA", "XSTO", 1).await;

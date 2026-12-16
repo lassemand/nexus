@@ -21,6 +21,9 @@ This crate holds:
   preparation as a Kubernetes Job and tell the scheduler how it ended (below);
 * the **order parser** (`orders::parse_order`): reads an order announcement's kind and value,
   deterministically (below, "Order announcements");
+* the **order trades** (`orders::live::OrderProcessor`, consumer `analyst-orders`): live order
+  announcements decided with the limits in memory and simulated by the trade runner, apart from
+  the report trades (below, "Order trades");
 * the **order limits** (`orders::limits::OrderLimits`): which companies take part, their
   versioned limits, the order history and the checks that activate limits (below, "Order
   limits");
@@ -1071,6 +1074,91 @@ company gets 200 days again).
 **Rollout** takes two steps: release the analyst and the prep image first, and make sure the
 chart points at both before the first company is enabled (an older prep image without
 `order_limits.sh` runs the kernel flow and fails).
+
+## Order trades
+
+Live order announcements (NEX-351, `src/orders/live.rs`, `src/orders/consumer.rs`). An
+announcement of a company enabled for order trading (see "Order limits") is decided by plain
+code and its trade is simulated by the same trade runner as the report trades. Nothing is
+traded for real; there is no order endpoint.
+
+**Consumer.** Its own group on `special.events`, `analyst-orders`, starting at the latest offset
+on a first start, apart from the report path's `analyst-releases`, so a failure in one can
+neither delay nor stop the other. Only `company_announcement` events from source `mfn` of an
+enabled company are parsed (title from `description`, body from `text`); everything else is
+counted in `analyst_order_events_total{outcome="ignored_<reason>"}` (`event_type`, `source`,
+`no_news_id`, `invalid`, `not_enabled`, `undecodable`, `no_payload`). Offsets are committed when
+everything before them is written ([`OffsetTracker`]).
+
+**The hot path.** For each message, in the consumer loop and without a database call or a
+network request: classify against the in-memory book (enabled companies and their listing
+currency, active limits), parse (`parse_order`), decide (`decide`), check the language
+versions in memory, and hand the decision to the runner, whose `hand_off` reads the entry quote
+from the quote book at once (inside trading hours with a healthy stream). Only then is the
+decision written to `order_decisions`, in its own task. Budget: at most 50 ms at p99 from
+consuming the message to reading the entry price; `tests/order_trades.rs` measures it with a
+fake quote book and asserts that no database call comes first. Metric
+`analyst_order_receipt_to_entry_seconds`, recorded by the runner only when it reads the entry
+quote from the book at once (not for an entry at the next open or through the fallback).
+
+**Decisions** (`order_decisions`, one row per news id: the row alone explains the decision):
+`buy` (at or above the limit; a value exactly at the limit is a buy), `no_buy` (below, or a kind
+never bought: `option`, `intent`, `negative`, or a framework without `min_framework_value`),
+`undetermined` (no readable value, or no fixed rate for its currency), `no_limits` (an enabled
+company without active limits), `stale` (published more than `MAX_RELEASE_AGE` before it was
+consumed; no trade) and `language_version` (below; no trade). Not an order: no row, only
+counted. Each row stores the announcement (news id, title, language, publish, receipt and
+decision times), what the parser read (kind, value, parser reason, evidence sentence), the
+comparison (limit version, the limit applied, the converted value, the fixed rate with its date
+and source, the hold), the reason code and the trace id. A redelivered announcement gives no
+second decision or trade: the news ids of the last 24 h are kept in memory (read back from the
+table at startup), and the table's unique news id stops the write (the trade, waiting for its
+row, is then never created).
+
+**Trades.** In `sim_trades`, with `order_decision_id` set and `decision_id` NULL (a check allows
+exactly one of them; the alternative, separate order trade tables, would duplicate the runner's
+storage, resume and observation code). The runner treats them like the report trades: the same
+entry at the ask, exit at the bid, observations, restart and quote rules, but each trade is held
+for its own `hold_minutes` (the limits', or `HOLD` for `no_limits`), so a trade already open keeps
+its hold when the limits change, also across a restart. Changed limits apply to the next
+announcement. `buy` is a trade, `no_buy`, `undetermined` and `no_limits` are shadow trades (what
+buying would have given: the only honest test of the limits). An order below the limit is never a
+reason to sell or short.
+
+**Kept apart from the report trades.** An order trade is never emitted on `analyst.trades`, is
+counted in `analyst_order_trades_total{status,shadow}` instead of `analyst_sim_trades_total`, and
+is not in `entry_delay`; the report readers (`Store::trade_count`, the "Analyst prep" dashboard,
+`insight`'s kernel results) join `sim_trades` on its report `decision_id`, so an order trade
+never matches (tests in `tests/order_decisions.rs`, `tests/dashboards.rs` and `insight`). The quote
+metrics (`analyst_quotes_total`, quote age and lateness) describe the quote feed and include order
+trades' quotes.
+
+**Language versions.** Two announcements are language versions of one only when they are by the
+same company, in different languages, published within 120 s of each other, and have no
+conflicting values (the same currency with different amounts; values in different currencies are
+not compared). The first version decides and trades; a later one is stored as
+`language_version` (with `language_version_of`) and has no trade, with one exception: when the
+first version is `undetermined` and a later one has a value, the first is upgraded once, its row
+and its trade row changed in one transaction (`upgraded_from`, `upgraded_at`, `upgraded_by`), so
+the trade keeps its entry (a second entry would be at a later price) and follows the new decision
+and `shadow`. A `buy` is never withdrawn. Two announcements in the same language within a minute
+are decided and traded separately.
+
+**Watch list.** Every enabled company is on the quote stream's watch list the whole time (the
+book's standing part, set with every reload of the limits), since orders are not scheduled; a
+company disabled while a trade is open stays watched until its trades end (the trade's pin). As a
+result the analyst keeps `saxo-stream`'s Saxo connection open all day, which is expected; Saxo's
+subscriptions are split at 100 instruments.
+
+**Tracing.** Each announcement's `process special.events` span continues the `traceparent` of the
+message (marked `nexus.path = "order"`), with the child spans `analyst.order_decide`,
+`analyst.hand_off` and `analyst.order_decision_write`; the trade's spans join it as for a report,
+and the trace id is stored in `order_decisions.trace_id`.
+
+**Metrics** (`docs/guides/metrics.md`, "analyst order trades"):
+`analyst_order_decisions_total{decision}`, `analyst_order_events_total{outcome}`,
+`analyst_order_publish_to_decision_seconds`, `analyst_order_receipt_to_entry_seconds` and
+`analyst_order_trades_total{status,shadow}`.
 
 ## Notes
 

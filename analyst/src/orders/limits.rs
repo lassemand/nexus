@@ -194,9 +194,17 @@ pub enum OrderError {
 /// The active limits by `(ticker, exchange_mic)`.
 pub type ActiveMap = HashMap<(String, String), ActiveLimits>;
 
-/// The active limits of every enabled company, in memory.
+/// The enabled companies by `(ticker, exchange_mic)`, with the listing
+/// currency (what `kr` means) when signal's `companies` row was read.
+pub type EnabledMap = HashMap<(String, String), Option<Currency>>;
+
+/// The enabled companies and the active limits of each, in memory: what the
+/// live path reads, without a database call.
 #[derive(Debug, Clone, Default)]
-pub struct LimitsBook(Arc<RwLock<Arc<ActiveMap>>>);
+pub struct LimitsBook {
+    active: Arc<RwLock<Arc<ActiveMap>>>,
+    enabled: Arc<RwLock<Arc<EnabledMap>>>,
+}
 
 impl LimitsBook {
     /// An empty book.
@@ -214,11 +222,26 @@ impl LimitsBook {
 
     /// Every company's active limits.
     pub fn snapshot(&self) -> Arc<ActiveMap> {
-        Arc::clone(&self.0.read().unwrap_or_else(|p| p.into_inner()))
+        Arc::clone(&self.active.read().unwrap_or_else(|p| p.into_inner()))
     }
 
-    fn set(&self, map: ActiveMap) {
-        *self.0.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(map);
+    /// `Some` (with the listing currency, when known) if the company is
+    /// enabled for order trading.
+    pub fn enabled(&self, ticker: &str, exchange_mic: &str) -> Option<Option<Currency>> {
+        self.enabled_companies()
+            .get(&(ticker.to_owned(), exchange_mic.to_owned()))
+            .copied()
+    }
+
+    /// Every enabled company.
+    pub fn enabled_companies(&self) -> Arc<EnabledMap> {
+        Arc::clone(&self.enabled.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Replaces the book; tests use it to build one without a database.
+    pub fn set(&self, active: ActiveMap, enabled: EnabledMap) {
+        *self.active.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(active);
+        *self.enabled.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(enabled);
     }
 }
 
@@ -266,6 +289,8 @@ pub struct OrderLimits {
     settings: OrderSettings,
     book: LimitsBook,
     hooks: Option<RunHooks>,
+    currencies: Arc<RwLock<HashMap<(String, String), Currency>>>,
+    quote_book: Option<Arc<crate::quote_book::QuoteBook>>,
 }
 
 const VERSION_COLUMNS: &str =
@@ -465,6 +490,24 @@ impl OrderLimits {
             settings,
             book: LimitsBook::new(),
             hooks: None,
+            currencies: Arc::default(),
+            quote_book: None,
+        }
+    }
+
+    /// Keeps every enabled company on the quote stream's watch list (its
+    /// standing part), updated with every reload.
+    pub fn with_quote_book(mut self, quote_book: Arc<crate::quote_book::QuoteBook>) -> OrderLimits {
+        self.quote_book = Some(quote_book);
+        self
+    }
+
+    fn remember_currency(&self, ticker: &str, exchange_mic: &str, currency: Option<&str>) {
+        if let Some(currency) = currency.and_then(Currency::new) {
+            self.currencies
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert((ticker.to_owned(), exchange_mic.to_owned()), currency);
         }
     }
 
@@ -512,8 +555,39 @@ impl OrderLimits {
                 }
             }
         }
+        let enabled_rows: Vec<(String, String)> =
+            match sqlx::query_as("SELECT ticker, exchange_mic FROM order_companies WHERE enabled")
+                .fetch_all(&self.pool)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(error) => {
+                    crate::metrics::order_limits_reload_failed();
+                    return Err(error);
+                }
+            };
+        let currencies = self
+            .currencies
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let enabled: EnabledMap = enabled_rows
+            .into_iter()
+            .map(|key| {
+                let currency = currencies.get(&key).copied();
+                (key, currency)
+            })
+            .collect();
+        if let Some(quote_book) = &self.quote_book {
+            quote_book.set_standing(
+                enabled
+                    .keys()
+                    .map(|(ticker, mic)| crate::quote_book::key(ticker, mic))
+                    .collect(),
+            );
+        }
         let loaded = map.len();
-        self.book.set(map);
+        self.book.set(map, enabled);
         crate::metrics::order_limits_reloaded(self.clock.now(), loaded);
         Ok(loaded)
     }
@@ -549,8 +623,11 @@ impl OrderLimits {
                 .fetch_all(&self.pool)
                 .await?;
         for (ticker, mic) in enabled {
-            if !self.signal.is_registered(&ticker, &mic).await? {
-                self.disable(&ticker, &mic, "unregistered").await?;
+            match self.signal.company(&ticker, &mic).await? {
+                Some(company) => self.remember_currency(&ticker, &mic, Some(&company.currency)),
+                None => {
+                    self.disable(&ticker, &mic, "unregistered").await?;
+                }
             }
         }
         let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -563,9 +640,10 @@ impl OrderLimits {
 
     /// Enables a registered company. `Ok(false)` when it already was.
     pub async fn enable(&self, ticker: &str, exchange_mic: &str) -> Result<bool, OrderError> {
-        if !self.signal.is_registered(ticker, exchange_mic).await? {
+        let Some(company) = self.signal.company(ticker, exchange_mic).await? else {
             return Err(OrderError::Unregistered(ticker.into(), exchange_mic.into()));
-        }
+        };
+        self.remember_currency(ticker, exchange_mic, Some(&company.currency));
         let now = self.clock.now();
         let changed = sqlx::query(
             "INSERT INTO order_companies (ticker, exchange_mic, enabled, enabled_at, updated_at)

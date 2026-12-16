@@ -235,6 +235,41 @@ trace nordic-live started at MFN's publish instant. Find it by ticker (Grafana �
 the Analyst dashboard, or by the `trace_id` of a row in "Recent decisions". The holding period is its own
 trace, linked to the release trace. Span details: `docs/guides/tracing.md`.
 
+## Order trades
+
+Apart from reports, the analyst simulates buying a share when a company enabled for order
+trading announces an order at or above its limit (NEX-351; limits in `analyst/README.md`,
+"Order limits"). Plain code decides, with no agent and no kernel: the parser
+(`orders::parse_order`) reads the announcement and `orders::decide::decide` compares it with
+the company's active limits in memory. Nothing is traded for real.
+
+```
+special.events (company_announcement, own group analyst-orders)
+   ─► enabled? parse ─► decide with the limits in memory ─► hand off: entry quote read from the quote book
+                                                          └► order_decisions (written after the hand-off)
+                                                          └► sim_trades (order_decision_id), never on analyst.trades
+```
+
+| Situation | Decision | Trade |
+|---|---|---|
+| Value at or above the limit | `buy` | yes |
+| Below the limit, or a kind never bought (`option`, `intent`, `negative`, a framework without its limit) | `no_buy` | shadow |
+| No readable or convertible value | `undetermined` | shadow |
+| An enabled company without active limits | `no_limits` | shadow, held for `HOLD` |
+| Published more than `MAX_RELEASE_AGE` before it was consumed | `stale` | none |
+| Another language version of an announcement already decided | `language_version` | none |
+| Not an order | none, counted in `analyst_order_events_total{outcome="not_an_order"}` | none |
+
+A shadow trade shows what buying would have given; it is the only honest test of the limits,
+because the history they were chosen on cannot be. The position is held for the limits'
+`hold_minutes` (stored on the trade, so a trade keeps its hold when the limits change or the
+analyst restarts), never past the close; an announcement outside trading hours is entered at
+the next open. Every enabled company is on the quote stream's watch list the whole time, so the
+analyst keeps `saxo-stream`'s Saxo connection open all day. Order trades are never sent on
+`analyst.trades`, never counted in `analyst_sim_trades_total`, and never read by the report
+dashboards or `insight`. How the language versions of one announcement give one trade:
+`analyst/README.md`, "Order trades".
+
 ## Limitations
 
 Forward-only (no history is replayed); simulated, with no fees, spread beyond the quotes or market impact;

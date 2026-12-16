@@ -216,6 +216,31 @@ pub const ORDER_LIMIT_RUN_BUCKETS: &[f64] = &[
     30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1200.0, 1800.0, 2400.0, 3600.0,
 ];
 
+/// Counter: simulated trades of order announcements that ended (or changed
+/// status), labelled `status` and `shadow`; kept apart from
+/// `analyst_sim_trades_total`, which counts report trades only.
+pub const ORDER_TRADES_TOTAL: &str = "analyst_order_trades_total";
+
+/// Counter: `special.events` messages seen by the order path, labelled
+/// `outcome`: `decided`, `upgraded`, `duplicate`, `not_an_order` and
+/// `ignored_<reason>` (`event_type`, `source`, `no_news_id`, `invalid`,
+/// `not_enabled`, `undecodable`, `no_payload`).
+pub const ORDER_EVENTS_TOTAL: &str = "analyst_order_events_total";
+/// Counter: order decisions stored, labelled `decision` (`buy`, `no_buy`,
+/// `undetermined`, `no_limits`, `stale`, `language_version`).
+pub const ORDER_DECISIONS_TOTAL: &str = "analyst_order_decisions_total";
+/// Histogram: seconds from MFN publishing an order announcement to its decision.
+pub const ORDER_PUBLISH_TO_DECISION_SECONDS: &str = "analyst_order_publish_to_decision_seconds";
+/// Histogram: seconds from consuming an order announcement to its entry quote
+/// being read from the quote book; recorded only when that read happens at
+/// once (inside trading hours, healthy stream, instrument watched).
+pub const ORDER_RECEIPT_TO_ENTRY_SECONDS: &str = "analyst_order_receipt_to_entry_seconds";
+/// Bucket bounds (seconds) for [`ORDER_RECEIPT_TO_ENTRY_SECONDS`]: 0.1 ms to 1 s
+/// (the budget is 50 ms at p99).
+pub const ORDER_ENTRY_BUCKETS: &[f64] = &[
+    0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0,
+];
+
 /// Counter: notes consumed, labelled `outcome` (`stored`, `duplicate`, `rejected_unregistered`,
 /// `rejected_too_large`, `rejected_invalid`).
 pub const NOTES_TOTAL: &str = "analyst_notes_total";
@@ -579,6 +604,46 @@ pub const RELEASE_BUCKETS: &[f64] = &[
 /// Bucket bounds (seconds) for [`PUBLISH_TO_DECISION_SECONDS`]: 0.5 s to 30 min.
 pub const PUBLISH_BUCKETS: &[f64] = &[0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0, 900.0, 1800.0];
 
+/// Describes the order path's metrics (NEX-351).
+pub fn describe_orders() {
+    metrics::describe_counter!(
+        ORDER_EVENTS_TOTAL,
+        "special.events messages seen by the order path, by outcome"
+    );
+    metrics::describe_counter!(ORDER_DECISIONS_TOTAL, "Order decisions stored, by decision");
+    for decision in crate::orders::live::OrderDecision::ALL {
+        metrics::counter!(ORDER_DECISIONS_TOTAL, "decision" => decision.as_str()).absolute(0);
+    }
+    metrics::describe_histogram!(
+        ORDER_PUBLISH_TO_DECISION_SECONDS,
+        "Seconds from MFN publishing an order announcement to its decision"
+    );
+    metrics::describe_histogram!(
+        ORDER_RECEIPT_TO_ENTRY_SECONDS,
+        "Seconds from consuming an order announcement to its entry quote being read (in session, healthy stream)"
+    );
+    metrics::describe_counter!(
+        ORDER_TRADES_TOTAL,
+        "Simulated trades of order announcements, by status and shadow"
+    );
+}
+
+pub(crate) fn order_event(outcome: &str) {
+    metrics::counter!(ORDER_EVENTS_TOTAL, "outcome" => outcome.to_owned()).increment(1);
+}
+
+pub(crate) fn order_decision(decision: &'static str) {
+    metrics::counter!(ORDER_DECISIONS_TOTAL, "decision" => decision).increment(1);
+}
+
+pub(crate) fn order_publish_to_decision(seconds: f64) {
+    metrics::histogram!(ORDER_PUBLISH_TO_DECISION_SECONDS).record(seconds.max(0.0));
+}
+
+pub(crate) fn order_receipt_to_entry(elapsed: Duration) {
+    metrics::histogram!(ORDER_RECEIPT_TO_ENTRY_SECONDS).record(elapsed.as_secs_f64());
+}
+
 /// Describes the release path's metrics.
 pub fn describe_releases() {
     metrics::describe_histogram!(
@@ -812,4 +877,9 @@ pub(crate) fn order_limit_last_success(rows: &[(String, String, chrono::DateTime
         metrics::gauge!(ORDER_LIMIT_WATCHED, &labels).set(0.0);
     }
     *watched = now;
+}
+
+pub(crate) fn order_trade(status: &'static str, shadow: bool) {
+    metrics::counter!(ORDER_TRADES_TOTAL, "status" => status, "shadow" => shadow.to_string())
+        .increment(1);
 }

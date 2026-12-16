@@ -446,6 +446,7 @@ impl ReleaseProcessor {
                     decided_at,
                     context: Span::current().context(),
                     persisted: handle,
+                    order: None,
                 });
             });
         }

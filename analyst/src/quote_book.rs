@@ -83,6 +83,7 @@ const NO_HEARTBEAT: i64 = i64::MIN;
 
 struct Watched {
     scheduled: BTreeSet<Pair>,
+    standing: BTreeSet<Pair>,
     pins: HashMap<Pair, usize>,
 }
 
@@ -95,6 +96,7 @@ struct Reported {
 impl Watched {
     fn union(&self) -> BTreeSet<Pair> {
         let mut all = self.scheduled.clone();
+        all.extend(self.standing.iter().cloned());
         all.extend(self.pins.keys().cloned());
         all
     }
@@ -130,6 +132,7 @@ impl QuoteBook {
             session: AtomicU64::new(0),
             watched: Mutex::new(Watched {
                 scheduled: BTreeSet::new(),
+                standing: BTreeSet::new(),
                 pins: HashMap::new(),
             }),
             reported: Mutex::new(Reported::default()),
@@ -290,6 +293,18 @@ impl QuoteBook {
         self.publish_locked(&watched);
     }
 
+    /// Replaces the standing part of the watch list: the companies enabled for
+    /// order trading (NEX-351), watched the whole time because orders are not
+    /// scheduled. A company taken out stays watched while a trade pins it.
+    pub fn set_standing(&self, standing: BTreeSet<Pair>) {
+        let mut watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
+        if watched.standing == standing {
+            return;
+        }
+        watched.standing = standing;
+        self.publish_locked(&watched);
+    }
+
     /// Adds `pair` to the watch list until the returned [`Pin`] is dropped.
     pub fn pin(self: &Arc<Self>, pair: Pair) -> Pin {
         let mut watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,7 +368,9 @@ impl QuoteBook {
     /// Whether `pair` is on the watch list.
     pub fn is_watched(&self, pair: &Pair) -> bool {
         let watched = self.watched.lock().unwrap_or_else(|e| e.into_inner());
-        watched.scheduled.contains(pair) || watched.pins.contains_key(pair)
+        watched.scheduled.contains(pair)
+            || watched.standing.contains(pair)
+            || watched.pins.contains_key(pair)
     }
 
     /// The watch list now.
@@ -554,6 +571,19 @@ mod tests {
         book.on_disconnected();
         book.on_connected();
         assert!(!book.is_healthy());
+    }
+
+    #[test]
+    fn standing_pairs_are_watched_and_pins_outlive_them() {
+        let (_clock, book) = book();
+        book.set_standing([pair("AAA")].into());
+        assert!(book.is_watched(&pair("AAA")));
+        let pin = book.pin(pair("AAA"));
+        book.set_standing(BTreeSet::new());
+        assert!(book.is_watched(&pair("AAA")), "pinned by an open trade");
+        drop(pin);
+        assert!(!book.is_watched(&pair("AAA")));
+        assert!(book.watch_list().is_empty());
     }
 
     #[test]
