@@ -751,6 +751,35 @@ async fn the_admin_api(pool: PgPool) {
         .await
         .expect("json");
     assert_eq!(decisions, serde_json::json!({"decisions": []}));
+    sqlx::query(
+        "INSERT INTO order_decisions (news_id, ticker, exchange_mic, published_at, received_at,
+             decided_at, decision, kind, value_amount, value_currency, limit_value,
+             converted_value, fx_rate)
+         VALUES ('d1', 'AAA', 'XSTO', $1, $1, $1, 'buy', 'firm', 12345678901234.5678, 'EUR',
+                 50000000, 135802467913580.2458, 11.0000000001)",
+    )
+    .bind(now())
+    .execute(&w.analyst)
+    .await
+    .expect("decision");
+    let decisions: serde_json::Value = api
+        .client
+        .get(url("/AAA/XSTO/decisions"))
+        .send()
+        .await
+        .expect("decisions")
+        .json()
+        .await
+        .expect("json");
+    let decision = &decisions["decisions"][0];
+    assert_eq!(
+        decision["value_amount"], "12345678901234.5678",
+        "exact, as a string"
+    );
+    assert_eq!(decision["limit_value"], "50000000.0000");
+    assert_eq!(decision["converted_value"], "135802467913580.2458");
+    assert_eq!(decision["fx_rate"], "11.0000000001");
+    assert_eq!(decision["decision"], "buy");
     let no_runs = api
         .client
         .get(format!("{}/orders/runs/1", api.base))

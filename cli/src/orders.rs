@@ -1035,7 +1035,11 @@ pub async fn refresh(
     out: &mut dyn Write,
     stop: impl Future<Output = ()>,
 ) -> Result<Outcome> {
-    let id = match api.refresh(ticker, mic).await? {
+    let mut queued = api.refresh(ticker, mic).await?;
+    if queued == Queued::Active(None) {
+        queued = api.refresh(ticker, mic).await?;
+    }
+    let id = match queued {
         Queued::New(id) => {
             writeln!(progress, "queued setup run {id} for {ticker}:{mic}")?;
             id
@@ -1325,6 +1329,8 @@ mod tests {
         runs: Option<Vec<Value>>,
         followed: RefCell<VecDeque<Value>>,
         queued: Option<Queued>,
+        first_queued: RefCell<Option<Queued>>,
+        refreshes: RefCell<usize>,
         decisions: Vec<Value>,
         paused: Option<String>,
         sent: RefCell<Vec<Value>>,
@@ -1363,6 +1369,10 @@ mod tests {
             })
         }
         async fn refresh(&self, _: &str, _: &str) -> Result<Queued> {
+            *self.refreshes.borrow_mut() += 1;
+            if let Some(first) = self.first_queued.borrow_mut().take() {
+                return Ok(first);
+            }
             Ok(self.queued.clone().expect("queued"))
         }
         async fn decisions(&self, _: &str, _: &str) -> Result<Vec<Value>> {
@@ -1564,7 +1574,7 @@ mod tests {
         ]);
         s.decisions = vec![
             json!({"published_at": "2026-12-15T08:00:00Z", "decision": "buy",
-            "value_amount": 70000000.0, "value_currency": "SEK", "title": "AAA wins a big order", "reason": null}),
+            "value_amount": "70000000.0000", "value_currency": "SEK", "title": "AAA wins a big order", "reason": null}),
         ];
         let text = render_show(&s);
         for want in [
@@ -1738,6 +1748,35 @@ mod tests {
             serde_json::from_slice::<Value>(&out).unwrap()["status"],
             "running"
         );
+    }
+
+    #[tokio::test]
+    async fn a_run_that_ended_between_the_two_answers_is_queued_again_once() {
+        let api = Fake {
+            first_queued: RefCell::new(Some(Queued::Active(None))),
+            queued: Some(Queued::New(10)),
+            followed: RefCell::new([run("succeeded")].into_iter().collect()),
+            ..Fake::default()
+        };
+        let (mut progress, mut out) = (Vec::new(), Vec::new());
+        let outcome = refresh(
+            &api,
+            "AAA",
+            "XSTO",
+            true,
+            Duration::from_millis(1),
+            false,
+            &mut progress,
+            &mut out,
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Ok);
+        assert_eq!(*api.refreshes.borrow(), 2);
+        assert!(String::from_utf8(progress)
+            .unwrap()
+            .starts_with("queued setup run 10"));
     }
 
     #[tokio::test]

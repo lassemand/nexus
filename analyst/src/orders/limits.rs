@@ -326,6 +326,68 @@ fn version_of(row: &sqlx::postgres::PgRow) -> Result<Version, sqlx::Error> {
     })
 }
 
+/// Which agent version removing the override `removed` restores, from the
+/// company's `versions` (each with whether its latest check passed):
+///
+/// * The chain of owner's overrides that ends with `removed` is followed
+///   back: each superseded the version before it at the instant it was
+///   created (`status_changed_at` of the superseded row equals its
+///   `created_at`). The chain starts at the first override and the agent
+///   version it superseded is the one active before the owner's limits.
+/// * The newest `held` agent version created during the chain whose latest
+///   check passed wins; else the version active before, if its latest check
+///   passed. An agent version superseded by another agent version, or one
+///   created before the agent's last "no limits", is never restored.
+pub fn restore_candidate(
+    removed: &Version,
+    versions: &[(Version, bool)],
+    declined_at: Option<DateTime<Utc>>,
+) -> Option<Version> {
+    let after_decline = |v: &Version| declined_at.is_none_or(|declined| v.created_at > declined);
+    let mut current = removed;
+    let mut before = None;
+    for _ in 0..versions.len() {
+        let previous = versions
+            .iter()
+            .map(|(v, _)| v)
+            .filter(|v| {
+                v.status == "superseded"
+                    && v.status_changed_at == current.created_at
+                    && v.version < current.version
+            })
+            .max_by_key(|v| v.version);
+        match previous {
+            Some(v) if v.origin == "override" => current = v,
+            Some(v) => {
+                before = Some(v);
+                break;
+            }
+            None => break,
+        }
+    }
+    let chain_start = current.created_at;
+    let held = versions
+        .iter()
+        .filter(|(v, passed)| {
+            *passed
+                && v.origin == "agent"
+                && v.status == "held"
+                && v.created_at >= chain_start
+                && after_decline(v)
+        })
+        .map(|(v, _)| v)
+        .max_by_key(|v| v.version);
+    held.or_else(|| {
+        before.filter(|v| {
+            after_decline(v)
+                && versions
+                    .iter()
+                    .any(|(other, passed)| other.id == v.id && *passed)
+        })
+    })
+    .cloned()
+}
+
 fn move_horizons() -> Vec<Horizon> {
     super::checks::HORIZONS
         .iter()
@@ -390,7 +452,10 @@ impl OrderLimits {
         Ok(check(limits, &history, &self.settings.checks))
     }
 
-    /// The company's newest live order decisions, newest first.
+    /// The company's newest live order decisions, newest first. The money
+    /// columns (`value_amount`, `limit_value`, `converted_value`, `fx_rate`)
+    /// are decimal strings, never JSON numbers, so no amount passes through
+    /// floating point.
     pub async fn decisions(
         &self,
         ticker: &str,
@@ -398,7 +463,11 @@ impl OrderLimits {
         limit: i64,
     ) -> Result<Vec<Value>, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT to_jsonb(d) - 'evidence' || jsonb_build_object('evidence', d.evidence)
+            "SELECT to_jsonb(d) || jsonb_build_object(
+                        'value_amount', d.value_amount::text,
+                        'limit_value', d.limit_value::text,
+                        'converted_value', d.converted_value::text,
+                        'fx_rate', d.fx_rate::text)
              FROM order_decisions d
              WHERE d.ticker = $1 AND d.exchange_mic = $2
              ORDER BY d.published_at DESC, d.id DESC LIMIT $3",
@@ -1147,43 +1216,46 @@ impl OrderLimits {
         let now = self.clock.now();
         let mut tx = self.pool.begin().await?;
         Self::lock_company(&mut tx, ticker, exchange_mic).await?;
-        let removed = sqlx::query(
+        let removed = sqlx::query(&format!(
             "UPDATE order_limit_versions SET status = 'removed', status_changed_at = $3
-             WHERE ticker = $1 AND exchange_mic = $2 AND status = 'active' AND origin = 'override'",
-        )
+             WHERE ticker = $1 AND exchange_mic = $2 AND status = 'active' AND origin = 'override'
+             RETURNING {VERSION_COLUMNS}"
+        ))
         .bind(ticker)
         .bind(exchange_mic)
         .bind(now)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if removed == 0 {
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(removed) = removed else {
             return Err(OrderError::NoOverride(ticker.into(), exchange_mic.into()));
-        }
-        let candidates = sqlx::query(&format!(
+        };
+        let removed = version_of(&removed)?;
+        let rows = sqlx::query(&format!(
             "SELECT {VERSION_COLUMNS},
                     (SELECT c.outcome FROM order_limit_checks c WHERE c.version_id = v.id
                      ORDER BY c.checked_at DESC, c.id DESC LIMIT 1) AS last_outcome
              FROM order_limit_versions v
-             WHERE v.ticker = $1 AND v.exchange_mic = $2 AND v.origin = 'agent'
-               AND v.status IN ('held', 'superseded')
-               AND v.created_at > COALESCE(
-                   (SELECT c.declined_at FROM order_companies c
-                    WHERE c.ticker = $1 AND c.exchange_mic = $2), '-infinity')
-             ORDER BY (v.status = 'held') DESC, v.version DESC"
+             WHERE v.ticker = $1 AND v.exchange_mic = $2
+             ORDER BY v.version DESC"
         ))
         .bind(ticker)
         .bind(exchange_mic)
         .fetch_all(&mut *tx)
         .await?;
-        let mut candidate = None;
-        for row in &candidates {
+        let mut versions = Vec::with_capacity(rows.len());
+        for row in &rows {
             let last_outcome: Option<String> = row.try_get("last_outcome")?;
-            if last_outcome.as_deref() == Some("passed") {
-                candidate = Some(version_of(row)?);
-                break;
-            }
+            versions.push((version_of(row)?, last_outcome.as_deref() == Some("passed")));
         }
+        let declined_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT declined_at FROM order_companies WHERE ticker = $1 AND exchange_mic = $2",
+        )
+        .bind(ticker)
+        .bind(exchange_mic)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        let candidate = restore_candidate(&removed, &versions, declined_at);
         let mut restored = None;
         if let Some(version) = candidate {
             let ranges = check_ranges(&version.limits, &self.settings.checks, now.date_naive());
@@ -1384,6 +1456,104 @@ mod tests {
             status: status.into(),
             status_changed_at: Utc::now(),
         }
+    }
+
+    fn at(minute: i64) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(1_800_000_000 + minute * 60, 0).expect("instant")
+    }
+
+    fn v(number: i32, origin: &str, status: &str, created: i64, changed: i64) -> Version {
+        Version {
+            id: i64::from(number),
+            version: number,
+            created_at: at(created),
+            status_changed_at: at(changed),
+            ..version(status, origin)
+        }
+    }
+
+    fn restored(
+        removed: &Version,
+        versions: &[(Version, bool)],
+        declined: Option<i64>,
+    ) -> Option<i32> {
+        restore_candidate(removed, versions, declined.map(at)).map(|v| v.version)
+    }
+
+    #[test]
+    fn removing_an_override_restores_what_was_active_before_it() {
+        let a = v(3, "override", "removed", 20, 30);
+        let versions = [
+            (v(1, "agent", "superseded", 0, 10), true),
+            (v(2, "agent", "superseded", 10, 20), true),
+        ];
+        assert_eq!(
+            restored(&a, &versions, None),
+            Some(2),
+            "v2, not v1 that v2 replaced"
+        );
+
+        let with_rejection = [
+            versions[0].clone(),
+            versions[1].clone(),
+            (v(4, "agent", "rejected", 25, 25), false),
+        ];
+        assert_eq!(restored(&a, &with_rejection, None), Some(2));
+
+        let with_held = [
+            versions[0].clone(),
+            versions[1].clone(),
+            (v(4, "agent", "held", 22, 22), true),
+            (v(5, "agent", "held", 24, 24), true),
+            (v(6, "agent", "rejected", 26, 26), false),
+        ];
+        assert_eq!(
+            restored(&a, &with_held, None),
+            Some(5),
+            "the newest that passed under it"
+        );
+    }
+
+    #[test]
+    fn an_older_version_is_never_restored_after_a_failed_unset() {
+        let versions = [
+            (v(1, "agent", "superseded", 0, 10), true),
+            (v(2, "agent", "superseded", 10, 20), false),
+            (v(3, "override", "removed", 20, 30), true),
+        ];
+        let b = v(4, "override", "removed", 40, 50);
+        assert_eq!(
+            restored(&b, &versions, None),
+            None,
+            "v2 failed its ranges at the first unset; override B superseded nothing"
+        );
+        let a = v(3, "override", "removed", 20, 30);
+        assert_eq!(
+            restored(&a, &versions, None),
+            None,
+            "v2's latest check failed"
+        );
+    }
+
+    #[test]
+    fn a_chain_of_overrides_leads_back_to_the_agent_version_before_the_first() {
+        let versions = [
+            (v(1, "agent", "superseded", 0, 10), true),
+            (v(2, "override", "superseded", 10, 20), true),
+            (v(3, "agent", "held", 5, 5), true),
+            (v(4, "agent", "held", 15, 15), false),
+        ];
+        let b = v(5, "override", "removed", 20, 30);
+        assert_eq!(
+            restored(&b, &versions, None),
+            Some(1),
+            "v3 is from before the chain, v4 has a failed check: the version before the first override"
+        );
+        assert_eq!(
+            restored(&b, &versions, Some(12)),
+            None,
+            "nothing from before a no-limits answer"
+        );
     }
 
     #[test]

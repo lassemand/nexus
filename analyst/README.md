@@ -946,9 +946,12 @@ allows only the status to change); checks are append-only.
 ranges (`min_*_positive`, `hold_minutes_range`, `fx_rates`; outcome `override`), with or
 without history. Agent proposals that pass while an override is active are stored as `held` and
 replace nothing. Removing the override marks it `removed` and restores an agent version
-(NEX-352): the newest one that passed its checks while the override was in place (`held`), else
-the one that was active before the override (the newest `superseded` one that passed), never
-one created before the agent's last "no limits". A proposal rejected under the override neither
+(NEX-352, `restore_candidate`): the newest one that passed its checks while the owner's limits
+were in place (`held`, created since the first of a chain of overrides), else the agent version
+the first override of the chain superseded, if its latest check passed. The chain is followed
+back through each override's `created_at`, the instant it superseded the version before it, so
+an agent version that another agent version had replaced is never restored, nor one that failed
+its value ranges at an earlier removal, nor one created before the agent's last "no limits". A proposal rejected under the override neither
 restores nor blocks anything, as a rejection without an override leaves the active version. The
 restored version must still pass the value ranges on the day of the removal (`check_ranges`, so
 fixed rates older than `ORDER_FX_MAX_AGE` stop it; that failed range check is stored); otherwise
