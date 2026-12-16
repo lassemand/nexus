@@ -564,7 +564,8 @@ SELECT
   count(*) FILTER (WHERE event_type IN ('quarterly_report','annual_report','report_correction')
     AND EXISTS (SELECT 1 FROM unnest(tags) t WHERE t = 'sub:ci' OR t LIKE 'sub:ci:%')) AS reports_tagged_ci,
   count(*) FILTER (WHERE event_type = 'company_announcement'
-    AND EXISTS (SELECT 1 FROM unnest(tags) t WHERE t = 'sub:report' OR t LIKE 'sub:report:%')) AS announcements_tagged_report
+    AND EXISTS (SELECT 1 FROM unnest(tags) t WHERE t = 'sub:report' OR t LIKE 'sub:report:%')
+    AND NOT EXISTS (SELECT 1 FROM unnest(tags) t WHERE t = 'sub:ci' OR t LIKE 'sub:ci:%')) AS announcements_tagged_report
 FROM special_events WHERE source = 'mfn' AND status = 'occurred';
 ```
 

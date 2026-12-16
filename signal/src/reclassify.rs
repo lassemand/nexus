@@ -385,7 +385,7 @@ async fn correct(tx: &mut PgConnection, today: NaiveDate) -> sqlx::Result<Outcom
                 .bind(row.id)
                 .execute(&mut *tx)
                 .await?;
-            if let Some(t) = taken {
+            if let Some(t) = taken.filter(|t| t.scheduled.expected_date < today) {
                 past.push(t);
             }
         }
@@ -844,12 +844,48 @@ mod tests {
                count(*) FILTER (WHERE event_type IN ('quarterly_report','annual_report','report_correction') \
                  AND EXISTS (SELECT 1 FROM unnest(tags) t WHERE t = 'sub:ci' OR t LIKE 'sub:ci:%')), \
                count(*) FILTER (WHERE event_type = 'company_announcement' \
-                 AND EXISTS (SELECT 1 FROM unnest(tags) t WHERE t = 'sub:report' OR t LIKE 'sub:report:%')) \
+                 AND EXISTS (SELECT 1 FROM unnest(tags) t WHERE t = 'sub:report' OR t LIKE 'sub:report:%') \
+                 AND NOT EXISTS (SELECT 1 FROM unnest(tags) t WHERE t = 'sub:ci' OR t LIKE 'sub:ci:%')) \
              FROM special_events WHERE status = 'occurred'",
         )
         .fetch_one(pool)
         .await
         .unwrap()
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_future_report_already_scheduled_again_moves_to_no_real_report(pool: PgPool) {
+        let q3 = event(
+            "ROCK",
+            10,
+            "quarterly_report",
+            "interim",
+            at(2026, 12, 12, 6, 0, 0),
+            "en",
+            &[":regulatory", "sub:report", "sub:report:interim"],
+            "Rockwool A/S: Interim report Q3 2026",
+        );
+        assert_eq!(store(&pool, &q3).await, "Inserted");
+        let rockwool_id = seed(&pool).await;
+        schedule(&pool, "ROCK", "2026-12-18", "interim", "2026-Q3").await;
+        let out = run(&pool, today(), true).await.unwrap();
+        assert!(!out.changes.iter().any(
+            |c| matches!(c, Change::ScheduledMovedToReport { ticker, .. } if ticker == "ROCK")
+        ));
+        let expected: Option<NaiveDate> =
+            sqlx::query_scalar("SELECT expected_date FROM special_events WHERE source_id = $1")
+                .bind(news_id(10))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(expected, None, "the recent report keeps no future date");
+        let gone: bool =
+            sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM special_events WHERE id = $1)")
+                .bind(rockwool_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(gone);
     }
 
     #[sqlx::test(migrations = "./migrations")]
