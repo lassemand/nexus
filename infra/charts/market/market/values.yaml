@@ -1,6 +1,6 @@
 image:
   repository: "lmapwns/nexus"
-  tag: "0.37.0"
+  tag: "0.37.1"
 schedule: "0 2 * * 2-6"
 resources:
   requests:
