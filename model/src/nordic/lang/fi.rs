@@ -2,7 +2,7 @@
 //! [`super::sv`] and [`super::en`]).
 
 use super::{range_period, RangePeriod, ReportLanguage};
-use model::nordic::Lang;
+use crate::nordic::Lang;
 
 /// Finnish headline vocabulary.
 pub struct Finnish;

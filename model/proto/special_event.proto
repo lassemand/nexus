@@ -6,8 +6,17 @@ package nexus;
 // event_type values:
 //   "earnings"          US earnings (legacy producers; source = "").
 //   "quarterly_report"  Nordic interim report (report_kind = "interim").
-//   "annual_report"     Nordic year-end report (report_kind = "annual").
+//   "annual_report"     Nordic year-end report or annual report document
+//                       (report_kind = "annual").
 //   "report_correction" correction (or same-day re-send) of a report.
+//
+//   Report or not (NEX-357, model::nordic::classify): when an MFN item has a
+//   `sub:` tag, the tag decides. `sub:report*` is always a report (the annual
+//   report document too), except a "Correction:" title (report_correction)
+//   and a title that only announces a publication date (a calendar notice,
+//   not published); `sub:ci*`, both families or any other `sub:` family is
+//   never a report or report_correction (a company_announcement, or a calendar
+//   notice). Only an item without a `sub:` tag is classified by its title.
 //   "report_calendar"   snapshot of a company's upcoming reports on its MFN
 //                       page, in `calendar`; not stored as a row itself.
 //   "report_calendar_release"

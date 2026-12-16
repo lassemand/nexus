@@ -13,7 +13,7 @@
 //! tokens, year detection, "month to month" ranges) are written once here.
 
 use super::classify::ReportKind;
-use model::nordic::Lang;
+use crate::nordic::Lang;
 
 pub mod da;
 pub mod en;
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn every_country_language_has_an_implementation() {
-        for c in model::nordic::COUNTRIES {
+        for c in crate::nordic::COUNTRIES {
             for lang in c.languages {
                 assert!(ALL.contains(lang), "{}: {lang:?}", c.code);
             }

@@ -88,8 +88,8 @@ fn metso_reports_in_both_languages() {
         // Outotec / Metso Outotec era, same ISIN.
         ("2019-07-26", Some(ReportKind::Interim), Some("2019-Q2")),
         ("2020-10-28", Some(ReportKind::Interim), Some("2020-Q3")),
-        // The annual report *document* is not a results release.
-        ("2026-03-04", None, None),
+        // The annual report document is tagged `sub:report:annual`: a report (NEX-357).
+        ("2026-03-04", Some(ReportKind::Annual), Some("2025")),
     ];
     for (date, kind, period) in expected {
         for lang in ["fi", "en"] {
@@ -191,9 +191,7 @@ fn notices_that_only_mention_reports_are_not_published() {
                 && !t.contains("buyback")
                 && !t.contains("omien osakkeiden")
                 && !t.contains("restated")
-                && !t.contains("oikaist")
-                && !t.contains("vuosikertomus")
-                && !t.contains("annual report"),
+                && !t.contains("oikaist"),
             "{}",
             i.title
         );
@@ -361,7 +359,8 @@ async fn metso_publishes_exactly_its_reports_including_the_earlier_names() {
             );
         }
     }
-    // No managers' transactions, no annual report document, nothing from Neles.
+    // No managers' transactions and nothing from Neles; the annual report
+    // document is a report (NEX-357).
     let burst_ids: BTreeSet<String> = items_of(NEWS_METSO)
         .iter()
         .filter(|i| i.published_at.to_rfc3339().starts_with(&BURST_AT[..16]))
@@ -369,9 +368,6 @@ async fn metso_publishes_exactly_its_reports_including_the_earlier_names() {
         .collect();
     assert_eq!(burst_ids.len(), 18);
     assert!(sent.iter().all(|(_, e)| !burst_ids.contains(&e.source_id)));
-    assert!(sent
-        .iter()
-        .all(|(_, e)| !e.description.to_lowercase().contains("vuosikertomus")));
     assert!(sent
         .iter()
         .all(|(_, e)| !e.description.to_lowercase().contains("neles")));

@@ -124,7 +124,13 @@ mod fixture {
             ),
             ("2025-02-03", None, false, true, None), // financial calendar
             ("2024-01-18", None, false, true, None), // early publication
-            ("2019-03-29", None, false, false, None), // annual report document
+            (
+                "2019-03-29",
+                Some(ReportKind::Annual),
+                false,
+                false,
+                Some("2018"),
+            ), // annual report document, tagged sub:report:annual (NEX-357)
             (
                 "2019-02-28T07:30",
                 Some(ReportKind::Annual),
@@ -165,10 +171,11 @@ mod fixture {
             ("2025-11-05", Some(ReportKind::Interim), Some("2025-Q3")),
             // Year-end results carry only `sub:report:annual`.
             ("2026-02-03", Some(ReportKind::Annual), Some("2025")),
-            // The annual report document, its SEC filing and a mis-tagged trial news item.
-            ("2026-02-04T06:30", None, None),
-            ("2026-02-04T14:53", None, None),
-            ("2026-02-02", None, None),
+            // The annual report document, its SEC filing and a trial news item, all
+            // tagged `sub:report:annual`: the tag decides (NEX-357).
+            ("2026-02-04T06:30", Some(ReportKind::Annual), Some("2025")),
+            ("2026-02-04T14:53", Some(ReportKind::Annual), None),
+            ("2026-02-02", Some(ReportKind::Annual), None),
             // Outlook news, AGM, weekly buy-back, insider trades, voting rights, major shareholder.
             ("2026-08-04T16:33", None, None),
             ("2026-03-26", None, None),
@@ -191,16 +198,22 @@ mod fixture {
 
     /// The PDMR notice named in NEX-190 is not in Novo's feed (Novo titles its
     /// notices "Trading in Novo Nordisk shares by board members ..."), so this
-    /// one is the wording from the issue, with MFN's report tags on top.
+    /// one is the wording from the issue. Untagged or tagged `sub:ci:insider` it
+    /// is no report; MFN's report tags make it one, since the tag decides
+    /// (NEX-357).
     #[test]
-    fn a_pdmr_reporting_notice_is_not_a_report_even_with_report_tags() {
+    fn a_pdmr_reporting_notice_is_a_report_only_when_tagged_sub_report() {
         let title = "Novo Nordisk A/S \u{2013} Reporting of transactions made by persons discharging managerial responsibilities in Novo Nordisk A/S";
-        for tags in [
-            vec![":regulatory"],
-            vec![":regulatory", "sub:report", "sub:report:interim"],
+        for (tags, kind) in [
+            (vec![":regulatory"], None),
+            (vec![":regulatory", "sub:ci", "sub:ci:insider"], None),
+            (
+                vec![":regulatory", "sub:report", "sub:report:interim"],
+                Some(ReportKind::Interim),
+            ),
         ] {
             let tags: Vec<String> = tags.into_iter().map(String::from).collect();
-            assert_eq!(classify_item(&tags, title).report_kind, None);
+            assert_eq!(classify_item(&tags, title).report_kind, kind, "{tags:?}");
         }
     }
 
@@ -215,7 +228,11 @@ mod fixture {
             assert_eq!(q4.report_kind, Some(ReportKind::Annual), "{lang}");
             assert_eq!(q4.fiscal_period.as_deref(), Some("2025"), "{lang}");
             let doc = classify(find(&items, "2026-02-26", lang));
-            assert_eq!(doc.report_kind, None, "{lang} annual report document");
+            assert_eq!(
+                doc.report_kind,
+                Some(ReportKind::Annual),
+                "{lang} annual report document"
+            );
         }
     }
 }
@@ -400,6 +417,11 @@ async fn first_run_publishes_reports_and_corrections_and_a_rerun_only_the_overla
                 "en".into()
             ),
             (
+                "annual_report".into(),
+                "2019-03-29T14:30:00Z".into(),
+                "en".into()
+            ),
+            (
                 "quarterly_report".into(),
                 "2025-08-27T06:00:00Z".into(),
                 "en".into()
@@ -420,7 +442,7 @@ async fn first_run_publishes_reports_and_corrections_and_a_rerun_only_the_overla
                 "en".into()
             ),
         ],
-        "AGM notices, calendar notices and report documents are not published"
+        "AGM and calendar notices are not published; the annual report document is (NEX-357)"
     );
     let calendar: Vec<_> = sent
         .iter()
@@ -449,7 +471,7 @@ async fn first_run_publishes_reports_and_corrections_and_a_rerun_only_the_overla
     // --backfill ignores the cursor.
     run(&db, &server, &sink, true).await;
     assert_eq!(requests_to(&server, "/all/").await, 3 + 1 + 3);
-    assert_eq!(releases(&sink.take()).len(), 6);
+    assert_eq!(releases(&sink.take()).len(), 7);
     db.drop_db().await;
 }
 
@@ -469,7 +491,7 @@ async fn a_failed_publish_leaves_the_cursor_and_the_next_run_resends() {
 
     let ok = VecSink::default();
     assert!(run(&db, &server, &ok, false).await.is_success());
-    assert_eq!(releases(&ok.take()).len(), 6, "everything re-sent");
+    assert_eq!(releases(&ok.take()).len(), 7, "everything re-sent");
     assert!(cursor(&db, "GOMX").await.is_some());
     db.drop_db().await;
 }
@@ -525,10 +547,11 @@ async fn both_languages_are_published_and_a_failing_company_does_not_stop_the_ot
     assert_eq!((summary.attempted, summary.failed), (2, 1));
     let sent = sink.take();
     assert!(sent.iter().all(|(key, _)| key == "VOLV B:XSTO"));
-    // sv and en of both reports; signal merges the twins.
+    // sv and en of both reports and of the annual report document (NEX-357);
+    // signal merges the twins.
     let langs: Vec<String> = releases(&sent).into_iter().map(|r| r.2).collect();
-    assert_eq!(langs.len(), 4);
-    assert_eq!(langs.iter().filter(|l| *l == "en").count(), 2);
+    assert_eq!(langs.len(), 6);
+    assert_eq!(langs.iter().filter(|l| *l == "en").count(), 3);
     db.drop_db().await;
 }
 
@@ -552,7 +575,7 @@ async fn rate_limited_request_is_retried() {
     assert!(run(&db, &server, &sink, false).await.is_success());
     assert!(started.elapsed() >= Duration::from_secs(1));
     assert_eq!(requests_to(&server, "/all/").await, 2);
-    assert_eq!(releases(&sink.take()).len(), 6);
+    assert_eq!(releases(&sink.take()).len(), 7);
     db.drop_db().await;
 }
 
@@ -601,7 +624,22 @@ async fn danish_company_publishes_exactly_its_reports() {
             ),
             (
                 "annual_report".into(),
+                "2026-02-02T15:43:01Z".into(),
+                "en".into()
+            ),
+            (
+                "annual_report".into(),
                 "2026-02-03T16:38:42Z".into(),
+                "en".into()
+            ),
+            (
+                "annual_report".into(),
+                "2026-02-04T06:30:58Z".into(),
+                "en".into()
+            ),
+            (
+                "annual_report".into(),
+                "2026-02-04T14:53:59Z".into(),
                 "en".into()
             ),
             (
@@ -615,7 +653,7 @@ async fn danish_company_publishes_exactly_its_reports() {
                 "en".into()
             ),
         ],
-        "buy-backs, insider trades, AGM, the annual report document and news are not published"
+        "buy-backs, insider trades, AGM and news are not published; everything tagged sub:report:annual is (NEX-357)"
     );
     // The stored ISIN stays: MFN lists the same one.
     let isin: Option<String> =

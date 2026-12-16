@@ -9,7 +9,7 @@
 
 use super::lang::{
     any_contains, fiscal_period_in, has_quarter_token, languages, month_range, starts_a_word,
-    years, RangePeriod, ReportLanguage,
+    RangePeriod, ReportLanguage,
 };
 
 const MAX_PREFIX_CHARS: usize = 80;
@@ -45,6 +45,68 @@ pub struct Classification {
     pub calendar_update: bool,
     /// `2026-Q3` or `2026`; only when unambiguous.
     pub fiscal_period: Option<String>,
+    /// Set when MFN's `sub:` tags and the title disagree about whether the item
+    /// is a report; the tags decided.
+    pub conflict: Option<TagConflict>,
+}
+
+impl Classification {
+    /// A report or a report correction: published as a release event, never as
+    /// a company announcement.
+    pub fn is_report_or_correction(&self) -> bool {
+        self.report_kind.is_some() || self.is_correction
+    }
+}
+
+/// How MFN's `sub:` tags and the title disagree. The tags always decide
+/// (NEX-357); the disagreement is logged and counted by the callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagConflict {
+    /// Tagged `sub:report*`, but the title alone would not be a report (for
+    /// example the annual report document).
+    TagSaysReport,
+    /// Tagged with another `sub:` family (`sub:ci*`, `sub:ca*`, ...), but the
+    /// title alone would be a report or a report correction.
+    TitleSaysReport,
+    /// Tagged both `sub:ci*` and `sub:report*`: not a report.
+    BothTagFamilies,
+}
+
+impl TagConflict {
+    /// The metric label: `tag_says_report`, `title_says_report` or
+    /// `both_tag_families`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TagConflict::TagSaysReport => "tag_says_report",
+            TagConflict::TitleSaysReport => "title_says_report",
+            TagConflict::BothTagFamilies => "both_tag_families",
+        }
+    }
+}
+
+/// MFN's tag of financial-calendar news: a calendar notice whatever the title.
+pub const CALENDAR_TAG: &str = "sub:ci:calendar";
+
+/// MFN's `sub:` tags of an item, by family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SubTags {
+    any: bool,
+    ci: bool,
+    report: bool,
+}
+
+impl SubTags {
+    fn of(tags: &[String]) -> Self {
+        SubTags {
+            any: tags.iter().any(|t| t.starts_with("sub:")),
+            ci: tags
+                .iter()
+                .any(|t| t == "sub:ci" || t.starts_with("sub:ci:")),
+            report: tags
+                .iter()
+                .any(|t| t == "sub:report" || t.starts_with("sub:report:")),
+        }
+    }
 }
 
 /// Remove a leading issuer prefix `"<up to 80 chars>: "`, once, if at least 15
@@ -135,59 +197,30 @@ fn mentions_year_end(lower: &str) -> bool {
         || (!early_quarter && any_contains(lower, |l| l.full_year_words()))
 }
 
-/// A year-end results headline on an item tagged only `sub:report:annual`:
-/// not the annual report document, one standalone year, and a results word.
-fn is_annual_results_headline(lower: &str) -> bool {
-    let mut ys = years(lower);
-    ys.sort_unstable();
-    ys.dedup();
-    ys.len() == 1
-        && !any_contains(lower, |l| l.document_words())
-        && any_contains(lower, |l| l.results_words())
-}
-
 /// The languages as a slice, for the shared range and quarter helpers.
 fn all_languages() -> Vec<&'static dyn ReportLanguage> {
     languages().collect()
 }
 
-/// Rules 3–6 of the classification, for a title already known not to be a
-/// calendar notice or correction. `lower` is the lower-cased stripped title.
+/// The title rules for an item without a `sub:` tag, for a title already
+/// known not to be a calendar notice or correction: a regulatory release that
+/// reads like a report is a year-end report when it covers the fourth quarter
+/// or the full year, else an interim report. `lower` is the lower-cased
+/// stripped title.
 fn kind_from(tags: &[String], lower: &str) -> Option<ReportKind> {
-    let has = |s: &str| tags.iter().any(|t| t == s);
-    let interim_tag = tags.iter().any(|t| t.starts_with("sub:report:interim"));
-    let annual_tag = has("sub:report:annual");
-    let report_test = interim_tag || (has(":regulatory") && headline_looks_like_report(lower));
-    let early_quarter_tag = ["q1", "q2", "q3"]
-        .iter()
-        .any(|q| has(&format!("sub:report:interim:{q}")));
-
-    // 3. Year-end results.
-    if has("sub:report:interim:q4")
-        || (annual_tag && has("sub:report:interim"))
-        || (report_test && !early_quarter_tag && mentions_year_end(lower))
-        // The period wins over the word: a Finnish "osavuosikatsaus 1. tammikuuta
-        // - 31. joulukuuta" is a full-year report.
-        || (report_test && month_range(&all_languages(), lower) == Some(RangePeriod::YearEnd))
+    let regulatory = tags.iter().any(|t| t == ":regulatory");
+    if !regulatory || !headline_looks_like_report(lower) {
+        return None;
+    }
+    // The period wins over the word: a Finnish "osavuosikatsaus 1. tammikuuta
+    // - 31. joulukuuta" is a full-year report.
+    if mentions_year_end(lower)
+        || month_range(&all_languages(), lower) == Some(RangePeriod::YearEnd)
     {
-        return Some(ReportKind::Annual);
+        Some(ReportKind::Annual)
+    } else {
+        Some(ReportKind::Interim)
     }
-    // 4. The published annual report document is not a results release.
-    if annual_tag && !interim_tag {
-        // MFN tags a company's year-end *results* `sub:report:annual` alone
-        // when it has no Q4 tag (Novo Nordisk: "sales increased by 6% ... in
-        // 2025"). Those are told from the document and from unrelated news
-        // that carry the tag too by the title: no "annual report" wording, a
-        // single year, and a results word.
-        return (has(":regulatory") && is_annual_results_headline(lower))
-            .then_some(ReportKind::Annual);
-    }
-    // 5. Interim.
-    if report_test {
-        return Some(ReportKind::Interim);
-    }
-    // 6.
-    None
 }
 
 /// `YYYY-Qn` for interim reports, `YYYY` for year-end reports; never a guess.
@@ -195,12 +228,35 @@ fn fiscal_period(tags: &[String], title: &str, kind: ReportKind) -> Option<Strin
     fiscal_period_in(&all_languages(), tags, title, kind).map(|p| p.render())
 }
 
-/// Classify an MFN item from its tags and title, applying the rules in order:
-/// calendar notice, correction, year-end, annual report document, interim.
-pub fn classify_item(tags: &[String], title: &str) -> Classification {
+/// The kind of a release tagged `sub:report*`: the tags and the title choose
+/// between interim and annual, never whether it is a report.
+fn tagged_report_kind(tags: &[String], lower: &str) -> ReportKind {
+    let has = |s: &str| tags.iter().any(|t| t == s);
+    let interim_tag = tags.iter().any(|t| t.starts_with("sub:report:interim"));
+    let annual_tag = has("sub:report:annual");
+    let early_quarter_tag = ["q1", "q2", "q3"]
+        .iter()
+        .any(|q| has(&format!("sub:report:interim:{q}")));
+    if has("sub:report:interim:q4")
+        || (annual_tag && interim_tag)
+        || (mentions_year_end(lower) && !early_quarter_tag)
+        || month_range(&all_languages(), lower) == Some(RangePeriod::YearEnd)
+    {
+        ReportKind::Annual
+    } else if interim_tag {
+        ReportKind::Interim
+    } else if annual_tag || any_contains(lower, |l| l.document_words()) {
+        ReportKind::Annual
+    } else {
+        ReportKind::Interim
+    }
+}
+
+/// Today's title rules, for an item without a `sub:` tag: calendar notice,
+/// title exclusions, correction, year-end, annual report document, interim.
+fn classify_untagged(tags: &[String], title: &str) -> Classification {
     let t = strip_issuer_prefix(title);
     let calendar_update = is_calendar_notice(t) || is_calendar_notice(title);
-    // Regulatory notices that are never reports (and so never report corrections).
     let excluded = {
         let (a, b) = (t.to_lowercase(), title.to_lowercase());
         languages().any(|l| {
@@ -215,17 +271,68 @@ pub fn classify_item(tags: &[String], title: &str) -> Classification {
     } else {
         kind_from(tags, &t.to_lowercase())
     };
-    let fiscal_period = report_kind.and_then(|k| fiscal_period(tags, t, k));
     Classification {
         report_kind,
         is_correction,
         calendar_update,
-        fiscal_period,
+        fiscal_period: report_kind.and_then(|k| fiscal_period(tags, t, k)),
+        conflict: None,
+    }
+}
+
+/// Classify an MFN item from its tags and title (NEX-357).
+///
+/// When the item has a `sub:` tag, the tag decides whether it is a report:
+/// `sub:report*` always is (the annual report document too), except that a
+/// `Correction:` title is a `report_correction` and a title that only announces
+/// a publication date is a calendar notice; an item tagged [`CALENDAR_TAG`] is
+/// a calendar notice too; `sub:ci*`, both families, or any
+/// other `sub:` family never is, nor a report correction. The title then only
+/// chooses the kind ([`tagged_report_kind`]). Without a `sub:` tag the title
+/// rules decide as before ([`classify_untagged`]). A disagreement between the
+/// tags and the title is reported in [`Classification::conflict`].
+pub fn classify_item(tags: &[String], title: &str) -> Classification {
+    let sub = SubTags::of(tags);
+    if !sub.any {
+        return classify_untagged(tags, title);
+    }
+    let t = strip_issuer_prefix(title);
+    let calendar_update = is_calendar_notice(t)
+        || is_calendar_notice(title)
+        || tags.iter().any(|t| t == CALENDAR_TAG);
+    let tag_report = sub.report && !sub.ci;
+    let is_correction = tag_report && is_correction(title);
+    let report_kind = (tag_report && !calendar_update && !is_correction)
+        .then(|| tagged_report_kind(tags, &t.to_lowercase()));
+    let untagged: Vec<String> = tags
+        .iter()
+        .filter(|t| !t.starts_with("sub:"))
+        .cloned()
+        .collect();
+    let by_title = classify_untagged(&untagged, title);
+    let conflict = if sub.ci && sub.report {
+        Some(TagConflict::BothTagFamilies)
+    } else if calendar_update {
+        None
+    } else if tag_report && !by_title.is_report_or_correction() {
+        Some(TagConflict::TagSaysReport)
+    } else if !tag_report && by_title.is_report_or_correction() {
+        Some(TagConflict::TitleSaysReport)
+    } else {
+        None
+    };
+    Classification {
+        report_kind,
+        is_correction,
+        calendar_update,
+        fiscal_period: report_kind.and_then(|k| fiscal_period(tags, t, k)),
+        conflict,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::lang::years;
     use super::*;
     use ReportKind::{Annual, Interim};
 
@@ -288,8 +395,8 @@ mod tests {
             ("interim q-tag", tags(&[REG, REPORT, INTERIM, "sub:report:interim:q2"]), "Hexagon AB: Hexagon Q2 2026 results announced today", Some(Interim), false, false),
             ("volvo year-end annual+interim+q4", tags(&[REG, REPORT, ANNUAL, INTERIM, Q4]), "AB Volvo: Volvo Group - the fourth quarter and full year 2025", Some(Annual), false, false),
             ("annual+interim without q4", tags(&[REG, REPORT, ANNUAL, INTERIM]), "Issuer AB: Results presentation for the period", Some(Annual), false, false),
-            ("annual report document (Volvo)", tags(&[REG, REPORT, ANNUAL]), "AB Volvo: Volvo Group publishes Annual Report 2025", None, false, false),
-            ("annual report document (GomSpace 2019)", tags(&[REG, REPORT, ANNUAL]), "GomSpace A/S: GomSpace (provider of nanosatellites) announces its annual report for 2018", None, false, false),
+            ("annual report document (Volvo)", tags(&[REG, REPORT, ANNUAL]), "AB Volvo: Volvo Group publishes Annual Report 2025", Some(Annual), false, false),
+            ("annual report document (GomSpace 2019)", tags(&[REG, REPORT, ANNUAL]), "GomSpace A/S: GomSpace (provider of nanosatellites) announces its annual report for 2018", Some(Annual), false, false),
             ("annual-only tag but year-end wording", tags(&[REG, REPORT, ANNUAL]), "Issuer AB: Year-end report 2025 and proposed dividend now out", Some(Annual), false, false),
             // 3. language pairs: both are reports
             ("sv interim", tags(&[REG, REPORT, INTERIM]), "Volvokoncernen - det andra kvartalet 2026", Some(Interim), false, false),
@@ -332,9 +439,9 @@ mod tests {
             ("novo Q1 2026", tags(&[REG, REPORT, INTERIM]), "Novo Nordisk's adjusted operating profit reached DKK 32,858 million in Q1 2026", Some(Interim), false, false),
             ("novo nine months", tags(&[REG, REPORT, INTERIM]), "Novo Nordisk's sales increased by 12% in Danish kroner and by 15% at CER in the first nine months of 2025; R&D pipeline progress continues", Some(Interim), false, false),
             ("novo year-end, annual tag only", tags(&[REG, REPORT, ANNUAL]), "Novo Nordisk's sales increased by 6% in Danish kroner and by 10% at constant exchange rates to DKK 309.1 billion in 2025 ", Some(Annual), false, false),
-            ("novo annual report document", tags(&[REG, REPORT, ANNUAL]), "Novo Nordisk has published its annual report for 2025", None, false, false),
-            ("novo SEC filing of the annual report", tags(&[REG, REPORT, ANNUAL]), "Novo Nordisk files annual report with the SEC", None, false, false),
-            ("trial news mis-tagged annual", tags(&[REG, REPORT, ANNUAL]), "Novo Nordisk A/S: CagriSema demonstrated superior HbA1c reduction of 1.91%-points and weight loss of 14.2% in adults with type 2 diabetes in the REIMAGINE 2 trial", None, false, false),
+            ("novo annual report document", tags(&[REG, REPORT, ANNUAL]), "Novo Nordisk has published its annual report for 2025", Some(Annual), false, false),
+            ("novo SEC filing of the annual report", tags(&[REG, REPORT, ANNUAL]), "Novo Nordisk files annual report with the SEC", Some(Annual), false, false),
+            ("trial news tagged annual: the tag decides", tags(&[REG, REPORT, ANNUAL]), "Novo Nordisk A/S: CagriSema demonstrated superior HbA1c reduction of 1.91%-points and weight loss of 14.2% in adults with type 2 diabetes in the REIMAGINE 2 trial", Some(Annual), false, false),
             ("novo share repurchase (tagged)", tags(&[REG, "sub:ca", "sub:ca:shares"]), "Novo Nordisk A/S - share repurchase programme", None, false, false),
             ("novo share repurchase, capital S", tags(&[REG, "sub:ca", "sub:ca:shares"]), "Novo Nordisk A/S \u{2013} Share repurchase programme", None, false, false),
             ("insider report of a Danish issuer (en twin)", tags(&[REG, "sub:ci", "sub:ci:insider"]), "Reporting of transactions made by members of the Board of Directors or Executive Management or their closely associated persons", None, false, false),
@@ -346,17 +453,17 @@ mod tests {
             ("novo trial news saying reports (2020)", tags(&[REG]), "Novo Nordisk reports weight loss of 14.9% (16.9% if taken as intended) in STEP 1 trial", None, false, false),
             ("industrial is not a trial", tags(&[REG]), "Industrial AB: Industrial AB reports strong Q2 2026", Some(Interim), false, false),
             ("novo outlook update is business news", tags(&[REG]), "Novo Nordisk raises adjusted sales and adjusted operating profit outlook for 2026", None, false, false),
-            // exclusions win over report wording and over report tags
+            // without a sub: tag, exclusions win over report wording; a sub:report tag wins over them
             ("PDMR notice with the word reporting", tags(&[REG]), "Novo Nordisk A/S \u{2013} Reporting of transactions made by persons discharging managerial responsibilities in Novo Nordisk A/S", None, false, false),
-            ("PDMR notice, interim tag", tags(&[REG, REPORT, INTERIM]), "Novo Nordisk A/S \u{2013} Reporting of transactions made by persons discharging managerial responsibilities in Novo Nordisk A/S", None, false, false),
+            ("PDMR notice, interim tag: the tag decides", tags(&[REG, REPORT, INTERIM]), "Novo Nordisk A/S \u{2013} Reporting of transactions made by persons discharging managerial responsibilities in Novo Nordisk A/S", Some(Interim), false, false),
             ("managerial responsibilities, Q3 mention", tags(&[REG]), "Issuer A/S: Managerial responsibilities: transactions in Q3", None, false, false),
-            ("danish leading employees", tags(&[REG, REPORT, INTERIM]), "Issuer A/S: Indberetning af transaktioner foretaget af ledende medarbejdere i Issuer A/S", None, false, false),
-            ("share buy-back", tags(&[REG, REPORT, INTERIM]), "Issuer A/S: Share buy-back programme, transactions in week 12 of the first quarter", None, false, false),
+            ("danish leading employees", tags(&[REG]), "Issuer A/S: Indberetning af transaktioner foretaget af ledende medarbejdere i Issuer A/S", None, false, false),
+            ("share buy-back", tags(&[REG]), "Issuer A/S: Share buy-back programme, transactions in week 12 of the first quarter", None, false, false),
             ("danish aktietilbagek\u{f8}b", tags(&[REG]), "Issuer A/S: Aktietilbagek\u{f8}b i 3. kvartal", None, false, false),
-            ("danish tilbagek\u{f8}bsprogram", tags(&[REG, REPORT, INTERIM]), "Issuer A/S: Tilbagek\u{f8}bsprogram - halv\u{e5}rsrapport", None, false, false),
+            ("danish tilbagek\u{f8}bsprogram", tags(&[REG]), "Issuer A/S: Tilbagek\u{f8}bsprogram - halv\u{e5}rsrapport", None, false, false),
             ("storaktion\u{e6}r", tags(&[REG]), "Issuer A/S: Meddelelse fra storaktion\u{e6}r", None, false, false),
             ("stemmerettigheder", tags(&[REG]), "Issuer A/S: Stemmerettigheder og kapital i Q2", None, false, false),
-            ("total voting rights and capital", tags(&[REG, REPORT, INTERIM]), "Issuer A/S: Total number of voting rights and capital", None, false, false),
+            ("total voting rights and capital", tags(&[REG]), "Issuer A/S: Total number of voting rights and capital", None, false, false),
             ("correction of an excluded notice is no report correction", tags(&[REG]), "Correction: Novo Nordisk A/S - share repurchase programme", None, false, false),
             // Danish report words
             ("danish delårsrapport", tags(&[REG]), "Issuer A/S: Delårsrapport for 1. kvartal 2026", Some(Interim), false, false),
@@ -384,7 +491,7 @@ mod tests {
             ("en financial statements review, untagged", tags(&[REG]), "Metso Corporation: Metso's Financial Statements Review January 1 - December 31, 2025", Some(Annual), false, false),
             ("fi liiketoimintakatsaus", tags(&[REG]), "Issuer Oyj: Liiketoimintakatsaus 1. tammikuuta - 31. maaliskuuta 2026", Some(Interim), false, false),
             ("en business review", tags(&[REG]), "Issuer Oyj: Business Review January 1 - March 31, 2026", Some(Interim), false, false),
-            ("fi annual report document", tags(&[REG, REPORT, ANNUAL]), "Metso Corporation: Metson vuosikertomus 2025 on julkistettu", None, false, false),
+            ("fi annual report document", tags(&[REG, REPORT, ANNUAL]), "Metso Corporation: Metson vuosikertomus 2025 on julkistettu", Some(Annual), false, false),
             ("fi annual report document, untagged", tags(&[REG]), "Issuer Oyj: Vuosikertomus 2025 julkaistu", None, false, false),
             ("fi neles oddity: osavuosikatsaus for the full year", tags(&[]), "Neles Oyj: Neleksen osavuosikatsaus 1. tammikuuta - 31. joulukuuta, 2021", None, false, false),
             ("fi neles oddity with regulatory tag", tags(&[REG]), "Neles Oyj: Neleksen osavuosikatsaus 1. tammikuuta - 31. joulukuuta, 2021", Some(Annual), false, false),
@@ -394,12 +501,12 @@ mod tests {
             ("en managers' transactions", tags(&[REG]), "Metso Corporation: Managers' transactions - Sami Takaluoma", None, false, false),
             ("en managers' transactions, curly apostrophe", tags(&[REG]), "Orion Corporation: Managers\u{2019} transactions \u{2013} Sophie Papa", None, false, false),
             ("fi johdon liiketoimet", tags(&[REG]), "Wärtsilä Oyj Abp - Johdon liiketoimet: Johnstone, Tom", None, false, false),
-            ("managers' transactions with a report word and tags", tags(&[REG, REPORT, INTERIM]), "Issuer Oyj: Managers' transactions - Q3 interim report shares", None, false, false),
+            ("managers' transactions with a report word", tags(&[REG]), "Issuer Oyj: Managers' transactions - Q3 interim report shares", None, false, false),
             ("fi liiketoimet vs liiketoimintakatsaus", tags(&[REG]), "Issuer Oyj: Johtohenkilöiden liiketoimet osavuosikatsauksen jälkeen", None, false, false),
             ("fi buyback", tags(&[REG]), "Issuer Oyj: Omien osakkeiden hankinta 12.3.2026", None, false, false),
-            ("fi buyback ostot", tags(&[REG, REPORT, INTERIM]), "Issuer Oyj: Omien osakkeiden ostot osavuosikatsauskaudella", None, false, false),
+            ("fi buyback ostot", tags(&[REG]), "Issuer Oyj: Omien osakkeiden ostot osavuosikatsauskaudella", None, false, false),
             ("fi flagging", tags(&[REG]), "Issuer Oyj: Liputusilmoitus (Issuer Oyj)", None, false, false),
-            ("fi flagging formula", tags(&[REG, REPORT, INTERIM]), "Issuer Oyj: Ilmoitus arvopaperimarkkinalain 9 luvun 5 §:n mukaisesti osavuosikatsaus", None, false, false),
+            ("fi flagging formula", tags(&[REG]), "Issuer Oyj: Ilmoitus arvopaperimarkkinalain 9 luvun 5 §:n mukaisesti osavuosikatsaus", None, false, false),
             ("fi general meeting", tags(&[REG]), "Issuer Oyj: Yhtiökokouksen päätökset", None, false, false),
             ("fi notice of meeting", tags(&[REG]), "Issuer Oyj: Kutsu varsinaiseen yhtiökokoukseen", None, false, false),
             ("en share buyback", tags(&[REG]), "Issuer Oyj: Share buyback 12 March 2026 report", None, false, false),
@@ -422,12 +529,237 @@ mod tests {
             ("fi tulosvaroitus naming a quarter", tags(&[REG]), "Positiivinen tulosvaroitus: UPM täsmentää tulosnäkymiään kolmannen neljänneksen ennakkotietojen pohjalta", None, false, false),
             ("en annual review document", tags(&[REG]), "KONE Oyj: KONE Corporation's Annual Review 2019 has been published", None, false, false),
         ];
-        for (name, tags, title, kind, corr, cal) in rows {
-            let c = classify_item(&tags, title);
-            assert_eq!(c.report_kind, kind, "{name}: kind");
-            assert_eq!(c.is_correction, corr, "{name}: correction");
-            assert_eq!(c.calendar_update, cal, "{name}: calendar");
-        }
+        let failures: Vec<String> = rows
+            .into_iter()
+            .filter_map(|(name, tags, title, kind, corr, cal)| {
+                let c = classify_item(&tags, title);
+                let got = (c.report_kind, c.is_correction, c.calendar_update);
+                (got != (kind, corr, cal))
+                    .then(|| format!("{name}: want {:?}, got {got:?}", (kind, corr, cal)))
+            })
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    const CI: &str = "sub:ci";
+    const INSIDER: &str = "sub:ci:insider";
+
+    /// The issue's table (NEX-357): with a `sub:` tag the tag decides whether a
+    /// release is a report; the title only picks the kind.
+    #[test]
+    fn the_sub_tag_decides() {
+        type Row = (
+            &'static str,
+            Vec<String>,
+            &'static str,
+            (Option<ReportKind>, bool, bool),
+            Option<TagConflict>,
+        );
+        let none = (None, false, false);
+        let rockwool_en =
+            "Report on transactions of executives and related parties in ROCKWOOL A/S shares";
+        let rockwool_da = "Indberetning af transaktioner foretaget af ledende medarbejdere og n\u{e6}rtst\u{e5}ende i ROCKWOOL A/S aktier";
+        let firstfarms = "FirstFarms A/S: Report on insiders trade with FirstFarms A/S' shares";
+        let vbg = "VBG Group AB (publ): VBG Group changes date for publication of half-year report";
+        let sagax = "AB Sagax: YEAR-END REPORT WILL BE PUBLISHED ON 4 FEBRUARY 2027";
+        let rows: Vec<Row> = vec![
+            (
+                "rockwool en",
+                tags(&[REG, CI, INSIDER]),
+                rockwool_en,
+                none,
+                None,
+            ),
+            (
+                "rockwool da",
+                tags(&[REG, CI, INSIDER]),
+                rockwool_da,
+                none,
+                None,
+            ),
+            (
+                "firstfarms insider notice",
+                tags(&[REG, CI, INSIDER]),
+                firstfarms,
+                none,
+                Some(TagConflict::TitleSaysReport),
+            ),
+            (
+                "vbg date change",
+                tags(&[REG, CI, "sub:ci:calendar"]),
+                vbg,
+                (None, false, true),
+                None,
+            ),
+            (
+                "sagax publication notice",
+                tags(&[REG, CI, "sub:ci:other"]),
+                sagax,
+                none,
+                Some(TagConflict::TitleSaysReport),
+            ),
+            (
+                "peab year-end",
+                tags(&[REG, REPORT, ANNUAL]),
+                "Peab AB: Year-end report January-December 2013",
+                (Some(Annual), false, false),
+                None,
+            ),
+            (
+                "abb fourth quarter",
+                tags(&[REG, REPORT, ANNUAL]),
+                "ABB Ltd: ABB delivers growth in fourth quarter",
+                (Some(Annual), false, false),
+                None,
+            ),
+            (
+                "volvo annual report document",
+                tags(&[REG, REPORT, ANNUAL]),
+                "AB Volvo: Volvo Group publishes Annual Report 2025",
+                (Some(Annual), false, false),
+                Some(TagConflict::TagSaysReport),
+            ),
+            (
+                "report naming related parties",
+                tags(&[REG, REPORT, INTERIM]),
+                "Issuer A/S: Interim report Q3 2026, including transactions with related parties",
+                (Some(Interim), false, false),
+                Some(TagConflict::TagSaysReport),
+            ),
+            (
+                "both tag families",
+                tags(&[REG, REPORT, INTERIM, CI, INSIDER]),
+                "Issuer A/S: Interim report Q3 2026",
+                none,
+                Some(TagConflict::BothTagFamilies),
+            ),
+            (
+                "another sub: family",
+                tags(&[REG, "sub:ca", "sub:ca:other"]),
+                "Issuer AB: Interim report Q3 2026",
+                none,
+                Some(TagConflict::TitleSaysReport),
+            ),
+            (
+                "sub:report without :regulatory",
+                tags(&[REPORT, INTERIM]),
+                "Issuer AB: Interim report Q3 2026",
+                (Some(Interim), false, false),
+                Some(TagConflict::TagSaysReport),
+            ),
+            (
+                "correction tagged sub:report",
+                tags(&[REPORT, INTERIM]),
+                "Issuer AB: Correction: Q3 2026 figures restated",
+                (None, true, false),
+                Some(TagConflict::TagSaysReport),
+            ),
+            (
+                "correction of a sub:ci notice",
+                tags(&[REG, CI, "sub:ci:other"]),
+                "Issuer AB: Correction: Interim report Q3 2026",
+                none,
+                Some(TagConflict::TitleSaysReport),
+            ),
+            (
+                "date notice tagged sub:report",
+                tags(&[REG, REPORT, INTERIM]),
+                "Issuer AB: Delayed publication of the interim report",
+                (None, false, true),
+                None,
+            ),
+        ];
+        let failures: Vec<String> = rows
+            .into_iter()
+            .filter_map(|(name, tags, title, want, conflict)| {
+                let c = classify_item(&tags, title);
+                let got = (c.report_kind, c.is_correction, c.calendar_update);
+                (got != want || c.conflict != conflict).then(|| {
+                    format!(
+                        "{name}: want {want:?} {conflict:?}, got {got:?} {:?}",
+                        c.conflict
+                    )
+                })
+            })
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+        let untagged = |title: &str| classify_item(&tags(&[REG]), title);
+        assert_eq!(untagged(rockwool_en).report_kind, None);
+        assert_eq!(untagged(rockwool_da).report_kind, None);
+        assert_eq!(untagged(firstfarms).report_kind, Some(Interim));
+        assert_eq!(untagged(vbg).report_kind, Some(Interim));
+        assert_eq!(untagged(sagax).report_kind, Some(Annual));
+        assert_eq!(
+            untagged("Peab AB: Year-end report January-December 2013").report_kind,
+            Some(Annual)
+        );
+        assert_eq!(
+            untagged("ABB Ltd: ABB delivers growth in fourth quarter").report_kind,
+            Some(Annual)
+        );
+        assert_eq!(
+            untagged("AB Volvo: Volvo Group publishes Annual Report 2025").report_kind,
+            None
+        );
+        assert_eq!(
+            untagged(
+                "Issuer A/S: Interim report Q3 2026, including transactions with related parties"
+            )
+            .report_kind,
+            None
+        );
+    }
+
+    #[test]
+    fn the_kind_within_sub_report() {
+        let k = |t: &[&str], title: &str| {
+            let c = classify_item(&tags(t), title);
+            (c.report_kind, c.fiscal_period)
+        };
+        let p = |s: &str| Some(s.to_string());
+        assert_eq!(
+            k(&[REPORT, INTERIM, Q4], "Issuer AB: Interim report 2026"),
+            (Some(Annual), p("2026"))
+        );
+        assert_eq!(
+            k(&[REPORT, ANNUAL, INTERIM], "Issuer AB: Results 2026"),
+            (Some(Annual), p("2026"))
+        );
+        assert_eq!(
+            k(&[REPORT, INTERIM], "Issuer AB: Year-end report 2026"),
+            (Some(Annual), p("2026"))
+        );
+        assert_eq!(
+            k(
+                &[REPORT, INTERIM, "sub:report:interim:q3"],
+                "Issuer AB: Q3 2026, full year outlook raised"
+            ),
+            (Some(Interim), p("2026-Q3"))
+        );
+        assert_eq!(
+            k(&[REPORT, INTERIM], "Issuer AB: Q2 2026 results"),
+            (Some(Interim), p("2026-Q2"))
+        );
+        assert_eq!(
+            k(
+                &[REPORT, ANNUAL],
+                "Issuer AB: Strong sales in the second quarter 2026"
+            ),
+            (Some(Annual), p("2026"))
+        );
+        assert_eq!(
+            k(&[REPORT], "Issuer AB: Annual report 2025"),
+            (Some(Annual), p("2025"))
+        );
+        assert_eq!(
+            k(&[REPORT], "Issuer AB: Year-end report 2025"),
+            (Some(Annual), p("2025"))
+        );
+        assert_eq!(
+            k(&[REPORT], "Issuer AB: Results for the period"),
+            (Some(Interim), None)
+        );
     }
 
     #[test]

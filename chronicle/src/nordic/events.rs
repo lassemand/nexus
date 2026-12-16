@@ -381,6 +381,7 @@ mod tests {
             is_correction: correction,
             calendar_update: calendar,
             fiscal_period: kind.map(|_| "2026-Q3".into()),
+            conflict: None,
         }
     }
 

@@ -30,9 +30,8 @@ const METSO: &[u8] = include_bytes!("../../chronicle/tests/fixtures/mfn/e2e/mets
 /// Distinct announcement releases per company, counted by hand (each da/sv/fi
 /// item and its English twin are one release):
 ///
-/// * FirstFarms 8: profit warnings 2026-08-26 and 2025-11-20, general meeting
-///   2026-03-31 and 2026-04-28, the 2025 annual report document 2026-03-25,
-///   the shareholder announcement and the insider report of 2025-12-04, and a
+/// * FirstFarms 7: profit warnings 2026-08-26 and 2025-11-20, general meeting
+///   2026-03-31 and 2026-04-28, the shareholder announcement and the insider report of 2025-12-04, and a
 ///   second guidance cut 2026-07-08;
 /// * Volvo 12: voting rights 2026-10-30 and 2026-08-31, five press releases in
 ///   October (19, 9, 5) and September (3, 10, 15, 23, 24: the 24th has no
@@ -41,14 +40,15 @@ const METSO: &[u8] = include_bytes!("../../chronicle/tests/fixtures/mfn/e2e/mets
 ///   the 2026-05-08 and 2026-05-07 notifications, the 2026-04-22 board
 ///   committees and annual general meeting resolutions, and the 2026-04-02
 ///   appointment.
-const FIRSTFARMS_ANNOUNCEMENTS: i64 = 8;
+const FIRSTFARMS_ANNOUNCEMENTS: i64 = 7;
 const VOLVO_ANNOUNCEMENTS: i64 = 12;
 const METSO_ANNOUNCEMENTS: i64 = 14;
 
 /// Report rows (one per results release, twins merged): FirstFarms interim
-/// 2026-08-26 and 2025-11-26 and the Q1 update 2026-05-27; Volvo Q3 and Q2;
-/// Metso Q1.
-const FIRSTFARMS_REPORTS: i64 = 3;
+/// 2026-08-26 and 2025-11-26, the Q1 update 2026-05-27 and the 2025 annual
+/// report document 2026-03-25 (tagged `sub:report:annual`, a report since
+/// NEX-357); Volvo Q3 and Q2; Metso Q1.
+const FIRSTFARMS_REPORTS: i64 = 4;
 const VOLVO_REPORTS: i64 = 2;
 const METSO_REPORTS: i64 = 1;
 

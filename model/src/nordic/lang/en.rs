@@ -1,7 +1,7 @@
 //! English: the working language of many issuers on all three markets.
 
 use super::{has_h1_token, ReportLanguage};
-use model::nordic::Lang;
+use crate::nordic::Lang;
 
 /// English headline vocabulary.
 pub struct English;
@@ -56,6 +56,8 @@ impl ReportLanguage for English {
             // MAR insider notices of non-Finnish issuers: "Reporting of transactions
             // made by members of the Board ... or their closely associated persons".
             "closely associated",
+            "transactions of executives",
+            "related parties",
         ]
     }
 

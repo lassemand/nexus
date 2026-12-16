@@ -24,7 +24,7 @@
 
 use super::announcement::is_announcement_class;
 use super::calendar_release::parse_calendar_release;
-use super::classify::classify_item;
+use super::classification::classify;
 use super::db::Company;
 use super::events::{announcement_event, company_key, release_event, EventSink};
 use super::feed::{parse_document, NewsItem};
@@ -432,7 +432,7 @@ fn pick_relevant(
             continue;
         }
         // The same rules as the hourly poll (NEX-166).
-        let c = classify_item(&item.tags, &item.title);
+        let c = classify(&item);
         let event = release_event(&company.as_company(), &item, &c);
         let announcement = is_announcement_class(&c, parse_calendar_release(&item).is_some())
             .then(|| announcement_event(&company.as_company(), &item));
@@ -801,6 +801,7 @@ pub fn describe_metrics() {
         counter!(name).absolute(0);
     }
     gauge!("nordic_live_connected").set(0.0);
+    super::classification::describe_metrics();
 }
 
 /// Counts the message's parsed items as relevant (registered company) or other.

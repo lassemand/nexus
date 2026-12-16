@@ -1,7 +1,8 @@
 //! Pins `classify_item` for every title in the fixtures plus the titles used
 //! inline by the unit and integration tests (`fixtures/classify_titles.txt`,
 //! each tried with several tag sets). NEX-211 moves the word lists into
-//! per-language modules; this output must not change.
+//! per-language modules; this output must not change. NEX-357 changed it on
+//! purpose: with a `sub:` tag the tag decides whether an item is a report.
 //!
 //! Regenerate deliberately with `UPDATE_SNAPSHOTS=1`.
 

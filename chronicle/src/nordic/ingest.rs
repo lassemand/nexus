@@ -10,7 +10,7 @@
 use super::announcement::is_announcement_class;
 use super::calendar::{self, MfnClient, Refresh};
 use super::calendar_release::parse_calendar_release;
-use super::classify::classify_item;
+use super::classification::classify;
 use super::db::{self, Company};
 use super::events::{
     announcement_event, calendar_release_event, publish, release_event, EventSink,
@@ -88,6 +88,7 @@ pub fn describe_run_metrics() {
     }
     metrics::counter!("nordic_reports_items_seen_total").absolute(0);
     metrics::counter!("nordic_mar_parse_errors_total").absolute(0);
+    super::classification::describe_metrics();
 }
 
 /// Counts a published event in `nordic_reports_events_published_total{event_type}`.
@@ -164,7 +165,7 @@ pub async fn ingest_company(
             if managers {
                 insider_items.push(item.clone());
             }
-            let c = classify_item(&item.tags, &item.title);
+            let c = classify(item);
             if !managers {
                 if c.calendar_update && start.is_none_or(|s| item.published_at > s) {
                     outcome.calendar_announced = true;
