@@ -505,14 +505,68 @@ not registered yet (or has not been synced into `companies`).
 
 `nordic-reports`, `nordic-calendar` and `nordic-live` need only the `mfn_slug`.
 Report times are stored in Stockholm local time, which equals Copenhagen's; a
-release after the close is handled by the reaction rules in signal. Notices that
-only look like reports are never published, whatever MFN tags them: PDMR
-notices ("persons discharging managerial responsibilities"), share buy-backs,
-voting-rights and major-shareholder notices (`HARD_NON_REPORT_WORDS` in
-`nordic/classify.rs`). Some companies tag their year-end results
-`sub:report:annual` only, so an annual-tagged item counts as year-end results
-when it is not the annual report document, names exactly one year and has a
-results word (sales, profit, revenue, results, financial report/statement).
+release after the close is handled by the reaction rules in signal.
+
+One classifier decides whether an MFN item is a report, for the poll (and
+`--backfill`), `nordic-live`, its Slack posts and signal's one-off correction:
+`model::nordic::classify::classify_item`, with the word lists per language in
+`model/src/nordic/lang/` (NEX-357). **When an item has a `sub:` tag, the tag
+decides whether it is a report. Always.** The title decides only when there is
+no `sub:` tag.
+
+| MFN tags | Result |
+|---|---|
+| `sub:ci*` | Never a report or `report_correction`: a `company_announcement`, or a calendar notice (by its title, or tagged `sub:ci:calendar`). `sub:ci:insider` still goes to the insider parsers. |
+| `sub:report*` | **Always a report**, the annual report document too, `:regulatory` or not. Two exceptions: a `Correction:` title is a `report_correction`, and a title that only announces a (changed) publication date is a calendar notice. |
+| both `sub:ci*` and `sub:report*` | Not a report; logged and counted. |
+| any other `sub:` tag | Not a report. |
+| no `sub:` tag | The title rules below. |
+
+Within `sub:report*` the tags and the title choose only the kind: (1) `sub:report:interim:q4`, both `annual` and `interim` tags, a year-end title (fourth quarter, year-end, full year) without a Q1-Q3 tag, or a January-December range: **annual**; (2) any other `interim` tag: **interim**; (3) `sub:report:annual` alone: **annual**, whatever the title says; (4) only `sub:report`: annual if the title mentions the year-end or the annual report, else interim.
+
+**Annual report documents are reports**: stored as `annual_report` with `report_kind = annual`, like year-end results, with the same treatment everywhere (dashboards, price reaction, the reports channel in Slack, the analyst). Because a document often comes out in March or April close to the Q1 report, signal has two guards: an annual report never takes over a scheduled report whose fiscal period is known to be Q1-Q3 (nor does such a calendar entry fill an annual report), and an annual and a quarterly report on the same day are two reports, never a re-send correction of each other.
+
+When the tags and the title disagree, the tags decide and the item is logged with its news id (`MFN sub: tag and title disagree`; `info` when only the tag says report, `warn` when only the title does or both families are present) and counted in `nordic_classifier_tag_conflicts_total{direction}` (`tag_says_report`, `title_says_report`, `both_tag_families`; in `nordic-live` and the `nordic-reports` push). A rising `title_says_report` is how a real report MFN tagged `sub:ci:other` would be noticed.
+
+Title rules, only for items without a `sub:` tag: notices that only look like reports are never published: PDMR notices ("persons discharging managerial responsibilities", "transactions of executives", "related parties"), share buy-backs, voting-rights and major-shareholder notices (`hard_non_report_words` per language). A `:regulatory` item with report wording or a quarter mention is a report, annual when it covers the fourth quarter or the full year; the annual report document is not one.
+
+### Correcting stored rows (NEX-357)
+
+signal never changes the type of a release it already has (a re-delivery refreshes only its display fields), so republishing cannot repair rows stored under the old rules. `signal reclassify-nordic` does, once: it classifies every stored MFN row with a `sub:` tag again with the same classifier, turns reports tagged `sub:ci*` into announcements (merged with their other language version, English preferred, the earliest instant kept; calendar notices removed), announcements tagged `sub:report*` into reports (without `body_text`), restores the scheduled reports a wrong row took over (a future one under the same row id, so the analyst's target follows it again; a past one moves its expected fields to the real report), makes a report that had become a re-send correction because of a wrong row a report again, links corrections again and, applied, recomputes the affected companies' reactions. Without `--apply` it is a dry run: everything runs and is rolled back, and every change is logged (`reclassify-nordic change`), followed by a summary with the analyst queries to review. Running it again changes nothing.
+
+```bash
+kubectl --context orbstack -n signal exec deploy/signal -- signal reclassify-nordic \
+  | jq -r 'select(.fields.change) | .fields.change'          # dry run: every change
+kubectl --context orbstack -n signal exec deploy/signal -- signal reclassify-nordic \
+  | jq 'select(.fields.analyst_decisions_query)'             # summary, companies, analyst queries
+kubectl --context orbstack -n signal exec deploy/signal -- signal reclassify-nordic --apply
+```
+
+Afterwards, for each affected company (the summary's `companies`), refresh its calendar with `--force` (an unchanged calendar is not sent again without it) and, for a company whose rows became announcements, backfill its feed to fill in their `body_text`. `--ticker`/`--mic` limit both jobs to one company; a backfill sends the company's old announcements again on `special.events`, which the analyst's profile consumer can take for board changes, so keep it to the affected companies:
+
+```bash
+kubectl --context orbstack -n chronicle create job nordic-calendar-<ticker> --from=cronjob/nordic-calendar \
+  --dry-run=client -o json | jq '.spec.template.spec.containers[0].env += [
+    {"name":"NORDIC_CALENDAR_FORCE","value":"true"},
+    {"name":"NORDIC_TICKER","value":"<TICKER>"},{"name":"NORDIC_MIC","value":"<MIC>"}]' \
+  | kubectl --context orbstack apply -f -
+kubectl --context orbstack -n chronicle create job nordic-backfill-<ticker> --from=cronjob/nordic-reports \
+  --dry-run=client -o json | jq '.spec.template.spec.containers[0].env += [
+    {"name":"NORDIC_BACKFILL","value":"true"},
+    {"name":"NORDIC_TICKER","value":"<TICKER>"},{"name":"NORDIC_MIC","value":"<MIC>"}]' \
+  | kubectl --context orbstack apply -f -
+```
+
+A filtered run pushes its metrics as `nordic-calendar-manual` / `nordic-reports-backfill`, never over the daily job's. Check: both counts are 0.
+
+```sql
+SELECT
+  count(*) FILTER (WHERE event_type IN ('quarterly_report','annual_report','report_correction')
+    AND EXISTS (SELECT 1 FROM unnest(tags) t WHERE t = 'sub:ci' OR t LIKE 'sub:ci:%')) AS reports_tagged_ci,
+  count(*) FILTER (WHERE event_type = 'company_announcement'
+    AND EXISTS (SELECT 1 FROM unnest(tags) t WHERE t = 'sub:report' OR t LIKE 'sub:report:%')) AS announcements_tagged_report
+FROM special_events WHERE source = 'mfn' AND status = 'occurred';
+```
 
 ## Trading holidays (Sweden, Denmark, Finland)
 
@@ -573,10 +627,10 @@ signal's rules (`signal/src/reports.rs`):
 
 1. An MFN item (`(source, source_id)` = `("mfn", news_id)`) is stored once; re-deliveries refresh its display fields.
 2. The sv/en twin of a release (same company, instant and type) is merged into one row; English wins.
-3. A report (not a correction) fills the closest **scheduled** row of the company whose `expected_date` is within ±7 days of the release's Stockholm date (tie: the earlier date), keeping the expected fields.
+3. A report (not a correction) fills the closest **scheduled** row of the company whose `expected_date` is within ±7 days of the release's Stockholm date (tie: the earlier date), keeping the expected fields. An annual report never fills a scheduled report whose `fiscal_period` is Q1-Q3 (it still fills a scheduled annual or Q4 report, or one of unknown period).
 4. Otherwise a new `occurred` row.
-5. A report on the same Stockholm date as an earlier report of the company becomes a `report_correction`; the earliest instant is the release the market reacted to.
-6. A page calendar snapshot is diffed against the company's future page rows (see "Calendar sources" below); an entry matching an occurred report without expected fields (±7 days) fills them instead. Past scheduled rows stay ("expected, not seen"). An empty snapshot clears the future ones.
+5. A report on the same Stockholm date as an earlier report of the company **of the same type** becomes a `report_correction`; the earliest instant is the release the market reacted to. An annual and a quarterly report on one day are two reports.
+6. A page calendar snapshot is diffed against the company's future page rows (see "Calendar sources" below); an entry matching an occurred report without expected fields (±7 days) fills them instead, except that an entry of a Q1-Q3 period never fills an annual report. Past scheduled rows stay ("expected, not seen"). An empty snapshot clears the future ones.
 
 A transient database error in signal is retried with backoff before the offset is
 committed, so no report event is lost. An error the schema causes is not retried: the
@@ -589,14 +643,14 @@ The `nordic-reports` chronicle binary (CronJob in `infra/charts/chronicle/chroni
 daily at 22:00 `Europe/Stockholm`) reads every
 `FNSE`/`XSTO`/`XCSE`/`FNDK` company (`chronicle_lib::nordic::NORDIC_MICS`) with an `mfn_slug`, pages MFN's JSON news feed
 `https://mfn.se/all/a/<slug>.json` newest first (following `next_url`), keeps
-items authored by that slug, classifies them and publishes reports and
-corrections. Other items (business news, calendar notices, report documents)
-are not published.
+items authored by that slug, classifies them (see "Report classification") and
+publishes reports (annual report documents included) and corrections. Calendar
+notices are not published; every other item is a `company_announcement`.
 
 - Incremental: paging stops once a page reaches items older than `feed_cursor − 1 day` (the overlap catches items MFN lists late; re-sends are harmless). A company with no cursor, or `--backfill`, pages to the end.
 - The cursor moves to the newest published item's `publish_date` only after every message for the company was acknowledged by Kafka; a failed publish leaves it, and the next run re-sends.
 - A calendar notice newer than the cursor at the start of the run triggers that company's calendar refresh at the end of the run.
-- `report_kind` is `interim` or `annual` for periodic reports. Rule: category tags `sub:report:interim*` / `sub:report:annual` decide; otherwise the headline needs report wording (`report`, `interim`, `half-year`, `year-end`, `annual`, `rapport`, …) or a quarter mention (`Q1`–`Q4`, `quarter`, `kvartal`) without business-news wording (`order intake`, `guidance`, `contract`, `agreement`, `secures`, `signs`, `market update`).
+- `report_kind` is `interim` or `annual` for periodic reports. Rule ("Report classification"): a `sub:` tag decides whether the item is a report and the tags then pick the kind; without one the headline needs report wording (`report`, `interim`, `half-year`, `year-end`, `annual`, `rapport`, …) or a quarter mention (`Q1`–`Q4`, `quarter`, `kvartal`) without business-news wording (`order intake`, `guidance`, `contract`, `agreement`, `secures`, `signs`, `market update`).
 
 ## Upcoming reports (`nordic-calendar`)
 

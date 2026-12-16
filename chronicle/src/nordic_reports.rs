@@ -64,11 +64,12 @@ struct Args {
     #[arg(long, env = "NORDIC_INSIDERS_FROM")]
     from: Option<chrono::NaiveDate>,
 
-    /// Only this ticker (with `--insiders-only`).
+    /// Only this ticker (any run; for example a `--backfill` of the companies
+    /// a correction changed).
     #[arg(long, env = "NORDIC_TICKER")]
     ticker: Option<String>,
 
-    /// Only this MIC (with `--insiders-only`), e.g. `XHEL` or `XCSE`.
+    /// Only this MIC, e.g. `XHEL` or `XCSE` (any run).
     #[arg(long, env = "NORDIC_MIC")]
     mic: Option<String>,
 }
@@ -89,10 +90,11 @@ async fn main() -> ExitCode {
 
 /// Job name in the Pushgateway for a run of this kind.
 ///
-/// Manual runs (`--backfill`, `--insiders-only`) push as `nordic-reports-backfill`,
-/// so they never overwrite the daily job's last-success time.
+/// Manual runs (`--backfill`, `--insiders-only`, `--ticker`, `--mic`) push as
+/// `nordic-reports-backfill`, so they never overwrite the daily job's
+/// last-success time.
 fn job_name(args: &Args) -> &'static str {
-    if args.backfill || args.insiders_only {
+    if args.backfill || args.insiders_only || args.ticker.is_some() || args.mic.is_some() {
         "nordic-reports-backfill"
     } else {
         "nordic-reports"
@@ -121,18 +123,18 @@ async fn run(args: Args) -> anyhow::Result<bool> {
     let insider_sink =
         KafkaInsiderSink::new(&args.kafka_brokers, &args.insider_transactions_topic)?;
     let mut companies = db::load_companies(&pool, NORDIC_MICS).await?;
+    companies.retain(|c| {
+        args.ticker
+            .as_deref()
+            .is_none_or(|t| c.ticker.eq_ignore_ascii_case(t))
+            && args
+                .mic
+                .as_deref()
+                .is_none_or(|m| c.exchange_mic.eq_ignore_ascii_case(m))
+    });
     let mut feed = MfnClient::new(args.mfn_base_url.clone(), Duration::from_secs(1))?;
 
     if args.insiders_only {
-        companies.retain(|c| {
-            args.ticker
-                .as_deref()
-                .is_none_or(|t| c.ticker.eq_ignore_ascii_case(t))
-                && args
-                    .mic
-                    .as_deref()
-                    .is_none_or(|m| c.exchange_mic.eq_ignore_ascii_case(m))
-        });
         let from = args.from.unwrap_or_else(mar_start);
         let from = from.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
         let summary = process_insiders_only(&mut feed, &insider_sink, &companies, from).await;

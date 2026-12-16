@@ -146,7 +146,10 @@ async fn refresh_known(
     Ok(known.map(|id| (Outcome::Unchanged, id)))
 }
 
-async fn record_in(tx: &mut PgConnection, a: &Announcement<'_>) -> sqlx::Result<(Outcome, i64)> {
+pub(crate) async fn record_in(
+    tx: &mut PgConnection,
+    a: &Announcement<'_>,
+) -> sqlx::Result<(Outcome, i64)> {
     if let Some(known) = refresh_known(tx, a).await? {
         return Ok(known);
     }

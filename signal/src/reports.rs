@@ -11,9 +11,12 @@
 //!   or, for a different `lang` with the same tags, within [`TWIN_WINDOW_SECS`])
 //!   is merged, English preferred;
 //! * a release fills the closest scheduled row within ±[`MATCH_WINDOW_DAYS`]
-//!   of its Stockholm date, keeping the expected fields;
-//! * a same-day re-send becomes a `report_correction`, and every report links
-//!   to its latest correction within 7 days (`superseded_by`);
+//!   of its Stockholm date, keeping the expected fields, except that an annual
+//!   report never takes a scheduled report known to be Q1-Q3 (an annual report
+//!   document published near the Q1 report, NEX-357);
+//! * a same-day re-send of the same type becomes a `report_correction`, and
+//!   every report links to its latest correction within 7 days
+//!   (`superseded_by`);
 //! * a page snapshot is diffed against the company's future page rows per
 //!   report, a calendar release adds rows of its own (`mfn_release`), and where
 //!   the two give the same report different dates the newer one wins
@@ -42,9 +45,14 @@ pub const MATCH_WINDOW_DAYS: i32 = 7;
 /// translations of one release (MFN publishes some twins 23-30 s apart).
 pub const TWIN_WINDOW_SECS: i32 = 120;
 
-const QUARTERLY: &str = "quarterly_report";
-const ANNUAL: &str = "annual_report";
-const CORRECTION: &str = "report_correction";
+/// A `fiscal_period` known to be the first, second or third quarter
+/// (`2026-Q1`): an annual report never takes over such a scheduled report, nor
+/// is filled by such a calendar entry (NEX-357).
+const EARLY_QUARTER_PATTERN: &str = "-Q[123]$";
+
+pub(crate) const QUARTERLY: &str = "quarterly_report";
+pub(crate) const ANNUAL: &str = "annual_report";
+pub(crate) const CORRECTION: &str = "report_correction";
 const CALENDAR: &str = "report_calendar";
 const CALENDAR_RELEASE: &str = "report_calendar_release";
 
@@ -280,7 +288,7 @@ pub async fn record_report_release(pool: &PgPool, r: &Release<'_>) -> sqlx::Resu
     Ok(recorded)
 }
 
-async fn record_in(tx: &mut PgConnection, r: &Release<'_>) -> sqlx::Result<Recorded> {
+pub(crate) async fn record_in(tx: &mut PgConnection, r: &Release<'_>) -> sqlx::Result<Recorded> {
     // 1. Known item: refresh the display fields only.
     let updated = sqlx::query(
         "UPDATE special_events SET description = $3, url = $4, lang = $5, tags = $6, \
@@ -351,6 +359,7 @@ async fn record_in(tx: &mut PgConnection, r: &Release<'_>) -> sqlx::Result<Recor
             "SELECT id, expected_date FROM special_events \
              WHERE ticker = $1 AND exchange_mic = $2 AND status = 'scheduled' \
                AND superseded_by IS NULL AND source IN ('mfn', 'mfn_release') \
+               AND NOT ($5::text = 'annual' AND COALESCE(fiscal_period, '') ~ $6) \
                AND expected_date BETWEEN \
                    (($3::timestamptz AT TIME ZONE '",
             model::mfn_timezone!(),
@@ -368,6 +377,8 @@ async fn record_in(tx: &mut PgConnection, r: &Release<'_>) -> sqlx::Result<Recor
         .bind(r.exchange_mic)
         .bind(r.occurred_at)
         .bind(MATCH_WINDOW_DAYS)
+        .bind(r.report_kind)
+        .bind(EARLY_QUARTER_PATTERN)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(row) = candidate {
@@ -440,8 +451,10 @@ async fn record_in(tx: &mut PgConnection, r: &Release<'_>) -> sqlx::Result<Recor
 }
 
 /// Same-day re-sends: a report on the same Stockholm date as an *earlier*
-/// report of the same company becomes a `report_correction` (the earliest
-/// instant stays the release the market reacted to). Idempotent.
+/// report of the same company and type becomes a `report_correction` (the
+/// earliest instant stays the release the market reacted to). An annual report
+/// and a quarterly report on the same day are two reports (NEX-357: an annual
+/// report document often comes out on the day of the Q1 report). Idempotent.
 pub async fn flag_resends(conn: &mut PgConnection, ticker: &str, mic: &str) -> sqlx::Result<u64> {
     let res = sqlx::query(concat!(
         "UPDATE special_events r SET is_correction = true, event_type = $3 \
@@ -450,7 +463,7 @@ pub async fn flag_resends(conn: &mut PgConnection, ticker: &str, mic: &str) -> s
            AND EXISTS ( \
                SELECT 1 FROM special_events e \
                WHERE e.ticker = r.ticker AND e.exchange_mic = r.exchange_mic \
-                 AND e.status = 'occurred' AND e.event_type IN ($4, $5) AND NOT e.is_correction \
+                 AND e.status = 'occurred' AND e.event_type = r.event_type AND NOT e.is_correction \
                  AND e.occurred_at < r.occurred_at \
                  AND (e.occurred_at AT TIME ZONE '",
         model::mfn_timezone!(),
@@ -520,7 +533,11 @@ pub struct CalendarOutcome {
     pub matched_occurred: usize,
 }
 
-async fn lock_company(tx: &mut PgConnection, ticker: &str, mic: &str) -> sqlx::Result<()> {
+pub(crate) async fn lock_company(
+    tx: &mut PgConnection,
+    ticker: &str,
+    mic: &str,
+) -> sqlx::Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(format!("calendar:{ticker}:{mic}"))
         .execute(tx)
@@ -528,7 +545,11 @@ async fn lock_company(tx: &mut PgConnection, ticker: &str, mic: &str) -> sqlx::R
     Ok(())
 }
 
-async fn clear_links(tx: &mut PgConnection, ticker: &str, mic: &str) -> sqlx::Result<()> {
+pub(crate) async fn clear_links(
+    tx: &mut PgConnection,
+    ticker: &str,
+    mic: &str,
+) -> sqlx::Result<()> {
     sqlx::query(
         "UPDATE special_events SET superseded_by = NULL \
          WHERE ticker = $1 AND exchange_mic = $2 AND status = 'scheduled' \
@@ -543,7 +564,8 @@ async fn clear_links(tx: &mut PgConnection, ticker: &str, mic: &str) -> sqlx::Re
 
 /// Fills the expected fields of an occurred report within ±[`MATCH_WINDOW_DAYS`]
 /// of the entry whose `expected_date` is NULL (closest wins, ties the earlier).
-async fn fill_occurred(
+/// An entry whose period is known to be Q1-Q3 never fills an annual report.
+pub(crate) async fn fill_occurred(
     tx: &mut PgConnection,
     ticker: &str,
     mic: &str,
@@ -554,6 +576,7 @@ async fn fill_occurred(
         "SELECT id FROM special_events \
          WHERE ticker = $1 AND exchange_mic = $2 AND status = 'occurred' \
            AND event_type IN ($5, $6) AND NOT is_correction AND expected_date IS NULL \
+           AND NOT (report_kind = 'annual' AND COALESCE($7::text, '') ~ $8) \
            AND (occurred_at AT TIME ZONE '",
         model::mfn_timezone!(),
         "')::date \
@@ -570,6 +593,8 @@ async fn fill_occurred(
     .bind(MATCH_WINDOW_DAYS)
     .bind(QUARTERLY)
     .bind(ANNUAL)
+    .bind(&e.fiscal_period)
+    .bind(EARLY_QUARTER_PATTERN)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = occurred else {
@@ -616,7 +641,7 @@ async fn already_released(
 /// Inserts a scheduled row of `source`. Returns whether a row was inserted
 /// (not when the same date and label exist already).
 #[allow(clippy::too_many_arguments)]
-async fn insert_scheduled(
+pub(crate) async fn insert_scheduled(
     tx: &mut PgConnection,
     ticker: &str,
     mic: &str,
@@ -907,7 +932,7 @@ pub async fn apply_calendar_release(
 /// `superseded_by` is pointed at the winner (see
 /// [`crate::calendar_sources::resolve`]); a release also fills a page row's
 /// missing fiscal period. The caller has cleared the links.
-async fn reevaluate(
+pub(crate) async fn reevaluate(
     tx: &mut PgConnection,
     ticker: &str,
     mic: &str,
@@ -1393,6 +1418,120 @@ mod tests {
         schedule(&pool, "2026-08-29").await;
         let e = item("q2", QUARTERLY, at(2026, 8, 26, 6, 0), "en");
         assert_eq!(store(&pool, &e).await, "Matched(2026-08-23)");
+    }
+
+    async fn schedule_report(pool: &PgPool, date: &str, kind: &str, period: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO special_events (ticker, exchange_mic, event_type, occurred_at, status, \
+               source, report_kind, fiscal_period, expected_date, expected_time, calendar_label) \
+             VALUES ('GOMX','FNSE', CASE WHEN $2 = 'annual' THEN 'annual_report' ELSE 'quarterly_report' END, \
+               ($1::date + TIME '08:00') AT TIME ZONE 'Europe/Stockholm', 'scheduled', 'mfn', $2, $3, \
+               $1::date, '08:00', 'Report ' || $1)",
+        )
+        .bind(date)
+        .bind(kind)
+        .bind(period)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn annual_document(id: &str, when: DateTime<Utc>) -> SpecialEvent {
+        let mut e = item(id, ANNUAL, when, "en");
+        e.report_kind = "annual".into();
+        e.fiscal_period = "2026".into();
+        e.tags = vec![
+            ":regulatory".into(),
+            "sub:report".into(),
+            "sub:report:annual".into(),
+        ];
+        e
+    }
+
+    fn q1_report(id: &str, when: DateTime<Utc>) -> SpecialEvent {
+        let mut e = item(id, QUARTERLY, when, "en");
+        e.report_kind = "interim".into();
+        e.fiscal_period = "2027-Q1".into();
+        e
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_annual_report_three_days_before_a_scheduled_q1_report_leaves_it(pool: PgPool) {
+        schedule_report(&pool, "2027-04-28", "interim", Some("2027-Q1")).await;
+        let doc = annual_document("doc", at(2027, 4, 25, 6, 0));
+        assert_eq!(store(&pool, &doc).await, "Inserted");
+        let q1 = q1_report("q1", at(2027, 4, 28, 6, 0));
+        assert_eq!(store(&pool, &q1).await, "Matched(2027-04-28)");
+        let r = rows(&pool).await;
+        assert_eq!(
+            r.iter()
+                .map(|r| (r.0.as_str(), r.1.as_str(), r.4))
+                .collect::<Vec<_>>(),
+            [
+                (ANNUAL, "occurred", None),
+                (QUARTERLY, "occurred", NaiveDate::from_ymd_opt(2027, 4, 28)),
+            ]
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_annual_report_earlier_on_the_q1_report_day_is_a_second_report(pool: PgPool) {
+        schedule_report(&pool, "2027-04-28", "interim", Some("2027-Q1")).await;
+        let doc = annual_document("doc", at(2027, 4, 28, 5, 0));
+        assert_eq!(store(&pool, &doc).await, "Inserted");
+        let q1 = q1_report("q1", at(2027, 4, 28, 6, 0));
+        assert_eq!(store(&pool, &q1).await, "Matched(2027-04-28)");
+        let types: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT event_type, is_correction FROM special_events ORDER BY occurred_at",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            types,
+            [(ANNUAL.to_string(), false), (QUARTERLY.to_string(), false)]
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_annual_report_fills_an_annual_q4_or_unknown_scheduled_report(pool: PgPool) {
+        for (n, (kind, period)) in [
+            ("annual", Some("2026")),
+            ("interim", Some("2026-Q4")),
+            ("interim", None),
+            ("annual", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query("DELETE FROM special_events")
+                .execute(&pool)
+                .await
+                .unwrap();
+            schedule_report(&pool, "2027-02-10", kind, period).await;
+            let doc = annual_document(&format!("doc{n}"), at(2027, 2, 9, 6, 0));
+            assert_eq!(
+                store(&pool, &doc).await,
+                "Matched(2027-02-10)",
+                "{kind} {period:?}"
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn a_q1_calendar_entry_never_fills_an_annual_report(pool: PgPool) {
+        store(&pool, &annual_document("doc", at(2027, 4, 25, 6, 0))).await;
+        let mut q1 = entry("2027-04-28", "08:00", "Interim report Q1", "interim");
+        q1.fiscal_period = "2027-Q1".into();
+        let cal = calendar_event("GOMX", "FNSE", at(2027, 4, 20, 6, 0), vec![q1]);
+        let out = apply(&pool, &cal, NaiveDate::from_ymd_opt(2027, 4, 20).unwrap()).await;
+        assert_eq!((out.matched_occurred, out.scheduled), (0, 1));
+
+        let mut fy = entry("2027-04-26", "08:00", "Annual report", "annual");
+        fy.fiscal_period = "2026".into();
+        let cal = calendar_event("GOMX", "FNSE", at(2027, 4, 21, 6, 0), vec![fy]);
+        let out = apply(&pool, &cal, NaiveDate::from_ymd_opt(2027, 4, 21).unwrap()).await;
+        assert_eq!(out.matched_occurred, 1);
     }
 
     #[sqlx::test(migrations = "./migrations")]

@@ -1,7 +1,7 @@
 //! Danish: Danish issuers' releases.
 
 use super::ReportLanguage;
-use model::nordic::Lang;
+use crate::nordic::Lang;
 
 /// Danish month names (`marts` differs from Swedish `mars`).
 const MONTHS: [&str; 12] = [

@@ -9,6 +9,7 @@ mod e2e_announcements;
 mod features;
 mod insider_store;
 mod reactions;
+mod reclassify;
 mod reports;
 mod strategy;
 
@@ -88,6 +89,24 @@ struct Args {
     /// The analyst's simulated trades (stored in `simulated_trades`).
     #[arg(long, env = "ANALYST_TRADES_TOPIC", default_value = "analyst.trades")]
     analyst_trades_topic: String,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+/// One-off maintenance commands; without one, signal runs its consumer.
+#[derive(clap::Subcommand)]
+enum Command {
+    /// NEX-357: re-types stored Nordic releases by MFN's `sub:` tag (reports
+    /// tagged `sub:ci*` become announcements, announcements tagged
+    /// `sub:report*` reports) and repairs the scheduled reports, re-sends and
+    /// correction links they affected. A dry run that lists every change and
+    /// rolls back, unless `--apply`.
+    ReclassifyNordic {
+        /// Commit the changes and recompute the affected companies' reactions.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 /// Handles a raw `TickerRegistration` protobuf payload from the
@@ -288,6 +307,25 @@ async fn main() {
     let _tracing = telemetry::trace::init("signal").expect("failed to initialise tracing");
 
     let args = Args::parse();
+
+    if let Some(Command::ReclassifyNordic { apply }) = args.command {
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&args.database_url)
+            .await
+            .expect("failed to connect to postgres");
+        let today = reports::stockholm_today(&pool)
+            .await
+            .expect("failed to read the database clock");
+        match reclassify::run(&pool, today, apply).await {
+            Ok(out) => reclassify::log(&out, apply),
+            Err(e) => {
+                error!(error = %e, "reclassify-nordic failed; nothing was changed");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
 
     // Metrics must not take signal down: a port that cannot bind is only logged.
     if let Err(e) = telemetry::serve("signal", 9464).await {

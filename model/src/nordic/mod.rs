@@ -9,13 +9,16 @@
 //! Rule of thumb: if two countries would write the same function body with
 //! different constants, it is **data** here. If the code itself differs (how an
 //! insider source is fetched, how a language writes a fiscal period) it is a
-//! trait implementation in `chronicle`, keyed by [`InsiderSourceKind`] or
-//! [`Lang`]. See `docs/guides/adding-a-nordic-country.md`.
+//! trait implementation, keyed by [`InsiderSourceKind`] (in `chronicle`) or
+//! [`Lang`] ([`lang::ReportLanguage`], used by [`classify`]). See
+//! `docs/guides/adding-a-nordic-country.md`.
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime};
 
+pub mod classify;
 pub mod dk;
 pub mod fi;
+pub mod lang;
 pub mod se;
 
 /// The time zone MFN publishes its financial calendar and release times in,

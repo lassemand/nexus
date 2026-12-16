@@ -18,8 +18,7 @@ use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Utc};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-/// MFN tag of financial calendar releases.
-const CALENDAR_TAG: &str = "sub:ci:calendar";
+use super::classify::CALENDAR_TAG;
 
 /// Words that introduce a date and belong to it (`den 24 november`).
 const DATE_ARTICLES: &[&str] = &["den", "the", "on"];

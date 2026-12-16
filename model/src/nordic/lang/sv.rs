@@ -1,7 +1,7 @@
 //! Swedish: Swedish issuers, Finnish issuers' Swedish copies and MFN's calendar.
 
 use super::ReportLanguage;
-use model::nordic::Lang;
+use crate::nordic::Lang;
 
 /// Swedish headline vocabulary.
 pub struct Swedish;

@@ -44,6 +44,15 @@ struct Args {
     )]
     scan_releases: Option<u32>,
 
+    /// Only this ticker (for example `--force` for the companies a
+    /// correction changed).
+    #[arg(long, env = "NORDIC_TICKER")]
+    ticker: Option<String>,
+
+    /// Only this MIC, e.g. `XCSE`.
+    #[arg(long, env = "NORDIC_MIC")]
+    mic: Option<String>,
+
     #[arg(long, env = "KAFKA_BROKERS")]
     kafka_brokers: String,
 
@@ -72,11 +81,20 @@ async fn main() -> ExitCode {
 /// Job name in the Pushgateway.
 const JOB: &str = "nordic-calendar";
 
+/// Job name of a run limited to `--ticker`/`--mic`, so its partial counts never
+/// overwrite the daily job's.
+const JOB_FILTERED: &str = "nordic-calendar-manual";
+
 /// Runs the job and pushes its metrics, on success and on error alike. A partial
 /// failure (`Ok(false)`) is a successful run for the metrics; the exit code still
 /// says failed.
 async fn run_job(args: Args) -> anyhow::Result<bool> {
-    telemetry::run_batch(JOB, run(args)).await
+    let job = if args.ticker.is_some() || args.mic.is_some() {
+        JOB_FILTERED
+    } else {
+        JOB
+    };
+    telemetry::run_batch(job, run(args)).await
 }
 
 /// Counts one company in `nordic_calendar_companies_total{outcome}`.
@@ -98,7 +116,16 @@ async fn run(args: Args) -> anyhow::Result<bool> {
     registry::sync_or_warn(&pool, Some(&args.kafka_brokers), &args.tickers_topic).await;
 
     let sink = KafkaSink::new(&args.kafka_brokers, &args.special_events_topic)?;
-    let companies = db::load_mapped_companies(&pool).await?;
+    let mut companies = db::load_mapped_companies(&pool).await?;
+    companies.retain(|c| {
+        args.ticker
+            .as_deref()
+            .is_none_or(|t| c.ticker.eq_ignore_ascii_case(t))
+            && args
+                .mic
+                .as_deref()
+                .is_none_or(|m| c.exchange_mic.eq_ignore_ascii_case(m))
+    });
     let mut client = MfnClient::new(args.mfn_base_url, Duration::from_secs(2))?;
 
     let mut failed = 0;

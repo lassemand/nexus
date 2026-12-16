@@ -10,7 +10,7 @@ the Nordic Yahoo codes, `exchange::timezone`, the holiday calendars in
 different constants, it is **data** on `Country` or `Venue`. If the code itself
 differs, it is a **trait implementation** keyed by the thing that varies: the
 insider source (`chronicle::insider_source::InsiderSource`) or the language
-(`chronicle::nordic::lang::ReportLanguage`). Holidays and time zones have no
+(`model::nordic::lang::ReportLanguage`, shared by chronicle and signal since NEX-357). Holidays and time zones have no
 trait: holiday rules are the `ExtraClosure` enum and time zones are names.
 
 The worked example is Norway (Oslo Børs, `XOSL`, which is already listed in
@@ -52,7 +52,7 @@ The worked example is Norway (Oslo Børs, `XOSL`, which is already listed in
    (`https://mfn.se/search/companies?query=<name>` lists `<MIC>:<TICKER>` for each
    mapped company). Take the languages their headlines use into
    `Country::languages`. If a language is new (Norwegian: `Lang::Nb`), add the
-   variant to `Lang`, a file `chronicle/src/nordic/lang/nb.rs` implementing
+   variant to `Lang`, a file `model/src/nordic/lang/nb.rs` implementing
    `ReportLanguage` (report words, non-report words, calendar phrases, correction
    markers, month names, quarter phrases; override only what differs) and a line in
    `lang::report_language` and `lang::ALL`. Add real Norwegian headlines to
