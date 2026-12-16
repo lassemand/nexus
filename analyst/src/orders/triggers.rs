@@ -87,6 +87,9 @@ pub enum TriggerOutcome {
     AlreadyActive,
     /// Another language version of the report already queued its run.
     AlreadyFired,
+    /// The company's run started before this report: the report is queued
+    /// as its own run when that one ends.
+    FollowUp,
     /// The company is not enabled for order trading.
     NotEnabled,
 }
@@ -98,6 +101,7 @@ impl TriggerOutcome {
             TriggerOutcome::Queued(_) => "queued",
             TriggerOutcome::AlreadyActive => "already_active",
             TriggerOutcome::AlreadyFired => "already_fired",
+            TriggerOutcome::FollowUp => "follow_up",
             TriggerOutcome::NotEnabled => "not_enabled",
         }
     }
@@ -126,6 +130,7 @@ pub async fn on_report(
         Ok(Some(Queued::Queued(id))) => Ok(TriggerOutcome::Queued(id)),
         Ok(Some(Queued::AlreadyActive)) => Ok(TriggerOutcome::AlreadyActive),
         Ok(Some(Queued::AlreadyFired)) => Ok(TriggerOutcome::AlreadyFired),
+        Ok(Some(Queued::FollowUp(_))) => Ok(TriggerOutcome::FollowUp),
         Ok(None) | Err(OrderError::NotEnabled(..)) => Ok(TriggerOutcome::NotEnabled),
         Err(OrderError::Database(error)) => Err(error),
         Err(other) => {

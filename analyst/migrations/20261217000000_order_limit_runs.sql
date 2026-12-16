@@ -8,6 +8,9 @@ CREATE TABLE order_limit_runs (
     trigger             TEXT        NOT NULL CHECK (trigger IN ('enabled', 'report', 'manual', 'retry')),
     -- a report's fiscal period, else 'day:<publish day>'; fires once per key
     trigger_key         TEXT,
+    -- a report that arrived while this run was running: queued as its own
+    -- report run when this one ends
+    follow_up_key       TEXT,
     attempt             INTEGER     NOT NULL DEFAULT 1 CHECK (attempt BETWEEN 1 AND 3),
     retry_of            BIGINT REFERENCES order_limit_runs (id),
     status              TEXT        NOT NULL DEFAULT 'queued'

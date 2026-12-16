@@ -34,9 +34,15 @@ pub struct OrderPass {
     pub failed: u32,
 }
 
+enum Prepared {
+    Input(String),
+    Deferred,
+    Cancelled,
+    Failed,
+}
+
 enum Started {
     Launched,
-    Deferred,
     Cancelled,
     Failed,
 }
@@ -95,18 +101,21 @@ impl OrderLimitScheduler {
         }
     }
 
-    /// Starts as many queued runs as there are free slots.
+    /// Starts as many queued runs as there are free slots. A run's input
+    /// (the history may fetch minute bars for a while) is built while the
+    /// run is still `queued`; it is claimed only right before its Job is
+    /// created, so the watcher never closes it as a lost launch.
     pub async fn pass(&self) -> Result<OrderPass, sqlx::Error> {
         let now = self.clock.now();
         let mut report = OrderPass::default();
-        let mut deferred = Vec::new();
+        let mut skipped = Vec::new();
         loop {
             if self.runs.running_count().await? >= i64::from(self.max_concurrent) {
                 break;
             }
-            if self.runs.queue_depth(now).await? == 0 {
+            let Some(run) = self.runs.next_due(now, &skipped).await? else {
                 break;
-            }
+            };
             if let Some(pause) = &self.pause {
                 let admission = pause.admit(JobKind::OrderLimits).await?;
                 if !admission.admitted() {
@@ -114,17 +123,32 @@ impl OrderLimitScheduler {
                     break;
                 }
             }
-            let Some(run) = self.runs.claim(now, &deferred).await? else {
-                self.release_pause().await;
-                break;
-            };
-            match self.start(&run).await? {
-                Started::Launched => report.started += 1,
-                Started::Deferred => {
+            let json = match self.prepare(&run).await? {
+                Prepared::Input(json) => json,
+                Prepared::Deferred => {
                     self.release_pause().await;
-                    deferred.push(run.id);
+                    skipped.push(run.id);
                     report.deferred += 1;
+                    continue;
                 }
+                Prepared::Cancelled => {
+                    self.release_pause().await;
+                    report.cancelled += 1;
+                    continue;
+                }
+                Prepared::Failed => {
+                    self.release_pause().await;
+                    report.failed += 1;
+                    continue;
+                }
+            };
+            let Some(claimed) = self.runs.claim(run.id, self.clock.now()).await? else {
+                self.release_pause().await;
+                report.cancelled += 1;
+                continue;
+            };
+            match self.launch(&claimed, &json).await? {
+                Started::Launched => report.started += 1,
                 Started::Cancelled => {
                     self.release_pause().await;
                     report.cancelled += 1;
@@ -142,13 +166,12 @@ impl OrderLimitScheduler {
         Ok(report)
     }
 
-    async fn defer(&self, run: &OrderRun, why: &str) -> Result<Started, sqlx::Error> {
+    fn defer(&self, run: &OrderRun, why: &str) -> Prepared {
         debug!(run_id = run.id, ticker = %run.ticker, why, "order-limit run deferred");
-        self.runs.requeue(run.id).await?;
-        Ok(Started::Deferred)
+        Prepared::Deferred
     }
 
-    async fn fail(&self, run: &OrderRun, detail: &str) -> Result<Started, sqlx::Error> {
+    async fn fail(&self, run: &OrderRun, detail: &str) -> Result<(), sqlx::Error> {
         let now = self.clock.now();
         if let Some(ended) = self
             .runs
@@ -165,16 +188,16 @@ impl OrderLimitScheduler {
         {
             metrics::order_limit_run_ended(&ended.run, "launch_failed", now);
         }
-        Ok(Started::Failed)
+        Ok(())
     }
 
-    async fn start(&self, run: &OrderRun) -> Result<Started, sqlx::Error> {
+    async fn prepare(&self, run: &OrderRun) -> Result<Prepared, sqlx::Error> {
         let now = self.clock.now();
         let view = match self.limits.company(&run.ticker, &run.exchange_mic).await {
             Ok(view) => view,
             Err(error) => {
                 warn!(run_id = run.id, %error, "cannot read the order limits of a company");
-                return self.defer(run, "database unavailable").await;
+                return Ok(self.defer(run, "database unavailable"));
             }
         };
         let Some(view) = view.filter(|view| view.summary.enabled) else {
@@ -185,7 +208,7 @@ impl OrderLimitScheduler {
             {
                 metrics::order_limit_runs_cancelled(1);
             }
-            return Ok(Started::Cancelled);
+            return Ok(Prepared::Cancelled);
         };
         let company = match self.signal.company(&run.ticker, &run.exchange_mic).await {
             Ok(Some(company)) => company,
@@ -193,11 +216,11 @@ impl OrderLimitScheduler {
                 self.runs
                     .cancel(run.id, "the company is not registered", now)
                     .await?;
-                return Ok(Started::Cancelled);
+                return Ok(Prepared::Cancelled);
             }
             Err(error) => {
                 warn!(run_id = run.id, %error, "cannot read the company from signal");
-                return self.defer(run, "signal unavailable").await;
+                return Ok(self.defer(run, "signal unavailable"));
             }
         };
         let history = match self
@@ -208,7 +231,7 @@ impl OrderLimitScheduler {
             Ok(history) => history,
             Err(error) => {
                 warn!(run_id = run.id, %error, "cannot build the order history");
-                return self.defer(run, "history unavailable").await;
+                return Ok(self.defer(run, "history unavailable"));
             }
         };
         let reports = match self
@@ -219,7 +242,7 @@ impl OrderLimitScheduler {
             Ok(reports) => reports,
             Err(error) => {
                 warn!(run_id = run.id, %error, "cannot read the latest reports");
-                return self.defer(run, "signal unavailable").await;
+                return Ok(self.defer(run, "signal unavailable"));
             }
         };
         let profile = match &self.profiles {
@@ -251,18 +274,23 @@ impl OrderLimitScheduler {
             &reports,
             now,
         );
-        let json = match serde_json::to_string(&input) {
-            Ok(json) => json,
+        match serde_json::to_string(&input) {
+            Ok(json) => Ok(Prepared::Input(json)),
             Err(error) => {
-                return self
-                    .fail(run, &format!("cannot encode ORDER_LIMITS_INPUT: {error}"))
-                    .await
+                if let Some(claimed) = self.runs.claim(run.id, now).await? {
+                    self.fail(
+                        &claimed,
+                        &format!("cannot encode ORDER_LIMITS_INPUT: {error}"),
+                    )
+                    .await?;
+                }
+                Ok(Prepared::Failed)
             }
-        };
-        if self.runs.run(run.id).await?.map(|r| r.status).as_deref() != Some("running") {
-            return Ok(Started::Cancelled);
         }
-        match self.launcher.launch(run, &json).await {
+    }
+
+    async fn launch(&self, run: &OrderRun, json: &str) -> Result<Started, sqlx::Error> {
+        match self.launcher.launch(run, json).await {
             Ok(info) => {
                 if let (Some(name), Some(hash)) = (&info.job_name, &info.upload_token_hash) {
                     if !self
@@ -281,7 +309,8 @@ impl OrderLimitScheduler {
             }
             Err(error) => {
                 warn!(run_id = run.id, %error, "cannot launch an order-limit Job");
-                self.fail(run, &format!("launch: {error}")).await
+                self.fail(run, &format!("launch: {error}")).await?;
+                Ok(Started::Failed)
             }
         }
     }

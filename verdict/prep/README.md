@@ -277,8 +277,10 @@ agent `order-limits` (`infra/agents/order-limits.md`) installed.
    runs; any other status fails the Job. A usage limit is reported as for the other flows
    (`failure_reason: "rate_limited"`).
 
-Settings: `ORDER_LIMITS_MODEL` (`opus`), `ORDER_LIMITS_MAX_TURNS` (60), `ORDER_LIMITS_MAX_BUDGET_USD` (5, per
-Claude Code run); the analyst sets them (`ORDER_LIMITS_*`). `ORDER_LIMITS_INPUT`:
+Settings: `ORDER_LIMITS_MODEL` (`opus`), `ORDER_LIMITS_MAX_TURNS` (60), `ORDER_LIMITS_MAX_BUDGET_USD` (5);
+the analyst sets them (`ORDER_LIMITS_*`). Unlike the profile flow's, the budget and turns bound the whole Job:
+each correction run gets what the earlier runs left (their cost and turns from Claude Code's results), and
+with less than 0.05 USD or one turn left the Job fails instead of running again. `ORDER_LIMITS_INPUT`:
 
 ```json
 {

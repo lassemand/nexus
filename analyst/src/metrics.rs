@@ -200,7 +200,8 @@ pub const ORDER_LIMIT_QUEUE_DEPTH: &str = "analyst_order_limit_queue_depth";
 /// `conflict`, `unauthorized`).
 pub const ORDER_LIMIT_UPLOADS_TOTAL: &str = "analyst_order_limit_uploads_total";
 /// Counter: reports seen by the order-limit trigger, labelled `result`
-/// (`queued`, `already_active`, `already_fired`, `not_enabled`, `ignored`).
+/// (`queued`, `already_active`, `already_fired`, `follow_up`, `not_enabled`,
+/// `ignored`).
 pub const ORDER_LIMIT_REPORT_TRIGGERS_TOTAL: &str = "analyst_order_limit_report_triggers_total";
 /// Gauge: Unix time of a company's last successful order-limit run
 /// (`succeeded` or `no_limits`), else of its enabling, labelled `ticker`,

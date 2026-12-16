@@ -594,6 +594,15 @@ second="$(ls "$tmp/uploads"/*.json | sort -V | tail -n1)"
 jq -e '.limits.min_firm_value == "1000"' "$tmp/uploads/0.json" >/dev/null || fail "the first upload should carry the first limits"
 jq -e '.limits.min_firm_value == "40000000" and .stats.turns == 10' "$second" >/dev/null || fail "the second upload should carry the corrected limits and both runs' turns: $(jq -c 'del(.transcript)' "$second")"
 
+args="$(cat "$tmp/fake-args/args-1.txt")"
+grep -qxF -- "4.8" <<<"$args" && grep -qxF -- "55" <<<"$args" || fail "a correction should get the budget and turns the first run left: $(tr '\n' ' ' <<<"$args" | head -c 400)"
+
+echo "== a correction needs budget left in the Job"
+printf '422:failed_checks\n201\n' > "$tmp/status"
+if ORDER_ENV="ORDER_LIMITS_MAX_BUDGET_USD=0.22" run_orders orders_retry; then fail "expected a failure with the budget used up"; fi
+[[ "$(ls "$tmp/uploads"/*.json | wc -l)" -eq 1 && "$(ls "$tmp/fake-args" | wc -l)" -eq 1 ]] || fail "no correction run without budget"
+grep -q "budget is used up" "$tmp/out-o-orders_retry.log" || fail "the used-up budget was not explained"
+
 echo "== the agent may answer failed checks with no limits"
 printf '422:failed_checks\n201\n' > "$tmp/status"
 run_orders orders_give_up || { cat "$tmp/out-o-orders_give_up.log" >&2; fail "entrypoint failed when the agent gave up"; }

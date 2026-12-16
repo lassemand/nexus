@@ -60,7 +60,7 @@ async fn request_run(
         .await
     {
         Ok(Some(Queued::Queued(id))) => reply(StatusCode::ACCEPTED, json!({"run_id": id})),
-        Ok(Some(Queued::AlreadyActive | Queued::AlreadyFired)) => {
+        Ok(Some(Queued::AlreadyActive | Queued::AlreadyFired | Queued::FollowUp(_))) => {
             reply(StatusCode::OK, json!({"status": "already_active"}))
         }
         Ok(None) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": RUNS_OFF})),

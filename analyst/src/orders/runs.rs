@@ -57,6 +57,9 @@ pub struct OrderRun {
     pub trigger: String,
     /// The report's key, for a `report` run.
     pub trigger_key: Option<String>,
+    /// The key of a report that arrived while this run was running; it is
+    /// queued as its own `report` run when this one ends.
+    pub follow_up_key: Option<String>,
     /// 1 for a first run, up to [`MAX_ATTEMPTS`].
     pub attempt: i32,
     /// The run this one retries.
@@ -87,7 +90,8 @@ pub struct OrderRun {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-const COLUMNS: &str = "id, ticker, exchange_mic, trigger, trigger_key, attempt, retry_of, status, \
+const COLUMNS: &str =
+    "id, ticker, exchange_mic, trigger, trigger_key, follow_up_key, attempt, retry_of, status, \
      detail, uploads, limit_version_id, job_name, upload_token_hash, image, queued_at, started_at, \
      run_after, finished_at";
 
@@ -100,6 +104,10 @@ pub enum Queued {
     AlreadyActive,
     /// This report already queued its run.
     AlreadyFired,
+    /// The company's run is running and started before this report: the
+    /// report is queued as its own run when that run ends (the id is the
+    /// running run's).
+    FollowUp(i64),
 }
 
 /// How a run ended.
@@ -142,6 +150,9 @@ pub struct Ended {
     pub run: OrderRun,
     /// The retry queued for a failed run.
     pub retry: Option<i64>,
+    /// The report run queued for a report that arrived while it ran (none
+    /// when a retry was queued: the retry starts later and reads it).
+    pub follow_up: Option<i64>,
 }
 
 /// The order-limit runs in the analyst database.
@@ -187,6 +198,52 @@ impl OrderRuns {
         if let Some(id) = inserted {
             return Ok(Queued::Queued(id));
         }
+        let fired = self
+            .fired(ticker, exchange_mic, trigger, trigger_key)
+            .await?;
+        if fired {
+            return Ok(Queued::AlreadyFired);
+        }
+        if let (RunTrigger::Report, Some(key)) = (trigger, trigger_key) {
+            let running: Option<i64> = sqlx::query_scalar(
+                "UPDATE order_limit_runs SET follow_up_key = $3
+                 WHERE ticker = $1 AND exchange_mic = $2 AND status = 'running'
+                 RETURNING id",
+            )
+            .bind(ticker)
+            .bind(exchange_mic)
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(id) = running {
+                return Ok(Queued::FollowUp(id));
+            }
+            let again: Option<i64> = sqlx::query_scalar(
+                "INSERT INTO order_limit_runs (ticker, exchange_mic, trigger, trigger_key, status,
+                     queued_at, started_at, run_after)
+                 VALUES ($1, $2, 'report', $3, 'queued', $4, $4, $4)
+                 ON CONFLICT DO NOTHING RETURNING id",
+            )
+            .bind(ticker)
+            .bind(exchange_mic)
+            .bind(key)
+            .bind(now)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(id) = again {
+                return Ok(Queued::Queued(id));
+            }
+        }
+        Ok(Queued::AlreadyActive)
+    }
+
+    async fn fired(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        trigger: RunTrigger,
+        trigger_key: Option<&str>,
+    ) -> Result<bool, sqlx::Error> {
         if let Some(key) = trigger_key {
             let fired: Option<i64> = sqlx::query_scalar(
                 "SELECT id FROM order_limit_runs
@@ -198,11 +255,9 @@ impl OrderRuns {
             .bind(key)
             .fetch_optional(&self.pool)
             .await?;
-            if fired.is_some() {
-                return Ok(Queued::AlreadyFired);
-            }
+            return Ok(fired.is_some());
         }
-        Ok(Queued::AlreadyActive)
+        Ok(false)
     }
 
     /// The run with `id`.
@@ -269,20 +324,20 @@ impl OrderRuns {
         .await
     }
 
-    /// Moves the oldest due queued run (not in `exclude`) to running: a
-    /// manual run first, then by when it became due.
-    pub async fn claim(
+    /// The next due queued run (not in `exclude`), without claiming it: a
+    /// manual run first, then by when it became due. Its input is built
+    /// while it is still queued, so the watcher never sees it running
+    /// without a Job.
+    pub async fn next_due(
         &self,
         now: DateTime<Utc>,
         exclude: &[i64],
     ) -> Result<Option<OrderRun>, sqlx::Error> {
         sqlx::query_as(&format!(
-            "UPDATE order_limit_runs SET status = 'running', started_at = $1
-             WHERE id = (SELECT id FROM order_limit_runs
-                         WHERE status = 'queued' AND run_after <= $1 AND NOT (id = ANY($2))
-                         ORDER BY (trigger = 'manual') DESC, run_after, id
-                         LIMIT 1 FOR UPDATE SKIP LOCKED)
-             RETURNING {COLUMNS}"
+            "SELECT {COLUMNS} FROM order_limit_runs
+             WHERE status = 'queued' AND run_after <= $1 AND NOT (id = ANY($2))
+             ORDER BY (trigger = 'manual') DESC, run_after, id
+             LIMIT 1"
         ))
         .bind(now)
         .bind(exclude)
@@ -290,16 +345,22 @@ impl OrderRuns {
         .await
     }
 
-    /// Puts a claimed run that never launched back in the queue.
-    pub async fn requeue(&self, id: i64) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE order_limit_runs SET status = 'queued', started_at = queued_at
-             WHERE id = $1 AND status = 'running' AND job_name IS NULL",
-        )
+    /// Moves the queued run `id` to running, right before its Job is
+    /// created. `None` when it is no longer queued (cancelled meanwhile).
+    pub async fn claim(
+        &self,
+        id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<OrderRun>, sqlx::Error> {
+        sqlx::query_as(&format!(
+            "UPDATE order_limit_runs SET status = 'running', started_at = $2
+             WHERE id = $1 AND status = 'queued'
+             RETURNING {COLUMNS}"
+        ))
         .bind(id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
     }
 
     /// Records the Job a claimed run was launched as. False when the run was
@@ -336,6 +397,7 @@ impl OrderRuns {
         Ok(sqlx::query(
             "UPDATE order_limit_runs SET status = 'queued', started_at = queued_at,
                     run_after = $2, job_name = NULL, upload_token_hash = NULL, detail = $3,
+                    follow_up_key = NULL,
                     uploads = 0, failure_reason = 'rate_limited',
                     rate_limited_count = rate_limited_count + 1
              WHERE id = $1 AND status = 'running'",
@@ -414,8 +476,29 @@ impl OrderRuns {
         } else {
             None
         };
+        let follow_up = match (&run.follow_up_key, retry) {
+            (Some(key), None) => {
+                sqlx::query_scalar(
+                    "INSERT INTO order_limit_runs (ticker, exchange_mic, trigger, trigger_key,
+                         status, queued_at, started_at, run_after)
+                     VALUES ($1, $2, 'report', $3, 'queued', $4, $4, $4)
+                     ON CONFLICT DO NOTHING RETURNING id",
+                )
+                .bind(&run.ticker)
+                .bind(&run.exchange_mic)
+                .bind(key)
+                .bind(now)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            _ => None,
+        };
         tx.commit().await?;
-        Ok(Some(Ended { run, retry }))
+        Ok(Some(Ended {
+            run,
+            retry,
+            follow_up,
+        }))
     }
 
     /// Cancels the company's queued and running runs and returns them with
@@ -482,18 +565,19 @@ impl OrderRuns {
         .await
     }
 
-    /// Per enabled company without an override: the last successful run
-    /// (`succeeded` or `no_limits`), else when it was enabled; for the
-    /// staleness gauge.
+    /// Per enabled company without an override: the later of its last
+    /// successful run (`succeeded` or `no_limits`) and when it was last
+    /// enabled, so a re-enable restarts the clock; for the staleness gauge.
     pub async fn last_success_per_company(
         &self,
     ) -> Result<Vec<(String, String, DateTime<Utc>)>, sqlx::Error> {
         sqlx::query_as(
             "SELECT c.ticker, c.exchange_mic,
-                    COALESCE((SELECT max(r.finished_at) FROM order_limit_runs r
-                              WHERE r.ticker = c.ticker AND r.exchange_mic = c.exchange_mic
-                                AND r.status IN ('succeeded', 'no_limits')),
-                             c.enabled_at, c.updated_at)
+                    COALESCE(GREATEST((SELECT max(r.finished_at) FROM order_limit_runs r
+                                       WHERE r.ticker = c.ticker AND r.exchange_mic = c.exchange_mic
+                                         AND r.status IN ('succeeded', 'no_limits')),
+                                      c.enabled_at),
+                             c.updated_at)
              FROM order_companies c
              WHERE c.enabled
                AND NOT EXISTS (SELECT 1 FROM order_limit_versions v

@@ -18,6 +18,7 @@ use analyst::orders::upload::UploadState;
 use analyst::orders::Currency;
 use analyst::pause::{Admission, ClaudePause, JobKind, PauseSettings};
 use analyst::scheduler::{LaunchError, LaunchInfo};
+use analyst::testrun::bars::{BarSource, Bars, BarsError};
 use analyst::{Clock, SessionsCache};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -79,6 +80,36 @@ impl OrderJobLauncher for FakeOrderLauncher {
     }
 }
 
+/// A bar source as slow as a saxo-stream without a token: each call takes
+/// three minutes (on the manual clock, past the watcher's grace) and fails, so
+/// nothing is cached. It records the status of the company's runs while the
+/// history is being built.
+struct SlowBars {
+    pool: PgPool,
+    clock: Arc<analyst::ManualClock>,
+    seen: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl BarSource for SlowBars {
+    async fn bars(
+        &self,
+        _ticker: &str,
+        _mic: &str,
+        _from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> Result<Bars, BarsError> {
+        let statuses: Vec<String> =
+            sqlx::query_scalar("SELECT status FROM order_limit_runs WHERE ticker = 'AAA'")
+                .fetch_all(&self.pool)
+                .await
+                .expect("statuses");
+        self.seen.lock().expect("lock").extend(statuses);
+        self.clock.advance(ChronoDuration::minutes(3));
+        Err(BarsError::Unavailable("503 no token".into()))
+    }
+}
+
 struct Rig {
     w: World,
     orders: OrderLimits,
@@ -92,14 +123,22 @@ struct Rig {
 
 impl Rig {
     async fn new(pool: PgPool) -> Rig {
+        Rig::with_bars(pool, |_| None).await
+    }
+
+    async fn with_bars(
+        pool: PgPool,
+        bars: impl FnOnce(&World) -> Option<Arc<dyn BarSource>>,
+    ) -> Rig {
         let w = World::new(pool, now()).await;
+        let bars = bars(&w);
         let runs = OrderRuns::new(w.analyst.clone());
         let launcher = Arc::new(FakeOrderLauncher::default());
         let orders = OrderLimits::new(
             w.analyst.clone(),
             w.signal.clone(),
             SessionsCache::new(common::trading::sessions()),
-            None,
+            bars,
             w.clock.clone(),
             OrderSettings {
                 checks: CheckSettings::default(),
@@ -749,5 +788,108 @@ async fn preparations_and_test_runs_go_first_and_profiles_after(pool: PgPool) {
         rig.pause.admit(JobKind::Profile).await.expect("admit"),
         Admission::Admitted,
         "nothing is queued any more"
+    );
+}
+
+#[sqlx::test]
+async fn a_run_stays_queued_while_its_slow_input_is_built(pool: PgPool) {
+    let slow = Mutex::new(None::<Arc<SlowBars>>);
+    let rig = Rig::with_bars(pool, |w| {
+        let bars = Arc::new(SlowBars {
+            pool: w.analyst.clone(),
+            clock: w.clock.clone(),
+            seen: Mutex::new(Vec::new()),
+        });
+        *slow.lock().expect("lock") = Some(Arc::clone(&bars));
+        Some(bars as Arc<dyn BarSource>)
+    })
+    .await;
+    let slow = slow.lock().expect("lock").clone().expect("bars");
+    rig.w.add_company("AAA", "XSTO").await;
+    for (day, msek) in [(2, 10), (3, 20), (4, 30)] {
+        rig.order(&format!("n{day}"), day, msek, "1").await;
+    }
+    assert!(rig.orders.enable("AAA", "XSTO").await.expect("enable"));
+    let run = rig.started().await;
+    let seen = slow.seen.lock().expect("lock").clone();
+    assert!(!seen.is_empty(), "the history fetched minute bars");
+    assert!(
+        seen.iter().all(|status| status == "queued"),
+        "the run must not be running without a Job while its input is built: {seen:?}"
+    );
+    let stored = rig.status(run.id).await;
+    assert_eq!(stored.status, "running");
+    assert!(stored.job_name.is_some(), "claimed and launched together");
+    assert!(
+        rig.w.clock.now() - stored.started_at < ChronoDuration::seconds(120),
+        "its start is the claim, after the slow input"
+    );
+}
+
+#[sqlx::test]
+async fn a_report_during_a_running_run_is_queued_when_that_run_ends(pool: PgPool) {
+    let rig = Rig::enabled(pool, &["AAA"]).await;
+    let run = rig.started().await;
+    let report = ReportTrigger {
+        ticker: "AAA".into(),
+        exchange_mic: "XSTO".into(),
+        key: "period:2026-Q1".into(),
+    };
+    assert_eq!(
+        on_report(&rig.orders, &report).await.expect("report"),
+        TriggerOutcome::FollowUp
+    );
+    assert_eq!(
+        on_report(&rig.orders, &report).await.expect("report"),
+        TriggerOutcome::FollowUp,
+        "another language version while it still runs"
+    );
+    assert_eq!(
+        rig.runs_of("AAA").await.len(),
+        1,
+        "still one queued or running run"
+    );
+    let (status, _) = rig.upload(run.id, json!({"no_limits": "no link"})).await;
+    assert_eq!(status, 201);
+    let runs = rig.runs_of("AAA").await;
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        (
+            runs[0].trigger.as_str(),
+            runs[0].trigger_key.as_deref(),
+            runs[0].status.as_str()
+        ),
+        ("report", Some("period:2026-Q1"), "queued")
+    );
+    assert_eq!(
+        on_report(&rig.orders, &report).await.expect("report"),
+        TriggerOutcome::AlreadyFired,
+        "the report fired once"
+    );
+}
+
+#[sqlx::test]
+async fn re_enabling_restarts_the_staleness_clock(pool: PgPool) {
+    let rig = Rig::enabled(pool, &["AAA"]).await;
+    let run = rig.started().await;
+    let (status, _) = rig.upload(run.id, json!({"no_limits": "no link"})).await;
+    assert_eq!(status, 201);
+    let success = rig.w.clock.now();
+    assert!(rig
+        .orders
+        .disable("AAA", "XSTO", "owner")
+        .await
+        .expect("disable"));
+    rig.w.clock.set(success + ChronoDuration::days(250));
+    assert!(rig.orders.enable("AAA", "XSTO").await.expect("enable"));
+    let rows = rig.runs.last_success_per_company().await.expect("rows");
+    assert_eq!(
+        rows,
+        [(
+            "AAA".to_owned(),
+            "XSTO".to_owned(),
+            success + ChronoDuration::days(250)
+        )],
+        "the re-enable, not the old success"
     );
 }

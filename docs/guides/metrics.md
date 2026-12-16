@@ -425,8 +425,8 @@ The order-limit Jobs (NEX-350): `analyst_order_limit_runs_total{trigger,outcome}
 disabled or unregistered company. `analyst_order_limit_uploads_total{outcome}` counts the uploads to `POST /order-limits`
 (`accepted`, `no_limits`, `failed_checks`, `rejected`, `aborted`, `bad_request`, `conflict`, `unauthorized`) and
 `analyst_order_limit_report_triggers_total{result}` the reports the trigger saw (`queued`, `already_active`, `already_fired`,
-`not_enabled`, `ignored`). Per company: `analyst_order_limit_last_success_timestamp_seconds{ticker,exchange_mic}` is the end
-of its last successful run (`succeeded` or `no_limits`), else when it was enabled, and `analyst_order_limit_watched` is 1
+`follow_up` (queued when the running run ends), `not_enabled`, `ignored`). Per company: `analyst_order_limit_last_success_timestamp_seconds{ticker,exchange_mic}` is the later of the end
+of its last successful run (`succeeded` or `no_limits`) and when it was last enabled, and `analyst_order_limit_watched` is 1
 while the company is enabled without an owner's override and 0 once it is not (a gauge cannot be removed). Alert
 `AnalystOrderLimitsStale` (warning): a watched company whose last success is more than 200 days old. See
 `analyst/README.md`, "Order-limit runs".

@@ -21,11 +21,15 @@
 # that fail a check with 422 and the failed checks; the Job then runs the agent
 # again with them, at most until the analyst's third failed upload ends the run
 # as rejected. A 400 (a field the format does not know) also gets one more run.
+# ORDER_LIMITS_MAX_BUDGET_USD and ORDER_LIMITS_MAX_TURNS bound the whole Job:
+# each correction run gets what the earlier runs left (from their results), and
+# with less than 0.05 USD or one turn left the Job fails instead.
 
 # One run of Claude Code in the order directory. $1 is the prompt, $2 the
-# number of this run. Never fails the script.
+# number of this run, $3 its budget in USD and $4 its turns. Never fails the
+# script.
 order_run_claude() {
-  local prompt="$1" n="$2"
+  local prompt="$1" n="$2" budget="$3" turns="$4"
   PROFILE_STREAM_PARTS+=("$WORK/claude-stream-$n.jsonl")
   set +e
   (cd "$WORK/orders" && "$CLAUDE_BIN" -p "$prompt" \
@@ -33,8 +37,8 @@ order_run_claude() {
     --model "$ORDER_LIMITS_MODEL" \
     --output-format stream-json \
     --verbose \
-    --max-turns "$ORDER_LIMITS_MAX_TURNS" \
-    --max-budget-usd "$ORDER_LIMITS_MAX_BUDGET_USD" \
+    --max-turns "$turns" \
+    --max-budget-usd "$budget" \
     --permission-mode dontAsk \
     --allowedTools Read Write Edit Glob Grep WebSearch WebFetch \
     --add-dir "$WORK" \
@@ -105,8 +109,8 @@ order_limits_main() {
   log "starting Claude Code (order limits, model $ORDER_LIMITS_MODEL, max turns $ORDER_LIMITS_MAX_TURNS, budget $ORDER_LIMITS_MAX_BUDGET_USD USD)"
   stream="$WORK/claude-stream.jsonl"
   claude_started="$(now)"
-  order_run_claude "$(cat "$prompt_file")" 1
-  local runs=1 claude_before=0 answer feedback status
+  order_run_claude "$(cat "$prompt_file")" 1 "$ORDER_LIMITS_MAX_BUDGET_USD" "$ORDER_LIMITS_MAX_TURNS"
+  local runs=1 claude_before=0 answer feedback status budget_left turns_left
   while :; do
     claude_seconds="$(awk -v a="$claude_before" -v b="$(elapsed "$claude_started" "$(now)")" 'BEGIN { printf "%.3f", a + b }')"
     profile_collect_streams
@@ -153,7 +157,12 @@ You have $(jq -r '.uploads_left // "?"' "$WORK/upload-response.txt") upload(s) l
     else
       feedback="The analyst could not read the upload: $(jq -c '{error, fields}' "$WORK/upload-response.txt" 2>/dev/null || head -c 400 "$WORK/upload-response.txt")"
     fi
-    log "the answer was not accepted; running the agent again"
+    budget_left="$(jq -r --arg max "$ORDER_LIMITS_MAX_BUDGET_USD" '($max | tonumber) - (.total_cost_usd // 0) | . * 100 | floor / 100' "$WORK/claude-result.json")"
+    turns_left="$(jq -r --arg max "$ORDER_LIMITS_MAX_TURNS" '($max | tonumber) - (.num_turns // 0)' "$WORK/claude-result.json")"
+    if awk -v b="$budget_left" 'BEGIN { exit !(b < 0.05) }' || [[ "$turns_left" -lt 1 ]]; then
+      die "the answer was not accepted and the Job's budget is used up ($budget_left USD, $turns_left turns left)"
+    fi
+    log "the answer was not accepted; running the agent again ($budget_left USD, $turns_left turns left)"
     rm -f "$WORK/orders/abort.json"
     claude_before="$claude_seconds"
     claude_started="$(now)"
@@ -166,7 +175,7 @@ $feedback
 
 Read the failures as evidence, not as targets: if the limits only pass when they
 are fitted around a few past winners, write no_limits.json instead (delete
-limits.json). Otherwise write the corrected limits.json in the same place." "$runs"
+limits.json). Otherwise write the corrected limits.json in the same place." "$runs" "$budget_left" "$turns_left"
   done
   log "done"
 }

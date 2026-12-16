@@ -1004,6 +1004,11 @@ unique index; a second request answers `already_active`):
   `period:<fiscal_period>`, else `day:<publish day in the exchange's time zone>`, and a unique
   index lets each key fire once, so the language versions of one report queue one run.
   Corrections queue nothing. The active limits stay in force until the new run's limits pass.
+  A report that arrives while the company's run is already running (it started before the
+  report, so it cannot have read it) is remembered on that run (`follow_up_key`) and queued as its
+  own `report` run when that run ends; if the run failed and a retry was queued instead, the retry
+  starts later and reads the report. A report that meets a queued run needs nothing: the run
+  reads the newest reports when it starts.
 * `manual`: the owner (`POST /orders/companies/<ticker>/<mic>/runs`); claimed before the others.
 * `retry`: a run that failed or timed out (abort, a Job that ended or vanished without an
   upload, a launch error) is retried `RETRY_AFTER` (10 min) later, as a new row naming the run it
@@ -1016,8 +1021,11 @@ preparation and a queued test run go first, a profile after it. The input is bui
 starts: the company, its order history as of now (at most 300 rows, newest first, with the
 minute-bar moves), the active limits with the newest version's latest check, the check
 thresholds (fixed; the agent cannot change them), the company profile as of now, and its newest
-annual and interim reports (`ORDER_LIMITS_INPUT`, `verdict/prep/README.md`). A company that is
-no longer enabled or registered cancels its run instead.
+annual and interim reports (`ORDER_LIMITS_INPUT`, `verdict/prep/README.md`). The input is built
+while the run is still `queued` (the history may fetch minute bars from saxo-stream for each
+uncached order, which can take minutes), and the run is claimed (`running`, `started_at`) only
+right before its Job is created, so the watcher never closes a run whose input is still being
+built. A company that is no longer enabled or registered cancels its run instead.
 
 **The Job** is the prep image with `ORDER_LIMITS_INPUT` set, agent `order-limits`
 (`infra/agents/order-limits.md`, prompt `verdict/prep/ORDER_LIMITS.md`), the preparation Jobs'
@@ -1027,7 +1035,8 @@ matches. Its environment is exactly `PREP_UPLOAD_URL`, `PREP_UPLOAD_TOKEN`,
 `ORDER_LIMITS_INPUT`, `ORDER_LIMITS_MODEL`, `ORDER_LIMITS_MAX_BUDGET_USD`,
 `ORDER_LIMITS_MAX_TURNS` and `CLAUDE_CODE_OAUTH_TOKEN`. Settings: `ORDER_LIMITS_MODEL` (default
 `PROFILE_STATIC_MODEL`, else `opus`), `ORDER_LIMITS_BUDGET_USD` (5), `ORDER_LIMITS_MAX_TURNS` (60),
-`ORDER_LIMITS_TIMEOUT` (`40m`, the Job's deadline). `OrderLimitWatcher` closes a run whose Job
+`ORDER_LIMITS_TIMEOUT` (`40m`, the Job's deadline). The budget and the turns bound the whole Job:
+a correction run after failed checks gets only what the earlier runs left. `OrderLimitWatcher` closes a run whose Job
 ended without a final upload (`failed`, `timed_out`, `no_upload`, `job_missing`) and deletes the
 Jobs of cancelled runs it still finds.
 
@@ -1056,7 +1065,8 @@ outcome}`, `analyst_order_limit_run_seconds{outcome}`, `analyst_order_limit_queu
 `analyst_order_limit_runs_cancelled_total`, `analyst_order_limit_jobs_started_total`, and per
 company `analyst_order_limit_last_success_timestamp_seconds` and `analyst_order_limit_watched`;
 alert `AnalystOrderLimitsStale` (an enabled company without an override and no successful run
-for 200 days).
+for 200 days; counted from the later of its last success and its last enabling, so a re-enabled
+company gets 200 days again).
 
 **Rollout** takes two steps: release the analyst and the prep image first, and make sure the
 chart points at both before the first company is enabled (an older prep image without
