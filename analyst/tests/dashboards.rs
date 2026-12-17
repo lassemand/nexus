@@ -12,6 +12,8 @@ const PREP: &str =
     include_str!("../../infra/charts/nexus/grafana/templates/dashboard-analyst-prep.yaml");
 const TESTS: &str =
     include_str!("../../infra/charts/nexus/grafana/templates/dashboard-analyst-tests.yaml");
+const ORDERS: &str =
+    include_str!("../../infra/charts/nexus/grafana/templates/dashboard-analyst-orders.yaml");
 
 fn dashboard(template: &str) -> Value {
     let (_, body) = template
@@ -71,6 +73,8 @@ fn plain(sql: &str, test_id: i64) -> String {
     sql.replace("${test_id:sqlstring}", &format!("'{test_id}'"))
         .replace("$image", "'(none)'")
         .replace("$company", "'__all__'")
+        .replace("$decision", "'__all__'")
+        .replace("${limits_company:sqlstring}", "'AAA:XSTO'")
 }
 
 fn queries(dashboard: &Value) -> Vec<(String, String)> {
@@ -317,4 +321,293 @@ async fn order_trades_never_reach_the_report_dashboard(pool: PgPool) {
             );
         }
     }
+}
+
+#[test]
+fn the_orders_dashboard_keeps_in_sample_and_live_apart_and_counts_every_result() {
+    let orders = dashboard(ORDERS);
+    assert_eq!(orders["uid"], "nexus-analyst-orders");
+    let all = queries(&orders);
+    assert!(all.len() >= 14, "{}", all.len());
+    for (title, sql) in &all {
+        let in_sample = sql.contains("order_limit_checks");
+        let live = sql.contains("pnl_pct") || sql.contains("o.bid");
+        assert!(
+            !(in_sample && live),
+            "{title} mixes in-sample checks and live results:\n{sql}"
+        );
+        let aggregates_results = sql.contains("avg(t.pnl_pct)")
+            || sql.contains("avg(b.pnl_pct)")
+            || sql.contains("count(t.pnl_pct)")
+            || sql.contains("avg((o.bid");
+        if aggregates_results {
+            assert!(
+                sql.contains("too few trades to conclude from"),
+                "{title} shows a result without the too-few note"
+            );
+            assert!(
+                sql.contains("status = 'closed'"),
+                "{title} counts trades that are not closed"
+            );
+        }
+    }
+    for panel in orders["panels"].as_array().expect("panels") {
+        if panel["type"] == "row" || panel["type"] == "text" {
+            continue;
+        }
+        let empty = panel["fieldConfig"]["defaults"]["noValue"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !empty.is_empty(),
+            "{} has no empty-state text",
+            panel["title"]
+        );
+    }
+    let names: Vec<&str> = orders["templating"]["list"]
+        .as_array()
+        .expect("variables")
+        .iter()
+        .filter_map(|v| v["name"].as_str())
+        .collect();
+    assert_eq!(names, ["company", "decision", "limits_company"]);
+}
+
+async fn rows_by_title(
+    pool: &PgPool,
+) -> std::collections::BTreeMap<String, Vec<sqlx::postgres::PgRow>> {
+    let mut rows = std::collections::BTreeMap::new();
+    for (title, sql) in queries(&dashboard(ORDERS)) {
+        let found = sqlx::query(&plain(&sql, 0))
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|e| panic!("{title}: {e}\n{sql}"));
+        rows.insert(title, found);
+    }
+    rows
+}
+
+#[sqlx::test]
+async fn every_orders_query_runs_on_an_empty_database(pool: PgPool) {
+    let rows = rows_by_title(&pool).await;
+    let compared = &rows["Bought against not bought"];
+    assert_eq!(compared.len(), 4, "the four decisions, even without trades");
+    for row in compared {
+        assert_eq!(row.get::<i64, _>("trades"), 0);
+        assert_eq!(
+            row.get::<String, _>("note"),
+            "no closed trades in this period"
+        );
+    }
+    assert!(rows["Decisions"].is_empty());
+    assert!(rows["Companies"].is_empty());
+    assert!(rows["Versions of the chosen company"].is_empty());
+}
+
+async fn seed_orders(pool: &PgPool) {
+    for (ticker, enabled, declined) in [
+        ("AAA", true, false),
+        ("BBB", true, false),
+        ("CCC", true, false),
+        ("DDD", true, true),
+        ("OFF", false, false),
+    ] {
+        sqlx::query(
+            "INSERT INTO order_companies (ticker, exchange_mic, enabled, enabled_at, updated_at,
+                 disabled_reason, declined_at, declined_reason)
+             VALUES ($1, 'XSTO', $2, now() - interval '10 days', now(), CASE WHEN $2 THEN NULL ELSE 'owner' END,
+                     CASE WHEN $3 THEN now() END, CASE WHEN $3 THEN 'orders of every size moved both ways' END)",
+        )
+        .bind(ticker)
+        .bind(enabled)
+        .bind(declined)
+        .execute(pool)
+        .await
+        .expect("company");
+    }
+    let version = |ticker: &str, status: &str| {
+        let ticker = ticker.to_owned();
+        let status = status.to_owned();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, currency,
+                     min_firm_value, hold_minutes, rationale, sources, proposed_by, created_at, status,
+                     status_changed_at)
+                 VALUES ($1, 'XSTO', 1, 'agent', 'SEK', 50000000, 120, 'ten per cent of revenue',
+                         '[\"https://example.com/ar\"]', 'order-limits run 1', now() - interval '3 days', $2,
+                         now() - interval '3 days')
+                 RETURNING id",
+            )
+            .bind(ticker)
+            .bind(status)
+            .fetch_one(pool)
+            .await
+            .expect("version")
+        }
+    };
+    let check = |version_id: i64, outcome: &str, with_value: i32, failed: Vec<String>| {
+        let outcome = outcome.to_owned();
+        async move {
+            sqlx::query(
+                "INSERT INTO order_limit_checks (version_id, checked_at, outcome, orders_total,
+                     orders_with_value, orders_bought, bar_orders, moves, mean_move_pct, unconverted,
+                     checks, failed)
+                 VALUES ($1, now() - interval '3 days', $2, $3, $3, 5, 0, 5, 2.6, 0, '[]', $4)",
+            )
+            .bind(version_id)
+            .bind(outcome)
+            .bind(with_value)
+            .bind(failed)
+            .execute(pool)
+            .await
+            .expect("check");
+        }
+    };
+    let active = version("AAA", "active").await;
+    check(active, "passed", 6, Vec::new()).await;
+    let few = version("BBB", "rejected").await;
+    check(few, "insufficient_history", 2, vec!["past_orders".into()]).await;
+    sqlx::query(
+        "INSERT INTO order_limit_runs (ticker, exchange_mic, trigger, status, queued_at, started_at,
+             run_after, upload_token_hash)
+         VALUES ('CCC', 'XSTO', 'enabled', 'queued', now(), now(), now(), NULL)",
+    )
+    .execute(pool)
+    .await
+    .expect("run");
+    for (i, (decision, value, pnl, status)) in [
+        ("buy", Some("60000000"), Some("2.5"), "closed"),
+        ("buy", Some("120000000"), Some("-1.0"), "closed"),
+        ("buy", Some("55000000"), None, "open"),
+        ("no_buy", Some("20000000"), Some("0.5"), "closed"),
+        ("undetermined", None, Some("1.0"), "closed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO order_decisions (news_id, ticker, exchange_mic, title, url, published_at,
+                 received_at, decided_at, decision, reason, kind, value_amount, value_currency,
+                 limit_value, limit_currency, converted_value, evidence)
+             VALUES ($1, 'AAA', 'XSTO', 'AAA wins an order', 'https://mfn.se/a/aaa/' || $1,
+                     now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour',
+                     $2, 'reason', 'firm', $3::numeric, 'SEK', 50000000, 'SEK', $3::numeric,
+                     'The order is worth 60 MSEK.')
+             RETURNING id",
+        )
+        .bind(format!("n{i}"))
+        .bind(decision)
+        .bind(value)
+        .fetch_one(pool)
+        .await
+        .expect("decision");
+        let trade: i64 = sqlx::query_scalar(
+            "INSERT INTO sim_trades (order_decision_id, ticker, exchange_mic, decision, shadow,
+                 published_at, hold_minutes, status, entry_at, entry_ask, exit_bid, pnl_pct)
+             VALUES ($1, 'AAA', 'XSTO', $2, $2 <> 'buy', now() - interval '1 hour', 120, $3,
+                     now() - interval '59 minutes', 100, 100 + coalesce($4::numeric, 0), $4::numeric)
+             RETURNING id",
+        )
+        .bind(id)
+        .bind(decision)
+        .bind(status)
+        .bind(pnl)
+        .fetch_one(pool)
+        .await
+        .expect("trade");
+        sqlx::query(
+            "INSERT INTO sim_observations (trade_id, horizon, scheduled_at, bid, status)
+             VALUES ($1, '5m', now(), 101, 'ok')",
+        )
+        .bind(trade)
+        .execute(pool)
+        .await
+        .expect("observation");
+    }
+}
+
+#[sqlx::test]
+async fn the_orders_dashboard_shows_seeded_companies_decisions_and_results(pool: PgPool) {
+    seed_orders(&pool).await;
+    let rows = rows_by_title(&pool).await;
+
+    let companies = &rows["Companies"];
+    let by_company = |name: &str| {
+        companies
+            .iter()
+            .find(|r| r.get::<String, _>("company") == name)
+            .unwrap_or_else(|| panic!("{name} is listed"))
+    };
+    let aaa = by_company("AAA:XSTO");
+    assert_eq!(aaa.get::<String, _>("state"), "active");
+    assert_eq!(aaa.get::<String, _>("firm_limit"), "50000000.0000");
+    assert_eq!(aaa.get::<String, _>("framework_limit"), "never");
+    assert_eq!(aaa.get::<String, _>("set_by"), "agent (order-limits run 1)");
+    assert_eq!(aaa.get::<Option<i32>, _>("past_orders_used"), Some(6));
+    assert_eq!(aaa.get::<Option<String>, _>("why_not_trading"), None);
+    assert_eq!(
+        by_company("BBB:XSTO").get::<String, _>("why_not_trading"),
+        "too few past orders (2 with a value)"
+    );
+    assert_eq!(
+        by_company("CCC:XSTO")
+            .get::<String, _>("why_not_trading")
+            .split(" (")
+            .next(),
+        Some("waiting for setup run 1")
+    );
+    assert_eq!(
+        by_company("DDD:XSTO").get::<String, _>("why_not_trading"),
+        "no limits proposed: orders of every size moved both ways"
+    );
+    assert_eq!(by_company("OFF:XSTO").get::<String, _>("state"), "disabled");
+
+    let decisions = &rows["Decisions"];
+    assert_eq!(decisions.len(), 5);
+    let unread = decisions
+        .iter()
+        .find(|r| r.get::<String, _>("decision") == "undetermined")
+        .expect("undetermined");
+    assert_eq!(unread.get::<String, _>("value"), "not read");
+    assert!(unread
+        .get::<String, _>("url")
+        .starts_with("https://mfn.se/a/aaa/"));
+    let open = decisions
+        .iter()
+        .find(|r| r.get::<String, _>("result") == "open")
+        .expect("an open trade shows its status");
+    assert_eq!(open.get::<String, _>("decision"), "buy");
+
+    let compared = &rows["Bought against not bought"];
+    let buy = &compared[0];
+    assert_eq!(buy.get::<String, _>("decision"), "buy");
+    assert_eq!(
+        buy.get::<i64, _>("trades"),
+        2,
+        "the open trade is not counted"
+    );
+    assert_eq!(
+        buy.get::<String, _>("note"),
+        "too few trades to conclude from (2)"
+    );
+    assert_eq!(
+        buy.get::<Option<rust_decimal::Decimal>, _>("hit_rate_pct"),
+        Some(rust_decimal::Decimal::from(50)),
+        "one of the two closed buys gained"
+    );
+
+    let without = &rows["Trades without a result"];
+    assert_eq!(without.len(), 1);
+    assert_eq!(without[0].get::<String, _>("status"), "open");
+
+    let moves = &rows["Mean move at each observation time"];
+    assert!(moves.iter().any(|r| r.get::<String, _>("horizon") == "5m"));
+
+    let versions = &rows["Versions of the chosen company"];
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].get::<String, _>("check_outcome"), "passed");
+    assert_eq!(
+        versions[0].get::<Option<i32>, _>("in_sample_orders"),
+        Some(6)
+    );
 }

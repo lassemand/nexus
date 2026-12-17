@@ -231,6 +231,7 @@ fn announcement(
         exchange_mic: mic.into(),
         lang: lang.into(),
         title,
+        url: None,
         text,
         published_at: at - ChronoDuration::milliseconds(800),
         home_currency: Some(Currency::SEK),

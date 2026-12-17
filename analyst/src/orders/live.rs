@@ -117,6 +117,8 @@ pub struct OrderInput {
     pub lang: String,
     /// The title (`SpecialEvent.description`).
     pub title: String,
+    /// The release's URL (`SpecialEvent.url`), when the event carried one.
+    pub url: Option<String>,
     /// The body (`SpecialEvent.text`).
     pub text: String,
     /// When MFN published it.
@@ -167,6 +169,7 @@ pub fn classify(event: &SpecialEvent, book: &LimitsBook) -> OrderClassified {
         exchange_mic: mic.to_owned(),
         lang: event.lang.trim().to_owned(),
         title: event.description.clone(),
+        url: Some(event.url.trim().to_owned()).filter(|u| !u.is_empty()),
         text: event.text.clone(),
         published_at,
         home_currency,
@@ -186,6 +189,8 @@ pub struct NewOrderDecision {
     pub lang: String,
     /// The title.
     pub title: String,
+    /// The release's URL, for the dashboard's link.
+    pub url: Option<String>,
     /// When MFN published it.
     pub published_at: DateTime<Utc>,
     /// When the analyst consumed it.
@@ -304,9 +309,9 @@ const INSERT_DECISION: &str = "INSERT INTO order_decisions
      (news_id, ticker, exchange_mic, lang, title, published_at, received_at, decided_at, decision,
       reason, kind, value_amount, value_currency, parse_reason, evidence, limit_version_id,
       limit_version, limit_currency, limit_value, converted_value, fx_rate, fx_rate_as_of,
-      fx_rate_source, hold_minutes, language_version_of, trace_id)
+      fx_rate_source, hold_minutes, language_version_of, trace_id, url)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
-             $20, $21, $22, $23, $24, $25, $26)
+             $20, $21, $22, $23, $24, $25, $26, $27)
      ON CONFLICT (news_id) DO NOTHING RETURNING id";
 
 fn bind_decision<'q>(
@@ -346,6 +351,7 @@ fn bind_decision<'q>(
         .bind(d.hold_minutes)
         .bind(language_version_of)
         .bind(&d.trace_id)
+        .bind(&d.url)
 }
 
 #[async_trait]
@@ -770,6 +776,7 @@ impl OrderProcessor {
             exchange_mic: input.exchange_mic.clone(),
             lang: input.lang.clone(),
             title: input.title.clone(),
+            url: input.url.clone(),
             published_at: input.published_at,
             received_at: receipt.at,
             decided_at,
@@ -919,6 +926,7 @@ impl OrderProcessor {
                             });
                         }
                         metrics::order_decision(decision.decision.as_str());
+                        metrics::order_value(decision.value.is_some());
                         OrderProcessed::Decided(decision.decision)
                     }
                     Ok(Stored::Duplicate) => {
@@ -1039,6 +1047,7 @@ mod tests {
             exchange_mic: "XSTO".into(),
             lang: lang.into(),
             title: String::new(),
+            url: None,
             text: String::new(),
             published_at: at(s),
             home_currency: Some(Currency::SEK),
@@ -1241,6 +1250,15 @@ mod tests {
             OrderClassified::Process(input) => {
                 assert_eq!(input.title, "AAA erhåller order värd 20 MSEK");
                 assert_eq!(input.home_currency, Some(Currency::SEK));
+                assert_eq!(input.url, None, "an event without a URL");
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut linked = event("company_announcement", "mfn", "AAA");
+        linked.url = " https://mfn.se/a/aaa/order ".into();
+        match classify(&linked, &book) {
+            OrderClassified::Process(input) => {
+                assert_eq!(input.url.as_deref(), Some("https://mfn.se/a/aaa/order"));
             }
             other => panic!("{other:?}"),
         }

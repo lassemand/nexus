@@ -1,0 +1,1116 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dashboard-analyst-orders
+  namespace: nexus
+  annotations:
+    grafana_folder: Nexus
+  labels:
+    grafana_dashboard: "1"
+data:
+  analyst-orders.json: |
+    {
+      "uid": "nexus-analyst-orders",
+      "title": "Order announcements",
+      "description": "Simulated trading on order announcements: the enabled companies and their limits, each decision and why, and whether bought orders do better than those not bought. Reads the analyst database. Simulated, per share, without fees; nothing is bought for real.",
+      "tags": [
+        "nexus",
+        "analyst",
+        "orders"
+      ],
+      "timezone": "browser",
+      "time": {
+        "from": "now-30d",
+        "to": "now"
+      },
+      "refresh": "30s",
+      "schemaVersion": 39,
+      "links": [
+        {
+          "title": "Analyst",
+          "type": "link",
+          "url": "/d/nexus-analyst",
+          "icon": "dashboard"
+        },
+        {
+          "title": "Analyst results",
+          "type": "link",
+          "url": "/d/nexus-analyst-results",
+          "icon": "dashboard"
+        }
+      ],
+      "templating": {
+        "list": [
+          {
+            "name": "company",
+            "label": "Company",
+            "type": "query",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "analyst-postgres"
+            },
+            "query": "SELECT ticker || ':' || exchange_mic FROM order_companies ORDER BY 1",
+            "definition": "SELECT ticker || ':' || exchange_mic FROM order_companies ORDER BY 1",
+            "refresh": 2,
+            "sort": 1,
+            "multi": true,
+            "includeAll": true,
+            "options": [],
+            "current": {
+              "selected": true,
+              "text": [
+                "All"
+              ],
+              "value": [
+                "$__all"
+              ]
+            },
+            "allValue": "'__all__'"
+          },
+          {
+            "name": "decision",
+            "label": "Decision",
+            "type": "query",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "analyst-postgres"
+            },
+            "query": "SELECT unnest(ARRAY['buy', 'no_buy', 'undetermined', 'no_limits', 'stale', 'language_version'])",
+            "definition": "SELECT unnest(ARRAY['buy', 'no_buy', 'undetermined', 'no_limits', 'stale', 'language_version'])",
+            "refresh": 1,
+            "sort": 0,
+            "multi": true,
+            "includeAll": true,
+            "options": [],
+            "current": {
+              "selected": true,
+              "text": [
+                "All"
+              ],
+              "value": [
+                "$__all"
+              ]
+            },
+            "allValue": "'__all__'"
+          },
+          {
+            "name": "limits_company",
+            "label": "Limits of",
+            "type": "query",
+            "datasource": {
+              "type": "grafana-postgresql-datasource",
+              "uid": "analyst-postgres"
+            },
+            "query": "SELECT ticker || ':' || exchange_mic FROM order_companies ORDER BY 1",
+            "definition": "SELECT ticker || ':' || exchange_mic FROM order_companies ORDER BY 1",
+            "refresh": 2,
+            "sort": 1,
+            "multi": false,
+            "includeAll": false,
+            "options": []
+          }
+        ]
+      },
+      "panels": [
+        {
+          "type": "text",
+          "title": "Simulated, per share, without fees",
+          "id": 1,
+          "targets": [],
+          "gridPos": {
+            "x": 0,
+            "y": 0,
+            "w": 24,
+            "h": 4
+          },
+          "options": {
+            "mode": "markdown",
+            "content": "**Simulated trades, per share, without fees. Nothing is bought for real.**\n\nWhen a company enabled for order trading announces an order, plain code compares the value the parser read with the company's active limits and simulates buying the share (`buy`) or what buying would have given (`no_buy`, `undetermined`, `no_limits`: shadow trades, the honest test of the limits). Entry at the ask, exit at the bid after the limits' hold. **In-sample** figures come from choosing the limits on the company's past orders and are no forecast; **live** results are the simulated trades of new announcements. The two are never shown in the same panel. Enable companies and set limits with `nexus orders`."
+          },
+          "datasource": {
+            "type": "datasource",
+            "uid": "-- Grafana --"
+          },
+          "fieldConfig": {
+            "defaults": {},
+            "overrides": []
+          }
+        },
+        {
+          "type": "row",
+          "title": "Overview",
+          "id": 2,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 4,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "stat",
+          "title": "Enabled companies",
+          "id": 3,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT count(*) AS enabled FROM order_companies c WHERE c.enabled"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No company is enabled"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 5,
+            "w": 4,
+            "h": 4
+          },
+          "description": "Companies enabled for simulated order trading.",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "value",
+            "colorMode": "none",
+            "graphMode": "none"
+          }
+        },
+        {
+          "type": "stat",
+          "title": "With active limits",
+          "id": 4,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT count(*) AS with_limits FROM order_companies c WHERE c.enabled AND EXISTS (SELECT 1 FROM order_limit_versions v WHERE v.ticker = c.ticker AND v.exchange_mic = c.exchange_mic AND v.status = 'active')"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No company has active limits"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 4,
+            "y": 5,
+            "w": 4,
+            "h": 4
+          },
+          "description": "Enabled companies with active limits (the agent's or the owner's): only these can buy.",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "",
+              "values": false
+            },
+            "textMode": "value",
+            "colorMode": "none",
+            "graphMode": "none"
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Orders and buys",
+          "id": 5,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT count(*) FILTER (WHERE d.decision <> 'language_version') AS orders, count(*) FILTER (WHERE d.decision = 'buy') AS buys FROM order_decisions d WHERE $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No orders announced in this period"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 8,
+            "y": 5,
+            "w": 5,
+            "h": 4
+          },
+          "description": "Order announcements decided in the period (language versions of one announcement count once) and how many were bought.",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "/.*/",
+              "values": false
+            },
+            "textMode": "value_and_name",
+            "colorMode": "none",
+            "graphMode": "none"
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Live result of buys",
+          "id": 6,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT round(avg(t.pnl_pct), 3) AS mean_pct, percentile_disc(0.5) WITHIN GROUP (ORDER BY t.pnl_pct) AS median_pct, count(t.pnl_pct) AS trades, CASE WHEN count(t.pnl_pct) = 0 THEN 'no closed trades in this period' WHEN count(t.pnl_pct) < 10 THEN 'too few trades to conclude from (' || count(t.pnl_pct) || ')' ELSE 'n = ' || count(t.pnl_pct) END AS note FROM order_decisions d JOIN sim_trades t ON t.order_decision_id = d.id WHERE t.status = 'closed' AND $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) AND d.decision = 'buy'"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No closed buys in this period",
+              "unit": "none"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 13,
+            "y": 5,
+            "w": 6,
+            "h": 4
+          },
+          "description": "Live: the closed simulated trades of buys in the period, per share, without fees, in percent. Open and failed trades are not counted (see Trades without a result).",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "/.*/",
+              "values": false
+            },
+            "textMode": "value_and_name",
+            "colorMode": "none",
+            "graphMode": "none"
+          }
+        },
+        {
+          "type": "stat",
+          "title": "Value not read",
+          "id": 7,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT round(100.0 * count(*) FILTER (WHERE d.value_amount IS NULL) / nullif(count(*), 0), 1) AS unread_pct, count(*) AS orders FROM order_decisions d WHERE d.decision NOT IN ('language_version') AND $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No orders announced in this period"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 19,
+            "y": 5,
+            "w": 5,
+            "h": 4
+          },
+          "description": "Share of the period's order announcements whose value the parser could not read (decided undetermined, or no_limits without a value). Alert AnalystOrderValuesUnread: over half of at least 10 in 7 days.",
+          "options": {
+            "reduceOptions": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "fields": "/.*/",
+              "values": false
+            },
+            "textMode": "value_and_name",
+            "colorMode": "none",
+            "graphMode": "none"
+          }
+        },
+        {
+          "type": "row",
+          "title": "Companies",
+          "id": 8,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 9,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "table",
+          "title": "Companies",
+          "id": 9,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "WITH n AS (SELECT DISTINCT ON (v.ticker, v.exchange_mic) v.ticker, v.exchange_mic, v.id, v.created_at FROM order_limit_versions v ORDER BY v.ticker, v.exchange_mic, v.version DESC), a AS (SELECT v.ticker, v.exchange_mic, v.id, v.version, v.origin, v.currency, v.min_firm_value, v.min_framework_value, v.hold_minutes, v.proposed_by, v.created_at FROM order_limit_versions v WHERE v.status = 'active'), k AS (SELECT DISTINCT ON (ch.version_id) ch.version_id, ch.outcome, ch.orders_with_value, ch.mean_move_pct, ch.failed FROM order_limit_checks ch ORDER BY ch.version_id, ch.checked_at DESC, ch.id DESC), r AS (SELECT DISTINCT ON (q.ticker, q.exchange_mic) q.ticker, q.exchange_mic, q.id, q.status FROM order_limit_runs q WHERE q.status IN ('queued', 'running') ORDER BY q.ticker, q.exchange_mic, q.id DESC), s AS (SELECT c.ticker, c.exchange_mic, c.enabled, c.disabled_reason, c.declined_reason, a.id AS active_id, a.origin, a.currency, a.min_firm_value, a.min_framework_value, a.hold_minutes, a.proposed_by, a.created_at AS active_since, ak.orders_with_value, ak.mean_move_pct, nk.outcome AS newest_outcome, nk.orders_with_value AS newest_orders, nk.failed AS newest_failed, r.id AS run_id, r.status AS run_status, (c.declined_at IS NOT NULL AND (n.created_at IS NULL OR c.declined_at >= n.created_at)) AS declined FROM order_companies c LEFT JOIN a ON a.ticker = c.ticker AND a.exchange_mic = c.exchange_mic LEFT JOIN n ON n.ticker = c.ticker AND n.exchange_mic = c.exchange_mic LEFT JOIN k ak ON ak.version_id = a.id LEFT JOIN k nk ON nk.version_id = n.id LEFT JOIN r ON r.ticker = c.ticker AND r.exchange_mic = c.exchange_mic WHERE (c.ticker || ':' || c.exchange_mic IN ($company) OR '__all__' IN ($company))) SELECT s.ticker || ':' || s.exchange_mic AS company, CASE WHEN NOT s.enabled THEN 'disabled' WHEN s.origin = 'override' THEN 'override' WHEN s.active_id IS NOT NULL THEN 'active' WHEN s.declined THEN 'declined' WHEN s.newest_outcome IS NULL THEN 'no_limits' WHEN s.newest_outcome = 'insufficient_history' THEN 'insufficient_history' ELSE 'rejected' END AS state, s.min_firm_value::text AS firm_limit, CASE WHEN s.active_id IS NULL THEN NULL ELSE coalesce(s.min_framework_value::text, 'never') END AS framework_limit, s.currency, s.hold_minutes, CASE s.origin WHEN 'override' THEN 'owner' WHEN 'agent' THEN 'agent' || coalesce(' (' || s.proposed_by || ')', '') END AS set_by, round(extract(epoch FROM now() - s.active_since) / 86400, 1) AS age_days, s.orders_with_value AS past_orders_used, s.mean_move_pct AS in_sample_mean_pct, CASE WHEN NOT s.enabled THEN 'disabled' || coalesce(' (' || s.disabled_reason || ')', '') WHEN s.active_id IS NOT NULL THEN NULL WHEN s.declined THEN 'no limits proposed: ' || coalesce(s.declined_reason, 'no reason given') WHEN s.run_id IS NOT NULL THEN 'waiting for setup run ' || s.run_id || ' (' || s.run_status || ')' WHEN s.newest_outcome = 'insufficient_history' THEN 'too few past orders (' || s.newest_orders || ' with a value)' WHEN s.newest_outcome IS NOT NULL THEN 'checks failed: ' || array_to_string(s.newest_failed, ', ') ELSE 'no limits yet' END AS why_not_trading FROM s ORDER BY s.enabled DESC, company"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No company was ever enabled; enable one with nexus orders enable <TICKER>"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "in_sample_mean_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  },
+                  {
+                    "id": "displayName",
+                    "value": "in-sample mean % (choosing the limits)"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hold_minutes"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "m"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "why_not_trading"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 360
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 10,
+            "w": 24,
+            "h": 8
+          },
+          "description": "One row per company ever enabled. Limits are the active version's (amounts in whole units of the currency; framework 'never': framework agreements are not bought), hold in trading minutes, set by the agent (with its setup run) or the owner, age in days. past_orders_used and in_sample_mean_pct come from choosing the limits on the company's own past orders: **in-sample**, no forecast; live results are in \"Do the limits work?\". why_not_trading is empty while the company trades."
+        },
+        {
+          "type": "row",
+          "title": "Decisions",
+          "id": 10,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 18,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "table",
+          "title": "Decisions",
+          "id": 11,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT d.published_at AS time, d.ticker || ':' || d.exchange_mic AS company, d.title, to_jsonb(d)->>'url' AS url, d.kind, CASE WHEN d.value_amount IS NULL THEN 'not read' ELSE d.value_amount::text || ' ' || d.value_currency END AS value, CASE WHEN d.limit_value IS NULL THEN NULL ELSE d.limit_value::text || ' ' || d.limit_currency END AS \"limit\", d.decision, d.reason, d.evidence, CASE WHEN t.id IS NULL THEN 'no trade' WHEN t.status = 'closed' THEN t.pnl_pct::text || ' %' ELSE t.status END AS result, CASE WHEN t.entry_at IS NULL THEN NULL ELSE round(extract(epoch FROM t.entry_at - d.published_at), 1) END AS seconds_to_entry FROM order_decisions d LEFT JOIN sim_trades t ON t.order_decision_id = d.id WHERE $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (d.decision IN ($decision) OR '__all__' IN ($decision)) ORDER BY d.published_at DESC LIMIT 500"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No orders announced in this period"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "title"
+                },
+                "properties": [
+                  {
+                    "id": "links",
+                    "value": [
+                      {
+                        "title": "Open the release",
+                        "url": "${__data.fields.url}",
+                        "targetBlank": true
+                      }
+                    ]
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 320
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "url"
+                },
+                "properties": [
+                  {
+                    "id": "custom.hidden",
+                    "value": true
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "evidence"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "seconds_to_entry"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "s"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 19,
+            "w": 24,
+            "h": 12
+          },
+          "description": "One row per order announcement, newest first: the value the parser read (or 'not read'), the limit it was compared with, the decision and its reason, and the evidence sentence the value was read from. result is the simulated trade's pnl_pct once closed (per share, no fees; for no_buy, undetermined and no_limits a shadow trade), else its status. seconds_to_entry runs from MFN's publication to the entry quote. Click a title to open the release."
+        },
+        {
+          "type": "row",
+          "title": "Do the limits work? (live, closed simulated trades)",
+          "id": 12,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 31,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "table",
+          "title": "Bought against not bought",
+          "id": 13,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "WITH t AS (SELECT d.decision, t.pnl_pct FROM order_decisions d JOIN sim_trades t ON t.order_decision_id = d.id WHERE t.status = 'closed' AND $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))) SELECT k.decision, count(t.pnl_pct) AS trades, round(avg(t.pnl_pct), 3) AS mean_pct, percentile_disc(0.5) WITHIN GROUP (ORDER BY t.pnl_pct) AS median_pct, round(100.0 * count(*) FILTER (WHERE t.pnl_pct > 0) / nullif(count(t.pnl_pct), 0), 1) AS hit_rate_pct, CASE WHEN count(t.pnl_pct) = 0 THEN 'no closed trades in this period' WHEN count(t.pnl_pct) < 10 THEN 'too few trades to conclude from (' || count(t.pnl_pct) || ')' ELSE 'n = ' || count(t.pnl_pct) END AS note FROM (VALUES ('buy', 1), ('no_buy', 2), ('undetermined', 3), ('no_limits', 4)) k(decision, pos) LEFT JOIN t ON t.decision = k.decision GROUP BY k.decision, k.pos ORDER BY k.pos"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No closed trades in this period"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "mean_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "median_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hit_rate_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 32,
+            "w": 12,
+            "h": 7
+          },
+          "description": "Live only: closed simulated trades of the period by decision, per share, no fees. The limits work when buy does better than no_buy. hit_rate_pct is the share of trades with pnl_pct above 0. Below 10 trades the note says the number is too small to conclude from."
+        },
+        {
+          "type": "table",
+          "title": "By how many times the limit the order was",
+          "id": 14,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "WITH t AS (SELECT d.converted_value / nullif(d.limit_value, 0) AS ratio, t.pnl_pct FROM order_decisions d JOIN sim_trades t ON t.order_decision_id = d.id WHERE t.status = 'closed' AND $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (d.decision IN ($decision) OR '__all__' IN ($decision))), b AS (SELECT CASE WHEN t.ratio IS NULL THEN 'no value or no limit' WHEN t.ratio < 0.5 THEN 'under 0.5x' WHEN t.ratio < 1 THEN '0.5x to 1x' WHEN t.ratio < 2 THEN '1x to 2x' WHEN t.ratio < 5 THEN '2x to 5x' ELSE '5x and more' END AS bucket, t.pnl_pct FROM t) SELECT k.bucket AS times_the_limit, count(b.pnl_pct) AS trades, round(avg(b.pnl_pct), 3) AS mean_pct, percentile_disc(0.5) WITHIN GROUP (ORDER BY b.pnl_pct) AS median_pct, round(100.0 * count(*) FILTER (WHERE b.pnl_pct > 0) / nullif(count(b.pnl_pct), 0), 1) AS hit_rate_pct, CASE WHEN count(b.pnl_pct) = 0 THEN 'no closed trades in this period' WHEN count(b.pnl_pct) < 10 THEN 'too few trades to conclude from (' || count(b.pnl_pct) || ')' ELSE 'n = ' || count(b.pnl_pct) END AS note FROM (VALUES ('under 0.5x', 1), ('0.5x to 1x', 2), ('1x to 2x', 3), ('2x to 5x', 4), ('5x and more', 5), ('no value or no limit', 6)) k(bucket, pos) LEFT JOIN b ON b.bucket = k.bucket GROUP BY k.bucket, k.pos ORDER BY k.pos"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No closed trades in this period"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "mean_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "median_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "hit_rate_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 32,
+            "w": 12,
+            "h": 7
+          },
+          "description": "Live only: closed simulated trades by the order's value (converted to the limits' currency) divided by the limit it was compared with. Orders at 1x and above were bought. Decision filter applies."
+        },
+        {
+          "type": "table",
+          "title": "Mean move at each observation time",
+          "id": 15,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT o.horizon, CASE WHEN d.decision = 'buy' THEN 'bought' ELSE 'not bought' END AS decisions, count(*) AS trades, round(avg((o.bid - t.entry_ask) / t.entry_ask * 100), 3) AS mean_move_pct, CASE WHEN count(*) = 0 THEN 'no closed trades in this period' WHEN count(*) < 10 THEN 'too few trades to conclude from (' || count(*) || ')' ELSE 'n = ' || count(*) END AS note FROM order_decisions d JOIN sim_trades t ON t.order_decision_id = d.id AND t.status = 'closed' AND t.entry_ask > 0 JOIN sim_observations o ON o.trade_id = t.id AND o.status = 'ok' AND o.bid IS NOT NULL WHERE $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (d.decision IN ($decision) OR '__all__' IN ($decision)) GROUP BY o.horizon, 2 ORDER BY array_position(ARRAY['1m', '5m', '15m', '30m', '60m', 'close', 'hold'], o.horizon), 2"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No closed trades with observations in this period"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "mean_move_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 39,
+            "w": 12,
+            "h": 8
+          },
+          "description": "Live only: the bid at each observation time after entry against the entry ask, in percent, for closed simulated trades, bought against not bought (shadow)."
+        },
+        {
+          "type": "table",
+          "title": "Trades without a result",
+          "id": 16,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT d.decision, t.status, count(*) AS trades FROM order_decisions d JOIN sim_trades t ON t.order_decision_id = d.id WHERE t.status <> 'closed' AND $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1, 2 ORDER BY 3 DESC"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "Every trade in this period has a result"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 39,
+            "w": 12,
+            "h": 8
+          },
+          "description": "Simulated trades that have no result (yet), by decision and status: open or pending ones, and ones that found no quote, missed their exit or hit an unknown calendar. They are not in the results above."
+        },
+        {
+          "type": "row",
+          "title": "Limits over time (variable limits_company)",
+          "id": 17,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 47,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "table",
+          "title": "Versions of the chosen company",
+          "id": 18,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT v.version, v.created_at AS created, v.origin, v.status, v.currency, v.min_firm_value::text AS min_firm_value, coalesce(v.min_framework_value::text, 'never') AS min_framework_value, v.hold_minutes, v.fx_rates::text AS fx_rates, v.rationale, v.sources::text AS sources, v.proposed_by, k.outcome AS check_outcome, k.orders_with_value AS in_sample_orders, k.orders_bought AS in_sample_bought, k.mean_move_pct AS in_sample_mean_pct, k.median_move_pct AS in_sample_median_pct, array_to_string(k.failed, ', ') AS failed_checks FROM order_limit_versions v LEFT JOIN LATERAL (SELECT ch.outcome, ch.orders_with_value, ch.orders_bought, ch.mean_move_pct, ch.median_move_pct, ch.failed FROM order_limit_checks ch WHERE ch.version_id = v.id ORDER BY ch.checked_at DESC, ch.id DESC LIMIT 1) k ON true WHERE v.ticker || ':' || v.exchange_mic = ${limits_company:sqlstring} ORDER BY v.version DESC"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "This company has no limits yet"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "rationale"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  },
+                  {
+                    "id": "custom.width",
+                    "value": 360
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "sources"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "fx_rates"
+                },
+                "properties": [
+                  {
+                    "id": "custom.inspect",
+                    "value": true
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "in_sample_mean_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "in_sample_median_pct"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "percent"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 48,
+            "w": 24,
+            "h": 9
+          },
+          "description": "Every version of the chosen company's limits, newest first: who set it, why (the agent's rationale and its sources), and its latest check. The in_sample_* columns come from replaying the limits over the history they were chosen on: **in-sample**, no forecast."
+        },
+        {
+          "type": "row",
+          "title": "Operations",
+          "id": 19,
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 57,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "type": "timeseries",
+          "title": "Publication to decision",
+          "id": 20,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "histogram_quantile(0.5, sum by (le) (rate(analyst_order_publish_to_decision_seconds_bucket{job=\"analyst\"}[$__rate_interval])))",
+              "legendFormat": "p50"
+            },
+            {
+              "refId": "B",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "histogram_quantile(0.99, sum by (le) (rate(analyst_order_publish_to_decision_seconds_bucket{job=\"analyst\"}[$__rate_interval])))",
+              "legendFormat": "p99"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "noValue": "No orders in this period"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 0,
+            "y": 58,
+            "w": 6,
+            "h": 7
+          },
+          "description": "From MFN's publication of an order announcement to its decision (analyst_order_publish_to_decision_seconds)."
+        },
+        {
+          "type": "timeseries",
+          "title": "Receipt to entry (entered at once)",
+          "id": 21,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "histogram_quantile(0.5, sum by (le) (rate(analyst_order_receipt_to_entry_seconds_bucket{job=\"analyst\"}[$__rate_interval])))",
+              "legendFormat": "p50"
+            },
+            {
+              "refId": "B",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "histogram_quantile(0.99, sum by (le) (rate(analyst_order_receipt_to_entry_seconds_bucket{job=\"analyst\"}[$__rate_interval])))",
+              "legendFormat": "p99"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "noValue": "No orders in this period"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 6,
+            "y": 58,
+            "w": 6,
+            "h": 7
+          },
+          "description": "From consuming the message to the entry quote, for entries read from the quote book at once (inside trading hours, healthy stream). Budget 50 ms at p99; alert AnalystOrderEntrySlow over 1 s. The top bucket is 1 s, so the p99 line cannot show more."
+        },
+        {
+          "type": "barchart",
+          "title": "Setup runs by outcome",
+          "id": 22,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT r.status AS outcome, count(*) AS runs FROM order_limit_runs r WHERE $__timeFilter(r.queued_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1 ORDER BY 2 DESC"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No setup runs in this period"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 12,
+            "y": 58,
+            "w": 6,
+            "h": 7
+          },
+          "description": "Order-limit setup runs queued in the period, by their status now (queued and running included).",
+          "options": {
+            "legend": {
+              "showLegend": false
+            }
+          }
+        },
+        {
+          "type": "table",
+          "title": "Trades by status",
+          "id": 23,
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "analyst-postgres"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "grafana-postgresql-datasource",
+                "uid": "analyst-postgres"
+              },
+              "format": "table",
+              "rawQuery": true,
+              "editorMode": "code",
+              "rawSql": "SELECT t.status, CASE WHEN t.shadow THEN 'shadow' ELSE 'bought' END AS kind, count(*) AS trades FROM order_decisions d JOIN sim_trades t ON t.order_decision_id = d.id WHERE $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) GROUP BY 1, 2 ORDER BY 3 DESC"
+            }
+          ],
+          "fieldConfig": {
+            "defaults": {
+              "noValue": "No simulated trades in this period"
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "x": 18,
+            "y": 58,
+            "w": 6,
+            "h": 7
+          },
+          "description": "Every simulated order trade of the period by status, bought or shadow."
+        }
+      ]
+    }
