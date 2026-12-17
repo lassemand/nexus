@@ -994,6 +994,20 @@ known limits and counts `analyst_order_limits_reload_failures_total`.
 * `GET /orders/listings/<ticker>`: the registered listings of a ticker, case-insensitive
   (`{"listings": [{ticker, exchange_mic}]}`), to resolve a ticker without `--mic`.
 * `GET /orders/status`: `{"paused_until"}`, the end of the shared Claude pause while one runs.
+* `POST /orders/companies/<ticker>/<mic>/walk-forward` with `{"from": "YYYY-MM-DD" or RFC 3339,
+  "limits": {currency, min_firm_value, min_framework_value?, hold_minutes, fx_rates?}}`: the
+  **walk-forward check** (NEX-354, `src/orders/walkforward.rs`): the limits applied to the
+  orders the company announced after `from`, where they were not chosen from. It returns the
+  checks on the history up to the date (in-sample, labelled), the number, mean, median and hit
+  rate of the later orders bought, not bought and undetermined (a note below 10), one line per
+  later order with where its move comes from (minute bars at the hold's horizon, simulated as the
+  test runs do, else the daily `move_pct`), and the weaknesses every result has (limits proposed
+  today knew the later period; delisted companies are missing; no fees, and no spread where only
+  bars exist; a daily move includes what happened before an intraday release). Read-only:
+  `OrderLimits::history_read_only` reads uncached minute bars without writing the cache, and
+  nothing else is stored. 400 for a bad body or a date not in the past, 422 for a company that
+  is not registered. `nexus orders walk-forward` prints it; how it was verified, with the
+  end-to-end, look-ahead and load tests: `docs/validation/analyst-orders.md`.
 
 The CLI on top of these routes is `nexus orders` (`docs/guides/analyst.md`, "The `nexus orders`
 command").

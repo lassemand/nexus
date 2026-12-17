@@ -46,6 +46,7 @@ setup = "build-test-kernel"
 filter = """
     (package(analyst) & (
         binary(latency_traced)
+        | binary(order_load)
         | (binary(releases) & test(=the_latency_of_a_decision_stays_far_under_the_budget))
         | (binary(trading_overhead) & test(=tracing_adds_under_a_hundred_microseconds_to_the_entry_request))
         | (binary(streamed_quotes) & test(=the_entry_price_is_read_before_hand_off_returns))
