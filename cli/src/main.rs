@@ -416,6 +416,41 @@ enum OrdersAction {
         reason: Option<String>,
     },
 
+    /// Apply limits to the orders a company announced after a date (read-only).
+    ///
+    /// Builds the company's order history up to the date, applies the given
+    /// limits to the orders after it, and prints the number, mean, median and
+    /// hit rate of what they would have bought, against what they would not:
+    /// limits judged on orders they were not chosen from. Stores nothing.
+    WalkForward {
+        /// Ticker of a registered company.
+        ticker: String,
+
+        /// Exchange MIC, needed for a ticker listed on two exchanges.
+        #[arg(long)]
+        mic: Option<String>,
+
+        /// The date the history ends (YYYY-MM-DD, UTC midnight, or RFC 3339).
+        #[arg(long)]
+        from: String,
+
+        /// Buy on a firm order of at least this value, e.g. 50m.
+        #[arg(long)]
+        min_value: String,
+
+        /// The ISO currency of the amounts, e.g. SEK.
+        #[arg(long)]
+        currency: String,
+
+        /// Buy on a framework agreement of at least this value; without it, never.
+        #[arg(long)]
+        min_framework_value: Option<String>,
+
+        /// How long to hold, in trading minutes: 90m, 2h, 1h30m (default 2h).
+        #[arg(long)]
+        hold: Option<String>,
+    },
+
     /// Remove the owner's limits; the newest agent limits that passed their checks apply again.
     Unset {
         /// Ticker of an enabled company.
@@ -723,7 +758,7 @@ _nexus() {
           ;;
         orders)
           local actions
-          actions=('enable:Enable simulated order trading for companies' 'disable:Stop new simulated trades for companies' 'list:List the enabled companies and their limits' 'show:Show a company'"'"'s limits, checks, orders and decisions' 'refresh:Queue and follow a new setup run' 'set:Set the owner'"'"'s own limits' 'unset:Remove the owner'"'"'s limits')
+          actions=('enable:Enable simulated order trading for companies' 'disable:Stop new simulated trades for companies' 'list:List the enabled companies and their limits' 'show:Show a company'"'"'s limits, checks, orders and decisions' 'refresh:Queue and follow a new setup run' 'set:Set the owner'"'"'s own limits' 'unset:Remove the owner'"'"'s limits' 'walk-forward:Apply limits to the orders after a date (read-only)')
           _describe 'action' actions
           ;;
         analyst)
@@ -1397,6 +1432,25 @@ async fn cmd_orders(action: OrdersAction, common: AnalystCommon) -> Result<()> {
                 };
                 orders::set(&api, &ticker, &mic, &args, json, &mut stdout).await
             }
+            OrdersAction::WalkForward {
+                ticker,
+                mic,
+                from,
+                min_value,
+                currency,
+                min_framework_value,
+                hold,
+            } => {
+                let (ticker, mic) = orders::resolve(&api, &ticker, mic.as_deref()).await?;
+                let args = orders::SetArgs {
+                    min_value,
+                    min_framework_value,
+                    currency,
+                    hold,
+                    reason: None,
+                };
+                orders::walk_forward(&api, &ticker, &mic, &from, &args, json, &mut stdout).await
+            }
             OrdersAction::Unset { ticker, mic } => {
                 let (ticker, mic) = orders::resolve(&api, &ticker, mic.as_deref()).await?;
                 orders::unset(&api, &ticker, &mic, json, &mut stdout).await
@@ -1829,6 +1883,17 @@ mod tests {
             &["orders", "list", "--all"],
             &["orders", "show", "<A>", "--json"],
             &["orders", "unset", "<A>", "--mic", "XSTO"],
+            &[
+                "orders",
+                "walk-forward",
+                "<A>",
+                "--from",
+                "2026-06-01",
+                "--min-value",
+                "50m",
+                "--currency",
+                "SEK",
+            ],
         ] {
             assert!(parse(ok).is_ok(), "{ok:?}");
         }
@@ -1844,7 +1909,14 @@ mod tests {
     #[test]
     fn the_completions_name_every_orders_subcommand() {
         for action in [
-            "enable:", "disable:", "list:", "show:", "refresh:", "set:", "unset:",
+            "enable:",
+            "disable:",
+            "list:",
+            "show:",
+            "refresh:",
+            "set:",
+            "unset:",
+            "walk-forward:",
         ] {
             let line = ZSH_COMPLETION_SCRIPT
                 .lines()

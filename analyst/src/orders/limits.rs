@@ -845,6 +845,20 @@ impl OrderLimits {
         }
     }
 
+    /// Whether the company is registered in signal.
+    pub async fn is_registered(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+    ) -> Result<bool, sqlx::Error> {
+        self.signal.is_registered(ticker, exchange_mic).await
+    }
+
+    /// The service's clock.
+    pub fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
     /// Whether the company is enabled for order trading.
     pub async fn is_enabled(&self, ticker: &str, exchange_mic: &str) -> Result<bool, sqlx::Error> {
         self.enabled(ticker, exchange_mic).await
@@ -870,6 +884,31 @@ impl OrderLimits {
         exchange_mic: &str,
         as_of: DateTime<Utc>,
         fetch_moves: bool,
+    ) -> Result<History, OrderError> {
+        self.history_with(ticker, exchange_mic, as_of, fetch_moves, true)
+            .await
+    }
+
+    /// The same history, read-only: minute-bar moves that are not cached are
+    /// read from the bar source but never written to the cache, so nothing
+    /// is stored (the walk-forward check).
+    pub async fn history_read_only(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        as_of: DateTime<Utc>,
+    ) -> Result<History, OrderError> {
+        self.history_with(ticker, exchange_mic, as_of, true, false)
+            .await
+    }
+
+    async fn history_with(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        as_of: DateTime<Utc>,
+        fetch_moves: bool,
+        cache: bool,
     ) -> Result<History, OrderError> {
         let company = self.signal.company(ticker, exchange_mic).await?;
         let home = company
@@ -937,8 +976,10 @@ impl OrderLimits {
                     })
                     .collect(),
             };
-            self.cache_moves(ticker, exchange_mic, &news_id, published_at, &post)
-                .await?;
+            if cache {
+                self.cache_moves(ticker, exchange_mic, &news_id, published_at, &post)
+                    .await?;
+            }
             moves.insert(news_id, post);
         }
         Ok(assemble(
