@@ -1628,3 +1628,101 @@ tests:
       - eval_time: 60m
         alertname: AnalystPrepMissedRateLimited
         exp_alerts: []
+
+  # ── AnalystOrderConsumerBehind (NEX-353) ─────────────────────────────────
+  - name: AnalystOrderConsumerBehind fires after 5 minutes behind
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="analyst-orders",topic="special.events",partition="0"}'
+        values: '0 0 3 4 5 6 7 8 9 10 11'
+      - series: 'kafka_consumergroup_members{consumergroup="analyst-orders"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: AnalystOrderConsumerBehind
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: AnalystOrderConsumerBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The analyst's order consumer is stopped or behind"
+              description: "The consumer group analyst-orders on special.events has been behind, or without a member, for 5 minutes. Order announcements are decided late or not at all, and their simulated entries come too late. See the analyst logs (`order consumer`) and the \"Order announcements\" dashboard."
+
+  - name: AnalystOrderConsumerBehind fires when the group has no member while the analyst should run
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="analyst-orders",topic="special.events",partition="0"}'
+        values: '0x10'
+      - series: 'kafka_consumergroup_members{consumergroup="analyst-orders"}'
+        values: '0x10'
+      - series: 'kube_deployment_spec_replicas{namespace="analyst",deployment="analyst"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: AnalystOrderConsumerBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The analyst's order consumer is stopped or behind"
+              description: "The consumer group analyst-orders on special.events has been behind, or without a member, for 5 minutes. Order announcements are decided late or not at all, and their simulated entries come too late. See the analyst logs (`order consumer`) and the \"Order announcements\" dashboard."
+
+  - name: AnalystOrderConsumerBehind is silent for a short lag, another group, or a paused analyst
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="analyst-orders",topic="special.events",partition="0"}'
+        values: '0 2 3 0 2 3 0 2 3 0 2'
+      - series: 'kafka_consumergroup_lag{consumergroup="signal",topic="special.events",partition="0"}'
+        values: '50x10'
+      - series: 'kafka_consumergroup_members{consumergroup="analyst-orders"}'
+        values: '0x10'
+      - series: 'kube_deployment_spec_replicas{namespace="analyst",deployment="analyst"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AnalystOrderConsumerBehind
+        exp_alerts: []
+
+  # ── AnalystOrderEntrySlow (NEX-353): 1970-01-01 was a Thursday ───────────
+  - name: AnalystOrderEntrySlow fires when over 1 % of entries took more than 1 s in trading hours
+    start_timestamp: 28800 # Thursday 08:00 UTC
+    input_series:
+      - series: 'analyst_order_receipt_to_entry_seconds_bucket{job="analyst",le="1"}'
+        values: '0+1x60'
+      - series: 'analyst_order_receipt_to_entry_seconds_bucket{job="analyst",le="+Inf"}'
+        values: '0+1x30 32+1x29'
+      - series: 'analyst_order_receipt_to_entry_seconds_count{job="analyst"}'
+        values: '0+1x30 32+1x29'
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: AnalystOrderEntrySlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "1.667% of order entries took over 1 s"
+              description: "Over the last hour, more than 1 % of the order announcements entered at once took more than 1 s from receipt to the entry quote (p99 over 1 s; budget 50 ms). Check CPU throttling of the analyst pod and the quote book on the Analyst dashboard."
+
+  - name: AnalystOrderEntrySlow is silent when entries are fast, and outside trading hours
+    start_timestamp: 28800
+    input_series:
+      - series: 'analyst_order_receipt_to_entry_seconds_bucket{job="analyst",le="1"}'
+        values: '0+1x60'
+      - series: 'analyst_order_receipt_to_entry_seconds_count{job="analyst"}'
+        values: '0+1x60'
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: AnalystOrderEntrySlow
+        exp_alerts: []
+
+  - name: AnalystOrderEntrySlow is silent at night
+    start_timestamp: 72000 # Thursday 20:00 UTC
+    input_series:
+      - series: 'analyst_order_receipt_to_entry_seconds_bucket{job="analyst",le="1"}'
+        values: '0+1x60'
+      - series: 'analyst_order_receipt_to_entry_seconds_count{job="analyst"}'
+        values: '0+2x60'
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: AnalystOrderEntrySlow
+        exp_alerts: []
+

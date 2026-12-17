@@ -1127,8 +1127,8 @@ never bought: `option`, `intent`, `negative`, or a framework without `min_framew
 `undetermined` (no readable value, or no fixed rate for its currency), `no_limits` (an enabled
 company without active limits), `stale` (published more than `MAX_RELEASE_AGE` before it was
 consumed; no trade) and `language_version` (below; no trade). Not an order: no row, only
-counted. Each row stores the announcement (news id, title, language, publish, receipt and
-decision times), what the parser read (kind, value, parser reason, evidence sentence), the
+counted. Each row stores the announcement (news id, title, release URL, language, publish,
+receipt and decision times), what the parser read (kind, value, parser reason, evidence sentence), the
 comparison (limit version, the limit applied, the converted value, the fixed rate with its date
 and source, the hold), the reason code and the trace id. A redelivered announcement gives no
 second decision or trade: the news ids of the last 24 h are kept in memory (read back from the

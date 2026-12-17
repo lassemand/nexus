@@ -18,9 +18,23 @@ GRANT SELECT (id, target_id, test_run_id, version, sha256, metadata, status, rej
     ON kernels TO grafana_analyst;
 -- the "Analyst tests" dashboard (NEX-316), and test_run_id on kernels for every dashboard
 GRANT SELECT ON test_runs, test_decisions, test_trades, test_observations TO grafana_analyst;
+-- the "Order announcements" dashboard (NEX-353)
+GRANT SELECT ON order_companies, order_limit_versions, order_limit_checks, order_decisions,
+    sim_observations TO grafana_analyst;
+GRANT SELECT (id, ticker, exchange_mic, trigger, trigger_key, attempt, status, detail,
+              failure_reason, queued_at, started_at, finished_at)
+    ON order_limit_runs TO grafana_analyst;
 ```
 
-Grant `SELECT` on any new table the dashboard reads in the same way. On `kernels` the grant is per column on purpose: the role cannot read `source`, `wasm` or `prep_transcripts`. It can read `metadata`, which holds `kernel.json` and, until the retention sweep clears it after 30 days, the kernel's tests; the dashboard selects only `metadata->'metrics'`, and shows no code. If that is too wide, grant a view that exposes only `metadata->'metrics'` instead. A column added later (for example `code_cleared_at`) needs its own grant. The "Analyst prep" dashboard filters `test_run_id IS NULL` on every read of `prep_runs` and `kernels`, so it needs `kernels.test_run_id`; an existing role gets it with `GRANT SELECT (test_run_id) ON kernels TO grafana_analyst;` **before** this dashboard change is deployed, or its panels fail with a permission error. The "Analyst tests" dashboard (`nexus-analyst-tests`) reads the four test tables and the same `kernels` columns.
+**Before merging NEX-353** the owner runs the last two `GRANT`s on the analyst database (and
+checks that `grafana_analyst` can log in at all: it recently failed with "password
+authentication failed"; reset its password and the Vault key together if so). Without them every
+panel of the "Order announcements" dashboard fails with a permission error. On
+`order_limit_runs` the grant is per column on purpose: the role cannot read
+`upload_token_hash`, `job_name` or the run's numbers, and no transcript table is granted. A
+column added to `order_limit_runs` later that the dashboard reads needs its own grant.
+
+Grant `SELECT` on any new table the dashboard reads in the same way. On `kernels` the grant is per column on purpose: the role cannot read `source`, `wasm` or `prep_transcripts`. It can read `metadata`, which holds `kernel.json` and, until the retention sweep clears it after 30 days, the kernel's tests; the dashboard selects only `metadata->'metrics'`, and shows no code. If that is too wide, grant a view that exposes only `metadata->'metrics'` instead. A column added later (for example `code_cleared_at`) needs its own grant. The "Analyst prep" dashboard filters `test_run_id IS NULL` on every read of `prep_runs` and `kernels`, so it needs `kernels.test_run_id`; an existing role gets it with `GRANT SELECT (test_run_id) ON kernels TO grafana_analyst;` **before** this dashboard change is deployed, or its panels fail with a permission error. The "Analyst tests" dashboard (`nexus-analyst-tests`) reads the four test tables and the same `kernels` columns. The "Order announcements" dashboard (`nexus-analyst-orders`) reads the order tables above, `sim_trades` and `sim_observations`.
 
 ```bash
 vault kv patch secret/nexus/grafana GF_ANALYST_DATABASE_PASSWORD='<password>'

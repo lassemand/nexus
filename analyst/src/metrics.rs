@@ -229,6 +229,12 @@ pub const ORDER_EVENTS_TOTAL: &str = "analyst_order_events_total";
 /// Counter: order decisions stored, labelled `decision` (`buy`, `no_buy`,
 /// `undetermined`, `no_limits`, `stale`, `language_version`).
 pub const ORDER_DECISIONS_TOTAL: &str = "analyst_order_decisions_total";
+/// Counter: order announcements decided (each once, language versions not
+/// counted), labelled `read` (`yes`: the parser read a value, `no`: it could
+/// not), and `read="upgraded"` once for each `no` that a later language
+/// version with a value upgraded (so `no - upgraded` is what stays unread).
+/// The alert `AnalystOrderValuesUnread` reads it.
+pub const ORDER_VALUES_TOTAL: &str = "analyst_order_values_total";
 /// Histogram: seconds from MFN publishing an order announcement to its decision.
 pub const ORDER_PUBLISH_TO_DECISION_SECONDS: &str = "analyst_order_publish_to_decision_seconds";
 /// Histogram: seconds from consuming an order announcement to its entry quote
@@ -611,6 +617,13 @@ pub fn describe_orders() {
         "special.events messages seen by the order path, by outcome"
     );
     metrics::describe_counter!(ORDER_DECISIONS_TOTAL, "Order decisions stored, by decision");
+    metrics::describe_counter!(
+        ORDER_VALUES_TOTAL,
+        "Order announcements decided, by whether the parser read their value"
+    );
+    for read in ["yes", "no", "upgraded"] {
+        metrics::counter!(ORDER_VALUES_TOTAL, "read" => read).absolute(0);
+    }
     for decision in crate::orders::live::OrderDecision::ALL {
         metrics::counter!(ORDER_DECISIONS_TOTAL, "decision" => decision.as_str()).absolute(0);
     }
@@ -630,6 +643,14 @@ pub fn describe_orders() {
 
 pub(crate) fn order_event(outcome: &str) {
     metrics::counter!(ORDER_EVENTS_TOTAL, "outcome" => outcome.to_owned()).increment(1);
+}
+
+pub(crate) fn order_value(read: bool) {
+    metrics::counter!(ORDER_VALUES_TOTAL, "read" => if read { "yes" } else { "no" }).increment(1);
+}
+
+pub(crate) fn order_value_upgraded() {
+    metrics::counter!(ORDER_VALUES_TOTAL, "read" => "upgraded").increment(1);
 }
 
 pub(crate) fn order_decision(decision: &'static str) {

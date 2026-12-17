@@ -1098,6 +1098,72 @@ groups:
             stream is normally healthy. See the Analyst dashboard and the Saxo
             "Quote stream" row.
 
+      # NEX-353: the order path's own consumer group on special.events. Behind:
+      # lag above 0 at every scrape for 5 minutes (a healthy consumer drains it
+      # within a second). Stopped: the group has no member while the analyst
+      # should run (AnalystDown covers a pod that is down altogether).
+      - alert: AnalystOrderConsumerBehind
+        expr: >
+          (sum(kafka_consumergroup_lag{consumergroup="analyst-orders"}) > 0)
+          or
+          (
+            (max(kafka_consumergroup_members{consumergroup="analyst-orders"}) == 0)
+            and on () (max(kube_deployment_spec_replicas{namespace="analyst",deployment="analyst"}) > 0)
+          )
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The analyst's order consumer is stopped or behind"
+          description: >-
+            The consumer group analyst-orders on special.events has been behind, or
+            without a member, for 5 minutes. Order announcements are decided late or
+            not at all, and their simulated entries come too late. See the analyst
+            logs (`order consumer`) and the "Order announcements" dashboard.
+
+      # More than half of at least 10 order announcements in 7 days had no value the
+      # parser could read: the word lists or a new release layout need a look.
+      - alert: AnalystOrderValuesUnread
+        expr: >
+          (
+            (
+              sum(increase(analyst_order_values_total{job="analyst",read="no"}[7d]))
+              - (sum(increase(analyst_order_values_total{job="analyst",read="upgraded"}[7d])) or vector(0))
+            )
+            / sum(increase(analyst_order_values_total{job="analyst",read=~"yes|no"}[7d]))
+          ) > 0.5
+          and on () sum(increase(analyst_order_values_total{job="analyst",read=~"yes|no"}[7d])) >= 10
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of order announcements had no readable value"
+          description: >-
+            Over the last 7 days, more than half of at least 10 order announcements of
+            enabled companies had a value the order parser could not read, so they were
+            decided undetermined. Check their titles and evidence on the "Order
+            announcements" dashboard and the parser's word lists (analyst/src/orders/).
+
+      # p99 above 1 s: more than 1 % of the entries read at once took longer than the
+      # top bucket (1 s); histogram_quantile cannot show more than that bound. Only
+      # entries read from the quote book at once are recorded. Mon-Fri 07:00-16:00 UTC.
+      - alert: AnalystOrderEntrySlow
+        expr: >
+          (
+            1 - sum(increase(analyst_order_receipt_to_entry_seconds_bucket{job="analyst",le=~"1|1.0"}[1h]))
+                / sum(increase(analyst_order_receipt_to_entry_seconds_count{job="analyst"}[1h]))
+          ) > 0.01
+          and on () (day_of_week() >= 1 and day_of_week() <= 5)
+          and on () (hour() >= 7 and hour() < 16)
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of order entries took over 1 s"
+          description: >-
+            Over the last hour, more than 1 % of the order announcements entered at
+            once took more than 1 s from receipt to the entry quote (p99 over 1 s;
+            budget 50 ms). Check CPU throttling of the analyst pod and the quote
+            book on the Analyst dashboard.
+
       # NEX-270: clients watch instruments but the Saxo info-price stream is not
       # up, so they fall back to GET /quote. Nordic sessions: Mon-Fri 07:00-17:00 UTC.
       - alert: SaxoQuoteStreamDown

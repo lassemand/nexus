@@ -448,6 +448,18 @@ it cannot dilute the p99.
 `analyst_order_trades_total{status,shadow}` counts order trades by final status; they are never in
 `analyst_sim_trades_total` or `analyst_entry_delay_seconds`. Quote metrics (`analyst_quotes_total`,
 quote age and lateness) describe the quote feed and include order trades.
+`analyst_order_values_total{read}` counts each order announcement once when it is decided (language
+versions not counted): `read="yes"` when the parser read a value, `read="no"` when it could not, and
+`read="upgraded"` once for each unread one that a later language version with a value upgraded (so
+`no - upgraded` stays unread, as the dashboard's "Value not read" shows).
+
+Alerts (NEX-353): `AnalystOrderConsumerBehind` (the consumer group `analyst-orders` has had a lag
+above 0, or no member while the analyst should run, for 5 minutes; from the Kafka exporter's
+`kafka_consumergroup_lag` and `kafka_consumergroup_members`), `AnalystOrderValuesUnread` (over half
+of at least 10 order announcements in 7 days had no readable value) and `AnalystOrderEntrySlow`
+(over 1 % of the entries read at once took more than 1 s in the last hour, Mon-Fri 07:00-16:00 UTC:
+p99 over 1 s. The histogram's top bucket is 1 s, so `histogram_quantile` cannot show more and the
+rule reads the share above that bucket). Dashboard "Order announcements" (`docs/guides/analyst.md`).
 
 ## conductor Claude credential
 

@@ -36,6 +36,7 @@ fn decision(news: &str, lang: &str, decision: OrderDecision) -> NewOrderDecision
         exchange_mic: "XSTO".into(),
         lang: lang.into(),
         title: "AAA erhåller order".into(),
+        url: Some("https://mfn.se/a/aaa/order".into()),
         published_at: at(0),
         received_at: at(1),
         decided_at: at(1),
@@ -142,6 +143,12 @@ async fn the_stored_row_explains_the_decision_and_a_redelivery_is_a_duplicate(po
     assert_eq!((row.7, row.8), (2, version));
     assert!(row.9.contains("25 MSEK"));
     assert_eq!(row.10.len(), 32);
+    let url: Option<String> = sqlx::query_scalar("SELECT url FROM order_decisions WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("url");
+    assert_eq!(url.as_deref(), Some("https://mfn.se/a/aaa/order"));
 }
 
 #[sqlx::test]
