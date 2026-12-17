@@ -44,6 +44,7 @@ tasks:
       # tests/dashboards.rs includes the dashboards (include_str!).
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-prep.yaml'
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-tests.yaml'
+      - '/infra/charts/nexus/grafana/templates/dashboard-analyst-orders.yaml'
   # profile/schema.json is compiled into the binary (include_str!).
   code:
     inputs:
