@@ -287,6 +287,7 @@ async fn main() -> Result<()> {
         clock.clone(),
         PauseSettings::from_config(&config),
     ));
+    let order_limits = order_limits.with_pause(Arc::clone(&pause));
     let test_runs = Arc::new(
         TestRuns::new(
             store.clone(),

@@ -19,6 +19,17 @@
 //!   is queued or running, 409 when the company is not enabled, 503 when
 //!   order-limit runs are off (no `PREP_IMAGE`).
 //! * `GET /orders/companies/<ticker>/<mic>/runs`: its 20 newest runs.
+//! * `GET /orders/runs/<id>`: one order-limit run; 404 for an unknown id.
+//! * `GET /orders/companies/<ticker>/<mic>/decisions?limit=`: its newest live
+//!   order decisions (default 10, at most 100).
+//! * `POST /orders/companies/<ticker>/<mic>/check` with limits: the checks
+//!   against the history as of now, stored nowhere (`nexus orders set` shows
+//!   what the limits would have bought, in-sample); 422 for a company that is
+//!   not registered.
+//! * `GET /orders/listings/<ticker>`: the registered listings of a ticker
+//!   (`[{ticker, exchange_mic}]`), to resolve a ticker without `--mic`.
+//! * `GET /orders/status`: `{"paused_until"}`, the end of the Claude pause, if
+//!   one is running.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -45,6 +56,11 @@ pub fn router(limits: OrderLimits) -> Router {
             "/orders/companies/{ticker}/{mic}/runs",
             post(request_run).get(list_runs),
         )
+        .route("/orders/runs/{id}", get(show_run))
+        .route("/orders/companies/{ticker}/{mic}/decisions", get(decisions))
+        .route("/orders/companies/{ticker}/{mic}/check", post(preview))
+        .route("/orders/listings/{ticker}", get(listings))
+        .route("/orders/status", get(status))
         .with_state(limits)
 }
 
@@ -61,7 +77,18 @@ async fn request_run(
     {
         Ok(Some(Queued::Queued(id))) => reply(StatusCode::ACCEPTED, json!({"run_id": id})),
         Ok(Some(Queued::AlreadyActive | Queued::AlreadyFired | Queued::FollowUp(_))) => {
-            reply(StatusCode::OK, json!({"status": "already_active"}))
+            let active = match limits.runs(&ticker, &mic, 1).await {
+                Ok(Some(runs)) => runs
+                    .into_iter()
+                    .find(|run| matches!(run.status.as_str(), "queued" | "running"))
+                    .map(|run| run.id),
+                Ok(None) => None,
+                Err(error) => return failure(OrderError::Database(error)),
+            };
+            reply(
+                StatusCode::OK,
+                json!({"status": "already_active", "run_id": active}),
+            )
         }
         Ok(None) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": RUNS_OFF})),
         Err(error) => failure(error),
@@ -180,5 +207,73 @@ async fn remove_override(
     match limits.remove_override(&ticker, &mic).await {
         Ok(restored) => reply(StatusCode::OK, json!({"restored": restored})),
         Err(error) => failure(error),
+    }
+}
+
+async fn show_run(State(limits): State<OrderLimits>, Path(id): Path<i64>) -> Response {
+    match limits.run(id).await {
+        Ok(Some(run)) => reply(StatusCode::OK, json!(run)),
+        Ok(None) => reply(
+            StatusCode::NOT_FOUND,
+            json!({"error": format!("no order-limit run {id}")}),
+        ),
+        Err(error) => failure(OrderError::Database(error)),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DecisionsQuery {
+    limit: Option<i64>,
+}
+
+async fn decisions(
+    State(limits): State<OrderLimits>,
+    Path((ticker, mic)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<DecisionsQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(10).clamp(1, 100);
+    match limits.decisions(&ticker, &mic, limit).await {
+        Ok(rows) => reply(StatusCode::OK, json!({"decisions": rows})),
+        Err(error) => failure(OrderError::Database(error)),
+    }
+}
+
+async fn preview(
+    State(limits): State<OrderLimits>,
+    Path((ticker, mic)): Path<(String, String)>,
+    body: axum::body::Bytes,
+) -> Response {
+    let proposed = match serde_json::from_slice::<super::decide::Limits>(&body) {
+        Ok(proposed) => proposed,
+        Err(error) => {
+            return reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": format!("the body must be the limits: {error}")}),
+            )
+        }
+    };
+    match limits.preview(&ticker, &mic, &proposed).await {
+        Ok(report) => reply(StatusCode::OK, json!(report)),
+        Err(error) => failure(error),
+    }
+}
+
+async fn listings(State(limits): State<OrderLimits>, Path(ticker): Path<String>) -> Response {
+    match limits.listings(&ticker).await {
+        Ok(rows) => reply(
+            StatusCode::OK,
+            json!({"listings": rows
+                .into_iter()
+                .map(|(ticker, exchange_mic)| json!({"ticker": ticker, "exchange_mic": exchange_mic}))
+                .collect::<Vec<_>>()}),
+        ),
+        Err(error) => failure(OrderError::Database(error)),
+    }
+}
+
+async fn status(State(limits): State<OrderLimits>) -> Response {
+    match limits.paused_until().await {
+        Ok(until) => reply(StatusCode::OK, json!({"paused_until": until})),
+        Err(error) => failure(OrderError::Database(error)),
     }
 }

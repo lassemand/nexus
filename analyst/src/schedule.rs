@@ -225,6 +225,18 @@ impl SignalSchedule {
         Ok(found.is_some())
     }
 
+    /// The registered listings of `ticker`, on any exchange, matched
+    /// case-insensitively: `(ticker, exchange_mic)` as registered.
+    pub async fn listings(&self, ticker: &str) -> Result<Vec<(String, String)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT ticker, exchange_mic FROM companies WHERE upper(ticker) = upper($1)
+             ORDER BY exchange_mic",
+        )
+        .bind(ticker)
+        .fetch_all(&self.pool)
+        .await
+    }
+
     /// A registered company's name, MFN slug and currency.
     pub async fn company(
         &self,
