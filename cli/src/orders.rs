@@ -17,6 +17,10 @@ use crate::analyst_report::local_time;
 /// How often a followed run is read.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long `walk-forward` waits for the analyst: it may read the minute
+/// bars of every uncached past order from saxo-stream, a few seconds each.
+pub const WALK_FORWARD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// The default hold, in trading minutes: the analyst's `HOLD`.
 pub const DEFAULT_HOLD_MINUTES: u32 = 120;
 
@@ -320,7 +324,8 @@ impl Api for HttpApi {
             .call(
                 self.client
                     .post(self.url(&format!("/orders/companies/{ticker}/{mic}/walk-forward")))
-                    .json(&json!({"from": from, "limits": limits})),
+                    .json(&json!({"from": from, "limits": limits}))
+                    .timeout(WALK_FORWARD_TIMEOUT),
             )
             .await?;
         if status != 200 {

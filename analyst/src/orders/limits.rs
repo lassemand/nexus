@@ -885,8 +885,10 @@ impl OrderLimits {
         as_of: DateTime<Utc>,
         fetch_moves: bool,
     ) -> Result<History, OrderError> {
-        self.history_with(ticker, exchange_mic, as_of, fetch_moves, true)
-            .await
+        Ok(self
+            .history_with(ticker, exchange_mic, as_of, fetch_moves, true, None)
+            .await?
+            .0)
     }
 
     /// The same history, read-only: minute-bar moves that are not cached are
@@ -898,8 +900,30 @@ impl OrderLimits {
         exchange_mic: &str,
         as_of: DateTime<Utc>,
     ) -> Result<History, OrderError> {
-        self.history_with(ticker, exchange_mic, as_of, true, false)
-            .await
+        Ok(self
+            .history_with(ticker, exchange_mic, as_of, true, false, None)
+            .await?
+            .0)
+    }
+
+    /// The histories as of `split_at` and as of `now`, read-only, with every
+    /// uncached minute-bar move read from the bar source once: the moves read
+    /// for the later history are reused for the earlier one, which reads no
+    /// bars itself (the walk-forward check).
+    pub async fn histories_read_only(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        split_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(History, History), OrderError> {
+        let (after, moves) = self
+            .history_with(ticker, exchange_mic, now, true, false, None)
+            .await?;
+        let (before, _) = self
+            .history_with(ticker, exchange_mic, split_at, false, false, Some(moves))
+            .await?;
+        Ok((before, after))
     }
 
     async fn history_with(
@@ -909,7 +933,8 @@ impl OrderLimits {
         as_of: DateTime<Utc>,
         fetch_moves: bool,
         cache: bool,
-    ) -> Result<History, OrderError> {
+        known: Option<HashMap<String, PostMoves>>,
+    ) -> Result<(History, HashMap<String, PostMoves>), OrderError> {
         let company = self.signal.company(ticker, exchange_mic).await?;
         let home = company
             .as_ref()
@@ -923,7 +948,10 @@ impl OrderLimits {
             .signal
             .report_reaction_days(ticker, exchange_mic, as_of)
             .await?;
-        let mut moves = self.cached_moves(ticker, exchange_mic).await?;
+        let mut moves = match known {
+            Some(known) => known,
+            None => self.cached_moves(ticker, exchange_mic).await?,
+        };
         let sessions = self.sessions.get();
         let closed_by = |day| match sessions.day(exchange_mic, day) {
             Day::Trading(window) => window.close <= as_of,
@@ -931,7 +959,7 @@ impl OrderLimits {
         };
         let history = assemble(as_of, home, &announcements, &report_days, &moves, closed_by);
         let Some(bars) = self.bars.as_ref().filter(|_| fetch_moves) else {
-            return Ok(history);
+            return Ok((history, moves));
         };
         let missing: Vec<(String, DateTime<Utc>)> = history
             .included()
@@ -939,7 +967,7 @@ impl OrderLimits {
             .map(|row| (row.news_id.clone(), row.published_at))
             .collect();
         if missing.is_empty() {
-            return Ok(history);
+            return Ok((history, moves));
         }
         let settings = SimSettings {
             hold: Duration::from_secs(120 * 60),
@@ -982,17 +1010,19 @@ impl OrderLimits {
             }
             moves.insert(news_id, post);
         }
-        Ok(assemble(
-            as_of,
-            home,
-            &announcements,
-            &report_days,
-            &moves,
-            |day| match sessions.day(exchange_mic, day) {
-                Day::Trading(window) => window.close <= as_of,
-                Day::Closed | Day::Unknown => false,
-            },
-        ))
+        let history =
+            assemble(
+                as_of,
+                home,
+                &announcements,
+                &report_days,
+                &moves,
+                |day| match sessions.day(exchange_mic, day) {
+                    Day::Trading(window) => window.close <= as_of,
+                    Day::Closed | Day::Unknown => false,
+                },
+            );
+        Ok((history, moves))
     }
 
     async fn cached_moves(

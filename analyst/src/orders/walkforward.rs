@@ -2,8 +2,9 @@
 //! company announced **after** a date, where they were not chosen from.
 //!
 //! It is read-only and creates no live rows: the histories are read with
-//! [`OrderLimits::history_read_only`], minute-bar moves not cached yet are
-//! simulated from bars (as the test runs do) but never written, and no
+//! [`OrderLimits::histories_read_only`], minute-bar moves not cached yet are
+//! simulated from bars (as the test runs do) once for both histories but
+//! never written, and no
 //! decision or trade is stored. For an order with no minute-bar move at the
 //! limits' hold, the daily `move_pct` is used and the line says so.
 
@@ -187,10 +188,9 @@ impl OrderLimits {
             return Err(OrderError::Unregistered(ticker.into(), exchange_mic.into()));
         }
         let now = self.now();
-        let before = self
-            .history_read_only(ticker, exchange_mic, split_at)
+        let (before, after) = self
+            .histories_read_only(ticker, exchange_mic, split_at, now)
             .await?;
-        let after = self.history_read_only(ticker, exchange_mic, now).await?;
         Ok(walk_forward(
             limits,
             &before,

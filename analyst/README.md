@@ -1004,8 +1004,10 @@ known limits and counts `analyst_order_limits_reload_failures_total`.
   test runs do, else the daily `move_pct`), and the weaknesses every result has (limits proposed
   today knew the later period; delisted companies are missing; no fees, and no spread where only
   bars exist; a daily move includes what happened before an intraday release). Read-only:
-  `OrderLimits::history_read_only` reads uncached minute bars without writing the cache, and
-  nothing else is stored. 400 for a bad body or a date not in the past, 422 for a company that
+  `OrderLimits::histories_read_only` reads each uncached minute-bar move once for both histories
+  (the earlier one reuses the moves read for the later) without writing the cache, and nothing
+  else is stored. A company with many uncached orders can take a few seconds per order, so `nexus
+  orders walk-forward` waits up to 10 minutes. 400 for a bad body or a date not in the past, 422 for a company that
   is not registered. `nexus orders walk-forward` prints it; how it was verified, with the
   end-to-end, look-ahead and load tests: `docs/validation/analyst-orders.md`.
 

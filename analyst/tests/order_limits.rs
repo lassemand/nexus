@@ -907,3 +907,40 @@ async fn nothing_from_before_a_no_limits_answer_is_restored(pool: PgPool) {
     assert!(restored.is_none(), "{restored:?}");
     assert_eq!(active_count(&w).await, 0);
 }
+
+/// The walk-forward check reads every uncached minute-bar move once for both
+/// of its histories (the earlier one reuses the moves read for the later),
+/// and caches none of them.
+#[sqlx::test]
+async fn the_walk_forward_reads_each_uncached_move_once_and_caches_none(pool: PgPool) {
+    let (w, _) = enabled_world(pool).await;
+    let bars = Arc::new(CountingBars {
+        asked: Mutex::new(0),
+    });
+    let orders = service(&w, Some(bars.clone() as Arc<dyn BarSource>));
+    six_orders(&w).await;
+    let result = orders
+        .walk_forward("AAA", "XSTO", utc(2026, 3, 5, 0, 0), &limits("35").limits)
+        .await
+        .expect("walk forward");
+    assert_eq!(
+        bars.asked(),
+        6,
+        "one request per order, not one per history"
+    );
+    let cached: i64 = sqlx::query_scalar("SELECT count(*) FROM order_announcement_moves")
+        .fetch_one(&w.analyst)
+        .await
+        .expect("count");
+    assert_eq!(cached, 0, "read-only: nothing cached");
+    assert_eq!(result.before.orders_with_value, 3);
+    assert_eq!(result.lines.len(), 3);
+    assert!(
+        result
+            .lines
+            .iter()
+            .all(|l| l.basis == "minute bars at 120m"),
+        "{:?}",
+        result.lines
+    );
+}
