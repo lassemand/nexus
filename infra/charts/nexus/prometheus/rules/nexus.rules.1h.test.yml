@@ -405,6 +405,19 @@ tests:
               summary: "100% of order announcements had no readable value"
               description: "Over the last 7 days, more than half of at least 10 order announcements of enabled companies had a value the order parser could not read, so they were decided undetermined. Check their titles and evidence on the \"Order announcements\" dashboard and the parser's word lists (analyst/src/orders/)."
 
+  - name: AnalystOrderValuesUnread is silent when later language versions upgraded the unread ones
+    input_series:
+      - series: 'analyst_order_values_total{job="analyst",read="no"}'
+        values: '0+1x200'
+      - series: 'analyst_order_values_total{job="analyst",read="upgraded"}'
+        values: '0+1x200'
+      - series: 'analyst_order_values_total{job="analyst",read="yes"}'
+        values: '0+0x200'
+    alert_rule_test:
+      - eval_time: 170h
+        alertname: AnalystOrderValuesUnread
+        exp_alerts: []
+
   - name: AnalystOrderValuesUnread is silent below half, and below 10 orders
     input_series:
       - series: 'analyst_order_values_total{job="analyst",read="no"}'

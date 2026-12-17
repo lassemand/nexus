@@ -972,6 +972,7 @@ impl OrderProcessor {
                     Ok(Some(Upgraded::Upgraded)) => {
                         metrics::order_decision(OrderDecision::LanguageVersion.as_str());
                         metrics::order_event("upgraded");
+                        metrics::order_value_upgraded();
                         info!(news_id = %decision.news_id, first = persisted.id, decision = decision.decision.as_str(), "an undetermined order decision was upgraded by a language version");
                         OrderProcessed::Upgraded(decision.decision)
                     }

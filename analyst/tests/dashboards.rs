@@ -336,6 +336,13 @@ fn the_orders_dashboard_keeps_in_sample_and_live_apart_and_counts_every_result()
             !(in_sample && live),
             "{title} mixes in-sample checks and live results:\n{sql}"
         );
+        if sql.contains("mean_move_pct") && in_sample {
+            assert!(
+                sql.contains("moves AS in_sample_moves")
+                    && sql.contains("too few orders to conclude from"),
+                "{title} shows an in-sample mean without its count and the too-few note"
+            );
+        }
         let aggregates_results = sql.contains("avg(t.pnl_pct)")
             || sql.contains("avg(b.pnl_pct)")
             || sql.contains("count(t.pnl_pct)")
@@ -544,6 +551,11 @@ async fn the_orders_dashboard_shows_seeded_companies_decisions_and_results(pool:
     assert_eq!(aaa.get::<String, _>("framework_limit"), "never");
     assert_eq!(aaa.get::<String, _>("set_by"), "agent (order-limits run 1)");
     assert_eq!(aaa.get::<Option<i32>, _>("past_orders_used"), Some(6));
+    assert_eq!(aaa.get::<Option<i32>, _>("in_sample_moves"), Some(5));
+    assert_eq!(
+        aaa.get::<Option<String>, _>("in_sample_note").as_deref(),
+        Some("in-sample; too few orders to conclude from (5)")
+    );
     assert_eq!(aaa.get::<Option<String>, _>("why_not_trading"), None);
     assert_eq!(
         by_company("BBB:XSTO").get::<String, _>("why_not_trading"),
@@ -609,5 +621,15 @@ async fn the_orders_dashboard_shows_seeded_companies_decisions_and_results(pool:
     assert_eq!(
         versions[0].get::<Option<i32>, _>("in_sample_orders"),
         Some(6)
+    );
+    assert_eq!(
+        versions[0].get::<Option<i32>, _>("in_sample_moves"),
+        Some(5)
+    );
+    assert_eq!(
+        versions[0]
+            .get::<Option<String>, _>("in_sample_note")
+            .as_deref(),
+        Some("in-sample; too few orders to conclude from (5)")
     );
 }

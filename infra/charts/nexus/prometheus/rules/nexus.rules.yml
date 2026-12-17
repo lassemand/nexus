@@ -1126,10 +1126,13 @@ groups:
       - alert: AnalystOrderValuesUnread
         expr: >
           (
-            sum(increase(analyst_order_values_total{job="analyst",read="no"}[7d]))
-            / sum(increase(analyst_order_values_total{job="analyst"}[7d]))
+            (
+              sum(increase(analyst_order_values_total{job="analyst",read="no"}[7d]))
+              - (sum(increase(analyst_order_values_total{job="analyst",read="upgraded"}[7d])) or vector(0))
+            )
+            / sum(increase(analyst_order_values_total{job="analyst",read=~"yes|no"}[7d]))
           ) > 0.5
-          and on () sum(increase(analyst_order_values_total{job="analyst"}[7d])) >= 10
+          and on () sum(increase(analyst_order_values_total{job="analyst",read=~"yes|no"}[7d])) >= 10
         labels:
           severity: warning
         annotations:

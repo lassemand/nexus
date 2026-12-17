@@ -449,7 +449,9 @@ it cannot dilute the p99.
 `analyst_sim_trades_total` or `analyst_entry_delay_seconds`. Quote metrics (`analyst_quotes_total`,
 quote age and lateness) describe the quote feed and include order trades.
 `analyst_order_values_total{read}` counts each order announcement once when it is decided (language
-versions not counted): `read="yes"` when the parser read a value, `read="no"` when it could not.
+versions not counted): `read="yes"` when the parser read a value, `read="no"` when it could not, and
+`read="upgraded"` once for each unread one that a later language version with a value upgraded (so
+`no - upgraded` stays unread, as the dashboard's "Value not read" shows).
 
 Alerts (NEX-353): `AnalystOrderConsumerBehind` (the consumer group `analyst-orders` has had a lag
 above 0, or no member while the analyst should run, for 5 minutes; from the Kafka exporter's
