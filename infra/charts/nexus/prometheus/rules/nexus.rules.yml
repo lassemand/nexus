@@ -735,15 +735,16 @@ groups:
             The 22:00 nordic-reports poll is the fallback. See the Nordic Live
             dashboard and the nordic-live pod logs.
 
-      # MFN is quiet at night and at weekends, so only Mon-Fri 06:00-20:00 UTC.
-      # The window is also applied to 1 hour ago (vector(time() - 3600)),
-      # so the silence must have started inside the window: no false alert at
-      # 06:00 after a quiet night.
+      # MFN is quiet at night and at weekends, so only Mon-Fri 07:00-20:00 UTC,
+      # with both ends of the window checked now. From 07:00 the silent hour
+      # lies entirely after 06:00, so a quiet night gives no alert in the
+      # morning. Checking one end an hour ago and the other now opened the
+      # window between 00:00 and 01:00 UTC on the night after each weekday.
       - alert: NordicLiveSilent
         expr: >
           (time() - nordic_live_last_message_timestamp_seconds{job="nordic-live"} > 3600)
-          and on() (day_of_week(vector(time() - 3600)) >= 1 and day_of_week(vector(time() - 3600)) <= 5)
-          and on() (hour(vector(time() - 3600)) >= 6 and hour() < 20)
+          and on() (day_of_week() >= 1 and day_of_week() <= 5)
+          and on() (hour() >= 7 and hour() < 20)
         for: 10m
         labels:
           severity: warning
