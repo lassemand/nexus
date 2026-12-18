@@ -1002,6 +1002,9 @@ known limits and counts `analyst_order_limits_reload_failures_total`.
   (`{"listings": [{ticker, exchange_mic}]}`), to resolve a ticker without `--mic`.
 * `GET /orders/status`: `{"paused_until"}`, the end of the shared Claude pause while one runs.
 
+How order trading was verified end to end, with the no look-ahead, hand-checked and load tests,
+and the guide for the live pilot: `docs/validation/analyst-orders.md` (NEX-354).
+
 The CLI on top of these routes is `nexus orders` (`docs/guides/analyst.md`, "The `nexus orders`
 command").
 

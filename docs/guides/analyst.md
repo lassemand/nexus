@@ -300,6 +300,10 @@ was found and required); the agent proposed no limits (its reason); waiting for 
 (and until when Claude is paused, if it is); or no limits with the last run's outcome. An
 unreachable analyst, or a port-forward that cannot be opened, is one error line and exit 1.
 
+How order trading was verified end to end (recorded announcements on a real database, no
+look-ahead, hand-checked results, load) and the guide for the live pilot:
+`docs/validation/analyst-orders.md`.
+
 ## Limitations
 
 Forward-only (no history is replayed); simulated, with no fees, spread beyond the quotes or market impact;
