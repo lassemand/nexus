@@ -347,6 +347,7 @@ pub struct EventRefresh {
     signal: SignalSchedule,
     clock: Arc<dyn Clock>,
     wake: Arc<Notify>,
+    replay_max_age: std::time::Duration,
 }
 
 impl EventRefresh {
@@ -363,7 +364,15 @@ impl EventRefresh {
             signal,
             clock,
             wake,
+            replay_max_age: crate::replay::DEFAULT_REPLAY_MAX_AGE,
         }
+    }
+
+    /// Sets `REPLAY_MAX_AGE`: an announcement published longer ago than this
+    /// when consumed queues no section run.
+    pub fn with_replay_max_age(mut self, replay_max_age: std::time::Duration) -> EventRefresh {
+        self.replay_max_age = replay_max_age;
+        self
     }
 
     /// Handles one `special.events` message. At most one run per company,
@@ -380,15 +389,24 @@ impl EventRefresh {
         if ticker.is_empty() || mic.is_empty() {
             return Ok(EventOutcome::Ignored("invalid"));
         }
+        let now = self.clock.now();
         let sections = sections_for(&event.description, &event.text);
         if sections.is_empty() {
             return Ok(EventOutcome::NoMatch);
+        }
+        if let Some(published) = (event.occurred_at_unix_secs > 0)
+            .then(|| chrono::DateTime::from_timestamp(event.occurred_at_unix_secs, 0))
+            .flatten()
+        {
+            if crate::replay::too_old(now, published, self.replay_max_age) {
+                metrics::profile_event_trigger("too_old");
+                return Ok(EventOutcome::Ignored("too_old"));
+            }
         }
         if !self.signal.allows(ticker, mic) || !self.signal.is_registered(ticker, mic).await? {
             metrics::profile_event_trigger("not_registered");
             return Ok(EventOutcome::NotRegistered);
         }
-        let now = self.clock.now();
         let day = now.format("%Y-%m-%d").to_string();
         let mut results = Vec::new();
         for section in sections {

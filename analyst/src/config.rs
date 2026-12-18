@@ -54,6 +54,9 @@ pub enum ConfigError {
     /// `HOLD` is zero or longer than a trading day.
     #[error("HOLD must be above zero and at most 24h")]
     Hold,
+    /// `REPLAY_MAX_AGE` is below `MAX_RELEASE_AGE`.
+    #[error("REPLAY_MAX_AGE must not be below MAX_RELEASE_AGE")]
+    ReplayAge,
     /// `OBS_HORIZONS` is not a list of durations and `close`, sorted, with `close` last.
     #[error("OBS_HORIZONS `{0}` is not a sorted list of durations, optionally ending in close")]
     Horizons(String),
@@ -107,6 +110,9 @@ pub struct Config {
     pub decisions_topic: String,
     /// A release published longer ago than this is recorded as `stale` and never traded.
     pub max_release_age: Duration,
+    /// A release published longer ago than this when consumed is too old: it starts no
+    /// profile run and writes no decision (`REPLAY_MAX_AGE`, never below `max_release_age`).
+    pub replay_max_age: Duration,
     /// How long a simulated trade is held, in trading time.
     pub hold: Duration,
     /// When, after entry, the bid is observed.
@@ -401,6 +407,13 @@ impl Config {
             decisions_topic: text("DECISIONS_TOPIC")
                 .unwrap_or_else(|| "analyst.decisions".to_owned()),
             max_release_age: duration("MAX_RELEASE_AGE", "15m")?,
+            replay_max_age: {
+                let replay = duration("REPLAY_MAX_AGE", "7d")?;
+                if replay < duration("MAX_RELEASE_AGE", "15m")? {
+                    return Err(ConfigError::ReplayAge);
+                }
+                replay
+            },
             hold: {
                 let hold = duration("HOLD", "2h")?;
                 if hold.is_zero() || hold > Duration::from_secs(24 * 3600) {
@@ -695,6 +708,7 @@ mod tests {
         assert_eq!(config.special_events_topic, "special.events");
         assert_eq!(config.decisions_topic, "analyst.decisions");
         assert_eq!(config.max_release_age, Duration::from_secs(15 * 60));
+        assert_eq!(config.replay_max_age, Duration::from_secs(7 * 24 * 3600));
         assert!(config.analyst_tickers.is_empty());
         assert_eq!(config.hold, Duration::from_secs(2 * 3600));
         assert_eq!(config.close_buffer, Duration::from_secs(5 * 60));
@@ -986,6 +1000,14 @@ mod tests {
             pairs.extend_from_slice(extra);
             Config::from_lookup(lookup(&pairs))
         };
+        assert_eq!(
+            with(&[("REPLAY_MAX_AGE", "10m")]),
+            Err(ConfigError::ReplayAge)
+        );
+        assert_eq!(
+            with(&[("REPLAY_MAX_AGE", "2d")]).map(|c| c.replay_max_age),
+            Ok(Duration::from_secs(2 * 24 * 3600))
+        );
         assert_eq!(with(&[("HOLD", "0s")]), Err(ConfigError::Hold));
         assert_eq!(with(&[("HOLD", "25h")]), Err(ConfigError::Hold));
         assert!(with(&[("HOLD", "90s")]).is_ok());

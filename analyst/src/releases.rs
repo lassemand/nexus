@@ -90,7 +90,9 @@ pub async fn run_release_consumer(
                         let release = profiles.as_ref().map(|_| (*input).clone());
                         processor.process(*input, receipt).await;
                         if let (Some(profiles), Some(release)) = (profiles, release) {
-                            if let Err(error) = profiles.on_annual_report(&release).await {
+                            if let Err(error) = profiles
+                                .on_annual_report_received(&release, receipt.at)
+                                .await {
                                 warn!(%error, ticker = %release.ticker, "cannot queue the annual report profile refresh");
                             }
                         }

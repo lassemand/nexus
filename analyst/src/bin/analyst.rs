@@ -340,6 +340,7 @@ async fn main() -> Result<()> {
             config.profile_static_max_age,
         )
         .with_dynamic_enabled(config.profile_dynamic_enabled)
+        .with_replay_max_age(config.replay_max_age)
         .with_pause(Arc::clone(&pause))
         .with_launcher(Arc::clone(&profile_launcher))
         .with_order_limits(order_limits.clone())
@@ -366,6 +367,7 @@ async fn main() -> Result<()> {
             clock.clone(),
             profile_wake.clone(),
         )
+        .with_replay_max_age(config.replay_max_age)
     });
     let profile_scheduler = profile_triggers.is_some().then(|| {
         ProfileScheduler::new(
@@ -556,14 +558,17 @@ async fn main() -> Result<()> {
         .await
         .context("cannot reschedule the open simulated trades")?;
     info!(resumed, "open simulated trades rescheduled");
-    let orders = Arc::new(OrderProcessor::new(
-        order_limits.book(),
-        Arc::new(PgOrderStore::new(order_store_pool)),
-        Arc::new(runner.clone()),
-        clock.clone(),
-        config.max_release_age,
-        config.hold,
-    ));
+    let orders = Arc::new(
+        OrderProcessor::new(
+            order_limits.book(),
+            Arc::new(PgOrderStore::new(order_store_pool)),
+            Arc::new(runner.clone()),
+            clock.clone(),
+            config.max_release_age,
+            config.hold,
+        )
+        .with_replay_max_age(config.replay_max_age),
+    );
     let recent = orders
         .load_recent()
         .await
@@ -578,7 +583,8 @@ async fn main() -> Result<()> {
             Arc::new(runner),
             config.max_release_age,
         )
-        .with_decisions_topic(config.decisions_topic.clone()),
+        .with_decisions_topic(config.decisions_topic.clone())
+        .with_replay_max_age(config.replay_max_age),
     );
     info!(
         prep_image = config.prep_image.as_deref().unwrap_or("none"),
@@ -606,6 +612,7 @@ async fn main() -> Result<()> {
         watch_lead = ?config.watch_lead,
         hold = ?config.hold,
         max_release_age = ?config.max_release_age,
+        replay_max_age = ?config.replay_max_age,
         "analyst starting"
     );
 

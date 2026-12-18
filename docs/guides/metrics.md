@@ -348,7 +348,7 @@ The dynamic refresh (`analyst/README.md`, "Dynamic profile refreshes") adds, per
 `analyst_profile_last_success_timestamp{ticker,exchange_mic,kind}` (`static`, `dynamic`, `section`), both
 set by the planner every minute and set to 0 for a company no longer registered, the gauge
 `analyst_profile_dynamic_interval_seconds` (`PROFILE_DYNAMIC_INTERVAL`), and the counter
-`analyst_profile_event_triggers_total{result}` (`queued`, `capped`, `already_active`, `not_registered`) for
+`analyst_profile_event_triggers_total{result}` (`queued`, `capped`, `already_active`, `not_registered`, `too_old`) for
 announcements that read like a board or management change. The alert `AnalystProfileStale` fires when a
 company's last successful dynamic refresh, or its static profile if none succeeded, is older than twice the
 interval; `rules/nexus.rules.1h.test.yml` tests it.
@@ -379,7 +379,7 @@ was full, usually because the collector is down or slow. It is exposed by the se
 ## analyst release path
 
 For each report release the analyst decides with the prepared kernel and records `analyst_release_events_total{outcome}`
-(`decided`, `duplicate`, `ignored_<reason>`), `analyst_decisions_total{decision}` (`buy`, `no_buy`, `abstain`,
+(`decided`, `duplicate`, `ignored_<reason>`, with `ignored_too_old` for a release older than `REPLAY_MAX_AGE`, 7 d, that writes no decision), `analyst_decisions_total{decision}` (`buy`, `no_buy`, `abstain`,
 `skipped_no_kernel`, `kernel_error`, `stale`, `twin_ignored`), `analyst_decision_retries_total{step}` (`decision_read`,
 `target_match`, `twin_lookup`, `decision_write`, `decision_emit`) and two histograms.
 `analyst_release_to_decision_seconds` runs from consuming the event to the decision being handed to the trade scheduler;
@@ -438,7 +438,7 @@ The order path (NEX-351, `analyst/README.md`, "Order trades"), kept apart from t
 `analyst_order_decisions_total{decision}` counts the stored order decisions (`buy`, `no_buy`,
 `undetermined`, `no_limits`, `stale`, `language_version`). `analyst_order_events_total{outcome}`
 counts the `special.events` messages the order consumer saw: `decided`, `upgraded`, `duplicate`,
-`not_an_order` and `ignored_<reason>`. `analyst_order_publish_to_decision_seconds` (histogram, 0.5 s to
+`not_an_order` and `ignored_<reason>` (`ignored_too_old`: published more than `REPLAY_MAX_AGE` ago, nothing written). `analyst_order_publish_to_decision_seconds` (histogram, 0.5 s to
 30 min) is the time from MFN publishing an announcement to its decision;
 `analyst_order_receipt_to_entry_seconds` (histogram, 0.1 ms to 1 s; budget 50 ms at p99) the time
 from consuming the message to the entry quote being read from the quote book. It is recorded only

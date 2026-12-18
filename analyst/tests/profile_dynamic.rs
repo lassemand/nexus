@@ -703,7 +703,13 @@ async fn notified(wake: &Notify) -> bool {
         .is_ok()
 }
 
+const RECENT: i64 = 1_796_600_000;
+
 fn announcement(ticker: &str, title: &str, text: &str, id: &str) -> Vec<u8> {
+    announcement_at(ticker, title, text, id, RECENT)
+}
+
+fn announcement_at(ticker: &str, title: &str, text: &str, id: &str, secs: i64) -> Vec<u8> {
     SpecialEvent {
         ticker: ticker.to_owned(),
         exchange_mic: "XSTO".to_owned(),
@@ -712,7 +718,7 @@ fn announcement(ticker: &str, title: &str, text: &str, id: &str) -> Vec<u8> {
         source_id: id.to_owned(),
         description: title.to_owned(),
         text: text.to_owned(),
-        occurred_at_unix_secs: 1_796_000_000,
+        occurred_at_unix_secs: secs,
         ..SpecialEvent::default()
     }
     .encode_to_vec()
@@ -790,6 +796,39 @@ async fn an_announcement_about_a_management_change_queues_a_section_refresh(pool
     .expect("run");
     assert_eq!(run.1.as_deref(), Some("2026-12-07"));
     assert_eq!(run.2, events.world.clock.now(), "due at once");
+}
+
+#[sqlx::test]
+async fn an_old_announcement_queues_no_section_run_and_a_new_one_does(pool: PgPool) {
+    let events = events(pool).await;
+    events.world.add_company("ACM", "XSTO").await;
+    let now = events.world.clock.now().timestamp();
+    for (index, age_days) in [8, 30, 200].into_iter().enumerate() {
+        let old = announcement_at(
+            "ACM",
+            "Acme appoints new CEO",
+            "Jane Doe is the new CEO.",
+            &format!("old{index}"),
+            now - age_days * 24 * 3600,
+        );
+        assert_eq!(
+            events.refresh.on_event(&old).await.expect("handled"),
+            EventOutcome::Ignored("too_old")
+        );
+    }
+    assert!(section_runs(&events).await.is_empty());
+
+    let fresh = announcement_at(
+        "ACM",
+        "Acme appoints new CEO",
+        "Jane Doe is the new CEO.",
+        "new",
+        now - 3600,
+    );
+    assert!(matches!(
+        events.refresh.on_event(&fresh).await.expect("handled"),
+        EventOutcome::Matched(ref r) if matches!(r[0].1, Enqueued::Queued(_))
+    ));
 }
 
 #[sqlx::test]

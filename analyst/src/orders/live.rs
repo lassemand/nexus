@@ -621,6 +621,8 @@ pub enum OrderProcessed {
     NotAnOrder,
     /// Seen already: nothing was done.
     Duplicate,
+    /// Older than `REPLAY_MAX_AGE` when consumed: counted, nothing written.
+    TooOld,
     /// Decided and stored.
     Decided(OrderDecision),
     /// A language version that upgraded the first version's decision.
@@ -638,6 +640,7 @@ pub struct OrderProcessor {
     hand_off: Arc<dyn TradeHandOff>,
     clock: Arc<dyn Clock>,
     max_age: Duration,
+    replay_max_age: Duration,
     default_hold: Duration,
     tracker: Mutex<Tracker>,
     retry: RetryPolicy,
@@ -670,10 +673,18 @@ impl OrderProcessor {
             hand_off,
             clock,
             max_age,
+            replay_max_age: crate::replay::DEFAULT_REPLAY_MAX_AGE,
             default_hold,
             tracker: Mutex::new(Tracker::default()),
             retry: RetryPolicy::default(),
         }
+    }
+
+    /// Sets `REPLAY_MAX_AGE`: an announcement older than this when consumed
+    /// writes no row and opens no trade.
+    pub fn with_replay_max_age(mut self, replay_max_age: Duration) -> OrderProcessor {
+        self.replay_max_age = replay_max_age;
+        self
     }
 
     /// Replaces the retry policy (tests use short pauses).
@@ -738,6 +749,10 @@ impl OrderProcessor {
     /// to write: [`OrderProcessed::NotAnOrder`] or
     /// [`OrderProcessed::Duplicate`] (seen already).
     pub fn decide(&self, input: &OrderInput, receipt: Receipt) -> Result<Pending, OrderProcessed> {
+        if crate::replay::too_old(receipt.at, input.published_at, self.replay_max_age) {
+            metrics::order_event("ignored_too_old");
+            return Err(OrderProcessed::TooOld);
+        }
         let first = {
             let mut tracker = self.tracker();
             tracker.prune(receipt.at);
@@ -996,6 +1011,7 @@ impl OrderProcessor {
             OrderProcessed::Decided(d) => d.as_str(),
             OrderProcessed::Upgraded(_) | OrderProcessed::LanguageVersion => "language_version",
             OrderProcessed::Duplicate => "duplicate",
+            OrderProcessed::TooOld => "too_old",
             OrderProcessed::NotAnOrder => "not_an_order",
             OrderProcessed::Failed => "failed",
         };

@@ -965,8 +965,8 @@ fn annual(
 async fn a_released_annual_report_queues_one_refresh_per_fiscal_year(pool: PgPool) {
     let rig = Rig::new(pool).await;
     rig.company("ACM").await;
-    let en = annual("ACM", Some("2025"), utc(2026, 3, 5, 7, 0), "en");
-    let sv = annual("ACM", Some("2025"), utc(2026, 3, 5, 7, 0), "sv");
+    let en = annual("ACM", Some("2025"), utc(2026, 12, 5, 7, 0), "en");
+    let sv = annual("ACM", Some("2025"), utc(2026, 12, 5, 7, 0), "sv");
     let first = rig.triggers.on_annual_report(&en).await.expect("handled");
     let Some(Enqueued::Queued(id)) = first else {
         panic!("expected a queued refresh, got {first:?}");
@@ -1015,12 +1015,72 @@ async fn a_released_annual_report_queues_one_refresh_per_fiscal_year(pool: PgPoo
 }
 
 #[sqlx::test]
+async fn an_annual_report_too_old_when_consumed_queues_nothing_and_keeps_the_year_open(
+    pool: PgPool,
+) {
+    let rig = Rig::new(pool).await;
+    rig.company("ACM").await;
+    let now = rig.world.clock.now();
+    let old = annual("ACM", Some("2025"), now - chrono::Duration::days(30), "en");
+    assert_eq!(rig.triggers.on_annual_report(&old).await.expect("ok"), None);
+    let count = |rig: &Rig| {
+        let pool = rig.world.analyst.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM profile_runs")
+                .fetch_one(&pool)
+                .await
+                .expect("count")
+        }
+    };
+    assert_eq!(count(&rig).await, 0);
+
+    let recent = annual("ACM", Some("2025"), now - chrono::Duration::hours(1), "sv");
+    assert!(matches!(
+        rig.triggers.on_annual_report(&recent).await.expect("ok"),
+        Some(Enqueued::Queued(_))
+    ));
+}
+
+#[sqlx::test]
+async fn an_annual_report_six_days_old_still_queues_a_refresh(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    rig.company("ACM").await;
+    let now = rig.world.clock.now();
+    let release = annual("ACM", Some("2025"), now - chrono::Duration::days(6), "en");
+    assert!(matches!(
+        rig.triggers.on_annual_report(&release).await.expect("ok"),
+        Some(Enqueued::Queued(_))
+    ));
+}
+
+#[sqlx::test]
+async fn a_company_history_of_old_annual_reports_queues_no_run(pool: PgPool) {
+    let rig = Rig::new(pool).await;
+    rig.company("ACM").await;
+    let now = rig.world.clock.now();
+    for years in 0..4 {
+        let published = now - chrono::Duration::days(60 + 365 * years);
+        let period = (2025 - years as i32).to_string();
+        let release = annual("ACM", Some(&period), published, "en");
+        assert_eq!(
+            rig.triggers.on_annual_report(&release).await.expect("ok"),
+            None
+        );
+    }
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM profile_runs")
+        .fetch_one(&rig.world.analyst)
+        .await
+        .expect("count");
+    assert_eq!(runs, 0);
+}
+
+#[sqlx::test]
 async fn an_annual_report_without_a_period_counts_for_the_year_before_its_publication(
     pool: PgPool,
 ) {
     let rig = Rig::new(pool).await;
     rig.company("ACM").await;
-    let release = annual("ACM", None, utc(2026, 3, 5, 7, 0), "en");
+    let release = annual("ACM", None, utc(2026, 12, 5, 7, 0), "en");
     let Some(Enqueued::Queued(id)) = rig
         .triggers
         .on_annual_report(&release)
@@ -1037,13 +1097,13 @@ async fn an_annual_report_without_a_period_counts_for_the_year_before_its_public
         .expect("run")
         .expect("exists");
     assert_eq!(run.trigger_key.as_deref(), Some("2025"));
-    let copy = annual("ACM", Some("2025"), utc(2026, 3, 5, 7, 0), "sv");
+    let copy = annual("ACM", Some("2025"), utc(2026, 12, 5, 7, 0), "sv");
     assert_eq!(
         rig.triggers.on_annual_report(&copy).await.expect("handled"),
         Some(Enqueued::AlreadyFired),
         "a language copy with the period and one without are the same fiscal year"
     );
-    let stranger = annual("ZZZ", Some("2025"), utc(2026, 3, 5, 7, 0), "en");
+    let stranger = annual("ZZZ", Some("2025"), utc(2026, 12, 5, 7, 0), "en");
     assert_eq!(
         rig.triggers
             .on_annual_report(&stranger)

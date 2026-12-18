@@ -23,6 +23,7 @@ analyst:
   quoteMaxAge: "1h"
   watchLead: "12h"
   maxReleaseAge: "15m"
+  replayMaxAge: "7d"
   kernelDeadline: "50ms"
   # Optional TICKER:MIC,TICKER:MIC allowlist; empty means every registered company.
   # To pause: set a ticker that does not exist, or replicaCount 0.

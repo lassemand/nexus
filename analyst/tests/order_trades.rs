@@ -305,6 +305,32 @@ async fn the_entry_price_is_read_before_any_database_call_and_within_the_budget(
 use rust_decimal::Decimal;
 
 #[tokio::test(start_paused = true)]
+async fn a_re_sent_old_announcement_writes_no_row_and_opens_no_trade() {
+    let at = sto(11, 10, 11, 0, 0);
+    let w = world(at, true, &["XSTO"], flat("99.50", "100.00"));
+    for (index, days) in [8, 30, 200].into_iter().enumerate() {
+        let mut old = announcement(&format!("old{index}"), "sv", Some(50), at, "XSTO");
+        old.published_at = at - ChronoDuration::days(days);
+        let receipt = Receipt::now(w.rig.clock.as_ref());
+        assert!(matches!(
+            w.processor.decide(&old, receipt),
+            Err(OrderProcessed::TooOld)
+        ));
+    }
+    settle().await;
+    assert!(w.store.rows().is_empty());
+    assert!(w.rig.store.trades().is_empty());
+
+    let mut week = announcement("week", "sv", Some(50), at, "XSTO");
+    week.published_at = at - ChronoDuration::days(6);
+    assert_eq!(
+        process(&w, &week).await,
+        OrderProcessed::Decided(OrderDecision::Stale),
+        "between the two limits it is still recorded as stale"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn every_decision_has_its_trade_or_none() {
     let at = sto(11, 10, 11, 0, 0);
     let w = world(at, true, &["XSTO"], flat("99.50", "100.00"));

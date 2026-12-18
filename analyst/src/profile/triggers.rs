@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Datelike;
+use chrono::{DateTime, Datelike, Utc};
 use model::asset::mic;
 use model::generated::TickerRegistration;
 use prost::Message;
@@ -105,6 +105,7 @@ pub struct ProfileTriggers {
     clock: Arc<dyn Clock>,
     wake: Arc<Notify>,
     static_max_age: Duration,
+    replay_max_age: std::time::Duration,
     dynamic_enabled: bool,
     pause: Option<Arc<crate::pause::ClaudePause>>,
     launcher: Option<Arc<dyn ProfileLauncher>>,
@@ -131,11 +132,19 @@ impl ProfileTriggers {
             clock,
             wake,
             static_max_age,
+            replay_max_age: crate::replay::DEFAULT_REPLAY_MAX_AGE,
             dynamic_enabled: false,
             pause: None,
             launcher: None,
             order_limits: None,
         }
+    }
+
+    /// Sets `REPLAY_MAX_AGE`: an annual report published longer ago than this
+    /// when consumed queues no run.
+    pub fn with_replay_max_age(mut self, replay_max_age: std::time::Duration) -> ProfileTriggers {
+        self.replay_max_age = replay_max_age;
+        self
     }
 
     /// Lets an unregistration also disable the company's order trading.
@@ -355,10 +364,30 @@ impl ProfileTriggers {
     /// publication: an annual report comes out after the year it covers, so the
     /// language copies of one release agree whether or not each carries the
     /// period). The language copies of a release fire it once.
+    ///
+    /// A release older than `REPLAY_MAX_AGE` queues nothing and does not use up
+    /// the year's trigger.
     pub async fn on_annual_report(
         &self,
         release: &ReleaseInput,
     ) -> Result<Option<Enqueued>, sqlx::Error> {
+        self.on_annual_report_received(release, self.clock.now())
+            .await
+    }
+
+    /// [`ProfileTriggers::on_annual_report`] for a release consumed at
+    /// `received_at`, which is what its age is measured against.
+    pub async fn on_annual_report_received(
+        &self,
+        release: &ReleaseInput,
+        received_at: DateTime<Utc>,
+    ) -> Result<Option<Enqueued>, sqlx::Error> {
+        if crate::replay::too_old(received_at, release.published_at, self.replay_max_age) {
+            info!(ticker = %release.ticker, exchange_mic = %release.exchange_mic,
+                  news_id = %release.news_id, published_at = %release.published_at,
+                  "annual report too old for a profile refresh (REPLAY_MAX_AGE)");
+            return Ok(None);
+        }
         if !self.signal.allows(&release.ticker, &release.exchange_mic)
             || !self
                 .signal
