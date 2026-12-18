@@ -30,10 +30,6 @@
 //!   (`[{ticker, exchange_mic}]`), to resolve a ticker without `--mic`.
 //! * `GET /orders/status`: `{"paused_until"}`, the end of the Claude pause, if
 //!   one is running.
-//! * `POST /orders/companies/<ticker>/<mic>/walk-forward` with `{"from": date
-//!   or RFC 3339, "limits": {...}}`: the walk-forward check (NEX-354): the
-//!   limits applied to the orders after `from`, read-only; 422 for a company
-//!   that is not registered, 400 for a bad body.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -65,10 +61,6 @@ pub fn router(limits: OrderLimits) -> Router {
         .route("/orders/companies/{ticker}/{mic}/check", post(preview))
         .route("/orders/listings/{ticker}", get(listings))
         .route("/orders/status", get(status))
-        .route(
-            "/orders/companies/{ticker}/{mic}/walk-forward",
-            post(walk_forward),
-        )
         .with_state(limits)
 }
 
@@ -283,57 +275,5 @@ async fn status(State(limits): State<OrderLimits>) -> Response {
     match limits.paused_until().await {
         Ok(until) => reply(StatusCode::OK, json!({"paused_until": until})),
         Err(error) => failure(OrderError::Database(error)),
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WalkForwardBody {
-    from: String,
-    limits: super::decide::Limits,
-}
-
-fn split_at(from: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(from) {
-        return Some(at.with_timezone(&chrono::Utc));
-    }
-    chrono::NaiveDate::parse_from_str(from, "%Y-%m-%d")
-        .ok()
-        .and_then(|day| day.and_hms_opt(0, 0, 0))
-        .map(|naive| naive.and_utc())
-}
-
-async fn walk_forward(
-    State(limits): State<OrderLimits>,
-    Path((ticker, mic)): Path<(String, String)>,
-    body: axum::body::Bytes,
-) -> Response {
-    let body = match serde_json::from_slice::<WalkForwardBody>(&body) {
-        Ok(body) => body,
-        Err(error) => {
-            return reply(
-                StatusCode::BAD_REQUEST,
-                json!({"error": format!("the body must be {{\"from\", \"limits\"}}: {error}")}),
-            )
-        }
-    };
-    let Some(split) = split_at(&body.from) else {
-        return reply(
-            StatusCode::BAD_REQUEST,
-            json!({"error": format!("'{}' is not a date (YYYY-MM-DD) or an RFC 3339 instant", body.from)}),
-        );
-    };
-    if split >= limits.now() {
-        return reply(
-            StatusCode::BAD_REQUEST,
-            json!({"error": "the date must be in the past"}),
-        );
-    }
-    match limits
-        .walk_forward(&ticker, &mic, split, &body.limits)
-        .await
-    {
-        Ok(result) => reply(StatusCode::OK, json!(result)),
-        Err(error) => failure(error),
     }
 }

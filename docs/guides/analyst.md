@@ -287,7 +287,6 @@ JSON document on stdout, progress on stderr). Everything is simulated: no comman
 | `nexus orders show <TICKER> [--mic <MIC>]` | In plain words why it is (not) trading, then the active limits with the agent's reasons and sources, the newest version's checks (labelled in-sample), the past orders with their moves (20 newest; `--json` has all), the latest setup run and the latest decisions. |
 | `nexus orders refresh <TICKER> [--mic <MIC>] [--no-follow]` | Queues a setup run (or follows the one already queued or running), prints its id and follows it every 5 s until it ends. Ctrl-C stops following, not the run; `--no-follow` returns at once. Exit 1 for a rejected, failed, timed-out or cancelled run. |
 | `nexus orders set <TICKER> --min-value 50m --currency <CUR> [--min-framework-value <AMOUNT>] [--hold 90m] [--reason <TEXT>]` | The owner's limits, which win over the agent's. The amounts are shown back in full first, then what the limits would have bought on the company's past orders (in-sample: the same history, no forecast), then they are set. |
-| `nexus orders walk-forward <TICKER> --from <YYYY-MM-DD> --min-value 50m --currency <CUR> [--min-framework-value <AMOUNT>] [--hold 2h] [--mic <MIC>]` | Applies the given limits to the orders announced after the date (read-only; nothing is stored) and prints, apart from the in-sample check of the history up to the date, the number, mean, median and hit rate of the later orders bought, not bought and undetermined, one line per order with where its move comes from (minute bars, else the daily move), and the result's weaknesses. The way to judge limits on orders they were not chosen from (NEX-354). |
 | `nexus orders unset <TICKER> [--mic <MIC>]` | Removes the owner's limits. The newest agent version that passed its checks while they were set applies again, else the one active before them, never one from before the agent's last "no limits". |
 
 A ticker listed on two exchanges needs `--mic`; the error names both. Amounts are whole units
@@ -301,7 +300,7 @@ was found and required); the agent proposed no limits (its reason); waiting for 
 unreachable analyst, or a port-forward that cannot be opened, is one error line and exit 1.
 
 How order trading was verified end to end (recorded announcements on a real database, no
-look-ahead, hand-checked results, the walk-forward check, load) and the guide for the live pilot:
+look-ahead, hand-checked results, load) and the guide for the live pilot:
 `docs/validation/analyst-orders.md`.
 
 ## Limitations

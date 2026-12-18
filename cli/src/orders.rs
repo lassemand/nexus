@@ -17,10 +17,6 @@ use crate::analyst_report::local_time;
 /// How often a followed run is read.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// How long `walk-forward` waits for the analyst: it may read the minute
-/// bars of every uncached past order from saxo-stream, a few seconds each.
-pub const WALK_FORWARD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
 /// The default hold, in trading minutes: the analyst's `HOLD`.
 pub const DEFAULT_HOLD_MINUTES: u32 = 120;
 
@@ -81,14 +77,6 @@ pub trait Api {
     fn remove_override(&self, ticker: &str, mic: &str) -> impl Future<Output = Result<Value>>;
     /// The end of the Claude pause, if one is running.
     fn paused_until(&self) -> impl Future<Output = Result<Option<String>>>;
-    /// The walk-forward check of `limits` on the orders after `from`.
-    fn walk_forward(
-        &self,
-        ticker: &str,
-        mic: &str,
-        from: &str,
-        limits: &Value,
-    ) -> impl Future<Output = Result<Value>>;
 }
 
 /// The admin API over HTTP.
@@ -311,27 +299,6 @@ impl Api for HttpApi {
             return Err(error_line(status, &body));
         }
         Ok(body["paused_until"].as_str().map(str::to_owned))
-    }
-
-    async fn walk_forward(
-        &self,
-        ticker: &str,
-        mic: &str,
-        from: &str,
-        limits: &Value,
-    ) -> Result<Value> {
-        let (status, body) = self
-            .call(
-                self.client
-                    .post(self.url(&format!("/orders/companies/{ticker}/{mic}/walk-forward")))
-                    .json(&json!({"from": from, "limits": limits}))
-                    .timeout(WALK_FORWARD_TIMEOUT),
-            )
-            .await?;
-        if status != 200 {
-            return Err(error_line(status, &body));
-        }
-        Ok(body)
     }
 }
 
@@ -1275,107 +1242,6 @@ pub async fn unset(
     Ok(Outcome::Ok)
 }
 
-fn figures_row(name: &str, figures: &Value) -> String {
-    format!(
-        "  {name:<13} {:>5}  {:>9}  {:>9}  {:>9}  {}",
-        str_of(figures, "count"),
-        pct(&figures["mean_pct"]),
-        pct(&figures["median_pct"]),
-        if figures["hit_rate_pct"].is_null() {
-            "-".to_owned()
-        } else {
-            format!("{} %", str_of(figures, "hit_rate_pct"))
-        },
-        str_of(figures, "note")
-    )
-}
-
-/// The walk-forward result as text.
-pub fn render_walk_forward(
-    ticker: &str,
-    mic: &str,
-    from: &str,
-    result: &Value,
-    shown: &[String],
-) -> String {
-    let mut out = format!(
-        "walk-forward of {ticker}:{mic} from {from} (read-only: nothing is stored, no live row is made)\nlimits applied: {}\n",
-        shown.join(", ")
-    );
-    let before = &result["before"];
-    out.push_str(&format!(
-        "\nUP TO THE DATE (in-sample: what choosing these limits then would have seen)\n  {} past orders with a value, {} would have been bought, mean move {} over {}, outcome {}\n",
-        str_of(before, "orders_with_value"),
-        str_of(before, "orders_bought"),
-        pct(&before["mean_move"]),
-        str_of(before, "moves"),
-        str_of(before, "outcome")
-    ));
-    out.push_str("\nAFTER THE DATE (out of sample: orders the limits were not chosen from)\n");
-    out.push_str(&format!(
-        "  {:<13} {:>5}  {:>9}  {:>9}  {:>9}  note\n",
-        "", "count", "mean", "median", "hit rate"
-    ));
-    out.push_str(&figures_row("bought", &result["bought"]));
-    out.push('\n');
-    out.push_str(&figures_row("not bought", &result["not_bought"]));
-    out.push('\n');
-    out.push_str(&figures_row("undetermined", &result["undetermined"]));
-    out.push('\n');
-    let lines = result["lines"].as_array().cloned().unwrap_or_default();
-    out.push_str(&format!("\nORDERS AFTER THE DATE ({})\n", lines.len()));
-    if lines.is_empty() {
-        out.push_str("  none: the company announced no order after the date\n");
-    }
-    for line in &lines {
-        out.push_str(&format!(
-            "  {}  {:<9} {:>18}  {:<12} {:>8}  {:<32} {}{}\n",
-            local_time(mic, &str_of(line, "published_at"))
-                .split(' ')
-                .next()
-                .unwrap_or(""),
-            str_of(line, "kind"),
-            amount(&line["value"]),
-            str_of(line, "decision"),
-            pct(&line["move_pct"]),
-            str_of(line, "basis"),
-            str_of(line, "title"),
-            opt_str(line, "excluded")
-                .map(|e| format!("  [left out: {e}]"))
-                .unwrap_or_default()
-        ));
-    }
-    out.push_str("\nWEAKNESSES\n");
-    for weakness in result["weaknesses"].as_array().cloned().unwrap_or_default() {
-        out.push_str(&format!("  - {}\n", weakness.as_str().unwrap_or("")));
-    }
-    out
-}
-
-/// `nexus orders walk-forward`.
-pub async fn walk_forward(
-    api: &impl Api,
-    ticker: &str,
-    mic: &str,
-    from: &str,
-    args: &SetArgs,
-    json: bool,
-    out: &mut dyn Write,
-) -> Result<Outcome> {
-    let (limits, shown) = limits_from(args)?;
-    let result = api.walk_forward(ticker, mic, from, &limits).await?;
-    if json {
-        writeln!(out, "{}", serde_json::to_string_pretty(&result)?)?;
-    } else {
-        write!(
-            out,
-            "{}",
-            render_walk_forward(ticker, mic, from, &result, &shown)
-        )?;
-    }
-    Ok(Outcome::Ok)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1528,28 +1394,6 @@ mod tests {
         }
         async fn paused_until(&self) -> Result<Option<String>> {
             Ok(self.paused.clone())
-        }
-        async fn walk_forward(
-            &self,
-            _: &str,
-            _: &str,
-            from: &str,
-            limits: &Value,
-        ) -> Result<Value> {
-            self.sent
-                .borrow_mut()
-                .push(json!({"from": from, "limits": limits}));
-            Ok(json!({
-                "before": {"orders_with_value": 6, "orders_bought": 5, "mean_move": "2.6", "moves": 5, "outcome": "passed"},
-                "bought": {"count": 2, "mean_pct": "-0.25", "median_pct": "-0.25", "hit_rate_pct": "50.0", "note": "too few to conclude from (2)"},
-                "not_bought": {"count": 1, "mean_pct": "1", "median_pct": "1", "hit_rate_pct": "100.0", "note": "too few to conclude from (1)"},
-                "undetermined": {"count": 0, "mean_pct": null, "median_pct": null, "hit_rate_pct": null, "note": "too few to conclude from (0)"},
-                "lines": [{"published_at": "2026-03-10T07:00:00Z", "kind": "firm", "value": {"amount": "50000000", "currency": "SEK"},
-                           "decision": "buy", "move_pct": "3.5", "basis": "minute bars at 120m", "title": "AAA wins", "excluded": null},
-                          {"published_at": "2026-03-11T07:00:00Z", "kind": "firm", "value": {"amount": "60000000", "currency": "SEK"},
-                           "decision": "buy", "move_pct": "-4", "basis": "daily move_pct (no minute bars)", "title": "AAA wins again", "excluded": null}],
-                "weaknesses": ["Limits proposed today were made with knowledge of the later period: ...", "Companies that were delisted are missing: ...", "Fees are not included, and ... spread ..."]
-            }))
         }
     }
 
@@ -2082,51 +1926,6 @@ mod tests {
         assert!(
             error.starts_with("the analyst is unreachable") && !error.contains('\n'),
             "{error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn walk_forward_sends_the_limits_and_prints_in_sample_apart_from_out_of_sample() {
-        let api = Fake::default();
-        let args = SetArgs {
-            min_value: "50m".into(),
-            min_framework_value: None,
-            currency: "SEK".into(),
-            hold: Some("2h".into()),
-            reason: None,
-        };
-        let mut out = Vec::new();
-        walk_forward(&api, "AAA", "XSTO", "2026-03-05", &args, false, &mut out)
-            .await
-            .unwrap();
-        let text = String::from_utf8(out).unwrap();
-        let sent = api.sent.borrow();
-        assert_eq!(sent[0]["from"], "2026-03-05");
-        assert_eq!(sent[0]["limits"]["min_firm_value"], "50000000");
-        assert_eq!(sent[0]["limits"]["hold_minutes"], 120);
-        for want in [
-            "walk-forward of AAA:XSTO from 2026-03-05 (read-only: nothing is stored, no live row is made)",
-            "limits applied: firm orders from 50 000 000 SEK, framework agreements never, hold 120 trading minutes",
-            "UP TO THE DATE (in-sample",
-            "6 past orders with a value, 5 would have been bought, mean move +2.6 % over 5, outcome passed",
-            "AFTER THE DATE (out of sample",
-            "too few to conclude from (2)",
-            "minute bars at 120m",
-            "daily move_pct (no minute bars)",
-            "WEAKNESSES",
-            "knowledge of the later period",
-            "delisted",
-            "spread",
-        ] {
-            assert!(text.contains(want), "missing {want:?} in:\n{text}");
-        }
-        let bought = text
-            .lines()
-            .find(|l| l.trim_start().starts_with("bought"))
-            .unwrap();
-        assert!(
-            bought.contains("-0.2 %") && bought.contains("50.0 %"),
-            "{bought}"
         );
     }
 }

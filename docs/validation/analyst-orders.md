@@ -5,10 +5,11 @@ prepared, company-specific limit (NEX-348 parser, NEX-349 limits, NEX-350 setup 
 decisions and trades). Each part has its own tests; this page records how they were checked
 together, and is the guide for the live pilot the owner runs after the release.
 
-Two mistakes would make the results look better than they are, and both are tested below:
-**using information from after the announcement**, and **judging the limits on the same orders
-they were chosen from**. Everything here is simulated, per share, without fees; nothing is bought
-for real.
+Two mistakes would make the results look better than they are: **using information from after
+the announcement**, tested below, and **judging the limits on the same orders they were chosen
+from**, which is why the limits are judged only on live simulated trades in the pilot (see "Why
+there is no walk-forward test"). Everything here is simulated, per share, without fees; nothing
+is bought for real.
 
 ## Status
 
@@ -17,7 +18,6 @@ for real.
 | End to end with real Postgres and recorded announcements | `analyst/tests/order_e2e.rs`, `recorded_announcements_are_decided_stored_and_traded_to_the_close`, `an_announcement_before_the_open_is_entered_at_the_open` | Pass in CI (the database tests run only there) |
 | No look-ahead | `order_e2e.rs`, `later_announcements_prices_and_limit_versions_change_nothing_earlier` | Pass in CI |
 | Hand-checked results (3 trades, 2 losing) | `order_e2e.rs`, the two end-to-end tests | Pass in CI; the arithmetic is below |
-| Walk-forward check | `nexus orders walk-forward`, `analyst::orders::walkforward`; `the_walk_forward_check_judges_later_orders_only_and_stores_nothing` and a unit test | Pass (unit test locally, database test in CI) |
 | Load: 50 announcements in a second, 30 companies | `analyst/tests/order_load.rs` (serial nextest group) | Pass: p99 receipt to entry price 0.95 to 2.75 ms against the 50 ms target (below) |
 | Report trades unaffected | the report trade in the end-to-end test; every existing report-path test, unchanged | Pass: the report trade closes beside the order trades and is the only one on `analyst.trades`; the existing tests were not edited |
 | Parser on the recorded announcements used | `tests/orders/` fixtures (NEX-348) | Every value read as the fixture expects; no new parser error, so no new fixture |
@@ -85,31 +85,13 @@ row still names v1 with its limit, and only an announcement after the change is 
 new version (20 MSEK is below 50 MSEK: `no_buy`). The history reads only rows published at or
 before its instant, and only reactions whose day had closed by then (NEX-349).
 
-## Walk-forward: limits judged on orders they were not chosen from
+## Why there is no walk-forward test
 
-```
-nexus orders walk-forward <TICKER> --from <YYYY-MM-DD> --min-value 50m --currency SEK [--min-framework-value <AMOUNT>] [--hold 2h] [--json]
-```
-
-It builds the company's history up to the date, applies the given limits to the orders announced
-after it, and prints the number, mean, median and hit rate of the moves of the orders they would
-have bought, beside those they would not have bought and those without a readable value. The
-history up to the date is shown apart and labelled in-sample. Each later order says where its
-move comes from: **minute bars** at the hold's horizon, simulated as the test runs do
-(`testrun::sim`), where saxo-stream has them, else the **daily `move_pct`**, and the line says so.
-It is **read-only**: minute bars that are not cached are read but not written, and no decision,
-trade, version or check is stored (the database test counts the rows before and after). Every
-result states its weaknesses:
-
-- limits proposed today were made with knowledge of the later period, so only limits fixed before
-  the date (the version active then, or limits set without looking at later orders) give a fair
-  test;
-- companies that were delisted are missing, which flatters the result;
-- fees are not included, and where only minute bars exist the spread is not either (bars carry
-  trade or mid prices, not the ask paid and the bid received);
-- a daily move includes whatever happened before an intraday release.
-
-Below 10 orders a group says it is too few to conclude from.
+A walk-forward test (limits applied to the orders after a date) is not a fair out-of-sample test
+here. The setup agent chooses a company's limits from its whole order history, including the
+orders after any date, so its limits already know the later period; and most companies have too
+few later orders to conclude from. Whether the limits earn money is judged only on live simulated
+trades during the pilot, comparing bought against not bought (step 5 of the pilot guide).
 
 ## Load
 
@@ -142,8 +124,8 @@ The pilot shows whether trading on order announcements could earn money. It runs
 simulated trades only, after the release of NEX-348 to NEX-354.
 
 1. **Choose 5 to 10 companies that often announce orders.** Look for companies with many
-   `company_announcement` rows that are orders: the `nexus orders walk-forward` lines and the
-   "Order announcements" dashboard show them per company once enabled. Prefer companies whose
+   `company_announcement` rows that are orders: `nexus orders show <TICKER>` and the "Order
+   announcements" dashboard list a company's past orders once it is enabled. Prefer companies whose
    orders are a meaningful share of revenue (a 20 MSEK order matters to a company with 200 MSEK
    revenue, not to one with 20 BSEK), listed on an exchange with minute bars and a quote stream
    (XSTO, XCSE, XHEL).
@@ -152,17 +134,19 @@ simulated trades only, after the release of NEX-348 to NEX-354.
    waiting): `nexus orders list` and `nexus orders show <TICKER>`. Each should be `active` (limits
    that passed their checks) or have a reason in words (too few past orders, no limits proposed,
    checks failed). Read the agent's rationale and sources; if a limit makes no sense, set your own
-   with `nexus orders set` or leave the company out. Optionally, judge the limits with
-   `nexus orders walk-forward <TICKER> --from <a date a year ago>` and the same values.
+   with `nexus orders set` or leave the company out. The check results shown are in-sample (the
+   limits were chosen on the same orders): they say the limits are sane, not that they earn.
 4. **Check the first three decisions by hand** against the releases (the "Decisions" table links
    each title to its MFN release): that the value, currency and kind are what the release says,
    that the limit is the active one, and that the decision follows. A wrong value is a parser
    error: add the release as a fixture in `analyst/tests/orders/` and fix the parser, never the
    limit.
-5. **Judge only after at least 30 live orders** across the companies (closed trades, buys and
-   shadow trades together), on the "Do the limits work?" row: do `buy` trades do better than
-   `no_buy` ones, by a margin larger than the spread and fees? Below 30 the panels say the number
-   is too small; do not tune limits or companies on fewer.
+5. **Judge the limits only on at least 30 live orders** across the companies (closed simulated
+   trades, buys and shadow trades together), comparing **bought against not bought** on the "Do
+   the limits work?" row: do `buy` trades do better than the `no_buy` shadow trades, by a margin
+   larger than the spread and fees? This is the only test of the limits on orders they were not
+   chosen from. The panels warn below 10 trades; wait for 30, and do not tune limits or companies
+   on fewer.
 6. **Watch** the alerts `AnalystOrderConsumerBehind`, `AnalystOrderValuesUnread` and
    `AnalystOrderEntrySlow`, and the "Operations" row (receipt to entry well under 50 ms at p99).
 
@@ -171,8 +155,7 @@ simulated trades only, after the release of NEX-348 to NEX-354.
 All of these must be true; none is today:
 
 - at least 30 closed live trades, with `buy` beating `no_buy` (the shadow trades) and buying every
-  order, after realistic fees and the spread, and the walk-forward result of limits fixed in
-  advance pointing the same way;
+  order, after realistic fees and the spread;
 - the first decisions of every company checked by hand, with no wrong value;
 - the latency target met live (p99 under 50 ms from receipt to the entry price) during trading
   hours, with the quote stream healthy;

@@ -29,7 +29,6 @@ mod sv;
 mod text;
 pub mod triggers;
 pub mod upload;
-pub mod walkforward;
 pub mod watch;
 
 pub use money::{Currency, Money};
