@@ -770,7 +770,7 @@ groups:
 
       # MFN publishes nothing for hours at night and at weekends, and the lag
       # then only measures that quiet. So only Mon-Fri 06:00-20:00 UTC (the
-      # NordicLiveSilent window), and only when the newest item is from inside
+      # NordicLiveSilent window starts at 07:00), and only when the newest item is from inside
       # today's window (lag < seconds since 06:00): no alert on Monday morning
       # for a weekend without releases.
       - alert: NordicLiveWatermarkLag

@@ -209,7 +209,7 @@ tests:
     start_timestamp: 64800 # Thu 18:00 UTC
     input_series:
       - series: 'nordic_live_last_message_timestamp_seconds{job="nordic-live"}'
-        values: '64800x40'
+        values: '64800x90'
     alert_rule_test:
       - eval_time: 6h15m # Fri 00:15
         alertname: NordicLiveSilent
@@ -222,7 +222,7 @@ tests:
     start_timestamp: 151200 # Fri 1970-01-02 18:00 UTC
     input_series:
       - series: 'nordic_live_last_message_timestamp_seconds{job="nordic-live"}'
-        values: '151200x40'
+        values: '151200x90'
     alert_rule_test:
       - eval_time: 6h15m # Sat 00:15
         alertname: NordicLiveSilent
