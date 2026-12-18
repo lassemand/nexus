@@ -41,6 +41,7 @@ pub mod quotes;
 pub mod registry;
 pub mod release;
 pub mod releases;
+pub mod replay;
 pub mod retention;
 pub mod run_record;
 pub mod runner;

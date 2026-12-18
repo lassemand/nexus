@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use analyst::{
-    classify, preload, with_retry, Classified, DecisionKind, KernelRegistry, KernelRuntime,
+    classify, preload, with_retry, Classified, Clock, DecisionKind, KernelRegistry, KernelRuntime,
     Processed, ReportKind, RetryPolicy, RuntimeConfig,
 };
 use chrono::Duration as ChronoDuration;
@@ -195,6 +195,91 @@ async fn a_release_older_than_the_limit_is_stale_and_never_traded(pool: PgPool) 
         1,
         "but it is recorded and emitted"
     );
+}
+
+#[sqlx::test]
+async fn a_re_sent_old_release_without_an_open_target_writes_nothing(pool: PgPool) {
+    let rig = Rig::new(pool);
+    rig.clock.set(at(7, 0, 0) + ChronoDuration::days(8));
+    let processed = rig
+        .process(rig.input("old", "AAA", "en", Some("2026-Q3"), &q3_en()))
+        .await;
+    assert_eq!(processed, Processed::TooOld);
+    assert_eq!(rig.count("decisions").await, 0);
+    assert!(rig.sink.emitted().is_empty());
+    assert!(rig.hand_off.signals().is_empty());
+}
+
+#[sqlx::test]
+async fn a_re_sent_old_release_of_a_settled_target_writes_nothing(pool: PgPool) {
+    let rig = Rig::new(pool);
+    let (target, _) = rig.ready_target("AAA", "2026-Q3", "2026-11-10").await;
+    rig.process(rig.input("news-en", "AAA", "en", Some("2026-Q3"), &q3_en()))
+        .await;
+    assert_eq!(rig.status("report_targets", target).await, "decided");
+    rig.clock.set(at(7, 0, 0) + ChronoDuration::days(8));
+    let processed = rig
+        .process(rig.input("again", "AAA", "no", Some("2026-Q3"), &q3_no()))
+        .await;
+    assert_eq!(processed, Processed::TooOld);
+    assert_eq!(rig.count("decisions").await, 1);
+}
+
+#[sqlx::test]
+async fn an_old_release_with_an_unsettled_target_is_still_recorded_as_stale(pool: PgPool) {
+    let rig = Rig::new(pool);
+    let (target, _) = rig.ready_target("AAA", "2026-Q3", "2026-11-10").await;
+    rig.clock.set(at(7, 0, 0) + ChronoDuration::days(30));
+    let processed = rig
+        .process(rig.input("old", "AAA", "en", Some("2026-Q3"), &q3_en()))
+        .await;
+    assert_eq!(kind_of(&processed), DecisionKind::Stale);
+    assert_eq!(rig.status("report_targets", target).await, "skipped");
+    assert_eq!(rig.count("decisions").await, 1);
+    assert!(rig.hand_off.signals().is_empty());
+}
+
+#[sqlx::test]
+async fn a_re_sent_old_release_does_not_block_a_new_one(pool: PgPool) {
+    let rig = Rig::new(pool);
+    rig.clock.set(at(7, 0, 0) + ChronoDuration::days(30));
+    let mut old = rig.input("old", "AAA", "en", None, &q3_en());
+    old.published_at = at(7, 0, 0);
+    assert_eq!(rig.process(old).await, Processed::TooOld);
+
+    let mut fresh = rig.input("fresh", "AAA", "en", None, &q3_en());
+    fresh.published_at = rig.clock.now() - ChronoDuration::seconds(5);
+    let processed = rig.process(fresh).await;
+    assert_eq!(kind_of(&processed), DecisionKind::SkippedNoKernel);
+    assert_eq!(
+        rig.hand_off.signals().len(),
+        1,
+        "the baseline trade is kept"
+    );
+}
+
+#[sqlx::test]
+async fn a_company_history_of_old_reports_writes_no_row_and_no_trade(pool: PgPool) {
+    let rig = Rig::new(pool);
+    rig.clock.set(at(7, 0, 0) + ChronoDuration::days(200));
+    for (index, (kind, period)) in [
+        (ReportKind::Annual, "2024"),
+        (ReportKind::Annual, "2025"),
+        (ReportKind::Interim, "2025-Q3"),
+        (ReportKind::Interim, "2026-Q1"),
+        (ReportKind::Interim, "2026-Q2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = rig.input(&format!("h{index}"), "AAA", "en", Some(period), &q3_en());
+        input.kind = kind;
+        input.published_at = at(7, 0, 0) + ChronoDuration::days(index as i64 * 30);
+        assert_eq!(rig.process(input).await, Processed::TooOld);
+    }
+    assert_eq!(rig.count("decisions").await, 0);
+    assert!(rig.sink.emitted().is_empty());
+    assert!(rig.hand_off.signals().is_empty());
 }
 
 #[sqlx::test]

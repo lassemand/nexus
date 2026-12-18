@@ -16,6 +16,7 @@ use crate::handoff::{decision_channel, DecisionSlot, Persisted, TradeHandOff, Tr
 use crate::matching::Release;
 use crate::metrics;
 use crate::registry::{KernelRegistry, KERNEL_RETENTION};
+use crate::replay::{too_old, DEFAULT_REPLAY_MAX_AGE};
 use crate::runtime::{run_blocking, RunOutcome};
 use crate::sink::DecisionSink;
 use crate::spans::{record_failure, trace_id_of};
@@ -134,6 +135,9 @@ pub enum Processed {
     },
     /// The release already had a decision; nothing was done.
     Duplicate,
+    /// The release was older than `REPLAY_MAX_AGE` and matched no unsettled
+    /// target: counted, nothing written.
+    TooOld,
     /// The database could not be read or written and the decision was not
     /// recorded (it is in the log).
     Failed,
@@ -235,6 +239,7 @@ pub struct ReleaseProcessor {
     hand_off: Arc<dyn TradeHandOff>,
     claims: Claims,
     max_age: Duration,
+    replay_max_age: Duration,
     retry: RetryPolicy,
     decisions_topic: String,
 }
@@ -259,9 +264,17 @@ impl ReleaseProcessor {
             hand_off,
             claims: Claims::new(),
             max_age,
+            replay_max_age: DEFAULT_REPLAY_MAX_AGE,
             retry: RetryPolicy::default(),
             decisions_topic: "analyst.decisions".to_owned(),
         }
+    }
+
+    /// Sets `REPLAY_MAX_AGE`: a release older than this when consumed, with no
+    /// unsettled target, is counted and decided on no further.
+    pub fn with_replay_max_age(mut self, replay_max_age: Duration) -> ReleaseProcessor {
+        self.replay_max_age = replay_max_age;
+        self
     }
 
     /// Sets the topic decisions are emitted to; it is the
@@ -326,13 +339,26 @@ impl ReleaseProcessor {
         let located = async {
             let matched =
                 with_retry("target_match", retry, || store.match_target(&release)).await?;
+            let unsettled = matched.target.as_ref().is_some_and(|target| {
+                !matches!(
+                    target.status(),
+                    Ok(TargetStatus::Decided | TargetStatus::Skipped)
+                )
+            });
+            if !unsettled && too_old(receipt.at, input.published_at, self.replay_max_age) {
+                return Ok::<_, sqlx::Error>(None);
+            }
             let twin = self.twin_reason(&input, matched.target.as_ref()).await?;
-            Ok::<_, sqlx::Error>((matched, twin))
+            Ok((matched, twin)).map(Some)
         }
         .instrument(match_span.clone())
         .await;
         let (matched, twin) = match located {
-            Ok(located) => located,
+            Ok(Some(located)) => located,
+            Ok(None) => {
+                metrics::release_event("ignored_too_old");
+                return Processed::TooOld;
+            }
             Err(error) => return self.failed(&input, "matching the release", &error),
         };
         if let Some(target) = &matched.target {

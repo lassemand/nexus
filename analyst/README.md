@@ -54,6 +54,7 @@ crate: `12h`, `1h30m`, `50ms`.
 | `SPECIAL_EVENTS_TOPIC` | `special.events` | Kafka topic report releases arrive on (consumer group `analyst-releases`, starting from the latest offset). |
 | `DECISIONS_TOPIC` | `analyst.decisions` | Kafka topic the decisions (`AnalystDecision`) are produced on, keyed `ticker:mic`. |
 | `MAX_RELEASE_AGE` | `15m` | A release published longer ago than this when it is consumed is recorded as `stale` and never traded. |
+| `REPLAY_MAX_AGE` | `7d` | A release published longer ago than this when it is consumed is **too old**: it queues no static or section profile run, and writes no `decisions` or `order_decisions` row (counted as `ignored_too_old`). Exactly at the limit is not too old, nor is a publish time in the future. Must not be below `MAX_RELEASE_AGE`, else the analyst refuses to start. See "Static profile runs", "The release path" and "Order trades". |
 | `HOLD` | `2h` | How long a simulated trade is held, in trading minutes (above zero, at most 24h). |
 | `ORDER_MIN_PAST_ORDERS`, `ORDER_MIN_BOUGHT`, `ORDER_MIN_MEAN_MOVE_PCT`, `ORDER_MIN_MEDIAN_MOVE_PCT`, `ORDER_HOLD_MIN_MINUTES`, `ORDER_HOLD_MAX_MINUTES`, `ORDER_MIN_BAR_ORDERS`, `ORDER_FX_MAX_AGE`, `ORDER_MIN_POST_ENTRY_MOVES` | `5`, `3`, `0`, `0`, `5`, `480`, `5`, `7d`, `5` | The thresholds of the order limit checks; see "Order limits". |
 | `ORDER_LIMITS_REFRESH` | `1s` | How often the active order limits are read into memory (also right after every change). |
@@ -402,6 +403,12 @@ a test run that emulates an old report may only see what was known then.
   `insider_filings` has no exchange, so the same ticker on two exchanges shares its transactions.
 
 ### Static profile runs
+
+A released annual report older than `REPLAY_MAX_AGE` when consumed queues no run (nightly `nordic-reports`
+and backfills send old releases again); it does not use up the fiscal year's once-only trigger, so the
+year's next annual report still queues its run. A release up to `REPLAY_MAX_AGE` old still queues one.
+The skip is logged (`annual report too old for a profile refresh`). Same limit for the section refreshes
+after a board or management announcement (`analyst_profile_event_triggers_total{result="too_old"}`).
 
 A company's **static profile** (`identity`, `classification`, `business`, `competitors`,
 `dependencies`, `watched_kpis`) is built before its first kernel is prepared, by a Kubernetes Job
@@ -1097,6 +1104,10 @@ chart points at both before the first company is enabled (an older prep image wi
 
 ## Order trades
 
+An announcement older than `REPLAY_MAX_AGE` (7 d) when consumed is counted
+`analyst_order_events_total{outcome="ignored_too_old"}` before anything is claimed, parsed or
+written: no row, no trade. Between `MAX_RELEASE_AGE` and `REPLAY_MAX_AGE` it is still stored `stale`.
+
 Live order announcements (NEX-351, `src/orders/live.rs`, `src/orders/consumer.rs`). An
 announcement of a company enabled for order trading (see "Order limits") is decided by plain
 code and its trade is simulated by the same trade runner as the report trades. Nothing is
@@ -1264,6 +1275,10 @@ reports must not open trades.
 2. match the target (`matching.rs`) and find out whether this is a twin: a target that is already `decided` or
    `skipped`, or a claim another version of the report holds in memory (`claims.rs`), which is what keeps two
    language versions arriving at the same moment from both being traded;
+   Before the twin check, a release older than `REPLAY_MAX_AGE` (default 7 d) whose
+   target is not `decided` or `skipped` (or that has no target) is counted `ignored_too_old` and ends
+   there: no row, no event on `analyst.decisions`, no claim on the company. A too old release with an
+   unsettled target goes on and is recorded `stale`, so the target is closed;
 3. a twin is `twin_ignored`; a release published more than `MAX_RELEASE_AGE` ago is `stale`; a release whose target
    has no ready, loaded kernel (or no target) is `skipped_no_kernel`; otherwise the kernel runs on the blocking
    pool, giving `buy`, `no_buy`, `abstain`, or `kernel_error` with the error kind;

@@ -65,6 +65,8 @@ spec:
               value: {{ .Values.analyst.watchLead | quote }}
             - name: MAX_RELEASE_AGE
               value: {{ .Values.analyst.maxReleaseAge | quote }}
+            - name: REPLAY_MAX_AGE
+              value: {{ .Values.analyst.replayMaxAge | quote }}
             - name: KERNEL_DEADLINE
               value: {{ .Values.analyst.kernelDeadline | quote }}
             - name: ANALYST_TICKERS
