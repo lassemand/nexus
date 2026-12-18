@@ -71,12 +71,9 @@ async fn request_run(
     Path((ticker, mic)): Path<(String, String)>,
 ) -> Response {
     use super::runs::{Queued, RunTrigger};
-    match limits
-        .request_run(&ticker, &mic, RunTrigger::Manual, None)
-        .await
-    {
+    match limits.request_run(&ticker, &mic, RunTrigger::Manual).await {
         Ok(Some(Queued::Queued(id))) => reply(StatusCode::ACCEPTED, json!({"run_id": id})),
-        Ok(Some(Queued::AlreadyActive | Queued::AlreadyFired | Queued::FollowUp(_))) => {
+        Ok(Some(Queued::AlreadyActive)) => {
             let active = match limits.runs(&ticker, &mic, 1).await {
                 Ok(Some(runs)) => runs
                     .into_iter()

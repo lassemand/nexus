@@ -13,7 +13,6 @@ use analyst::orders::job::OrderJobLauncher;
 use analyst::orders::limits::{CompanyState, OrderLimits, OrderSettings, ProposedLimits, RunHooks};
 use analyst::orders::runs::{OrderRun, OrderRuns, Queued, RunTrigger, MAX_ATTEMPTS, RETRY_AFTER};
 use analyst::orders::setup::OrderLimitScheduler;
-use analyst::orders::triggers::{on_report, ReportTrigger, TriggerOutcome};
 use analyst::orders::upload::UploadState;
 use analyst::orders::Currency;
 use analyst::pause::{Admission, ClaudePause, JobKind, PauseSettings};
@@ -345,55 +344,27 @@ async fn enabling_queues_one_run_and_one_job_runs_at_a_time(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn reports_and_the_owner_queue_runs_once(pool: PgPool) {
+async fn the_owner_queues_one_run_at_a_time(pool: PgPool) {
     let rig = Rig::enabled(pool, &["AAA"]).await;
     let first = rig.runs_of("AAA").await[0].id;
-    let report = ReportTrigger {
-        ticker: "AAA".into(),
-        exchange_mic: "XSTO".into(),
-        key: "period:2026-Q1".into(),
-    };
     assert_eq!(
-        on_report(&rig.orders, &report).await.expect("report"),
-        TriggerOutcome::AlreadyActive,
+        rig.orders
+            .request_run("AAA", "XSTO", RunTrigger::Manual)
+            .await
+            .expect("manual"),
+        Some(Queued::AlreadyActive),
         "the run of the enabling is still queued"
     );
     finish_by_hand(&rig, first).await;
-    let TriggerOutcome::Queued(by_report) = on_report(&rig.orders, &report).await.expect("report")
-    else {
-        panic!("the report should queue a run");
-    };
-    finish_by_hand(&rig, by_report).await;
-    assert_eq!(
-        on_report(&rig.orders, &report).await.expect("report"),
-        TriggerOutcome::AlreadyFired,
-        "another language version of the same report"
-    );
-    let stored = rig.status(by_report).await;
-    assert_eq!(
-        (stored.trigger.as_str(), stored.trigger_key.as_deref()),
-        ("report", Some("period:2026-Q1"))
-    );
-
-    let other = ReportTrigger {
-        ticker: "ZZZ".into(),
-        exchange_mic: "XSTO".into(),
-        key: "day:2026-03-20".into(),
-    };
-    assert_eq!(
-        on_report(&rig.orders, &other).await.expect("report"),
-        TriggerOutcome::NotEnabled
-    );
-
     let manual = rig
         .orders
-        .request_run("AAA", "XSTO", RunTrigger::Manual, None)
+        .request_run("AAA", "XSTO", RunTrigger::Manual)
         .await
         .expect("manual");
     assert!(matches!(manual, Some(Queued::Queued(_))));
     assert_eq!(
         rig.orders
-            .request_run("AAA", "XSTO", RunTrigger::Manual, None)
+            .request_run("AAA", "XSTO", RunTrigger::Manual)
             .await
             .expect("manual"),
         Some(Queued::AlreadyActive),
@@ -402,7 +373,7 @@ async fn reports_and_the_owner_queue_runs_once(pool: PgPool) {
     rig.w.add_company("OFF", "XSTO").await;
     assert!(rig
         .orders
-        .request_run("OFF", "XSTO", RunTrigger::Manual, None)
+        .request_run("OFF", "XSTO", RunTrigger::Manual)
         .await
         .is_err());
 }
@@ -826,45 +797,88 @@ async fn a_run_stays_queued_while_its_slow_input_is_built(pool: PgPool) {
     );
 }
 
+/// A run a report queued before NEX-360, running at deploy with a follow-up
+/// key set: it is stored as it was.
+async fn report_run_in_flight(rig: &Rig, ticker: &str) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO order_limit_runs (ticker, exchange_mic, trigger, trigger_key, follow_up_key,
+             status, job_name, upload_token_hash, queued_at, started_at, run_after)
+         VALUES ($1, 'XSTO', 'report', 'period:2026-Q3', 'period:2026-Q4', 'running',
+                 'analyst-order-limits-old', NULL, $2, $2, $2)
+         RETURNING id",
+    )
+    .bind(ticker)
+    .bind(now())
+    .fetch_one(&rig.w.analyst)
+    .await
+    .expect("an old report run")
+}
+
+async fn with_token(rig: &Rig, run_id: i64) {
+    sqlx::query("UPDATE order_limit_runs SET upload_token_hash = $2 WHERE id = $1")
+        .bind(run_id)
+        .bind(hex::encode(Sha256::digest(token(run_id).as_bytes())))
+        .execute(&rig.w.analyst)
+        .await
+        .expect("token");
+}
+
 #[sqlx::test]
-async fn a_report_during_a_running_run_is_queued_when_that_run_ends(pool: PgPool) {
-    let rig = Rig::enabled(pool, &["AAA"]).await;
-    let run = rig.started().await;
-    let report = ReportTrigger {
-        ticker: "AAA".into(),
-        exchange_mic: "XSTO".into(),
-        key: "period:2026-Q1".into(),
-    };
-    assert_eq!(
-        on_report(&rig.orders, &report).await.expect("report"),
-        TriggerOutcome::FollowUp
-    );
-    assert_eq!(
-        on_report(&rig.orders, &report).await.expect("report"),
-        TriggerOutcome::FollowUp,
-        "another language version while it still runs"
-    );
-    assert_eq!(
-        rig.runs_of("AAA").await.len(),
-        1,
-        "still one queued or running run"
-    );
-    let (status, _) = rig.upload(run.id, json!({"no_limits": "no link"})).await;
-    assert_eq!(status, 201);
+async fn report_runs_in_flight_at_deploy_finish_without_a_follow_up_and_are_retried(pool: PgPool) {
+    let rig = Rig::enabled(pool, &["AAA", "BBB"]).await;
+    for ticker in ["AAA", "BBB"] {
+        let enabling = rig.runs_of(ticker).await[0].id;
+        finish_by_hand(&rig, enabling).await;
+    }
+
+    let old = report_run_in_flight(&rig, "AAA").await;
+    with_token(&rig, old).await;
+    let (status, _) = rig.upload(old, json!({"no_limits": "no link"})).await;
+    assert_eq!(status, 201, "the old report run finishes normally");
     let runs = rig.runs_of("AAA").await;
-    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs.len(),
+        2,
+        "no follow-up run: the enabling and the old report run"
+    );
+    assert_eq!(runs[0].id, old);
     assert_eq!(
         (
             runs[0].trigger.as_str(),
             runs[0].trigger_key.as_deref(),
             runs[0].status.as_str()
         ),
-        ("report", Some("period:2026-Q1"), "queued")
+        ("report", Some("period:2026-Q3"), "no_limits"),
+        "an old report run is still read as it was"
+    );
+    let listed = rig
+        .orders
+        .runs("AAA", "XSTO", 20)
+        .await
+        .expect("runs")
+        .expect("runs are on");
+    assert_eq!(listed[0].trigger, "report", "the admin API lists it");
+    let shown = serde_json::to_value(&listed[0]).expect("json");
+    assert_eq!(shown["trigger"], "report");
+    assert!(shown.get("follow_up_key").is_none());
+
+    let failing = report_run_in_flight(&rig, "BBB").await;
+    with_token(&rig, failing).await;
+    let (status, body) = rig
+        .upload(failing, json!({"abort": "the feed was down"}))
+        .await;
+    assert_eq!(status, 200);
+    let retry = body["retry"].as_i64().expect("a retry");
+    let queued = rig.status(retry).await;
+    assert_eq!(
+        (queued.trigger.as_str(), queued.retry_of, queued.attempt),
+        ("retry", Some(failing), 2),
+        "a failed report run is retried like any other"
     );
     assert_eq!(
-        on_report(&rig.orders, &report).await.expect("report"),
-        TriggerOutcome::AlreadyFired,
-        "the report fired once"
+        rig.runs_of("BBB").await.len(),
+        3,
+        "the enabling, the old report run and its retry: no follow-up"
     );
 }
 
@@ -891,5 +905,23 @@ async fn re_enabling_restarts_the_staleness_clock(pool: PgPool) {
             success + ChronoDuration::days(250)
         )],
         "the re-enable, not the old success"
+    );
+}
+
+/// A report queues no order-limit run (NEX-360): the analyst consumes no
+/// `special.events` in the group the report trigger used, and nothing in the
+/// crate queues a run but enabling, the owner and a retry.
+#[test]
+fn no_report_starts_an_order_limit_run() {
+    let main = include_str!("../src/bin/analyst.rs");
+    assert!(
+        !main.contains("analyst-order-limits"),
+        "the report consumer group is gone"
+    );
+    assert!(!main.contains("run_report_consumer"));
+    let runs = include_str!("../src/orders/runs.rs");
+    assert!(
+        !runs.contains("RunTrigger::Report") && !runs.contains("'report', "),
+        "no run is queued with the report trigger"
     );
 }

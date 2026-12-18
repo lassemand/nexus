@@ -98,8 +98,9 @@ profiles queue in `profile_runs` and run as Jobs `analyst-profile-*`, always whe
 one at a time by default (`PROFILE_MAX_CONCURRENT`, 1; `analyst/README.md`, "Static profile runs"); so do the dynamic refreshes, which each company runs at its stored phase in
 `profile_phases` every `PROFILE_DYNAMIC_INTERVAL` (`analyst/README.md`, "Dynamic profile refreshes").
 Order limits (NEX-350): the runs that propose them queue in `order_limit_runs` and run as Jobs
-`analyst-order-limits-*` when a company is enabled, after each of its quarterly and annual reports, and on
-the owner's request (`POST /orders/companies/<ticker>/<mic>/runs` on the admin port), one at a time; a run's
+`analyst-order-limits-*` when a company is enabled and on the owner's request (`nexus orders refresh`, or
+`POST /orders/companies/<ticker>/<mic>/runs` on the admin port), one at a time; a report starts none
+(NEX-360), so the active limits stay until the owner asks for new ones; a run's
 numbers and outcome are kept for ever, its transcript in `order_limit_transcripts` for 30 days after the run,
 and the limits it proposed in `order_limit_versions` (never deleted). A failed run is retried at most twice; a
 run that fails its checks three times, or fails, leaves the active limits as they were; "no limits" switches

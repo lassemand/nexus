@@ -1026,19 +1026,14 @@ stored and `failure_reason` are kept forever; its gzip transcript in `order_limi
 deleted 30 days after the run ended by the hourly retention sweep (`KERNEL_CODE_RETENTION`).
 
 **Triggers.** Each queues a run (`trigger`), at most one queued or running per company (a
-unique index; a second request answers `already_active`):
+unique index; a second request answers `already_active`). A quarterly or annual report queues
+none (NEX-360): the active limits stay in force until the owner asks for new ones, and the alert
+`AnalystOrderLimitsStale` reminds the owner after 200 days. Runs a report queued before NEX-360
+keep their trigger `report` (and `trigger_key`) and are read and listed as they are; one still
+queued or running at the deploy finishes normally, is retried like any other if it fails, and
+starts no follow-up run (the column `follow_up_key` is no longer read or set).
 
 * `enabled`: enabling a company (`POST /orders/companies/<ticker>/<mic>/enable`).
-* `report`: a quarterly or annual report of an enabled company, from `special.events` in the
-  consumer group `analyst-order-limits` (latest offset on a first start). Its key is
-  `period:<fiscal_period>`, else `day:<publish day in the exchange's time zone>`, and a unique
-  index lets each key fire once, so the language versions of one report queue one run.
-  Corrections queue nothing. The active limits stay in force until the new run's limits pass.
-  A report that arrives while the company's run is already running (it started before the
-  report, so it cannot have read it) is remembered on that run (`follow_up_key`) and queued as its
-  own `report` run when that run ends; if the run failed and a retry was queued instead, the retry
-  starts later and reads the report. A report that meets a queued run needs nothing: the run
-  reads the newest reports when it starts.
 * `manual`: the owner (`POST /orders/companies/<ticker>/<mic>/runs`); claimed before the others.
 * `retry`: a run that failed or timed out (abort, a Job that ended or vanished without an
   upload, a launch error) is retried `RETRY_AFTER` (10 min) later, as a new row naming the run it
@@ -1091,7 +1086,7 @@ deletes the running run's Job; its token no longer uploads (409).
 
 Metrics (`docs/guides/metrics.md`, "analyst order limits"): `analyst_order_limit_runs_total{trigger,
 outcome}`, `analyst_order_limit_run_seconds{outcome}`, `analyst_order_limit_queue_depth`,
-`analyst_order_limit_uploads_total{outcome}`, `analyst_order_limit_report_triggers_total{result}`,
+`analyst_order_limit_uploads_total{outcome}`,
 `analyst_order_limit_runs_cancelled_total`, `analyst_order_limit_jobs_started_total`, and per
 company `analyst_order_limit_last_success_timestamp_seconds` and `analyst_order_limit_watched`;
 alert `AnalystOrderLimitsStale` (an enabled company without an override and no successful run

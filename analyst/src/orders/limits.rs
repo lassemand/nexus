@@ -493,7 +493,6 @@ impl OrderLimits {
         ticker: &str,
         exchange_mic: &str,
         trigger: super::runs::RunTrigger,
-        trigger_key: Option<&str>,
     ) -> Result<Option<super::runs::Queued>, OrderError> {
         let Some(hooks) = &self.hooks else {
             return Ok(None);
@@ -503,7 +502,7 @@ impl OrderLimits {
         }
         let queued = hooks
             .runs
-            .enqueue(ticker, exchange_mic, trigger, trigger_key, self.clock.now())
+            .enqueue(ticker, exchange_mic, trigger, self.clock.now())
             .await?;
         if matches!(queued, super::runs::Queued::Queued(_)) {
             info!(%ticker, %exchange_mic, trigger = trigger.as_str(), "order-limit run queued");
@@ -799,7 +798,7 @@ impl OrderLimits {
             info!(%ticker, %exchange_mic, "order trading enabled");
             self.refresh_after_write().await;
             if let Err(error) = self
-                .request_run(ticker, exchange_mic, super::runs::RunTrigger::Enabled, None)
+                .request_run(ticker, exchange_mic, super::runs::RunTrigger::Enabled)
                 .await
             {
                 warn!(%ticker, %exchange_mic, %error, "cannot queue the first order-limit run");

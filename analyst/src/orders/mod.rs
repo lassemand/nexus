@@ -27,7 +27,6 @@ pub mod runs;
 pub mod setup;
 mod sv;
 mod text;
-pub mod triggers;
 pub mod upload;
 pub mod watch;
 

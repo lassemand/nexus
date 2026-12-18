@@ -199,10 +199,6 @@ pub const ORDER_LIMIT_QUEUE_DEPTH: &str = "analyst_order_limit_queue_depth";
 /// `no_limits`, `failed_checks`, `rejected`, `aborted`, `bad_request`,
 /// `conflict`, `unauthorized`).
 pub const ORDER_LIMIT_UPLOADS_TOTAL: &str = "analyst_order_limit_uploads_total";
-/// Counter: reports seen by the order-limit trigger, labelled `result`
-/// (`queued`, `already_active`, `already_fired`, `follow_up`, `not_enabled`,
-/// `ignored`).
-pub const ORDER_LIMIT_REPORT_TRIGGERS_TOTAL: &str = "analyst_order_limit_report_triggers_total";
 /// Gauge: Unix time of a company's last successful order-limit run
 /// (`succeeded` or `no_limits`), else of its enabling, labelled `ticker`,
 /// `exchange_mic`.
@@ -400,10 +396,6 @@ pub fn describe() {
     metrics::describe_counter!(
         ORDER_LIMIT_UPLOADS_TOTAL,
         "Uploads to POST /order-limits, by outcome"
-    );
-    metrics::describe_counter!(
-        ORDER_LIMIT_REPORT_TRIGGERS_TOTAL,
-        "Reports seen by the order-limit trigger, by result"
     );
     metrics::describe_gauge!(
         ORDER_LIMIT_LAST_SUCCESS,
@@ -868,10 +860,6 @@ pub(crate) fn order_limit_queue_depth(depth: i64) {
 
 pub(crate) fn order_limit_upload(outcome: &'static str) {
     metrics::counter!(ORDER_LIMIT_UPLOADS_TOTAL, "outcome" => outcome).increment(1);
-}
-
-pub(crate) fn order_limit_report_trigger(result: &'static str) {
-    metrics::counter!(ORDER_LIMIT_REPORT_TRIGGERS_TOTAL, "result" => result).increment(1);
 }
 
 static ORDER_LIMIT_WATCHED_PAIRS: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =

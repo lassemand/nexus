@@ -362,7 +362,7 @@ tests:
               exchange_mic: XSTO
             exp_annotations:
               summary: "No order-limit run of OLD:XSTO has succeeded for 200d 1h 58m 20s"
-              description: "This company is enabled for order trading without an owner's override, and no order-limit run has proposed limits or no limits for more than 200 days, so its limits may no longer fit its size. See analyst_order_limit_runs_total by outcome (rate_limited: the Claude subscription's usage limit), the Jobs analyst-order-limits-* in namespace analyst, and queue a run with POST /orders/companies/<ticker>/<mic>/runs on the admin port."
+              description: "This company is enabled for order trading without an owner's override, and no order-limit run has proposed limits or no limits for more than 200 days, so its limits may no longer fit its size. Runs start only when a company is enabled or the owner asks: refresh them with nexus orders refresh <ticker> (or POST /orders/companies/<ticker>/<mic>/runs on the admin port). See analyst_order_limit_runs_total by outcome (rate_limited: the Claude subscription's usage limit) and the Jobs analyst-order-limits-* in namespace analyst."
 
   - name: AnalystOrderLimitsStale is silent for a company that is disabled or has an override
     start_timestamp: 17283600 # 4801h
