@@ -317,7 +317,6 @@ mod tests {
             exchange_mic: "XSTO".into(),
             trigger: "enabled".into(),
             trigger_key: None,
-            follow_up_key: None,
             attempt: 1,
             retry_of: None,
             status: "running".into(),

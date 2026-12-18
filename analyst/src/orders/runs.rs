@@ -1,10 +1,12 @@
 //! The queue of order-limit runs (NEX-350) in `order_limit_runs`: a sibling of
 //! `profile_runs`, so an order-limit run never counts as a profile success.
 //!
-//! At most one run per company is queued or running (a unique index). A
-//! report's run fires once per key (its fiscal period, else the publish day),
-//! however many language versions it has. A failed run is retried at most
-//! twice, as a new row that names the one it retries.
+//! A run is queued when a company is enabled or the owner asks for one; a
+//! report queues none (NEX-360: the active limits stay until the owner asks
+//! for new ones). At most one run per company is queued or running (a unique
+//! index). A failed run is retried at most twice, as a new row that names the
+//! one it retries. Old rows keep their `report` trigger and are read as they
+//! are.
 
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -24,8 +26,6 @@ pub const MAX_UPLOADS: i32 = 3;
 pub enum RunTrigger {
     /// The company was enabled.
     Enabled,
-    /// The company published a quarterly or annual report.
-    Report,
     /// The owner asked for it.
     Manual,
     /// A failed run is tried again.
@@ -37,7 +37,6 @@ impl RunTrigger {
     pub fn as_str(self) -> &'static str {
         match self {
             RunTrigger::Enabled => "enabled",
-            RunTrigger::Report => "report",
             RunTrigger::Manual => "manual",
             RunTrigger::Retry => "retry",
         }
@@ -53,13 +52,11 @@ pub struct OrderRun {
     pub ticker: String,
     /// The exchange.
     pub exchange_mic: String,
-    /// `enabled`, `report`, `manual` or `retry`.
+    /// `enabled`, `manual` or `retry`; `report` on runs queued by a report
+    /// before NEX-360 (reports no longer queue runs).
     pub trigger: String,
-    /// The report's key, for a `report` run.
+    /// The report's key, on such an old `report` run.
     pub trigger_key: Option<String>,
-    /// The key of a report that arrived while this run was running; it is
-    /// queued as its own `report` run when this one ends.
-    pub follow_up_key: Option<String>,
     /// 1 for a first run, up to [`MAX_ATTEMPTS`].
     pub attempt: i32,
     /// The run this one retries.
@@ -90,8 +87,7 @@ pub struct OrderRun {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-const COLUMNS: &str =
-    "id, ticker, exchange_mic, trigger, trigger_key, follow_up_key, attempt, retry_of, status, \
+const COLUMNS: &str = "id, ticker, exchange_mic, trigger, trigger_key, attempt, retry_of, status, \
      detail, uploads, limit_version_id, job_name, upload_token_hash, image, queued_at, started_at, \
      run_after, finished_at";
 
@@ -102,12 +98,6 @@ pub enum Queued {
     Queued(i64),
     /// The company already has a queued or running run.
     AlreadyActive,
-    /// This report already queued its run.
-    AlreadyFired,
-    /// The company's run is running and started before this report: the
-    /// report is queued as its own run when that run ends (the id is the
-    /// running run's).
-    FollowUp(i64),
 }
 
 /// How a run ended.
@@ -150,9 +140,6 @@ pub struct Ended {
     pub run: OrderRun,
     /// The retry queued for a failed run.
     pub retry: Option<i64>,
-    /// The report run queued for a report that arrived while it ran (none
-    /// when a retry was queued: the retry starts later and reads it).
-    pub follow_up: Option<i64>,
 }
 
 /// The order-limit runs in the analyst database.
@@ -172,92 +159,30 @@ impl OrderRuns {
         &self.pool
     }
 
-    /// Queues a run for a company, unless one is queued or running, or a
-    /// report with the same `trigger_key` already queued one.
+    /// Queues a run for a company, unless one is queued or running.
     pub async fn enqueue(
         &self,
         ticker: &str,
         exchange_mic: &str,
         trigger: RunTrigger,
-        trigger_key: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Queued, sqlx::Error> {
         let inserted: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO order_limit_runs (ticker, exchange_mic, trigger, trigger_key, status,
+            "INSERT INTO order_limit_runs (ticker, exchange_mic, trigger, status,
                  queued_at, started_at, run_after)
-             VALUES ($1, $2, $3, $4, 'queued', $5, $5, $5)
+             VALUES ($1, $2, $3, 'queued', $4, $4, $4)
              ON CONFLICT DO NOTHING RETURNING id",
         )
         .bind(ticker)
         .bind(exchange_mic)
         .bind(trigger.as_str())
-        .bind(trigger_key)
         .bind(now)
         .fetch_optional(&self.pool)
         .await?;
         if let Some(id) = inserted {
             return Ok(Queued::Queued(id));
         }
-        let fired = self
-            .fired(ticker, exchange_mic, trigger, trigger_key)
-            .await?;
-        if fired {
-            return Ok(Queued::AlreadyFired);
-        }
-        if let (RunTrigger::Report, Some(key)) = (trigger, trigger_key) {
-            let running: Option<i64> = sqlx::query_scalar(
-                "UPDATE order_limit_runs SET follow_up_key = $3
-                 WHERE ticker = $1 AND exchange_mic = $2 AND status = 'running'
-                 RETURNING id",
-            )
-            .bind(ticker)
-            .bind(exchange_mic)
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await?;
-            if let Some(id) = running {
-                return Ok(Queued::FollowUp(id));
-            }
-            let again: Option<i64> = sqlx::query_scalar(
-                "INSERT INTO order_limit_runs (ticker, exchange_mic, trigger, trigger_key, status,
-                     queued_at, started_at, run_after)
-                 VALUES ($1, $2, 'report', $3, 'queued', $4, $4, $4)
-                 ON CONFLICT DO NOTHING RETURNING id",
-            )
-            .bind(ticker)
-            .bind(exchange_mic)
-            .bind(key)
-            .bind(now)
-            .fetch_optional(&self.pool)
-            .await?;
-            if let Some(id) = again {
-                return Ok(Queued::Queued(id));
-            }
-        }
         Ok(Queued::AlreadyActive)
-    }
-
-    async fn fired(
-        &self,
-        ticker: &str,
-        exchange_mic: &str,
-        trigger: RunTrigger,
-        trigger_key: Option<&str>,
-    ) -> Result<bool, sqlx::Error> {
-        if let Some(key) = trigger_key {
-            let fired: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM order_limit_runs
-                 WHERE ticker = $1 AND exchange_mic = $2 AND trigger = $3 AND trigger_key = $4",
-            )
-            .bind(ticker)
-            .bind(exchange_mic)
-            .bind(trigger.as_str())
-            .bind(key)
-            .fetch_optional(&self.pool)
-            .await?;
-            return Ok(fired.is_some());
-        }
-        Ok(false)
     }
 
     /// The run with `id`.
@@ -397,7 +322,6 @@ impl OrderRuns {
         Ok(sqlx::query(
             "UPDATE order_limit_runs SET status = 'queued', started_at = queued_at,
                     run_after = $2, job_name = NULL, upload_token_hash = NULL, detail = $3,
-                    follow_up_key = NULL,
                     uploads = 0, failure_reason = 'rate_limited',
                     rate_limited_count = rate_limited_count + 1
              WHERE id = $1 AND status = 'running'",
@@ -476,29 +400,8 @@ impl OrderRuns {
         } else {
             None
         };
-        let follow_up = match (&run.follow_up_key, retry) {
-            (Some(key), None) => {
-                sqlx::query_scalar(
-                    "INSERT INTO order_limit_runs (ticker, exchange_mic, trigger, trigger_key,
-                         status, queued_at, started_at, run_after)
-                     VALUES ($1, $2, 'report', $3, 'queued', $4, $4, $4)
-                     ON CONFLICT DO NOTHING RETURNING id",
-                )
-                .bind(&run.ticker)
-                .bind(&run.exchange_mic)
-                .bind(key)
-                .bind(now)
-                .fetch_optional(&mut *tx)
-                .await?
-            }
-            _ => None,
-        };
         tx.commit().await?;
-        Ok(Some(Ended {
-            run,
-            retry,
-            follow_up,
-        }))
+        Ok(Some(Ended { run, retry }))
     }
 
     /// Cancels the company's queued and running runs and returns them with

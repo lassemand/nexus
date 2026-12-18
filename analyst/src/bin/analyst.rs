@@ -32,7 +32,6 @@ use analyst::orders::limits::{OrderLimits, OrderSettings, RunHooks};
 use analyst::orders::live::{OrderProcessor, PgOrderStore};
 use analyst::orders::runs::OrderRuns;
 use analyst::orders::setup::OrderLimitScheduler;
-use analyst::orders::triggers::run_report_consumer;
 use analyst::orders::upload::UploadState;
 use analyst::orders::watch::OrderLimitWatcher;
 use analyst::pause::{ClaudePause, PauseSettings};
@@ -746,25 +745,10 @@ async fn main() -> Result<()> {
                 .await;
         }
     };
-    let order_report_consumer = async {
-        if order_scheduler.is_some() {
-            if let Err(error) = run_report_consumer(
-                &config.kafka_brokers,
-                &config.special_events_topic,
-                order_limits.clone(),
-                stopped(stop_rx.clone()),
-            )
-            .await
-            {
-                error!(%error, "order-limit report consumer stopped");
-            }
-        }
-    };
     tokio::join!(
         scheduler.run(wake, stopped(stop_rx.clone())),
         order_jobs,
         order_runs_loop,
-        order_report_consumer,
         test_runs.run(stopped(stop_rx.clone())),
         retention,
         jobs,
