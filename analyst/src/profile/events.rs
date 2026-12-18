@@ -390,6 +390,10 @@ impl EventRefresh {
             return Ok(EventOutcome::Ignored("invalid"));
         }
         let now = self.clock.now();
+        let sections = sections_for(&event.description, &event.text);
+        if sections.is_empty() {
+            return Ok(EventOutcome::NoMatch);
+        }
         if let Some(published) = (event.occurred_at_unix_secs > 0)
             .then(|| chrono::DateTime::from_timestamp(event.occurred_at_unix_secs, 0))
             .flatten()
@@ -398,10 +402,6 @@ impl EventRefresh {
                 metrics::profile_event_trigger("too_old");
                 return Ok(EventOutcome::Ignored("too_old"));
             }
-        }
-        let sections = sections_for(&event.description, &event.text);
-        if sections.is_empty() {
-            return Ok(EventOutcome::NoMatch);
         }
         if !self.signal.allows(ticker, mic) || !self.signal.is_registered(ticker, mic).await? {
             metrics::profile_event_trigger("not_registered");
