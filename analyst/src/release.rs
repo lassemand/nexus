@@ -349,7 +349,7 @@ impl ReleaseProcessor {
                 return Ok::<_, sqlx::Error>(None);
             }
             let twin = self.twin_reason(&input, matched.target.as_ref()).await?;
-            Ok((matched, twin)).map(Some)
+            Ok(Some((matched, twin)))
         }
         .instrument(match_span.clone())
         .await;
