@@ -124,7 +124,7 @@ fn kernel_json(source_date: &str) -> Value {
     json!({
         "lookup": "the key: value lines",
         "metrics": [
-            {"key": "alpha", "label": "Alpha", "role": "primary",
+            {"key": "alpha", "label": "Alpha", "role": "primary", "guidance": true,
              "why": "Alpha above its expectation lifts the earnings the share is priced on.",
              "expected": {"value": "10", "unit": "MSEK", "source": "the prior period", "source_date": source_date},
              "located_by": "line"},

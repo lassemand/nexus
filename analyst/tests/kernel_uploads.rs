@@ -78,7 +78,7 @@ fn kernel_json_dated(alpha_current: &str, source_date: &str) -> Value {
     json!({
         "lookup": "the key: value lines",
         "metrics": [
-            {"key": "alpha", "label": "Alpha", "role": "primary",
+            {"key": "alpha", "label": "Alpha", "role": "primary", "guidance": true,
              "why": "Alpha above its expectation lifts the earnings the share is priced on.",
              "expected": {"value": "10", "unit": "MSEK", "source": "the prior period", "source_date": source_date},
              "located_by": "line"},
@@ -407,6 +407,23 @@ async fn an_expectation_published_after_the_run_started_is_rejected_as_lookahead
     assert_eq!(failures[0]["key"], "alpha");
     assert_eq!(failures[0]["expected"], "on or before 2026-12-05");
     assert_eq!(failures[0]["got"], "2026-12-06");
+}
+
+#[sqlx::test]
+async fn a_kernel_without_a_primary_guidance_metric_is_rejected_as_guidance(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let mut json = kernel_json("12.5");
+    json["metrics"][0]
+        .as_object_mut()
+        .expect("object")
+        .remove("guidance");
+    let (status, body) = api.post_json(&upload(json)).await;
+    assert_eq!(status, 422, "{body}");
+    let failures = body["failures"].as_array().expect("failures");
+    assert_eq!(failures.len(), 1, "{body}");
+    assert_eq!(failures[0]["check"], "guidance");
+    assert_eq!(api.kernels().await[0].2, "rejected");
+    assert_eq!(api.target_status().await, TargetStatus::Waiting);
 }
 
 #[sqlx::test]

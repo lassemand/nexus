@@ -11,6 +11,10 @@
 //!   expectation moves the share price) and a dated `expected`
 //!   (`{value, unit, source, source_url?, source_date}`), published no later
 //!   than the run's cutoff, so no expectation can come from after it.
+//! * At least one `primary` metric is flagged `"guidance": true`: every kernel
+//!   reads the company's new guidance (NEX-355). Only the flag is read; the
+//!   validator never knows which metric it is, and no fixture needs a value
+//!   for it, because a company without guidance simply has none to find.
 //! * `decide` must give the declared decision on each invented case, with at
 //!   least one driver, every driver a declared key, no `context` driver that
 //!   changes the decision, and a `reason` that names a driver's key.
@@ -56,6 +60,8 @@ pub enum Check {
     Expectation,
     /// An expectation was published after the run's cutoff.
     Lookahead,
+    /// No `primary` metric is flagged `"guidance": true`, or a flag is not a boolean.
+    Guidance,
     /// `find` read a wrong or missing value from an own-company fixture.
     Find,
     /// `find` reported a key `kernel.json` does not declare.
@@ -72,13 +78,14 @@ pub enum Check {
 
 impl Check {
     /// Every check, in the order they run.
-    pub const ALL: [Check; 12] = [
+    pub const ALL: [Check; 13] = [
         Check::Load,
         Check::Declared,
         Check::Roles,
         Check::Mechanism,
         Check::Expectation,
         Check::Lookahead,
+        Check::Guidance,
         Check::Find,
         Check::UndeclaredKey,
         Check::Foreign,
@@ -96,6 +103,7 @@ impl Check {
             Check::Mechanism => "mechanism",
             Check::Expectation => "expectation",
             Check::Lookahead => "lookahead",
+            Check::Guidance => "guidance",
             Check::Find => "find",
             Check::UndeclaredKey => "undeclared_key",
             Check::Foreign => "foreign",
@@ -276,6 +284,8 @@ struct DeclaredMetric {
     why: Value,
     #[serde(default)]
     expected: Value,
+    #[serde(default)]
+    guidance: Value,
 }
 
 /// What a declared metric does in the decision.
@@ -433,6 +443,7 @@ pub fn validate(
 
     check_declared(&declared, &keys, &mut result);
     let roles = check_metrics(&declared, cutoff, &mut result);
+    check_guidance(&declared, &mut result);
     check_find(kernel, &declared, &keys, fixtures, &mut result);
     check_foreign(kernel, &keys, fixtures, &mut result);
     check_decide(kernel, &declared, &roles, &mut result);
@@ -567,6 +578,41 @@ fn check_metrics(
         ));
     }
     roles
+}
+
+/// Checks that at least one `primary` metric is flagged `"guidance": true`,
+/// and that every `guidance` flag is a boolean when given. A kernel that
+/// declares no metric at all is left to [`Check::Declared`].
+fn check_guidance(declared: &Declared, result: &mut Validation) {
+    if declared.metrics.is_empty() {
+        return;
+    }
+    result.count(Check::Guidance);
+    let mut found = false;
+    for (index, metric) in declared.metrics.iter().enumerate() {
+        match &metric.guidance {
+            Value::Null => {}
+            Value::Bool(flag) => {
+                found |= *flag && Role::parse(&metric.role) == Some(Role::Primary);
+            }
+            other => result.fail(with_key(
+                Failure::new(
+                    Check::Guidance,
+                    metric_subject(metric, index),
+                    "guidance must be true, false or absent",
+                )
+                .values(Some("true|false"), Some(&other.to_string())),
+                metric,
+            )),
+        }
+    }
+    if !found {
+        result.fail(Failure::new(
+            Check::Guidance,
+            "",
+            "kernel.json declares no primary metric with \"guidance\": true; every kernel reads the new guidance, also for a company that has given none so far",
+        ));
+    }
 }
 
 fn non_empty<'a>(object: &'a serde_json::Map<String, Value>, field: &str) -> Option<&'a str> {
@@ -1084,7 +1130,19 @@ mod tests {
                     "why": "A sales beat against consensus lifts the earnings estimates the share is priced on.",
                     "expected": sales_expectation()
                 },
-                {"key": "ebit", "role": "context", "why": "recorded", "expected": null}
+                {"key": "ebit", "role": "context", "why": "recorded", "expected": null},
+                {
+                    "key": "sales_guidance",
+                    "role": "primary",
+                    "guidance": true,
+                    "why": "A cut in the year's sales guidance lowers the estimates the share is priced on, whatever the quarter.",
+                    "expected": {
+                        "value": "590",
+                        "unit": "MSEK",
+                        "source": "guidance in the previous report",
+                        "source_date": "2026-08-20"
+                    }
+                }
             ],
             "fixtures": [
                 {"news_id": "n1", "lang": "en", "foreign": false, "expected": expected},
@@ -1150,8 +1208,9 @@ mod tests {
         assert_eq!(validation.ran["find"], 2);
         assert_eq!(validation.ran["decide"], 3);
         assert_eq!(validation.ran["drivers"], 3);
-        assert_eq!(validation.ran["expectation"], 1);
-        assert_eq!(validation.ran["lookahead"], 1);
+        assert_eq!(validation.ran["expectation"], 2);
+        assert_eq!(validation.ran["lookahead"], 2);
+        assert_eq!(validation.ran["guidance"], 1);
         assert_eq!(validation.ran["consistency"], 1);
     }
 
@@ -1159,12 +1218,69 @@ mod tests {
     fn no_primary_metric_is_rejected() {
         let mut json = kernel_json(expected_both());
         json["metrics"][0]["role"] = json!("secondary");
+        json["metrics"][2]["role"] = json!("secondary");
         let validation = validate(&good(), &json, &uploads());
-        assert_eq!(checks(&validation), [Check::Roles]);
+        assert_eq!(checks(&validation), [Check::Roles, Check::Guidance]);
         assert_eq!(
             validation.failures[0].detail,
             "kernel.json declares no primary metric"
         );
+    }
+
+    #[test]
+    fn a_guidance_metric_without_any_fixture_value_is_accepted() {
+        let json = kernel_json(expected_both());
+        assert!(json["fixtures"][0]["expected"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .all(|value| value["key"] != "sales_guidance"));
+        let validation = validate(&good(), &json, &uploads());
+        assert!(validation.accepted(), "{}", validation.summary());
+    }
+
+    #[test]
+    fn a_kernel_without_a_guidance_metric_is_rejected() {
+        let mut json = kernel_json(expected_both());
+        json["metrics"][2]
+            .as_object_mut()
+            .expect("object")
+            .remove("guidance");
+        let validation = validate(&good(), &json, &uploads());
+        assert_eq!(checks(&validation), [Check::Guidance]);
+        assert!(validation.failures[0]
+            .detail
+            .contains("no primary metric with \"guidance\": true"));
+        assert_eq!(validation.failed_checks(), [Check::Guidance]);
+        assert_eq!(Check::Guidance.as_str(), "guidance");
+
+        let mut json = kernel_json(expected_both());
+        json["metrics"][2]["guidance"] = json!(false);
+        let validation = validate(&good(), &json, &uploads());
+        assert_eq!(checks(&validation), [Check::Guidance]);
+    }
+
+    #[test]
+    fn a_guidance_metric_that_is_not_primary_does_not_count() {
+        for role in ["secondary", "context"] {
+            let mut json = kernel_json(expected_both());
+            json["metrics"][2]["role"] = json!(role);
+            let validation = validate(&good(), &json, &uploads());
+            assert_eq!(checks(&validation), [Check::Guidance], "{role}");
+        }
+    }
+
+    #[test]
+    fn a_guidance_flag_that_is_not_a_boolean_is_rejected() {
+        let mut json = kernel_json(expected_both());
+        json["metrics"][2]["guidance"] = json!("yes");
+        let validation = validate(&good(), &json, &uploads());
+        assert_eq!(checks(&validation), [Check::Guidance, Check::Guidance]);
+        assert_eq!(
+            validation.failures[0].key.as_deref(),
+            Some("sales_guidance")
+        );
+        assert_eq!(validation.failures[0].got.as_deref(), Some("\"yes\""));
     }
 
     #[test]
@@ -1361,7 +1477,14 @@ mod tests {
     #[test]
     fn the_new_checks_have_their_labels() {
         let labels: Vec<&str> = Check::ALL.iter().map(|c| c.as_str()).collect();
-        for label in ["roles", "mechanism", "expectation", "lookahead", "drivers"] {
+        for label in [
+            "roles",
+            "mechanism",
+            "expectation",
+            "lookahead",
+            "guidance",
+            "drivers",
+        ] {
             assert!(labels.contains(&label), "{label}");
         }
     }
