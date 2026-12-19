@@ -125,7 +125,9 @@ enum Wording {
 }
 
 /// The company's phrases and the point each gives. Longer phrases first, so a
-/// short one never hides a longer one.
+/// short one never hides a longer one. "Unchanged" phrases name the guidance,
+/// so an unrelated "maintain" or "unchanged" in the sentence never turns into
+/// the old point: missing is missing, not unchanged.
 fn wording(sentence: &str) -> Wording {
     const LOWER: [&str; 3] = ["lower part of", "lower end of", "low end of"];
     const MIDDLE: [&str; 3] = ["middle of", "midpoint of", "mid-point of"];
@@ -136,7 +138,14 @@ fn wording(sentence: &str) -> Wording {
         "high end of",
         "top end of",
     ];
-    const UNCHANGED: [&str; 3] = ["unchanged", "reiterate", "maintain"];
+    const UNCHANGED: [&str; 6] = [
+        "unchanged from our earlier guidance",
+        "guidance is unchanged",
+        "unchanged guidance",
+        "reiterate our guidance",
+        "maintain our guidance",
+        "guidance is maintained",
+    ];
     let has = |phrases: &[&str]| phrases.iter().any(|phrase| sentence.contains(phrase));
     if has(&LOWER) {
         Wording::Into(Decimal::new(25, 2))

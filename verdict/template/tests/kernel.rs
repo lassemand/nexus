@@ -172,6 +172,14 @@ const GUIDANCE_WORDING: &[(&str, Option<&str>)] = &[
         Some("590"),
     ),
     ("For 2025 we expect revenue to grow.", None),
+    (
+        "For 2025 we expect revenue to decline while we maintain our cost focus.",
+        None,
+    ),
+    (
+        "For 2025 we expect revenue as before; we reiterate our guidance.",
+        Some("590"),
+    ),
     ("For 2025 we expect revenue of SEK 540–600 thousand.", None),
 ];
 
