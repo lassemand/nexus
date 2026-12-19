@@ -19,12 +19,13 @@ use chronicle_lib::nordic::calendar::MfnClient;
 /// Exits non-zero only on a startup error (bad config, database unreachable at
 /// start). Network trouble never ends the process.
 use chronicle_lib::nordic::events::{KafkaSink, SPECIAL_EVENTS_TOPIC};
+use chronicle_lib::nordic::inderes::{HttpInderes, DEFAULT_BASE_URL, DEFAULT_LOADER_URL};
 use chronicle_lib::nordic::insiders::{InsiderSink, KafkaInsiderSink, INSIDER_TRANSACTIONS_TOPIC};
 use chronicle_lib::nordic::live::{
-    describe_metrics, describe_publish_metrics, handle_catchup_items, handle_message_full,
-    publications, publish_live, Companies, Counters, Handling, IngestedCheck, Listener, Registered,
-    SeenSet, SignalDb, SlackChannels, DEFAULT_SLACK_MAX_AGE, DEFAULT_WS_URL, LATENCY_BUCKETS,
-    SEEN_CAPACITY,
+    describe_metrics, describe_publish_metrics, handle_catchup_items, handle_inderes_items,
+    handle_message_full, publications, publish_live, Companies, Counters, Handling, IngestedCheck,
+    Listener, Registered, SeenSet, SignalDb, SlackChannels, DEFAULT_SLACK_MAX_AGE, DEFAULT_WS_URL,
+    LATENCY_BUCKETS, SEEN_CAPACITY,
 };
 use chronicle_lib::nordic::live_catchup::{
     self, describe_catchup_metrics, page_backoff, run_coordinator, run_once, Fetched,
@@ -33,6 +34,10 @@ use chronicle_lib::nordic::live_catchup::{
 use chronicle_lib::nordic::live_emit::{
     describe_emit_metrics, producer_backoff, run_producer, Emitter, EMIT_LATENCY_BUCKETS,
     QUEUE_CAPACITY as EMIT_QUEUE_CAPACITY,
+};
+use chronicle_lib::nordic::live_inderes::{
+    self, describe_inderes_metrics, run_poller, InderesBatch, PollIntervals, PollerConfig,
+    BACKFILL_GAP, BATCH_CAPACITY, PUBLISH_TO_EMIT_BUCKETS,
 };
 use chronicle_lib::nordic::live_insiders::{
     describe_insider_metrics, run_insider_producer, InsiderQueue, INSIDER_LATENCY_BUCKETS,
@@ -125,6 +130,38 @@ struct Args {
     /// `json` (default, one JSON object per line) or `text`.
     #[arg(long, env = "LOG_FORMAT", default_value = "json")]
     log_format: String,
+
+    /// Seconds between two polls of a company's Inderes newsroom from 06:00 to
+    /// 23:00 in its exchange's time zone on trading days.
+    #[arg(long, env = "INDERES_POLL_INTERVAL_SECONDS", default_value_t = 5)]
+    inderes_poll_interval_seconds: u64,
+
+    /// Seconds between two polls of a company's Inderes newsroom outside those hours.
+    #[arg(long, env = "INDERES_IDLE_POLL_INTERVAL_SECONDS", default_value_t = 60)]
+    inderes_idle_poll_interval_seconds: u64,
+
+    /// The `lang` parameter of the Inderes list request.
+    #[arg(long, env = "INDERES_LANG", default_value = "en")]
+    inderes_lang: String,
+
+    /// The Inderes widget loader that sets the widget token.
+    #[arg(long, env = "INDERES_LOADER_URL", default_value = DEFAULT_LOADER_URL)]
+    inderes_loader_url: String,
+
+    /// Base URL of the Inderes list and publication endpoints.
+    #[arg(long, env = "INDERES_BASE_URL", default_value = DEFAULT_BASE_URL)]
+    inderes_base_url: String,
+
+    /// Kafka topic of the ticker registrations, synced into `companies` at
+    /// startup and every 10 minutes (with `KAFKA_BROKERS`).
+    #[arg(long, env = "KAFKA_TICKERS_TOPIC", default_value = chronicle_lib::registry::TICKERS_TOPIC)]
+    tickers_topic: String,
+
+    /// Publish the whole Inderes history of one company (`TICKER:MIC`) to
+    /// `special.events`, at most 2 requests per second, then exit. Needs
+    /// `KAFKA_BROKERS`; the WebSocket is not opened.
+    #[arg(long, value_name = "TICKER:MIC")]
+    inderes_backfill: Option<String>,
 }
 
 async fn load_companies(pool: &PgPool) -> sqlx::Result<Companies> {
@@ -182,6 +219,16 @@ async fn main() -> ExitCode {
         }
     };
 
+    if let Some(target) = args.inderes_backfill.clone() {
+        return match run_inderes_backfill(&args, &target).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                error!(error = %e, "Inderes backfill failed");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -189,6 +236,51 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `--inderes-backfill TICKER:MIC`: the company's whole Inderes history to
+/// `special.events`, then exit.
+async fn run_inderes_backfill(args: &Args, target: &str) -> anyhow::Result<()> {
+    let (ticker, mic) = target
+        .split_once(':')
+        .filter(|(t, m)| !t.is_empty() && !m.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--inderes-backfill takes TICKER:MIC, got {target:?}"))?;
+    let brokers = args
+        .kafka_brokers
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("--inderes-backfill needs KAFKA_BROKERS"))?;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&args.database_url)
+        .await?;
+    sqlx::migrate!("./migrations").run(&pool).await?;
+    let company = live_inderes::load_companies(&pool)
+        .await?
+        .into_iter()
+        .find(|c| c.ticker == ticker && c.exchange_mic == mic)
+        .ok_or_else(|| {
+            anyhow::anyhow!("{ticker}:{mic} is not registered with an Inderes widget")
+        })?;
+    let api = HttpInderes::new(&args.inderes_loader_url, &args.inderes_base_url, USER_AGENT)?;
+    let sink = KafkaSink::low_latency(brokers, args.special_events_topic.clone())?;
+    info!(ticker, exchange_mic = mic, "Inderes backfill starting");
+    let summary =
+        live_inderes::backfill(&api, &company, &args.inderes_lang, &sink, BACKFILL_GAP).await?;
+    info!(
+        ticker,
+        exchange_mic = mic,
+        listed = summary.listed,
+        published = summary.published,
+        regulatory = summary.regulatory,
+        cision = summary.cision,
+        failed = summary.failed,
+        "Inderes backfill finished"
+    );
+    if summary.failed > 0 {
+        anyhow::bail!("{} releases could not be read or published", summary.failed);
+    }
+    Ok(())
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
@@ -229,6 +321,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
                 "nordic_live_insider_latency_seconds",
                 INSIDER_LATENCY_BUCKETS,
             ),
+            (
+                "nordic_live_inderes_publish_to_emit_seconds",
+                PUBLISH_TO_EMIT_BUCKETS,
+            ),
         ],
     )
     .await?;
@@ -238,6 +334,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     describe_emit_metrics();
     describe_insider_metrics();
     describe_catchup_metrics();
+    describe_inderes_metrics();
     gauge!("nordic_live_registered_companies").set(companies.len() as f64);
 
     let events: Option<Arc<KafkaSink>> = match args.kafka_brokers.as_deref() {
@@ -345,6 +442,48 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .await
         }
     });
+    let (inderes_tx, mut inderes_rx) = mpsc::channel::<InderesBatch>(BATCH_CAPACITY);
+    {
+        let api = HttpInderes::new(&args.inderes_loader_url, &args.inderes_base_url, USER_AGENT)?;
+        let signal_pool = signal.as_ref().map(|s| s.0.clone());
+        let load_sessions: live_inderes::SessionsLoader = Box::new(move || {
+            let pool = signal_pool.clone();
+            Box::pin(async move {
+                let pool = pool?;
+                match model::session::Sessions::load(&pool).await {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        warn!(error = %e, "loading exchange calendars for the Inderes poller failed");
+                        None
+                    }
+                }
+            })
+        });
+        let config = PollerConfig {
+            intervals: PollIntervals {
+                active: Duration::from_secs(args.inderes_poll_interval_seconds.max(1)),
+                idle: Duration::from_secs(args.inderes_idle_poll_interval_seconds.max(1)),
+            },
+            lang: args.inderes_lang.clone(),
+        };
+        tokio::spawn(run_poller(
+            Box::new(api),
+            pool.clone(),
+            load_sessions,
+            config,
+            inderes_tx,
+        ));
+    }
+    if let Some(brokers) = args.kafka_brokers.clone().filter(|b| !b.is_empty()) {
+        let (pool, topic) = (pool.clone(), args.tickers_topic.clone());
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(RELOAD_EVERY);
+            loop {
+                every.tick().await;
+                chronicle_lib::registry::sync_or_warn(&pool, Some(&brokers), &topic).await;
+            }
+        });
+    }
     let mut listener = Listener::new(args.ws_url.clone(), USER_AGENT);
     listener.events = Some(conn_tx);
     tokio::spawn(async move { listener.run(tx).await });
@@ -424,6 +563,25 @@ async fn run(args: Args) -> anyhow::Result<()> {
                         });
                     }
                 }
+                if let Some(jobs) = &slack_tx {
+                    for job in jobs_for_fresh(handled.dispositions, &sessions, &channels, slack_max_age) {
+                        enqueue(jobs, job);
+                    }
+                }
+            }
+            Some(batch) = inderes_rx.recv() => {
+                let check = signal.as_ref().map(|s| s as &dyn IngestedCheck);
+                let handling = Handling {
+                    check,
+                    channels: &channels,
+                    emitter: emitter.as_ref(),
+                    slack_max_age,
+                    insiders: None,
+                };
+                let handled = handle_inderes_items(
+                    batch.items, batch.received_at, &batch.company.registered(), &mut seen, &handling,
+                )
+                .await;
                 if let Some(jobs) = &slack_tx {
                     for job in jobs_for_fresh(handled.dispositions, &sessions, &channels, slack_max_age) {
                         enqueue(jobs, job);

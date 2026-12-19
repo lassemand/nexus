@@ -340,6 +340,35 @@ mod tests {
         assert_eq!(r[0].2.as_deref(), Some("text 1"));
     }
 
+    /// NEX-362: nordic-live publishes a non-regulatory Inderes release with its
+    /// Inderes id, which is MFN's news id, no tags and no URL. If MFN later
+    /// sends the same release (or nordic-live sends it again), it is the same row.
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_inderes_release_and_mfns_copy_of_it_are_one_row(pool: PgPool) {
+        let mut inderes = event(1, "en", 0, &[]);
+        inderes.url.clear();
+        assert_eq!(store(&pool, &inderes).await, "inserted");
+        assert_eq!(store(&pool, &inderes).await, "unchanged");
+        let mfn = event(1, "en", 0, &[]);
+        assert_eq!(store(&pool, &mfn).await, "updated");
+        let r = rows(&pool).await;
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0, id(1));
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn the_two_languages_of_an_inderes_release_are_one_row(pool: PgPool) {
+        let mut english = event(1, "en", 0, &[]);
+        english.url.clear();
+        let mut danish = event(2, "da", 1, &[]);
+        danish.url.clear();
+        assert_eq!(store(&pool, &english).await, "inserted");
+        assert_eq!(store(&pool, &danish).await, "twin");
+        let r = rows(&pool).await;
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].1.as_deref(), Some("en"));
+    }
+
     #[sqlx::test(migrations = "./migrations")]
     async fn danish_then_english_merge_to_one_english_row(pool: PgPool) {
         assert_eq!(store(&pool, &event(1, "da", 0, REG)).await, "inserted");

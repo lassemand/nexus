@@ -33,4 +33,8 @@ message TickerRegistration {
   string fi_issuer = 7;
   // ISIN, when the MFN company lists exactly one valid one.
   string isin = 8;
+  // Widget id of the company's Inderes newsroom (`data-widget-id` of the
+  // `PublicationArchive` widget that includes press releases), polled by
+  // `nordic-live` for non-regulatory releases MFN leaves out.
+  string inderes_widget_id = 9;
 }

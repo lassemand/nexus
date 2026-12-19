@@ -270,6 +270,9 @@ pub struct LiveItem {
     pub insider: Option<&'static str>,
     /// The item's trace; see [`ItemSpan`].
     pub span: ItemSpan,
+    /// True for a release read from an Inderes newsroom
+    /// ([`super::live_inderes`]) rather than from MFN.
+    pub from_inderes: bool,
 }
 
 impl LiveItem {
@@ -482,6 +485,7 @@ fn pick_relevant(
             insider_release,
             insider: None,
             span,
+            from_inderes: false,
         });
     }
 }
@@ -955,6 +959,69 @@ pub async fn handle_catchup_items(
     dispatch(processed, h, false).await
 }
 
+/// Handles releases read from a company's Inderes newsroom
+/// ([`super::live_inderes`]) through the announcement path of a socket message:
+/// each is always a `company_announcement` (never a report, correction or
+/// calendar release, whatever its title says), de-duplicated against the
+/// socket and the catch-up by id, queued on the emitter, looked up, logged and
+/// returned for Slack. Its trace starts at Inderes's `publishedAt`. `items` must
+/// be oldest first.
+pub async fn handle_inderes_items(
+    items: Vec<NewsItem>,
+    received_at: DateTime<Utc>,
+    company: &Registered,
+    seen: &mut SeenSet,
+    h: &Handling<'_>,
+) -> Handled {
+    let mut processed = Processed::default();
+    for item in items {
+        processed.items_seen += 1;
+        if !seen.insert(item.news_id) {
+            processed.duplicates += 1;
+            super::live_inderes::count_item("duplicate");
+            continue;
+        }
+        super::live_inderes::count_item("published");
+        let announcement = announcement_event(&company.as_company(), &item);
+        let span = release_span(
+            &item,
+            company,
+            &announcement.event_type,
+            None,
+            received_at,
+            "inderes",
+        );
+        processed.relevant.push(LiveItem {
+            news_id: item.news_id,
+            ticker: company.ticker.clone(),
+            exchange_mic: company.exchange_mic.clone(),
+            mfn_slug: company.mfn_slug.clone(),
+            publish_date: item.published_at,
+            received_at,
+            lang: item.lang,
+            tags: item.tags,
+            source: item.source,
+            report_kind: None,
+            fiscal_period: None,
+            is_correction: false,
+            calendar_update: false,
+            company_name: company.name.clone(),
+            author_name: item.author_name,
+            title: item.title,
+            url: item.url,
+            attachment_urls: item.attachment_urls,
+            event: None,
+            announcement: Some(announcement),
+            emit: None,
+            insider_release: None,
+            insider: None,
+            span,
+            from_inderes: true,
+        });
+    }
+    dispatch(processed, h, false).await
+}
+
 /// Records the parsing and classification of one message (or catch-up batch) as
 /// `nordic_live.parse`, a child of the **first relevant item's** trace with
 /// `nordic_live.items_in_message`. Parsing is shared work, so only that one trace
@@ -980,12 +1047,14 @@ async fn dispatch(mut processed: Processed, h: &Handling<'_>, from_socket: bool)
     for item in &mut processed.relevant {
         if let Some(event) = item.announcement.clone() {
             item.emit = Some(match h.emitter {
-                Some(e) => e.offer(EmitJob::new(
-                    item.key(),
-                    event,
-                    item.received_at,
-                    item.span.clone(),
-                )),
+                Some(e) => {
+                    let mut job =
+                        EmitJob::new(item.key(), event, item.received_at, item.span.clone());
+                    if item.from_inderes {
+                        job.inderes_published_at = Some(item.publish_date);
+                    }
+                    e.offer(job)
+                }
                 None => "disabled",
             });
         }

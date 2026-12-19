@@ -1227,6 +1227,70 @@ mod tests {
         assert!(tracker.seen.contains_key("other"));
     }
 
+    /// NEX-362: a non-regulatory order press release read from an Inderes
+    /// newsroom arrives as nordic-live builds it (source `mfn`, the Inderes id
+    /// as news id, no tags, no URL) and is decided like an MFN one; MFN's copy
+    /// of the same release (same id) is a duplicate, so one decision.
+    #[test]
+    fn an_inderes_order_press_release_is_decided_once_like_an_mfn_one() {
+        let book = LimitsBook::new();
+        book.set(
+            HashMap::new(),
+            [(("VWS".to_owned(), "XCSE".to_owned()), Some(Currency::DKK))]
+                .into_iter()
+                .collect(),
+        );
+        let inderes = SpecialEvent {
+            ticker: "VWS".into(),
+            exchange_mic: "XCSE".into(),
+            event_type: "company_announcement".into(),
+            occurred_at_unix_secs: at(0).timestamp(),
+            description: "Vestas wins 68 MW order for landmark hybrid energy project in Denmark"
+                .into(),
+            source: "mfn".into(),
+            source_id: "de87850d-9e3a-4d04-94eb-0b0180d81865".into(),
+            lang: "en".into(),
+            text: "Vestas has received a 68 MW order to supply and install wind turbines for a \
+                   hybrid energy project in Denmark. The order includes a 20-year service \
+                   agreement. Delivery is planned to begin in the second quarter of 2027."
+                .into(),
+            ..SpecialEvent::default()
+        };
+        let OrderClassified::Process(input) = classify(&inderes, &book) else {
+            panic!("an Inderes release passes like an MFN one");
+        };
+        assert_eq!(input.url, None);
+
+        let processor = OrderProcessor::new(
+            book.clone(),
+            Arc::new(NoStore),
+            Arc::new(crate::handoff::NoopHandOff),
+            Arc::new(crate::clock::ManualClock::new(at(5))),
+            Duration::from_secs(900),
+            Duration::from_secs(7200),
+        );
+        let receipt = |s: i64| Receipt {
+            at: at(s),
+            started: std::time::Instant::now(),
+        };
+        let pending = processor
+            .decide(&input, receipt(5))
+            .expect("an order is decided");
+        assert_eq!(pending.decision().news_id, inderes.source_id);
+
+        let mfn_copy = SpecialEvent {
+            url: "https://mfn.se/ind/a/vestas-wind-systems/x-de87850d".into(),
+            ..inderes
+        };
+        let OrderClassified::Process(copy) = classify(&mfn_copy, &book) else {
+            panic!("MFN's copy passes too");
+        };
+        assert_eq!(
+            processor.decide(&copy, receipt(30)).err(),
+            Some(OrderProcessed::Duplicate)
+        );
+    }
+
     fn event(event_type: &str, source: &str, ticker: &str) -> SpecialEvent {
         SpecialEvent {
             ticker: ticker.into(),

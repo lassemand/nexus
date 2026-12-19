@@ -28,6 +28,8 @@ pub struct Mappings {
     pub fi_issuer: Option<String>,
     /// ISIN of the listing.
     pub isin: Option<String>,
+    /// Widget id of the company's Inderes newsroom (press releases).
+    pub inderes_widget_id: Option<String>,
 }
 
 impl Mappings {
@@ -38,6 +40,7 @@ impl Mappings {
             mfn_slug: given(&r.mfn_slug),
             fi_issuer: given(&r.fi_issuer),
             isin: given(&r.isin),
+            inderes_widget_id: given(&r.inderes_widget_id),
         }
     }
 
@@ -47,6 +50,7 @@ impl Mappings {
             && self.mfn_slug.is_none()
             && self.fi_issuer.is_none()
             && self.isin.is_none()
+            && self.inderes_widget_id.is_none()
     }
 
     /// Takes every mapping `newer` gives; keeps the others.
@@ -62,6 +66,9 @@ impl Mappings {
         }
         if newer.isin.is_some() {
             self.isin = newer.isin;
+        }
+        if newer.inderes_widget_id.is_some() {
+            self.inderes_widget_id = newer.inderes_widget_id;
         }
     }
 }

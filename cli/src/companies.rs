@@ -19,7 +19,7 @@ use serde::Serialize;
 #[derive(Debug)]
 pub enum Read {
     /// A decoded registration with its Kafka timestamp in milliseconds, if it has one.
-    Message(Option<i64>, TickerRegistration),
+    Message(Option<i64>, Box<TickerRegistration>),
     /// The offset of a message that is not a `TickerRegistration`.
     Undecodable(i64),
 }
@@ -52,6 +52,8 @@ pub struct Row {
     pub isin: Option<String>,
     /// Issuer name in FI's insider register.
     pub fi_issuer: Option<String>,
+    /// Widget id of the company's Inderes newsroom.
+    pub inderes_widget_id: Option<String>,
 }
 
 /// What `companies list` shows.
@@ -74,6 +76,7 @@ fn row(l: &Listing) -> Row {
         mfn_slug: l.mappings.mfn_slug.clone(),
         isin: l.mappings.isin.clone(),
         fi_issuer: l.mappings.fi_issuer.clone(),
+        inderes_widget_id: l.mappings.inderes_widget_id.clone(),
     }
 }
 
@@ -87,7 +90,7 @@ pub fn build(messages: impl IntoIterator<Item = Read>, only_mic: Option<&str>) -
     let mut decoded = Vec::new();
     for m in messages {
         match m {
-            Read::Message(ts, r) => decoded.push((ts, r)),
+            Read::Message(ts, r) => decoded.push((ts, *r)),
             Read::Undecodable(offset) => {
                 warnings.push(format!("message at offset {offset} cannot be decoded"))
             }
@@ -286,7 +289,7 @@ pub fn read_topic(brokers: &str, topic: &str, timeout: Duration) -> Result<Vec<R
                     continue;
                 };
                 match TickerRegistration::decode(payload) {
-                    Ok(r) => out.push(Read::Message(msg.timestamp().to_millis(), r)),
+                    Ok(r) => out.push(Read::Message(msg.timestamp().to_millis(), Box::new(r))),
                     Err(_) => out.push(Read::Undecodable(msg.offset())),
                 }
             }
@@ -350,7 +353,7 @@ mod tests {
     fn msgs(v: Vec<TickerRegistration>) -> Vec<Read> {
         v.into_iter()
             .enumerate()
-            .map(|(i, r)| Read::Message(Some(1_700_000_000_000 + i as i64 * 1000), r))
+            .map(|(i, r)| Read::Message(Some(1_700_000_000_000 + i as i64 * 1000), Box::new(r)))
             .collect()
     }
 

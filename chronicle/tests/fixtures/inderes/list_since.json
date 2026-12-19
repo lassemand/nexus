@@ -1,0 +1,281 @@
+{
+ "_id": "vestas-b66cd1f7-da5b-4095-ae66-6f24b0c82f4e",
+ "widgetId": "vestas-b66cd1f7-da5b-4095-ae66-6f24b0c82f4e",
+ "organizationId": "vestas",
+ "type": "PublicationArchive",
+ "description": "All releases",
+ "lang": "en",
+ "params": {
+  "mode": "STOCK_EXCHANGE_RELEASES",
+  "startDate": "2026-11-15T00:00:00.000Z",
+  "publicationOptions": {
+   "showPublicationDate": true,
+   "showCompanySocialMediaLinks": true
+  },
+  "displayedLangOptions": "en",
+  "localeDateFormats": {
+   "en": {
+    "format": "HH:mm dd/MM/yyyy"
+   },
+   "da": {
+    "format": "HH:mm dd/MM/yyyy"
+   }
+  },
+  "organizationId": "vestas",
+  "publicationLangs": "en",
+  "displayedTags": "STOCK_EXCHANGE_RELEASE,INVESTOR_PRESS_RELEASE,PRESS_RELEASE",
+  "tagLabels": {
+   "STOCK_EXCHANGE_RELEASE": {
+    "en": "Company Announcement"
+   }
+  }
+ },
+ "props": {
+  "publications": [
+   {
+    "_id": "0ee68755-7ca5-4205-87cf-5ac8e85290f7",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-18T12:17:18.314Z",
+    "type": "RELEASE",
+    "title": "Vestas announces 65 MW of new orders with WN Energie",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "4334cb4d-7e88-4fc1-9912-1975e4d03d29",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-17T10:08:48.017Z",
+    "type": "RELEASE",
+    "title": "Vestas secures new orders in the UK and Czech Republic",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "131a9fa9-2e34-4c35-a42f-08d218dac9a0",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-16T07:32:31.589Z",
+    "type": "RELEASE",
+    "title": "Root Cause Analysis concludes blade incident at offshore wind park in The Netherlands was caused by handling damage",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "7833952f-c7f8-49b2-915e-de3a3ac75816",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-16T07:30:00.000Z",
+    "type": "RELEASE",
+    "title": "Share buy-back programme of up to DKK 1,500m (approx. EUR 200m)",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "STOCK_EXCHANGE_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "700c6ca3-5aa0-401b-bade-8d41b6e8063f",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-15T09:20:47.170Z",
+    "type": "RELEASE",
+    "title": "Major shareholder announcement - The Capital Group Companies, Inc.",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "FLAGGING_NOTIFICATION",
+     "STOCK_EXCHANGE_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "de87850d-9e3a-4d04-94eb-0b0180d81865",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-14T07:00:00.000Z",
+    "type": "RELEASE",
+    "title": "Vestas wins 68 MW order for landmark hybrid energy project in Denmark ",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "79edfb6f-164b-4dad-9c33-c200aed45580",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-10T10:11:17.758Z",
+    "type": "RELEASE",
+    "title": "Vestas announces new orders in Japan and South Korea for a total of 180 MW",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "0824cc0f-3d66-47e1-9e55-602e74c599d2",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-09T13:25:39.874Z",
+    "type": "RELEASE",
+    "title": "Transactions in connection with share buy-back programme 3-8 December 2026, thereby completing the programme",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "STOCK_EXCHANGE_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "a990e185-48c5-46a9-8c30-b23a9747664c",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-09T08:00:00.000Z",
+    "type": "RELEASE",
+    "title": "Ares and Copenhagen Infrastructure Partners Form Long-Term Strategic Partnership Facilitated by Vestas",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "143d9509-9cda-4a30-b3ef-5724bd249d4a",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-06T19:22:38.639Z",
+    "type": "RELEASE",
+    "title": "Blade incident at offshore wind park in The Netherlands",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "e6a1fa0a-bd06-4f1d-8995-4dffc509c23b",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-03T20:41:59.717Z",
+    "type": "RELEASE",
+    "title": "Vestas wins 84 MW order in New Zealand",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "cab9fb20-c434-46ee-b287-713dd537e11b",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-03T13:06:50.957Z",
+    "type": "RELEASE",
+    "title": "Notification of Executive’s transactions with Vestas shares",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "MANAGERS_TRANSACTION",
+     "STOCK_EXCHANGE_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "580fe987-6bca-4483-a01e-794d2e9ba2aa",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-03T12:40:38.883Z",
+    "type": "RELEASE",
+    "title": "Transactions in connection with share buy-back programme 26 November – 2 December 2026",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "STOCK_EXCHANGE_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "64083841-a147-4609-900f-ce96fe90b661",
+    "organizationId": "vestas",
+    "publishedAt": "2026-12-02T11:17:17.782Z",
+    "type": "RELEASE",
+    "title": "Vestas wins orders in Romania and Germany for a total of 141 MW",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "6c583020-2474-46e4-b598-35952064301d",
+    "organizationId": "vestas",
+    "publishedAt": "2026-11-26T13:03:24.764Z",
+    "type": "RELEASE",
+    "title": "Transactions in connection with share buy-back programme 19-25 November 2026",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "STOCK_EXCHANGE_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "268afe72-0ad8-4f5e-9739-336f664bc364",
+    "organizationId": "vestas",
+    "publishedAt": "2026-11-26T11:20:43.908Z",
+    "type": "RELEASE",
+    "title": "Vestas wins 293 MW order in Romania from Rezolv Energy",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "a790ebd7-958c-419c-8178-2a04ff8044d0",
+    "organizationId": "vestas",
+    "publishedAt": "2026-11-19T13:41:38.319Z",
+    "type": "RELEASE",
+    "title": "Vestas wins 62 MW of orders across Germany and Austria",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "PRESS_RELEASE"
+    ],
+    "hasContent": true
+   },
+   {
+    "_id": "2baf40c9-3467-46c3-8e1b-2d2c3faee335",
+    "organizationId": "vestas",
+    "publishedAt": "2026-11-19T10:09:22.347Z",
+    "type": "RELEASE",
+    "title": "Transactions in connection with share buy-back programme 12-18 November 2026",
+    "lang": "en",
+    "distributor": "INTERNAL",
+    "tags": [
+     "STOCK_EXCHANGE_RELEASE"
+    ],
+    "hasContent": true
+   }
+  ],
+  "pageSize": 20,
+  "currentPage": 0,
+  "maxPages": 2,
+  "availableLangs": [
+   "en",
+   "da"
+  ],
+  "totalNumberOfPublications": 18
+ }
+}
