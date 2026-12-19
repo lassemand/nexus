@@ -850,3 +850,106 @@ async fn unregistering_a_company_drops_its_inderes_state(pool: PgPool) {
         .unwrap();
     assert!(load_watermarks(&pool).await.unwrap().is_empty());
 }
+
+async fn inderes_server(retry_after: &str) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/widget"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(fixture("loader.js")))
+        .mount(&server)
+        .await;
+    let mut list: serde_json::Value = serde_json::from_str(&fixture("list_since.json")).unwrap();
+    list["props"]["publications"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|p| p["_id"] == NEWEST);
+    Mock::given(method("GET"))
+        .and(path("/widgetProps/PublicationArchive"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(list.to_string()))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/widgetData"))
+        .and(query_param("publicationId", NEWEST))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", retry_after))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/widgetData"))
+        .and(query_param("publicationId", NEWEST))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(fixture(&format!("publication_{NEWEST}.json"))),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_429_from_inderes_pauses_and_the_release_is_published_at_the_next_poll() {
+    let server = inderes_server("40").await;
+    let api = crate::nordic::inderes::HttpInderes::new(
+        &format!("{}/widget", server.uri()),
+        &server.uri(),
+        "nexus-test",
+    )
+    .unwrap();
+    let tokens = Tokens::default();
+    let mut state = CompanyState::resumed(at("2026-12-18T12:00:00Z"));
+    let p = poll_company(
+        &api,
+        &tokens,
+        &company(),
+        &mut state,
+        "en",
+        at("2026-12-18T12:20:00Z"),
+    )
+    .await;
+    assert_eq!(p.outcome, "rate_limited");
+    assert_eq!(p.rate_limited, Some(Duration::from_secs(40)));
+    assert!(p.items.is_empty());
+    assert_eq!(
+        state.watermark,
+        Some(at("2026-12-18T12:00:00Z")),
+        "a rate-limited release is not handled"
+    );
+
+    let p = poll_company(
+        &api,
+        &tokens,
+        &company(),
+        &mut state,
+        "en",
+        at("2026-12-18T12:21:00Z"),
+    )
+    .await;
+    assert_eq!(p.outcome, "ok");
+    assert_eq!(ids(&p), vec![NEWEST]);
+}
+
+#[tokio::test]
+async fn the_backfill_waits_out_a_429_and_publishes_the_release() {
+    let server = inderes_server("0").await;
+    let api = crate::nordic::inderes::HttpInderes::new(
+        &format!("{}/widget", server.uri()),
+        &server.uri(),
+        "nexus-test",
+    )
+    .unwrap();
+    let sink = VecSink::default();
+    let summary = backfill(&api, &company(), "en", &sink, Duration::from_millis(1))
+        .await
+        .unwrap();
+    assert_eq!(summary.published, 1);
+    assert_eq!(
+        summary.failed, 0,
+        "a 429 is waited out, not counted as failed"
+    );
+    assert_eq!(sink.0.lock().unwrap()[0].1.source_id, NEWEST);
+}

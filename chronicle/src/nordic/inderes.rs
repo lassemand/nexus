@@ -77,7 +77,20 @@ impl InderesError {
     /// True for a status that asking again will not change: a 4xx other than
     /// 401, 403 and 429 (for example a deleted release or a draft translation).
     pub fn is_permanent(&self) -> bool {
-        matches!(self, InderesError::Status(code) if (400..500).contains(code))
+        matches!(self, InderesError::Status(code)
+            if (400..500).contains(code) && !matches!(code, 401 | 403 | 429))
+    }
+}
+
+/// The error of an HTTP status, `None` for a success: 401/403 are
+/// [`InderesError::Unauthorized`], 429 is [`InderesError::RateLimited`] with
+/// its `Retry-After`, anything else not 2xx is [`InderesError::Status`].
+pub fn status_error(status: u16, retry_after: Option<&str>) -> Option<InderesError> {
+    match status {
+        200..=299 => None,
+        401 | 403 => Some(InderesError::Unauthorized(status)),
+        429 => Some(InderesError::RateLimited(parse_retry_after(retry_after))),
+        _ => Some(InderesError::Status(status)),
     }
 }
 
@@ -544,12 +557,12 @@ impl HttpInderes {
             .send()
             .await
             .map_err(|e| InderesError::Transport(e.without_url().to_string()))?;
-        let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(InderesError::Unauthorized(status.as_u16()));
-        }
-        if !status.is_success() {
-            return Err(InderesError::Status(status.as_u16()));
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok());
+        if let Some(e) = status_error(response.status().as_u16(), retry_after) {
+            return Err(e);
         }
         response
             .text()
@@ -625,6 +638,83 @@ mod tests {
         assert!(!InderesError::Status(503).is_permanent());
         assert!(!InderesError::RateLimited(None).is_permanent());
         assert!(!InderesError::Unauthorized(401).is_permanent());
+        assert!(!InderesError::Status(429).is_permanent());
+    }
+
+    #[test]
+    fn statuses_map_to_their_errors() {
+        assert!(status_error(200, None).is_none());
+        assert!(matches!(
+            status_error(401, None),
+            Some(InderesError::Unauthorized(401))
+        ));
+        assert!(matches!(
+            status_error(403, None),
+            Some(InderesError::Unauthorized(403))
+        ));
+        assert!(matches!(
+            status_error(429, Some("30")),
+            Some(InderesError::RateLimited(Some(d))) if d == Duration::from_secs(30)
+        ));
+        assert!(matches!(
+            status_error(429, None),
+            Some(InderesError::RateLimited(None))
+        ));
+        assert!(matches!(
+            status_error(404, None),
+            Some(InderesError::Status(404))
+        ));
+        assert!(matches!(
+            status_error(503, None),
+            Some(InderesError::Status(503))
+        ));
+    }
+
+    async fn served(status: u16, retry_after: Option<&str>) -> (wiremock::MockServer, HttpInderes) {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let mut response = ResponseTemplate::new(status);
+        if let Some(r) = retry_after {
+            response = response.insert_header("Retry-After", r);
+        }
+        Mock::given(method("GET"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let api = HttpInderes::new(&server.uri(), &server.uri(), "nexus-test").unwrap();
+        (server, api)
+    }
+
+    #[tokio::test]
+    async fn the_http_client_turns_a_429_into_rate_limited_with_retry_after() {
+        let (_server, api) = served(429, Some("45")).await;
+        let id = Uuid::nil();
+        assert!(matches!(
+            api.publication("t", id).await,
+            Err(InderesError::RateLimited(Some(d))) if d == Duration::from_secs(45)
+        ));
+        assert!(matches!(
+            api.list("t", "w", "en", None).await,
+            Err(InderesError::RateLimited(Some(_)))
+        ));
+        let (_server, api) = served(429, None).await;
+        assert!(matches!(
+            api.token().await,
+            Err(InderesError::RateLimited(None))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_http_client_reports_refusals_and_other_statuses() {
+        let (_server, api) = served(403, None).await;
+        assert!(matches!(
+            api.publication("t", Uuid::nil()).await,
+            Err(InderesError::Unauthorized(403))
+        ));
+        let (_server, api) = served(404, None).await;
+        let e = api.publication("t", Uuid::nil()).await.unwrap_err();
+        assert!(e.is_permanent(), "{e}");
     }
 
     #[test]
