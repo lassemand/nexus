@@ -410,7 +410,7 @@ async fn an_expectation_published_after_the_run_started_is_rejected_as_lookahead
 }
 
 #[sqlx::test]
-async fn a_kernel_without_a_primary_guidance_metric_is_rejected_as_guidance(pool: PgPool) {
+async fn a_kernel_without_a_guidance_metric_or_a_reason_is_rejected_as_guidance(pool: PgPool) {
     let api = Api::start(pool).await;
     let mut json = kernel_json("12.5");
     json["metrics"][0]
@@ -424,6 +424,32 @@ async fn a_kernel_without_a_primary_guidance_metric_is_rejected_as_guidance(pool
     assert_eq!(failures[0]["check"], "guidance");
     assert_eq!(api.kernels().await[0].2, "rejected");
     assert_eq!(api.target_status().await, TargetStatus::Waiting);
+}
+
+#[sqlx::test]
+async fn a_kernel_with_a_no_guidance_reason_instead_is_accepted(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let mut json = kernel_json("12.5");
+    json["metrics"][0]
+        .as_object_mut()
+        .expect("object")
+        .remove("guidance");
+    json["no_guidance_reason"] = json!("pre-revenue; only guides on clinical milestones");
+    let (status, body) = api.post_json(&upload(json)).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["status"], "accepted");
+}
+
+#[sqlx::test]
+async fn a_kernel_with_both_a_guidance_metric_and_a_reason_is_rejected_as_guidance(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let mut json = kernel_json("12.5");
+    json["no_guidance_reason"] = json!("no numeric guidance in the last four reports");
+    let (status, body) = api.post_json(&upload(json)).await;
+    assert_eq!(status, 422, "{body}");
+    let failures = body["failures"].as_array().expect("failures");
+    assert_eq!(failures.len(), 1, "{body}");
+    assert_eq!(failures[0]["check"], "guidance");
 }
 
 #[sqlx::test]

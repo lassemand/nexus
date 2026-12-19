@@ -11,10 +11,12 @@
 //!   expectation moves the share price) and a dated `expected`
 //!   (`{value, unit, source, source_url?, source_date}`), published no later
 //!   than the run's cutoff, so no expectation can come from after it.
-//! * At least one `primary` metric is flagged `"guidance": true`: every kernel
-//!   reads the company's new guidance (NEX-355). Only the flag is read; the
-//!   validator never knows which metric it is, and no fixture needs a value
-//!   for it, because a company without guidance simply has none to find.
+//! * `kernel.json` has exactly one of a `primary` metric flagged
+//!   `"guidance": true` (the company gives meaningful guidance, which the
+//!   kernel reads) or a non-empty `no_guidance_reason` (it gives none worth
+//!   reading), NEX-355. Only these declared fields are read: the validator
+//!   never knows which metric it is, never judges the reason, and no fixture
+//!   needs a value for the guidance metric.
 //! * `decide` must give the declared decision on each invented case, with at
 //!   least one driver, every driver a declared key, no `context` driver that
 //!   changes the decision, and a `reason` that names a driver's key.
@@ -60,7 +62,8 @@ pub enum Check {
     Expectation,
     /// An expectation was published after the run's cutoff.
     Lookahead,
-    /// No `primary` metric is flagged `"guidance": true`, or a flag is not a boolean.
+    /// Not exactly one of a `primary` metric flagged `"guidance": true` and a
+    /// `no_guidance_reason`, or a malformed flag or reason.
     Guidance,
     /// `find` read a wrong or missing value from an own-company fixture.
     Find,
@@ -347,6 +350,8 @@ struct Declared {
     fixtures: Vec<DeclaredFixture>,
     #[serde(default)]
     decision_cases: Vec<Value>,
+    #[serde(default)]
+    no_guidance_reason: Value,
 }
 
 /// An expected `current` or `prior`: a decimal string, or `null` for absent.
@@ -580,20 +585,22 @@ fn check_metrics(
     roles
 }
 
-/// Checks that at least one `primary` metric is flagged `"guidance": true`,
-/// and that every `guidance` flag is a boolean when given. A kernel that
-/// declares no metric at all is left to [`Check::Declared`].
+/// Checks that `kernel.json` has exactly one of a `primary` metric flagged
+/// `"guidance": true` and a non-empty `no_guidance_reason`, that every
+/// `guidance` flag is a boolean when given, and that the reason is a string
+/// when given. A kernel that declares no metric at all is left to
+/// [`Check::Declared`].
 fn check_guidance(declared: &Declared, result: &mut Validation) {
     if declared.metrics.is_empty() {
         return;
     }
     result.count(Check::Guidance);
-    let mut found = false;
+    let mut metric_found = false;
     for (index, metric) in declared.metrics.iter().enumerate() {
         match &metric.guidance {
             Value::Null => {}
             Value::Bool(flag) => {
-                found |= *flag && Role::parse(&metric.role) == Some(Role::Primary);
+                metric_found |= *flag && Role::parse(&metric.role) == Some(Role::Primary);
             }
             other => result.fail(with_key(
                 Failure::new(
@@ -606,12 +613,33 @@ fn check_guidance(declared: &Declared, result: &mut Validation) {
             )),
         }
     }
-    if !found {
-        result.fail(Failure::new(
+    let reason_given = match &declared.no_guidance_reason {
+        Value::Null => false,
+        Value::String(reason) => !reason.trim().is_empty(),
+        other => {
+            result.fail(
+                Failure::new(
+                    Check::Guidance,
+                    "",
+                    "no_guidance_reason must be a sentence or null",
+                )
+                .values(Some("string|null"), Some(&other.to_string())),
+            );
+            false
+        }
+    };
+    match (metric_found, reason_given) {
+        (true, true) => result.fail(Failure::new(
             Check::Guidance,
             "",
-            "kernel.json declares no primary metric with \"guidance\": true; every kernel reads the new guidance, also for a company that has given none so far",
-        ));
+            "kernel.json declares a primary metric with \"guidance\": true and a no_guidance_reason; keep the metric when the company gives meaningful guidance, else only the reason",
+        )),
+        (false, false) => result.fail(Failure::new(
+            Check::Guidance,
+            "",
+            "kernel.json declares neither a primary metric with \"guidance\": true nor a no_guidance_reason; declare the guidance metric when the company gives meaningful guidance, else say why it does not",
+        )),
+        _ => {}
     }
 }
 
@@ -1250,7 +1278,7 @@ mod tests {
         assert_eq!(checks(&validation), [Check::Guidance]);
         assert!(validation.failures[0]
             .detail
-            .contains("no primary metric with \"guidance\": true"));
+            .contains("neither a primary metric with \"guidance\": true nor a no_guidance_reason"));
         assert_eq!(validation.failed_checks(), [Check::Guidance]);
         assert_eq!(Check::Guidance.as_str(), "guidance");
 
@@ -1258,6 +1286,42 @@ mod tests {
         json["metrics"][2]["guidance"] = json!(false);
         let validation = validate(&good(), &json, &uploads());
         assert_eq!(checks(&validation), [Check::Guidance]);
+    }
+
+    #[test]
+    fn a_kernel_with_only_a_no_guidance_reason_is_accepted() {
+        let mut json = kernel_json(expected_both());
+        json["metrics"].as_array_mut().expect("array").truncate(2);
+        json["no_guidance_reason"] = json!("pre-revenue; only guides on clinical milestones");
+        let validation = validate(&good(), &json, &uploads());
+        assert!(validation.accepted(), "{}", validation.summary());
+        assert_eq!(validation.ran["guidance"], 1);
+    }
+
+    #[test]
+    fn a_guidance_metric_and_a_no_guidance_reason_together_are_rejected() {
+        let mut json = kernel_json(expected_both());
+        json["no_guidance_reason"] = json!("no numeric guidance in the last four reports");
+        let validation = validate(&good(), &json, &uploads());
+        assert_eq!(checks(&validation), [Check::Guidance]);
+        assert!(validation.failures[0]
+            .detail
+            .contains("and a no_guidance_reason"));
+    }
+
+    #[test]
+    fn an_empty_or_malformed_no_guidance_reason_does_not_count() {
+        for (reason, failures) in [
+            (json!(""), vec![Check::Guidance]),
+            (json!("   "), vec![Check::Guidance]),
+            (json!(true), vec![Check::Guidance, Check::Guidance]),
+        ] {
+            let mut json = kernel_json(expected_both());
+            json["metrics"].as_array_mut().expect("array").truncate(2);
+            json["no_guidance_reason"] = reason.clone();
+            let validation = validate(&good(), &json, &uploads());
+            assert_eq!(checks(&validation), failures, "{reason}");
+        }
     }
 
     #[test]
