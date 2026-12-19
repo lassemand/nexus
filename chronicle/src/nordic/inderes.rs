@@ -49,6 +49,9 @@ pub enum InderesError {
     /// 401 or 403: the token is no longer accepted.
     #[error("unauthorized ({0})")]
     Unauthorized(u16),
+    /// 429: Inderes limits this client; `Retry-After` when it sent one.
+    #[error("rate limited (retry after {0:?})")]
+    RateLimited(Option<Duration>),
     /// Any other HTTP status.
     #[error("HTTP {0}")]
     Status(u16),
@@ -65,10 +68,22 @@ impl InderesError {
     pub fn outcome(&self) -> &'static str {
         match self {
             InderesError::Unauthorized(_) => "unauthorized",
+            InderesError::RateLimited(_) => "rate_limited",
             InderesError::Status(_) | InderesError::Transport(_) => "error",
             InderesError::Invalid(_) => "invalid",
         }
     }
+
+    /// True for a status that asking again will not change: a 4xx other than
+    /// 401, 403 and 429 (for example a deleted release or a draft translation).
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, InderesError::Status(code) if (400..500).contains(code))
+    }
+}
+
+/// `Retry-After` in seconds; an HTTP date or anything else gives `None`.
+pub fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
+    value?.trim().parse::<u64>().ok().map(Duration::from_secs)
 }
 
 /// One entry of the publication list.
@@ -593,6 +608,23 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .expect("fixture exists")
+    }
+
+    #[test]
+    fn retry_after_in_seconds_is_read_and_a_date_is_not() {
+        assert_eq!(
+            parse_retry_after(Some(" 30 ")),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")),
+            None
+        );
+        assert_eq!(parse_retry_after(None), None);
+        assert!(InderesError::Status(404).is_permanent());
+        assert!(!InderesError::Status(503).is_permanent());
+        assert!(!InderesError::RateLimited(None).is_permanent());
+        assert!(!InderesError::Unauthorized(401).is_permanent());
     }
 
     #[test]

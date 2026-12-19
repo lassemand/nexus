@@ -45,6 +45,9 @@ struct FakeInderes {
     tokens_issued: Mutex<u32>,
     reject: u32,
     reject_all: bool,
+    list_status: Mutex<Option<u16>>,
+    loader_down: Mutex<bool>,
+    failing: Mutex<HashSet<Uuid>>,
     calls: Mutex<Vec<(String, tokio::time::Instant)>>,
     since: Mutex<Vec<Option<DateTime<Utc>>>>,
 }
@@ -67,6 +70,9 @@ impl FakeInderes {
             tokens_issued: Mutex::new(0),
             reject: 0,
             reject_all: false,
+            list_status: Mutex::new(None),
+            loader_down: Mutex::new(false),
+            failing: Mutex::new(HashSet::new()),
             calls: Mutex::new(Vec::new()),
             since: Mutex::new(Vec::new()),
         }
@@ -117,12 +123,15 @@ impl FakeInderes {
 #[async_trait]
 impl InderesApi for FakeInderes {
     async fn token(&self) -> Result<String, InderesError> {
-        let mut n = self.tokens_issued.lock().unwrap();
-        *n += 1;
         self.calls
             .lock()
             .unwrap()
             .push(("token".into(), tokio::time::Instant::now()));
+        if *self.loader_down.lock().unwrap() {
+            return Err(InderesError::Status(503));
+        }
+        let mut n = self.tokens_issued.lock().unwrap();
+        *n += 1;
         Ok(format!("tok-{n}"))
     }
 
@@ -141,6 +150,11 @@ impl InderesApi for FakeInderes {
             .push(("list".into(), tokio::time::Instant::now()));
         self.since.lock().unwrap().push(since);
         self.check(token)?;
+        match *self.list_status.lock().unwrap() {
+            Some(429) => return Err(InderesError::RateLimited(Some(Duration::from_secs(30)))),
+            Some(code) => return Err(InderesError::Status(code)),
+            None => {}
+        }
         match since {
             Some(_) => parse_list(&self.list.lock().unwrap()),
             None => parse_list(&self.full),
@@ -153,6 +167,9 @@ impl InderesApi for FakeInderes {
             .unwrap()
             .push(("publication".into(), tokio::time::Instant::now()));
         self.check(token)?;
+        if self.failing.lock().unwrap().contains(&id) {
+            return Err(InderesError::Status(503));
+        }
         if let Some(body) = self.publications.lock().unwrap().get(&id) {
             return parse_publication(body);
         }
@@ -184,12 +201,7 @@ fn company() -> InderesCompany {
     }
 }
 
-async fn poll(
-    api: &FakeInderes,
-    tokens: &mut TokenCache,
-    state: &mut CompanyState,
-    now: &str,
-) -> Polled {
+async fn poll(api: &FakeInderes, tokens: &Tokens, state: &mut CompanyState, now: &str) -> Polled {
     poll_company(api, tokens, &company(), state, "en", at(now)).await
 }
 
@@ -200,8 +212,8 @@ fn ids(p: &Polled) -> Vec<String> {
 #[tokio::test]
 async fn a_companys_first_poll_sets_the_watermark_to_now_and_publishes_no_history() {
     let api = FakeInderes::new();
-    let (mut tokens, mut state) = (TokenCache::default(), CompanyState::default());
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    let (tokens, mut state) = (Tokens::default(), CompanyState::default());
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
     assert_eq!(p.outcome, "first");
     assert!(p.items.is_empty());
     assert!(p.watermark_moved);
@@ -213,7 +225,7 @@ async fn a_companys_first_poll_sets_the_watermark_to_now_and_publishes_no_histor
     );
     assert_eq!(api.calls("publication"), 0);
 
-    let again = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:05Z").await;
+    let again = poll(&api, &tokens, &mut state, "2026-12-18T12:20:05Z").await;
     assert_eq!(again.outcome, "ok");
     assert!(
         again.items.is_empty(),
@@ -224,9 +236,9 @@ async fn a_companys_first_poll_sets_the_watermark_to_now_and_publishes_no_histor
 #[tokio::test]
 async fn new_non_regulatory_releases_are_published_oldest_first_with_their_text() {
     let api = FakeInderes::new();
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-16T00:00:00Z"));
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
     assert_eq!(p.outcome, "ok");
     assert_eq!(ids(&p), vec![DEC_16, DEC_17, NEWEST]);
     assert!(
@@ -258,12 +270,12 @@ async fn new_non_regulatory_releases_are_published_oldest_first_with_their_text(
 #[tokio::test]
 async fn ids_already_published_are_not_sent_again() {
     let api = FakeInderes::new();
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-16T00:00:00Z"));
-    let first = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    let first = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
     assert_eq!(first.items.len(), 3);
     let fetched = api.calls("publication");
-    let second = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:05Z").await;
+    let second = poll(&api, &tokens, &mut state, "2026-12-18T12:20:05Z").await;
     assert!(second.items.is_empty());
     assert!(!second.watermark_moved);
     assert_eq!(api.calls("publication"), fetched, "no text read again");
@@ -272,25 +284,25 @@ async fn ids_already_published_are_not_sent_again() {
 #[tokio::test]
 async fn an_item_dated_in_the_future_waits_for_its_time() {
     let api = FakeInderes::new();
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-17T10:00:00Z"));
-    let before = poll(&api, &mut tokens, &mut state, "2026-12-18T12:17:00Z").await;
+    let before = poll(&api, &tokens, &mut state, "2026-12-18T12:17:00Z").await;
     assert_eq!(ids(&before), vec![DEC_17]);
     assert_eq!(
         state.watermark,
         Some(at("2026-12-17T10:08:48.017Z")),
         "the watermark never passes an unpublished item"
     );
-    let after = poll(&api, &mut tokens, &mut state, "2026-12-18T12:17:20Z").await;
+    let after = poll(&api, &tokens, &mut state, "2026-12-18T12:17:20Z").await;
     assert_eq!(ids(&after), vec![NEWEST]);
 }
 
 #[tokio::test]
 async fn a_restart_catches_up_from_the_stored_watermark_with_the_overlap() {
     let api = FakeInderes::new();
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-17T10:15:00Z"));
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
     assert_eq!(
         ids(&p),
         vec![DEC_17, NEWEST],
@@ -305,9 +317,9 @@ async fn a_restart_catches_up_from_the_stored_watermark_with_the_overlap() {
 #[tokio::test]
 async fn a_release_in_two_languages_gives_two_items() {
     let api = FakeInderes::new().with_danish_translation();
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-18T12:00:00Z"));
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
     assert_eq!(ids(&p), vec![NEWEST, DANISH]);
     assert_eq!(p.items[1].lang.as_deref(), Some("da"));
     assert_eq!(
@@ -325,7 +337,7 @@ async fn a_release_in_two_languages_gives_two_items() {
                                "title": "Vestas modtager", "lang": "da", "tags": ["PRESS_RELEASE"]}),
         );
     *api.list.lock().unwrap() = listed.to_string();
-    let again = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:05Z").await;
+    let again = poll(&api, &tokens, &mut state, "2026-12-18T12:20:05Z").await;
     assert!(
         again.items.is_empty(),
         "the translation listed on its own is not sent twice"
@@ -335,9 +347,9 @@ async fn a_release_in_two_languages_gives_two_items() {
 #[tokio::test]
 async fn a_refused_token_is_read_again_and_the_request_retried_once() {
     let api = FakeInderes::new().rejecting(1);
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-18T12:00:00Z"));
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
     assert_eq!(p.outcome, "ok");
     assert_eq!(ids(&p), vec![NEWEST]);
     assert_eq!(api.calls("token"), 2);
@@ -348,23 +360,162 @@ async fn a_refused_token_is_read_again_and_the_request_retried_once() {
 async fn a_token_refused_again_fails_the_poll_and_is_tried_at_the_next_one() {
     let mut api = FakeInderes::new();
     api.reject_all = true;
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-18T12:00:00Z"));
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
     assert_eq!(p.outcome, "unauthorized");
     assert!(p.items.is_empty());
     assert_eq!(api.calls("list"), 2, "retried once, not more");
+    assert_eq!(api.calls("token"), 2);
     assert_eq!(state.watermark, Some(at("2026-12-18T12:00:00Z")));
 
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:30Z").await;
+    assert_eq!(p.outcome, "unauthorized");
+    assert_eq!(
+        api.calls("list"),
+        3,
+        "the token read after a refusal is not re-read at once"
+    );
+    assert_eq!(api.calls("token"), 2);
+
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:21:05Z").await;
+    assert_eq!(p.outcome, "unauthorized");
+    assert_eq!(api.calls("token"), 3, "re-read once a minute has passed");
+    assert_eq!(api.calls("list"), 5);
+
     api.reject_all = false;
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:05Z").await;
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:21:10Z").await;
     assert_eq!(ids(&p), vec![NEWEST]);
+}
+
+#[tokio::test]
+async fn a_token_another_company_already_replaced_is_used_without_reading_the_loader() {
+    let api = FakeInderes::new();
+    let tokens = Tokens::default();
+    let now = at("2026-12-18T12:00:00Z");
+    assert_eq!(tokens.get(&api, now).await.unwrap(), "tok-1");
+    assert!(tokens.refused("tok-1", now).await);
+    assert_eq!(tokens.get(&api, now).await.unwrap(), "tok-2");
+    assert!(
+        tokens.refused("tok-1", now).await,
+        "the refused token is old: retry with the current one"
+    );
+    assert_eq!(tokens.get(&api, now).await.unwrap(), "tok-2");
+    assert_eq!(api.calls("token"), 2);
+}
+
+#[tokio::test]
+async fn a_failing_loader_is_asked_again_only_after_a_growing_wait() {
+    let api = FakeInderes::new();
+    *api.loader_down.lock().unwrap() = true;
+    let tokens = Tokens::default();
+    let now = at("2026-12-18T12:00:00Z");
+    assert!(tokens.get(&api, now).await.is_err());
+    assert!(tokens
+        .get(&api, now + ChronoDuration::seconds(2))
+        .await
+        .is_err());
+    assert_eq!(api.calls("token"), 1, "not asked again within 5 s");
+    assert!(tokens
+        .get(&api, now + ChronoDuration::seconds(6))
+        .await
+        .is_err());
+    assert_eq!(api.calls("token"), 2);
+    assert!(tokens
+        .get(&api, now + ChronoDuration::seconds(12))
+        .await
+        .is_err());
+    assert_eq!(api.calls("token"), 2, "the second wait is 10 s");
+    *api.loader_down.lock().unwrap() = false;
+    assert_eq!(
+        tokens
+            .get(&api, now + ChronoDuration::seconds(17))
+            .await
+            .unwrap(),
+        "tok-1"
+    );
+}
+
+#[test]
+fn a_failing_company_waits_twice_as_long_per_failure_up_to_five_minutes() {
+    let five = Duration::from_secs(5);
+    assert_eq!(next_delay(five, 0), five);
+    assert_eq!(next_delay(five, 1), Duration::from_secs(10));
+    assert_eq!(next_delay(five, 2), Duration::from_secs(20));
+    assert_eq!(next_delay(five, 5), Duration::from_secs(160));
+    assert_eq!(next_delay(five, 6), MAX_BACKOFF);
+    assert_eq!(next_delay(five, 40), MAX_BACKOFF);
+    assert_eq!(next_delay(Duration::from_secs(60), 3), MAX_BACKOFF);
+}
+
+#[test]
+fn first_polls_are_spread_evenly_across_the_interval() {
+    let five = Duration::from_secs(5);
+    let offsets: Vec<Duration> = (0..4).map(|i| start_offset(i, 4, five)).collect();
+    assert_eq!(
+        offsets,
+        vec![
+            Duration::ZERO,
+            Duration::from_millis(1250),
+            Duration::from_millis(2500),
+            Duration::from_millis(3750)
+        ]
+    );
+    assert_eq!(start_offset(0, 0, five), Duration::ZERO);
+}
+
+#[tokio::test]
+async fn a_429_fails_the_poll_and_asks_every_company_to_pause_for_retry_after() {
+    let api = FakeInderes::new();
+    *api.list_status.lock().unwrap() = Some(429);
+    let tokens = Tokens::default();
+    let mut state = CompanyState::resumed(at("2026-12-18T12:00:00Z"));
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    assert_eq!(p.outcome, "rate_limited");
+    assert!(!p.succeeded());
+    assert_eq!(p.rate_limited, Some(Duration::from_secs(30)));
+    assert_eq!(api.calls("list"), 1, "a 429 is not retried at once");
+
+    *api.list_status.lock().unwrap() = Some(503);
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:21:00Z").await;
+    assert_eq!(p.outcome, "error");
+    assert_eq!(p.rate_limited, None);
+}
+
+#[tokio::test]
+async fn a_translation_that_is_gone_never_holds_the_watermark_back() {
+    let api = FakeInderes::new();
+    let mut main: serde_json::Value =
+        serde_json::from_str(&fixture(&format!("publication_{NEWEST}.json"))).unwrap();
+    main["translations"] = serde_json::json!({ "en": NEWEST, "da": DANISH });
+    api.publications
+        .lock()
+        .unwrap()
+        .insert(id(NEWEST), main.to_string());
+    let tokens = Tokens::default();
+    let mut state = CompanyState::resumed(at("2026-12-18T12:00:00Z"));
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    assert_eq!(p.outcome, "ok");
+    assert_eq!(
+        ids(&p),
+        vec![NEWEST],
+        "the release is published without its 404 translation"
+    );
+    assert_eq!(state.watermark, Some(at("2026-12-18T12:17:18.314Z")));
+    let fetched = api.calls("publication");
+    let again = poll(&api, &tokens, &mut state, "2026-12-18T12:20:05Z").await;
+    assert!(again.items.is_empty());
+    assert_eq!(
+        api.calls("publication"),
+        fetched,
+        "the missing translation is not asked for again"
+    );
 }
 
 #[tokio::test]
 async fn the_token_is_read_again_after_an_hour() {
     let api = FakeInderes::new();
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let now = at("2026-12-18T12:00:00Z");
     assert_eq!(tokens.get(&api, now).await.unwrap(), "tok-1");
     assert_eq!(
@@ -387,9 +538,9 @@ async fn the_token_is_read_again_after_an_hour() {
 async fn a_changed_response_shape_is_invalid_and_never_panics() {
     let api = FakeInderes::new();
     *api.list.lock().unwrap() = r#"{"props":{"items":[]}}"#.into();
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-18T12:00:00Z"));
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
     assert_eq!(p.outcome, "invalid");
     assert!(p.items.is_empty());
 
@@ -398,7 +549,7 @@ async fn a_changed_response_shape_is_invalid_and_never_panics() {
         .lock()
         .unwrap()
         .insert(id(NEWEST), r#"{"unexpected":true}"#.into());
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:05Z").await;
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:05Z").await;
     assert_eq!(p.outcome, "ok");
     assert!(p.items.is_empty(), "the unreadable release is skipped");
     assert_eq!(state.watermark, Some(at("2026-12-18T12:17:18.314Z")));
@@ -407,35 +558,25 @@ async fn a_changed_response_shape_is_invalid_and_never_panics() {
 #[tokio::test]
 async fn a_failed_text_request_leaves_the_release_for_the_next_poll() {
     let api = FakeInderes::new();
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-16T00:00:00Z"));
-    api.publications.lock().unwrap().remove(&id(DEC_17));
-    *api.list.lock().unwrap() = {
-        let mut v: serde_json::Value = serde_json::from_str(&fixture("list_since.json")).unwrap();
-        v["props"]["publications"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|p| p["_id"] != DEC_17);
-        let mut v2 = v.clone();
-        v2["props"]["publications"].as_array_mut().unwrap().push(
-            serde_json::json!({"_id": "11111111-2222-4333-8444-555555555555",
-                               "publishedAt": "2026-12-17T10:08:48.017Z", "title": "missing",
-                               "lang": "en", "tags": ["PRESS_RELEASE"]}),
-        );
-        v2.to_string()
-    };
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
-    assert_eq!(p.outcome, "error", "the 404 ends the poll");
+    api.failing.lock().unwrap().insert(id(DEC_17));
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    assert_eq!(p.outcome, "error", "the 503 ends the poll");
     assert_eq!(ids(&p), vec![DEC_16]);
     assert_eq!(state.watermark, Some(at("2026-12-16T07:32:31.589Z")));
+
+    api.failing.lock().unwrap().clear();
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:05Z").await;
+    assert_eq!(ids(&p), vec![DEC_17, NEWEST], "read again at the next poll");
 }
 
 #[tokio::test]
 async fn releases_are_emitted_as_mfn_company_announcements_keyed_by_company() {
     let api = FakeInderes::new();
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-18T12:00:00Z"));
-    let mut p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    let mut p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
     p.items[0].title = "Vestas – Interim Report, Third Quarter 2026".into();
 
     let (emitter, mut jobs) = Emitter::channel(8);
@@ -493,9 +634,9 @@ async fn releases_are_emitted_as_mfn_company_announcements_keyed_by_company() {
 #[tokio::test]
 async fn the_event_matches_the_one_mfns_copy_of_the_release_would_give() {
     let api = FakeInderes::new();
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut state = CompanyState::resumed(at("2026-12-18T12:00:00Z"));
-    let p = poll(&api, &mut tokens, &mut state, "2026-12-18T12:20:00Z").await;
+    let p = poll(&api, &tokens, &mut state, "2026-12-18T12:20:00Z").await;
     let ours = announcement_event(&company().registered().as_company(), &p.items[0]);
     let mut mfn_copy = p.items[0].clone();
     mfn_copy.published_at = at("2026-12-18T12:17:18Z");

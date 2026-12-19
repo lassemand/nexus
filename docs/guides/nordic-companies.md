@@ -851,9 +851,11 @@ Companies without a widget id are untouched.
   every hour and at once after a 401/403, after which the request is retried once. It is never logged and is not ours,
   so it is not in Vault. An expired token never stops the MFN path.
 - Each company is listed with `GET <base>/widgetProps/PublicationArchive?widgetId=<id>&lang=en&startDate=<watermark - 10 min>`,
-  one company at a time, every 5 s from 06:00 to 23:00 in its exchange's time zone on its trading days (signal's
-  `exchanges` and `trading_holidays`; without them, weekdays) and every 60 s otherwise
-  (`INDERES_POLL_INTERVAL_SECONDS`, `INDERES_IDLE_POLL_INTERVAL_SECONDS`).
+  every 5 s from 06:00 to 23:00 in its exchange's time zone on its trading days (signal's `exchanges` and
+  `trading_holidays`; without them, weekdays) and every 60 s otherwise (`INDERES_POLL_INTERVAL_SECONDS`,
+  `INDERES_IDLE_POLL_INTERVAL_SECONDS`). The endpoint answers for one widget per request, so each company has a task of its
+  own: companies run concurrently, with at most one request in flight per company, and their first polls are spread evenly
+  across the interval so they do not all fire at once.
 - Skipped: entries tagged `STOCK_EXCHANGE_RELEASE` (MFN carries them), entries whose id is not a UUID (`cision-<org>-<n>`:
   distributed by Cision, which MFN carries under its own news id), entries dated in the future (never published early,
   they may be under embargo) and ids already handled.
@@ -863,8 +865,13 @@ Companies without a widget id are untouched.
 - **Watermark:** the newest `publishedAt` handled, per company, in chronicle's `inderes_live_state`. A restart lists from
   it minus 10 minutes (ids within the overlap may be sent again, which signal and the analyst dedupe). **A company's first
   poll sets it to now and publishes nothing**: history is only published by the backfill.
-- Failures are retried at the next interval and counted (`nordic_live_inderes_polls_total`); an unexpected response shape is
-  counted as `invalid` and logged once per company. One honest `User-Agent`, no parallel requests per company.
+- **Backoff:** a failed poll (`error`, `unauthorized`, `invalid`, `rate_limited`) is counted
+  (`nordic_live_inderes_polls_total`) and the company's next poll waits its interval doubled per failure in a row, at most
+  5 minutes (the stale alert fires at 10). A 429 pauses **every** company for its `Retry-After` (60 s without one, at most
+  5 minutes), since the limit is per client. A token read again after a refusal that is refused too is not read again for a
+  minute, and a failing loader is asked again after 5 s, doubling. A release or translation that answers a permanent 4xx
+  (deleted, a draft) is counted `invalid` and skipped, so it never holds the watermark back; transport errors, 5xx and 429
+  are retried. An unexpected response shape is counted as `invalid` and logged once per company. One honest `User-Agent`.
 
 **Latency:** at most the 5 s interval, plus about 0.7 s for the two requests, plus however long Inderes takes to list an item
 after `publishedAt` (unknown; measured by `nordic_live_inderes_publish_to_emit_seconds`). Outside the polling hours, at most

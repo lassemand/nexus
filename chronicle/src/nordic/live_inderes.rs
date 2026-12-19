@@ -9,9 +9,18 @@
 //! `news_id`. signal and the analyst then treat it like any MFN release, and an
 //! MFN copy of it is the same row and the same decision.
 //!
-//! * Companies are polled one at a time, each every
+//! * Each company is polled by a task of its own, so companies run
+//!   concurrently with at most one request in flight per company, every
 //!   [`PollIntervals::active`] (5 s) from 06:00 to 23:00 in its exchange's time
 //!   zone on trading days and every [`PollIntervals::idle`] (60 s) otherwise.
+//!   Their first polls are spread evenly across the interval so they do not
+//!   all fire at once.
+//! * A failing company backs off ([`next_delay`]: the interval doubled per
+//!   failure in a row, at most [`MAX_BACKOFF`]); a 429 pauses every company
+//!   for its `Retry-After` ([`RATE_LIMIT_PAUSE`] without one, at most
+//!   [`MAX_BACKOFF`]), since the limit is per client; a token re-read after a
+//!   refusal that is refused again is not re-read for [`REFUSED_TOKEN_RETRY`],
+//!   and a failing loader is retried with the same backoff.
 //! * Regulatory items (`STOCK_EXCHANGE_RELEASE`) come from MFN and are skipped;
 //!   an item dated in the future is never published early (it may be under
 //!   embargo); ids already handled are skipped in memory.
@@ -46,10 +55,21 @@ pub const ACTIVE_FROM_HOUR: u32 = 6;
 pub const ACTIVE_UNTIL_HOUR: u32 = 23;
 /// Gap between two requests of the backfill: at most 2 per second.
 pub const BACKFILL_GAP: Duration = Duration::from_millis(500);
+/// How many 429s the backfill waits out before it counts releases as failed.
+pub const BACKFILL_RATE_LIMIT_RETRIES: u32 = 10;
 /// How often the companies and the exchange calendars are read again.
 pub const RELOAD_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Capacity of the channel to the main loop.
 pub const BATCH_CAPACITY: usize = 64;
+/// The longest wait after failures or a 429 (the stale alert fires at 10 minutes).
+pub const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// How long every company pauses after a 429 without `Retry-After`.
+pub const RATE_LIMIT_PAUSE: Duration = Duration::from_secs(60);
+/// How long a token that was read after a refusal and refused too is used
+/// before the loader is asked again.
+pub const REFUSED_TOKEN_RETRY: ChronoDuration = ChronoDuration::minutes(1);
+/// The first wait before the loader is asked again after it failed.
+const LOADER_RETRY: Duration = Duration::from_secs(5);
 
 /// Histogram buckets (seconds) for `nordic_live_inderes_publish_to_emit_seconds`.
 pub const PUBLISH_TO_EMIT_BUCKETS: &[f64] = &[
@@ -120,7 +140,14 @@ pub struct InderesBatch {
 }
 
 /// Outcomes of `nordic_live_inderes_polls_total`.
-pub const POLL_OUTCOMES: &[&str] = &["ok", "first", "unauthorized", "error", "invalid"];
+pub const POLL_OUTCOMES: &[&str] = &[
+    "ok",
+    "first",
+    "unauthorized",
+    "rate_limited",
+    "error",
+    "invalid",
+];
 /// Outcomes of `nordic_live_inderes_items_total`.
 pub const ITEM_OUTCOMES: &[&str] = &[
     "published",
@@ -176,47 +203,107 @@ fn mark_success(company: &InderesCompany, now: DateTime<Utc>) {
     .set(now.timestamp_millis() as f64 / 1000.0);
 }
 
-/// The widget token, read again after [`TOKEN_MAX_AGE`] or a 401/403.
-#[derive(Debug, Default)]
-pub struct TokenCache {
-    token: Option<String>,
-    fetched_at: Option<DateTime<Utc>>,
+/// The wait after `failures` failures in a row: `interval` doubled per failure,
+/// at most [`MAX_BACKOFF`]; `interval` itself after a success.
+pub fn next_delay(interval: Duration, failures: u32) -> Duration {
+    let factor = 2u32.saturating_pow(failures.min(16));
+    interval
+        .saturating_mul(factor)
+        .min(MAX_BACKOFF.max(interval))
 }
 
-impl TokenCache {
-    /// The current token, read from the loader when there is none or it is older
-    /// than [`TOKEN_MAX_AGE`].
+#[derive(Debug, Default)]
+struct TokenState {
+    token: Option<String>,
+    fetched_at: Option<DateTime<Utc>>,
+    after_refusal: bool,
+    loader_failures: u32,
+    loader_retry_at: Option<DateTime<Utc>>,
+}
+
+/// The global widget token, shared by every company's task: read again after
+/// [`TOKEN_MAX_AGE`] or a 401/403, never more than once for many companies
+/// refused at the same time, and with a backoff when the loader fails.
+#[derive(Debug, Default)]
+pub struct Tokens {
+    state: tokio::sync::Mutex<TokenState>,
+}
+
+impl Tokens {
+    /// The current token, read from the loader when there is none or it is
+    /// older than [`TOKEN_MAX_AGE`]. While the loader backs off after failing,
+    /// fails at once without asking it.
     pub async fn get(
-        &mut self,
+        &self,
         api: &dyn InderesApi,
         now: DateTime<Utc>,
     ) -> Result<String, InderesError> {
-        let fresh = self
+        let mut s = self.state.lock().await;
+        let fresh = s
             .fetched_at
             .is_some_and(|at| now - at < TOKEN_MAX_AGE && now >= at);
-        match (&self.token, fresh) {
-            (Some(token), true) => Ok(token.clone()),
-            _ => {
-                let token = api.token().await?;
-                self.token = Some(token.clone());
-                self.fetched_at = Some(now);
+        if let (Some(token), true) = (&s.token, fresh) {
+            return Ok(token.clone());
+        }
+        if s.loader_retry_at.is_some_and(|at| now < at) {
+            return Err(InderesError::Transport(
+                "the widget loader failed, backing off".into(),
+            ));
+        }
+        match api.token().await {
+            Ok(token) => {
+                s.token = Some(token.clone());
+                s.fetched_at = Some(now);
+                s.loader_failures = 0;
+                s.loader_retry_at = None;
                 Ok(token)
+            }
+            Err(e) => {
+                s.loader_failures += 1;
+                let wait = next_delay(LOADER_RETRY, s.loader_failures - 1);
+                s.loader_retry_at = Some(now + ChronoDuration::from_std(wait).unwrap_or_default());
+                warn!(error = %e, failures = s.loader_failures, retry_in = ?wait,
+                      "reading the Inderes widget token failed");
+                Err(e)
             }
         }
     }
 
-    /// Forgets the token, so the next [`TokenCache::get`] reads it again.
-    pub fn invalidate(&mut self) {
-        self.token = None;
-        self.fetched_at = None;
+    /// Called when `token` was refused. True if a retry with a token read anew
+    /// is worth it: always for a token another task already replaced, and for
+    /// the current one unless it was itself read after a refusal less than
+    /// [`REFUSED_TOKEN_RETRY`] ago (then the refusal is not about the token's
+    /// age, and asking again at once only multiplies the requests).
+    pub async fn refused(&self, token: &str, now: DateTime<Utc>) -> bool {
+        let mut s = self.state.lock().await;
+        if s.token.as_deref() != Some(token) {
+            return true;
+        }
+        let recent = s
+            .fetched_at
+            .is_some_and(|at| now - at < REFUSED_TOKEN_RETRY && now >= at);
+        if s.after_refusal && recent {
+            return false;
+        }
+        s.token = None;
+        s.fetched_at = None;
+        s.after_refusal = true;
+        true
+    }
+
+    async fn accepted(&self, token: &str) {
+        let mut s = self.state.lock().await;
+        if s.token.as_deref() == Some(token) {
+            s.after_refusal = false;
+        }
     }
 }
 
 /// Runs `request` with the token; on a 401/403 reads the token again and
-/// retries once.
+/// retries once (see [`Tokens::refused`] for when it does not).
 pub async fn with_token<T, F, Fut>(
     api: &dyn InderesApi,
-    tokens: &mut TokenCache,
+    tokens: &Tokens,
     now: DateTime<Utc>,
     request: F,
 ) -> Result<T, InderesError>
@@ -225,15 +312,25 @@ where
     Fut: Future<Output = Result<T, InderesError>>,
 {
     let token = tokens.get(api, now).await?;
-    match request(token).await {
+    let result = match request(token.clone()).await {
         Err(InderesError::Unauthorized(status)) => {
+            if !tokens.refused(&token, now).await {
+                return Err(InderesError::Unauthorized(status));
+            }
             info!(status, "Inderes refused the widget token, reading it again");
-            tokens.invalidate();
             let token = tokens.get(api, now).await?;
-            request(token).await
+            let retried = request(token.clone()).await;
+            if !matches!(retried, Err(InderesError::Unauthorized(_))) {
+                tokens.accepted(&token).await;
+            }
+            return retried;
         }
         other => other,
+    };
+    if !matches!(result, Err(InderesError::Unauthorized(_))) {
+        tokens.accepted(&token).await;
     }
+    result
 }
 
 /// What the poller remembers about one company.
@@ -287,10 +384,36 @@ impl CompanyState {
 pub struct Polled {
     /// New releases, oldest first; empty on the first poll.
     pub items: Vec<NewsItem>,
-    /// `ok`, `first`, `unauthorized`, `error` or `invalid`.
+    /// `ok`, `first`, `unauthorized`, `rate_limited`, `error` or `invalid`.
     pub outcome: &'static str,
     /// Whether the watermark moved and should be stored.
     pub watermark_moved: bool,
+    /// Set after a 429: how long every company should pause.
+    pub rate_limited: Option<Duration>,
+}
+
+impl Polled {
+    fn failed(e: &InderesError) -> Self {
+        Self {
+            outcome: e.outcome(),
+            rate_limited: rate_limit_pause(e),
+            ..Self::default()
+        }
+    }
+
+    /// True for `ok` and `first`.
+    pub fn succeeded(&self) -> bool {
+        matches!(self.outcome, "ok" | "first")
+    }
+}
+
+fn rate_limit_pause(e: &InderesError) -> Option<Duration> {
+    match e {
+        InderesError::RateLimited(after) => {
+            Some(after.unwrap_or(RATE_LIMIT_PAUSE).min(MAX_BACKOFF))
+        }
+        _ => None,
+    }
 }
 
 /// Polls one company once at `now`: lists from the watermark minus
@@ -300,7 +423,7 @@ pub struct Polled {
 /// after it are tried again at the next one.
 pub async fn poll_company(
     api: &dyn InderesApi,
-    tokens: &mut TokenCache,
+    tokens: &Tokens,
     company: &InderesCompany,
     state: &mut CompanyState,
     lang: &str,
@@ -322,10 +445,7 @@ pub async fn poll_company(
                 warn!(ticker = %company.ticker, exchange_mic = %company.exchange_mic,
                       error = %e, "Inderes list request failed, retrying at the next poll");
             }
-            return Polled {
-                outcome: e.outcome(),
-                ..Polled::default()
-            };
+            return Polled::failed(&e);
         }
     };
     for why in &list.invalid {
@@ -399,6 +519,7 @@ pub async fn poll_company(
                 warn!(ticker = %company.ticker, news_id = %item.id, error = %e,
                       "Inderes publication request failed, retrying at the next poll");
                 out.outcome = e.outcome();
+                out.rate_limited = rate_limit_pause(&e);
                 break;
             }
         }
@@ -419,12 +540,15 @@ struct Release {
 }
 
 /// Fetches a release and its other language versions not handled yet, as MFN
-/// items. A release whose text has an unexpected shape is counted `invalid` and
-/// handled (not retried). Fails only on a request error, and then handles
-/// nothing, so the whole release is read again at the next poll.
+/// items. A release or translation whose text has an unexpected shape, or that
+/// answers a permanent 4xx (deleted, or a draft translation), is counted
+/// `invalid` and handled (not retried), so it never holds the watermark back.
+/// Fails only on a request error worth retrying (transport, 5xx, 401/403,
+/// 429), and then handles nothing, so the whole release is read again at the
+/// next poll.
 async fn fetch_release(
     api: &dyn InderesApi,
-    tokens: &mut TokenCache,
+    tokens: &Tokens,
     company: &InderesCompany,
     state: &mut CompanyState,
     id: Uuid,
@@ -437,6 +561,12 @@ async fn fetch_release(
         Err(InderesError::Invalid(why)) => {
             count_item("invalid");
             state.warn_invalid(company, &why);
+            return Ok(out);
+        }
+        Err(e) if e.is_permanent() => {
+            count_item("invalid");
+            warn!(ticker = %company.ticker, news_id = %id, error = %e,
+                  "Inderes release cannot be read, skipped");
             return Ok(out);
         }
         Err(e) => return Err(e),
@@ -467,6 +597,12 @@ async fn fetch_release(
                 state.warn_invalid(company, &format!("translation {lang}: {why}"));
                 out.handled.push((other, now));
             }
+            Err(e) if e.is_permanent() => {
+                count_item("invalid");
+                warn!(ticker = %company.ticker, news_id = %other, lang, error = %e,
+                      "Inderes translation cannot be read, skipped");
+                out.handled.push((other, now));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -487,7 +623,7 @@ fn publishable(p: Publication, now: DateTime<Utc>) -> Option<Publication> {
 
 async fn fetch_publication(
     api: &dyn InderesApi,
-    tokens: &mut TokenCache,
+    tokens: &Tokens,
     now: DateTime<Utc>,
     id: Uuid,
 ) -> Result<Publication, InderesError> {
@@ -602,92 +738,94 @@ pub struct PollerConfig {
     pub lang: String,
 }
 
-/// Loads the exchange calendars from signal's database, keeping `previous`
-/// when that fails.
+/// Loads the exchange calendars from signal's database; `None` keeps the last.
 pub type SessionsLoader =
     Box<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Option<Sessions>> + Send>> + Send>;
 
-/// Polls every configured company until `out` closes: one company at a time,
-/// the one due first, each at its own interval. Companies and calendars are
-/// read again every [`RELOAD_EVERY`]; a company that loses its widget id is
-/// dropped, a new one starts with a first poll (or its stored watermark).
-pub async fn run_poller(
+/// What every company's task shares.
+struct Shared {
     api: Box<dyn InderesApi>,
     pool: PgPool,
-    load_sessions: SessionsLoader,
+    tokens: Tokens,
+    sessions: std::sync::RwLock<Sessions>,
+    paused_until: std::sync::Mutex<Option<tokio::time::Instant>>,
     config: PollerConfig,
     out: mpsc::Sender<InderesBatch>,
+}
+
+impl Shared {
+    fn pause(&self, pause: Duration) {
+        let until = tokio::time::Instant::now() + pause;
+        let mut p = self
+            .paused_until
+            .lock()
+            .expect("pause lock is never poisoned");
+        if p.is_none_or(|at| at < until) {
+            *p = Some(until);
+        }
+        warn!(pause = ?pause, "Inderes rate limited this client, pausing every company");
+    }
+
+    fn paused_until(&self) -> Option<tokio::time::Instant> {
+        let p = *self
+            .paused_until
+            .lock()
+            .expect("pause lock is never poisoned");
+        p.filter(|at| *at > tokio::time::Instant::now())
+    }
+
+    fn polling_hours(&self, mic: &str) -> bool {
+        let sessions = self
+            .sessions
+            .read()
+            .expect("sessions lock is never poisoned");
+        in_polling_hours(&sessions, mic, Utc::now())
+    }
+}
+
+/// The start offset of company `index` of `count`: spread evenly across `interval`.
+pub fn start_offset(index: usize, count: usize, interval: Duration) -> Duration {
+    if count == 0 {
+        return Duration::ZERO;
+    }
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    let index = u32::try_from(index).unwrap_or(u32::MAX).min(count);
+    interval / count * index
+}
+
+/// One company's loop: polls, hands new items to the main loop, stores the
+/// watermark and waits [`next_delay`], or longer while every company pauses
+/// after a 429. Ends when the main loop is gone.
+async fn run_company(
+    shared: std::sync::Arc<Shared>,
+    company: InderesCompany,
+    mut state: CompanyState,
+    offset: Duration,
 ) {
-    let mut tokens = TokenCache::default();
-    let mut states: HashMap<String, CompanyState> = HashMap::new();
-    let mut due: HashMap<String, tokio::time::Instant> = HashMap::new();
-    let mut companies: Vec<InderesCompany> = Vec::new();
-    let mut sessions = Sessions::default();
-    let mut next_reload = tokio::time::Instant::now();
+    tokio::time::sleep(offset).await;
+    let mut failures: u32 = 0;
     loop {
-        if out.is_closed() {
-            return;
+        while let Some(until) = shared.paused_until() {
+            tokio::time::sleep_until(until).await;
         }
-        if tokio::time::Instant::now() >= next_reload {
-            next_reload = tokio::time::Instant::now() + RELOAD_EVERY;
-            if let Some(s) = load_sessions().await {
-                sessions = s;
-            }
-            match (load_companies(&pool).await, load_watermarks(&pool).await) {
-                (Ok(loaded), Ok(stored)) => {
-                    if loaded.len() != companies.len() {
-                        info!(companies = loaded.len(), "Inderes newsrooms to poll");
-                    }
-                    let keys: HashSet<String> = loaded.iter().map(|c| c.key()).collect();
-                    for gone in companies.iter().filter(|c| !keys.contains(&c.key())) {
-                        set_polling_hours(gone, false);
-                    }
-                    states.retain(|k, _| keys.contains(k));
-                    due.retain(|k, _| keys.contains(k));
-                    for c in &loaded {
-                        states.entry(c.key()).or_insert_with(|| {
-                            stored
-                                .get(&c.key())
-                                .map(|w| CompanyState::resumed(*w))
-                                .unwrap_or_default()
-                        });
-                        due.entry(c.key()).or_insert_with(tokio::time::Instant::now);
-                    }
-                    companies = loaded;
-                    gauge!("nordic_live_inderes_companies").set(companies.len() as f64);
-                }
-                (Err(e), _) | (_, Err(e)) => {
-                    warn!(error = %e, "loading Inderes companies failed, keeping the old list");
-                }
-            }
-        }
-        let next = companies
-            .iter()
-            .filter_map(|c| due.get(&c.key()).map(|at| (*at, c.clone())))
-            .min_by_key(|(at, _)| *at);
-        let Some((at, company)) = next else {
-            tokio::time::sleep_until(next_reload).await;
-            continue;
-        };
-        if at > tokio::time::Instant::now() {
-            tokio::time::sleep_until(at.min(next_reload)).await;
-            continue;
-        }
-        let key = company.key();
-        let state = states.entry(key.clone()).or_default();
-        let now = Utc::now();
         let polled = poll_company(
-            api.as_ref(),
-            &mut tokens,
+            shared.api.as_ref(),
+            &shared.tokens,
             &company,
-            state,
-            &config.lang,
-            now,
+            &mut state,
+            &shared.config.lang,
+            Utc::now(),
         )
         .await;
         count_poll(polled.outcome);
-        if matches!(polled.outcome, "ok" | "first") {
+        if polled.succeeded() {
             mark_success(&company, Utc::now());
+            failures = 0;
+        } else {
+            failures = failures.saturating_add(1);
+        }
+        if let Some(pause) = polled.rate_limited {
+            shared.pause(pause);
         }
         if !polled.items.is_empty() {
             let batch = InderesBatch {
@@ -695,26 +833,115 @@ pub async fn run_poller(
                 items: polled.items,
                 received_at: Utc::now(),
             };
-            if out.send(batch).await.is_err() {
+            if shared.out.send(batch).await.is_err() {
                 return;
             }
         }
         if polled.watermark_moved {
             if let Some(w) = state.watermark {
-                if let Err(e) = store_watermark(&pool, &company, w, Utc::now()).await {
+                if let Err(e) = store_watermark(&shared.pool, &company, w, Utc::now()).await {
                     warn!(ticker = %company.ticker, error = %e,
                           "storing the Inderes watermark failed, kept in memory");
                 }
             }
         }
-        let active = in_polling_hours(&sessions, &company.exchange_mic, Utc::now());
+        let active = shared.polling_hours(&company.exchange_mic);
         set_polling_hours(&company, active);
-        let wait = if active {
-            config.intervals.active
+        let interval = if active {
+            shared.config.intervals.active
         } else {
-            config.intervals.idle
+            shared.config.intervals.idle
         };
-        due.insert(key, tokio::time::Instant::now() + wait);
+        let wait = next_delay(interval, failures);
+        if failures > 0 {
+            info!(ticker = %company.ticker, exchange_mic = %company.exchange_mic, failures,
+                  next_poll_in = ?wait, outcome = polled.outcome, "Inderes poll failed, backing off");
+        }
+        if shared.out.is_closed() {
+            return;
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// Polls every configured company until `out` closes. Each company has a task
+/// of its own ([`run_company`]), so companies run concurrently with at most
+/// one request in flight each; first polls are spread evenly across the active
+/// interval ([`start_offset`]). Companies and calendars are read again every
+/// [`RELOAD_EVERY`]: a company that loses its widget id (or whose id changes)
+/// has its task stopped, a new one starts with a first poll (or its stored
+/// watermark).
+pub async fn run_poller(
+    api: Box<dyn InderesApi>,
+    pool: PgPool,
+    load_sessions: SessionsLoader,
+    config: PollerConfig,
+    out: mpsc::Sender<InderesBatch>,
+) {
+    let shared = std::sync::Arc::new(Shared {
+        api,
+        pool,
+        tokens: Tokens::default(),
+        sessions: std::sync::RwLock::new(Sessions::default()),
+        paused_until: std::sync::Mutex::new(None),
+        config,
+        out,
+    });
+    let mut tasks: HashMap<String, (InderesCompany, tokio::task::JoinHandle<()>)> = HashMap::new();
+    loop {
+        if shared.out.is_closed() {
+            break;
+        }
+        if let Some(s) = load_sessions().await {
+            *shared
+                .sessions
+                .write()
+                .expect("sessions lock is never poisoned") = s;
+        }
+        match (
+            load_companies(&shared.pool).await,
+            load_watermarks(&shared.pool).await,
+        ) {
+            (Ok(loaded), Ok(stored)) => {
+                if loaded.len() != tasks.len() {
+                    info!(companies = loaded.len(), "Inderes newsrooms to poll");
+                }
+                tasks.retain(|key, (company, handle)| {
+                    let keep = loaded.iter().any(|c| c == company) && !handle.is_finished();
+                    if !keep {
+                        handle.abort();
+                        set_polling_hours(company, false);
+                        info!(key, "stopped polling an Inderes newsroom");
+                    }
+                    keep
+                });
+                let count = loaded.len();
+                for (index, company) in loaded.into_iter().enumerate() {
+                    if tasks.contains_key(&company.key()) {
+                        continue;
+                    }
+                    let state = stored
+                        .get(&company.key())
+                        .map(|w| CompanyState::resumed(*w))
+                        .unwrap_or_default();
+                    let offset = start_offset(index, count, shared.config.intervals.active);
+                    let handle =
+                        tokio::spawn(run_company(shared.clone(), company.clone(), state, offset));
+                    tasks.insert(company.key(), (company, handle));
+                }
+                gauge!("nordic_live_inderes_companies").set(tasks.len() as f64);
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                warn!(error = %e, "loading Inderes companies failed, keeping the old list");
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(RELOAD_EVERY) => {}
+            _ = shared.out.closed() => break,
+        }
+    }
+    for (_, (_, handle)) in tasks {
+        handle.abort();
     }
 }
 
@@ -745,9 +972,9 @@ pub async fn backfill(
     sink: &(dyn EventSink + Send + Sync),
     gap: Duration,
 ) -> Result<BackfillSummary, InderesError> {
-    let mut tokens = TokenCache::default();
+    let tokens = Tokens::default();
     let mut summary = BackfillSummary::default();
-    let list = with_token(api, &mut tokens, Utc::now(), |token| async move {
+    let list = with_token(api, &tokens, Utc::now(), |token| async move {
         api.list(&token, &company.widget_id, lang, None).await
     })
     .await?;
@@ -760,6 +987,7 @@ pub async fn backfill(
     let registered = company.registered().as_company();
     let slug = company.mfn_slug.clone().unwrap_or_default();
     let mut pending: Vec<Uuid> = Vec::new();
+    let mut rate_limited = 0;
     for item in items {
         if item.is_regulatory() {
             summary.regulatory += 1;
@@ -774,7 +1002,7 @@ pub async fn backfill(
                 continue;
             }
             tokio::time::sleep(gap).await;
-            match fetch_publication(api, &mut tokens, Utc::now(), id).await {
+            match fetch_publication(api, &tokens, Utc::now(), id).await {
                 Ok(p) if p.is_regulatory() => summary.regulatory += 1,
                 Ok(p) if p.published_at > Utc::now() => {}
                 Ok(p) => {
@@ -787,11 +1015,21 @@ pub async fn backfill(
                         summary.failed += 1;
                     }
                 }
-                Err(e) => {
-                    summary.failed += 1;
-                    warn!(ticker = %company.ticker, news_id = %id, error = %e,
-                          "Inderes backfill: release not read");
-                }
+                Err(e) => match rate_limit_pause(&e) {
+                    Some(pause) if rate_limited < BACKFILL_RATE_LIMIT_RETRIES => {
+                        rate_limited += 1;
+                        warn!(ticker = %company.ticker, pause = ?pause,
+                              "Inderes backfill rate limited, waiting");
+                        tokio::time::sleep(pause).await;
+                        done.remove(&id);
+                        pending.push(id);
+                    }
+                    _ => {
+                        summary.failed += 1;
+                        warn!(ticker = %company.ticker, news_id = %id, error = %e,
+                              "Inderes backfill: release not read");
+                    }
+                },
             }
         }
     }
