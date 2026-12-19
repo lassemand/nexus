@@ -4,6 +4,9 @@
 //! per-language modules; this output must not change. NEX-357 changed it on
 //! purpose: with a `sub:` tag the tag decides whether an item is a report.
 //!
+//! `fixtures/inderes/` holds Inderes widget responses, not MFN documents, and
+//! is left out.
+//!
 //! Regenerate deliberately with `UPDATE_SNAPSHOTS=1`.
 
 use chronicle_lib::nordic::classify::classify_item;
@@ -39,6 +42,9 @@ fn json_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
         if p.is_dir() {
+            if p.file_name().is_some_and(|n| n == "inderes") {
+                continue;
+            }
             json_files(&p, out);
         } else if p.extension().is_some_and(|x| x == "json") {
             out.push(p);
