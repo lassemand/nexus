@@ -348,7 +348,7 @@ data:
               "legendFormat": ""
             }
           ],
-          "description": "MFN is quiet at night and at weekends; the NordicLiveSilent alert only counts Mon-Fri 06:00-20:00 UTC."
+          "description": "MFN is quiet at night and at weekends; the NordicLiveSilent alert only counts Mon-Fri 07:00-20:00 UTC."
         },
         {
           "id": 7,

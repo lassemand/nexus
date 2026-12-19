@@ -167,7 +167,7 @@ tests:
         alertname: ThanosCompactorNotRunning
         exp_alerts: []
 
-  # ── NordicLiveSilent: 1h without a message, Mon-Fri 06:00-20:00 UTC ─────
+  # ── NordicLiveSilent: 1h without a message, Mon-Fri 07:00-20:00 UTC ─────
   # promtool time 0 is 1970-01-01 00:00 UTC, a Thursday. The last message is
   # at 07:00 UTC (25200 s); eval_time is relative to 00:00.
   - name: NordicLiveSilent fires on a weekday afternoon
@@ -204,6 +204,51 @@ tests:
       - eval_time: 3h # 23:00
         alertname: NordicLiveSilent
         exp_alerts: []
+
+  - name: NordicLiveSilent is silent just after midnight after a weekday
+    start_timestamp: 64800 # Thu 18:00 UTC
+    input_series:
+      - series: 'nordic_live_last_message_timestamp_seconds{job="nordic-live"}'
+        values: '64800x90'
+    alert_rule_test:
+      - eval_time: 6h15m # Fri 00:15
+        alertname: NordicLiveSilent
+        exp_alerts: []
+      - eval_time: 6h55m # Fri 00:55
+        alertname: NordicLiveSilent
+        exp_alerts: []
+
+  - name: NordicLiveSilent is silent just after midnight on Saturday
+    start_timestamp: 151200 # Fri 1970-01-02 18:00 UTC
+    input_series:
+      - series: 'nordic_live_last_message_timestamp_seconds{job="nordic-live"}'
+        values: '151200x90'
+    alert_rule_test:
+      - eval_time: 6h15m # Sat 00:15
+        alertname: NordicLiveSilent
+        exp_alerts: []
+      - eval_time: 6h55m # Sat 00:55
+        alertname: NordicLiveSilent
+        exp_alerts: []
+
+  - name: NordicLiveSilent waits for 07:00 after a quiet night
+    start_timestamp: 21600 # Thu 06:00 UTC
+    input_series:
+      - series: 'nordic_live_last_message_timestamp_seconds{job="nordic-live"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 1h5m # 07:05
+        alertname: NordicLiveSilent
+        exp_alerts: []
+      - eval_time: 1h15m # 07:15
+        alertname: NordicLiveSilent
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: nordic-live
+            exp_annotations:
+              summary: "nordic-live has received no MFN message for 1 hour"
+              description: "Nothing has arrived on the MFN WebSocket during working hours. The socket may be connected but dead, or MFN changed the feed. The 22:00 poll is the fallback."
 
   - name: NordicLiveSilent is silent right after the window opens
     start_timestamp: 18000 # Thu 05:00 UTC
