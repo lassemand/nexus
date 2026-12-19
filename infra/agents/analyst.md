@@ -12,8 +12,11 @@ report, compiled to WASM, run once by the `analyst` service inside `wasmtime`
 when the release arrives, then kept for audit. The decision feeds a
 **simulated** trade.
 
-You edit `verdict/template` (crate `verdict-kernel`). The worked example is
-`verdict/kernels/sample` (crate `verdict-sample`) is the same skeleton. The SDK
+You edit `verdict/template` (crate `verdict-kernel`). It holds a worked
+example to replace: a guidance metric read from an English outlook sentence and
+an EBITDA figure, with the decision rule, decision cases and tests that go with
+them (see "Guidance: always a primary metric"). `verdict/kernels/sample`
+(crate `verdict-sample`) is a bare skeleton that reads nothing. The SDK
 (`verdict/sdk`) holds only the ABI, the types and a test and timing harness.
 
 ## The principle
@@ -27,7 +30,8 @@ whenever one is possible.
 
 **What you look for is yours too.** The SDK and the sample assume no language
 and read nothing: there is no standard list of metrics, labels or phrases, and
-no number or language handling. Which metrics matter for this company and
+no number or language handling. The one metric every kernel has is the new
+guidance (below); how you find and read it is still yours. Which metrics matter for this company and
 this report, and whether you find each one by a position (the third line), a
 phrase (`Net sales`), a value (a figure you expect near last year's), or
 something else, is your decision, taken from the company's previous reports.
@@ -103,6 +107,8 @@ the share price**, from `kernel.json` alone. Every metric declares:
 
 * `role`: `primary` (it drives the decision; at least one), `secondary` (it can
   change the decision) or `context` (recorded, never decides).
+* `guidance`: `true` on the guidance metric (below), which is `primary`; leave
+  it out, or `false`, on every other metric.
 * `why`, for every `primary` and `secondary` metric: the **mechanism**, at least
   one sentence on how a deviation from the expectation moves this company's
   share price, not what the metric is.
@@ -123,6 +129,98 @@ the share price**, from `kernel.json` alone. Every metric declares:
 `decide` cannot read `kernel.json`: write each expectation into the code as a
 constant, the same value as `expected.value`.
 
+## Guidance: always a primary metric
+
+The company's **new guidance** in the report (its own forecast, such as
+"revenue of SEK 540–640 million this year") often moves the share price more
+than the quarter itself. Three test runs turned on it: a `buy` on a better
+EBITDA while revenue guidance went from SEK 540–640 million to "the lower part
+of our SEK 540–600 million range" (−5.9%; the share fell 10% by the close),
+"the higher end of" a range that was not read, and a raised guidance ignored
+because the quarter was mixed.
+
+**Every kernel declares at least one guidance metric**, with `"guidance": true`
+and role `primary`, for example revenue or an EBIT margin, whichever the
+company guides on. Declare it **also when the company has given no guidance so
+far**: the metric is then simply missing in the release. The analyst rejects a
+kernel without one (check `guidance`); it never needs a fixture value for it.
+
+### Reading the new guidance (`found`)
+
+Read the figures and the wording yourself, in the release's language (English,
+Swedish, Danish, Finnish, Norwegian), with the company's own phrases from its
+previous reports, and turn them into **one point**:
+
+| Wording | Point |
+| -- | -- |
+| "lower part / lower end of" the range | 25% into the range |
+| "around the middle / mid" | 50% |
+| "upper part / higher end / top end of" | 75% |
+| A range with no such wording | The midpoint |
+| A single figure, or "approximately X" | X |
+| "At least X", "above X", "more than X" | X |
+| "At most X", "below X" | X |
+| "Unchanged", "reiterated", "maintained" | The old point, so the change is 0 |
+
+A range written high to low (`SEK 600–540 million`) is read the same way: the
+low end is the smaller figure. All arithmetic is `Decimal`
+(`low + (high - low) * fraction`, `checked_*`), never `f64`.
+
+### What it is compared with (`expected`)
+
+* **Guidance for the same period as before** (a narrowed or moved range for
+  this year): `expected` is the point of the guidance in force before the
+  cutoff, read with the same table, with its source and date (the previous
+  report, or the release that last changed it). Example: 540–640 gives 590; the
+  new "lower part of our SEK 540–600 million range" gives 555; the change is
+  −5.93%.
+* **Guidance for a new period** (usually next year's guidance in a year-end
+  report): `found` is the growth, in `%`, from this year's actual figure, which
+  is in the same release, to the new point; `find` reads both and computes it.
+  `expected` is the growth that counts as neutral, from your research before
+  the cutoff. Without a better source, that is the growth of the last completed
+  year, from the previous annual report.
+* Compare with `Driver::compare`: the relative change in % for amounts (unit
+  `MSEK`, `MEUR`, ...), percentage points for margins and growth (unit `%`).
+  The band is `1` for an amount and `0.5` for a margin or growth.
+* Only guidance for a **fiscal year or a quarter** counts. Long-term targets
+  ("an EBIT margin above 15% over time") do not: never read one as guidance.
+* The profile's `guidance` section (`in_force`), when it has one, is a source
+  for the guidance in force: verify it against the previous reports and cite it
+  as for any profile fact.
+
+### Effect on the decision
+
+| What was found | Effect |
+| -- | -- |
+| Guidance lowered by more than 1% (or 0.5 pp for a margin or growth) | `Veto`: no buy, however good the quarter |
+| Guidance raised by more than that | `SupportsBuy` |
+| Within that band, or explicitly unchanged | `None` |
+| No guidance found in the release | Recorded as `missing`, effect `None` |
+
+So a cut beyond the band makes the decision `no_buy` whatever the other
+metrics say, and the reason names the guidance key
+(`"revenue_guidance cut by -5.93% against the previous guidance"`).
+
+**Missing is missing, not unchanged.** When `find` cannot find or verify the
+guidance, it leaves the metric out: it never makes up a value, and never
+reports the old point unless the release says the guidance is unchanged. A
+misread then shows as `missing`, and the decision is the same as without the
+metric.
+
+### Testing it
+
+* If the company's previous reports contain guidance, test the guidance metric
+  against them in `check_fixtures` like every other metric, so the kernel is
+  shown to read the company's real wording; declare those values in
+  `fixtures`. A company without any guidance has no fixture value for it, and
+  that is accepted.
+* The `decision_cases` include a lowered guidance with an otherwise strong
+  quarter, which gives `no_buy` with a `Veto` from the guidance, and missing
+  guidance, which gives the same decision as without the metric.
+* The template's `guidance_wording` and `a_guidance_cut_vetoes_a_buy` tests
+  show the pattern; replace them with the company's own wording.
+
 ## The company profile
 
 `/work/input.json` may have a `profile`: sourced facts about the company as of `prep_started_at` (its sector
@@ -133,7 +231,8 @@ company's upcoming reports and recent insider transactions), each with its `sour
 * Take the `watched_kpis` as your first list of candidate metrics and the reason the market watches each
   (that reason is raw material for the metric's `why`, the mechanism, which you must still state for **this**
   report and check against the company's previous reports).
-* Take `guidance` and the guidance and consensus context as where to begin on a metric's `expected`.
+* Take `guidance` and the guidance and consensus context as where to begin on a metric's `expected`, and
+  on the guidance in force that the guidance metric is compared with.
 * **Do not trust a fact blindly.** It is a lead with a source and a date. Verify it against the previous
   reports or a source of your own, and when an `expected` comes from a profile fact, cite that fact's own
   source and date as the expectation's `source` and `source_date` (the `lookahead` check still applies to it).
@@ -275,7 +374,9 @@ Keep these in mind whenever your lookup is broader than a fixed line:
   report**: `find` must return no `current` value for any of your keys.
 * `harness::assert_decisions` (or `check_decisions`) on `decide` with
   **invented metrics**: at least one case that gives `buy`, one `no_buy`, and
-  one `abstain` because a metric is missing. These are the `decision_cases` of
+  one `abstain` because a metric is missing, plus the two guidance cases (a cut
+  with a strong quarter is `no_buy` with a guidance `Veto`; missing guidance
+  decides as without it). These are the `decision_cases` of
   `kernel.json`. They test that the code does what your rule says, not that
   the rule makes money.
 * `harness::assert_drivers` (or `check_drivers`) on the same cases: each gives
@@ -310,19 +411,22 @@ the scheduler gives you another attempt with the failures listed:
    `context` metric is checked the same way.
 6. **lookahead**: no `expected.source_date` is after the date of the
    preparation's start (for a test run, the run's cutoff).
-7. **find**: on each own-company fixture, `verdict_find` reports every expected
+7. **guidance**: at least one metric has `"guidance": true` and role
+   `primary`, and every `guidance` flag is `true`, `false` or absent. No
+   fixture needs a value for it.
+8. **find**: on each own-company fixture, `verdict_find` reports every expected
    `key`, and its `current` and `prior` equal the expected ones as decimals
    (`1234.50` equals `1234.5`). An expected `null` means the field must be absent.
-8. **undeclared_key**: `find` reports no key that is not in `kernel.json`'s
+9. **undeclared_key**: `find` reports no key that is not in `kernel.json`'s
    `metrics`.
-9. **foreign**: on the other company's fixture (`foreign: true`), `find`
+10. **foreign**: on the other company's fixture (`foreign: true`), `find`
    returns no `current` value for any declared key.
-10. **decide**: for each `decision_cases` entry, `verdict_decide(metrics)`
+11. **decide**: for each `decision_cases` entry, `verdict_decide(metrics)`
    returns `expected_decision`.
-11. **drivers**: for each `decision_cases` entry, the result has at least one
+12. **drivers**: for each `decision_cases` entry, the result has at least one
    driver, every driver's key is a declared metric, a `context` driver has
    effect `none`, and the `reason` names the key of a driver.
-12. **consistency**: `verdict_run` on each own-company fixture returns the same
+13. **consistency**: `verdict_run` on each own-company fixture returns the same
    metrics as `verdict_find`.
 
 ## Corpus
