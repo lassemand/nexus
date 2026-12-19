@@ -8,7 +8,8 @@
 //!   fall back to a broader lookup you also wrote, and leave out a metric you
 //!   could not verify.
 //! * `decide` applies your written decision rule to those metrics only; it
-//!   never sees the text. A metric it needs that is missing means `Abstain`.
+//!   never sees the text. A metric it needs that is missing means `Abstain`,
+//!   except the guidance metric: missing guidance never makes it abstain.
 //!   It returns one [`Driver`] per metric it used (`Driver::compare` against
 //!   the expectation, the same value as `expected.value` in `kernel.json`,
 //!   then `with_effect`), and a reason that names a driver's key.
@@ -16,11 +17,20 @@
 //! # The worked example: guidance
 //!
 //! What is here is an **example** to replace with this company's own metrics,
-//! wording and expectations. It shows the one metric every kernel has: the
-//! **new guidance** in the report (`kernel.json`: `"guidance": true`, role
-//! `primary`; the analyst rejects a kernel without one, check `guidance`).
-//! Declare it also for a company that has given no guidance so far: the metric
-//! is then simply missing.
+//! wording and expectations. It shows the **new guidance** in the report as a
+//! metric (`kernel.json`: `"guidance": true`, role `primary`).
+//!
+//! Include it only when the company has **meaningful guidance** in force at
+//! the cutoff: a number or a range, for a financial figure (revenue or sales,
+//! organic growth, EBIT/EBITDA or their margin, earnings per share, order
+//! intake, or a comparable key figure reported every period), for the current
+//! or next fiscal year or a quarter, issued or confirmed in the last 12
+//! months. Not meaningful: no guidance or only words, long-term targets,
+//! non-financial or pre-revenue guidance (milestones, trial readouts, launch
+//! dates, cash runway), or guidance on a figure the release does not report.
+//! Then there is no guidance metric, and `kernel.json` gets
+//! `no_guidance_reason`, one sentence naming the case. Exactly one of the two:
+//! the analyst rejects neither and both (check `guidance`).
 //!
 //! The example reads an English outlook sentence such as "we expect revenue in
 //! the lower part of our SEK 540–600 million range". The previous guidance was
@@ -55,13 +65,18 @@
 //! | What was found | Effect |
 //! | -- | -- |
 //! | Lowered by more than 1% (0.5 pp for a margin or growth) | `Veto`: no buy |
-//! | Raised by more than that | `SupportsBuy` |
+//! | Withdrawn ("we withdraw our outlook", "no longer expect to reach") | `Veto` |
+//! | Raised by more than the band | `SupportsBuy` |
 //! | Within the band, or explicitly unchanged | `None` |
-//! | Not found in the release | `missing`, effect `None` |
+//! | No guidance statement in the release | `missing`, effect `None` |
+//!
+//! A withdrawn guidance has no point: `find` returns the guidance metric with
+//! no `current` and unit [`WITHDRAWN`], and `decide` vetoes on it.
 //!
 //! **Missing is missing, not unchanged**: when the guidance is not found,
 //! `find` leaves the metric out and never makes up a value, so a misread shows
-//! as `missing` and the decision is the same as without the metric.
+//! as `missing`. **Missing guidance never makes the kernel abstain**: the
+//! decision is the same as without the metric.
 
 use std::str::FromStr;
 
@@ -79,6 +94,9 @@ pub const KEYS: [&str; 2] = [GUIDANCE, EBITDA];
 
 /// The unit of both example metrics.
 const UNIT: &str = "MSEK";
+/// The unit of a guidance metric whose guidance was withdrawn; it has no
+/// `current`.
+pub const WITHDRAWN: &str = "withdrawn";
 
 /// The point of the guidance in force before the cutoff: SEK 540–640 million,
 /// so 590. The same value as the guidance metric's `expected.value`.
@@ -214,8 +232,38 @@ fn guidance_sentence(text: &str) -> Option<&str> {
     window.get(..stop)
 }
 
+/// What the release says about the guidance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guidance {
+    /// The new guidance as one point.
+    Point(Decimal),
+    /// The company withdrew its guidance.
+    Withdrawn,
+}
+
+/// The company's own wording for withdrawing its guidance; only explicit
+/// wording counts.
+fn withdrawn(text: &str) -> bool {
+    const WITHDRAWN_PHRASES: [&str; 5] = [
+        "withdraw our outlook",
+        "withdraw our guidance",
+        "withdraws its outlook",
+        "withdraws its guidance",
+        "no longer expect to reach",
+    ];
+    WITHDRAWN_PHRASES.iter().any(|phrase| text.contains(phrase))
+}
+
+/// The new guidance, or `None` when there is no statement that can be verified.
+fn read_guidance(text: &str) -> Option<Guidance> {
+    if withdrawn(text) {
+        return Some(Guidance::Withdrawn);
+    }
+    read_point(text).map(Guidance::Point)
+}
+
 /// The new guidance as one point, or `None` when it cannot be verified.
-fn read_guidance(text: &str) -> Option<Decimal> {
+fn read_point(text: &str) -> Option<Decimal> {
     let sentence = guidance_sentence(text)?;
     let wording = wording(sentence);
     let Some(at) = sentence.find(CURRENCY) else {
@@ -270,8 +318,14 @@ fn metric(key: &'static str, current: Decimal, prior: Option<Decimal>) -> Metric
 /// Reads the metrics from the release.
 pub fn find(report: &Report) -> Vec<Metric> {
     let mut metrics = Vec::with_capacity(KEYS.len());
-    if let Some(point) = read_guidance(report.text) {
-        metrics.push(metric(GUIDANCE, point, None));
+    match read_guidance(report.text) {
+        Some(Guidance::Point(point)) => metrics.push(metric(GUIDANCE, point, None)),
+        Some(Guidance::Withdrawn) => {
+            let mut withdrawn = Metric::new(GUIDANCE);
+            withdrawn.unit = Some(WITHDRAWN.to_owned());
+            metrics.push(withdrawn);
+        }
+        None => {}
     }
     if let Some((current, prior)) = read_ebitda(report.text) {
         metrics.push(metric(EBITDA, current, prior));
@@ -289,11 +343,14 @@ fn value(metrics: &[Metric], key: &str) -> Option<Decimal> {
 
 /// Decides from the metrics alone, and says which metrics drove it.
 ///
-/// The rule: a guidance cut beyond the band rules out a buy; otherwise
-/// EBITDA above its expectation is a buy and below it a no-buy, and in line
-/// it is a buy only when the guidance was raised. Without EBITDA the kernel
-/// abstains. Missing guidance changes nothing.
+/// The rule: a guidance cut beyond the band, or a withdrawn guidance, rules
+/// out a buy; otherwise EBITDA above its expectation is a buy and below it a
+/// no-buy, and in line it is a buy only when the guidance was raised. Without
+/// EBITDA the kernel abstains. Missing guidance changes nothing.
 pub fn decide(metrics: &[Metric]) -> Decided {
+    let withdrawn = metrics
+        .iter()
+        .any(|metric| metric.key == GUIDANCE && metric.unit.as_deref() == Some(WITHDRAWN));
     let guidance = Driver::compare(
         GUIDANCE,
         Some(previous_guidance_point()),
@@ -310,6 +367,16 @@ pub fn decide(metrics: &[Metric]) -> Decided {
         ebitda_band(),
         true,
     );
+    if withdrawn {
+        return Decided::new(
+            Decision::NoBuy,
+            format!("{GUIDANCE} withdrawn"),
+            vec![
+                Driver::missing(GUIDANCE, Some(previous_guidance_point()), Effect::Veto),
+                ebitda,
+            ],
+        );
+    }
     let change = guidance.surprise.clone().unwrap_or_default();
     match (guidance.verdict, ebitda.verdict) {
         (DriverVerdict::Miss, _) => Decided::new(

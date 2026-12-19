@@ -15,7 +15,7 @@ when the release arrives, then kept for audit. The decision feeds a
 You edit `verdict/template` (crate `verdict-kernel`). It holds a worked
 example to replace: a guidance metric read from an English outlook sentence and
 an EBITDA figure, with the decision rule, decision cases and tests that go with
-them (see "Guidance: always a primary metric"). `verdict/kernels/sample`
+them (see "Guidance: a primary metric when it is meaningful"). `verdict/kernels/sample`
 (crate `verdict-sample`) is a bare skeleton that reads nothing. The SDK
 (`verdict/sdk`) holds only the ABI, the types and a test and timing harness.
 
@@ -30,8 +30,9 @@ whenever one is possible.
 
 **What you look for is yours too.** The SDK and the sample assume no language
 and read nothing: there is no standard list of metrics, labels or phrases, and
-no number or language handling. The one metric every kernel has is the new
-guidance (below); how you find and read it is still yours. Which metrics matter for this company and
+no number or language handling. The one rule about what to read is the new
+guidance, when the company gives meaningful guidance (below); how you find and
+read it is still yours. Which metrics matter for this company and
 this report, and whether you find each one by a position (the third line), a
 phrase (`Net sales`), a value (a figure you expect near last year's), or
 something else, is your decision, taken from the company's previous reports.
@@ -78,7 +79,9 @@ pub fn decide(metrics: &[Metric]) -> Decided
   returned and nothing else: **never** the release text, and no other state.
   Apply your written decision rule and return
   `Decided::new(decision, reason, drivers)`. A metric the rule needs that is
-  missing, or has no figure, means `Decided::abstain(reason, drivers)`.
+  missing, or has no figure, means `Decided::abstain(reason, drivers)`, with
+  one exception: a missing guidance metric never makes the kernel abstain (see
+  "Guidance: a primary metric when it is meaningful").
 * **`decide` says what drove it.** `drivers` has one `Driver` per metric the
   rule used: `{key, expected, found, surprise, verdict, effect}`.
   `Driver::compare(key, expected, found, unit, band, higher_is_better)` fills
@@ -109,6 +112,11 @@ the share price**, from `kernel.json` alone. Every metric declares:
   change the decision) or `context` (recorded, never decides).
 * `guidance`: `true` on the guidance metric (below), which is `primary`; leave
   it out, or `false`, on every other metric.
+
+`kernel.json` has **either** a guidance metric **or**, when the company has no
+meaningful guidance, a top-level `no_guidance_reason`: one sentence naming
+which case applies (`"pre-revenue; only guides on clinical milestones"`,
+`"no numeric guidance in the last four reports"`). Never both, never neither.
 * `why`, for every `primary` and `secondary` metric: the **mechanism**, at least
   one sentence on how a deviation from the expectation moves this company's
   share price, not what the metric is.
@@ -129,7 +137,7 @@ the share price**, from `kernel.json` alone. Every metric declares:
 `decide` cannot read `kernel.json`: write each expectation into the code as a
 constant, the same value as `expected.value`.
 
-## Guidance: always a primary metric
+## Guidance: a primary metric when it is meaningful
 
 The company's **new guidance** in the report (its own forecast, such as
 "revenue of SEK 540–640 million this year") often moves the share price more
@@ -139,11 +147,42 @@ of our SEK 540–600 million range" (−5.9%; the share fell 10% by the close),
 "the higher end of" a range that was not read, and a raised guidance ignored
 because the quarter was mixed.
 
-**Every kernel declares at least one guidance metric**, with `"guidance": true`
-and role `primary`, for example revenue or an EBIT margin, whichever the
-company guides on. Declare it **also when the company has given no guidance so
-far**: the metric is then simply missing in the release. The analyst rejects a
-kernel without one (check `guidance`); it never needs a fixture value for it.
+Not every company gives meaningful guidance: many give none, some only words,
+and pre-revenue companies usually guide only on milestones or cash runway.
+
+### When guidance is included
+
+Decide from your research before the cutoff (the earlier reports, the profile).
+The company has **meaningful guidance** when guidance like this is in force at
+the cutoff:
+
+* a **number or a range** (not only words such as "continued growth");
+* for a **financial figure**: revenue or sales, organic growth, EBIT/EBITDA or
+  their margin, earnings per share, order intake, or a comparable key figure
+  the company reports every period;
+* for the **current or next fiscal year, or a quarter**;
+* issued or confirmed in the **last 12 months**.
+
+It does **not** count:
+
+* no guidance at all, or only qualitative wording;
+* long-term targets ("an EBIT margin above 15% over time", "SEK 1.6 billion
+  by 2030");
+* non-financial or pre-revenue guidance: milestones, trial readouts, launch
+  dates, cash runway;
+* guidance on a figure the release does not report, so it cannot be checked.
+
+**If it is meaningful:** declare at least one guidance metric, with
+`"guidance": true` and role `primary`, for the figure the company guides on, as
+below. It needs a dated `expected` like every `primary` metric.
+
+**If not:** no guidance metric. Write `no_guidance_reason` in `kernel.json`, one
+sentence naming which case applies, for example `"pre-revenue; only guides on
+clinical milestones"` or `"no numeric guidance in the last four reports"`.
+
+The analyst rejects a kernel with neither, or with both (check `guidance`). It
+only reads the declared fields: it never judges whether the guidance is
+meaningful and never needs a fixture value for the guidance metric.
 
 ### Reading the new guidance (`found`)
 
@@ -184,7 +223,8 @@ low end is the smaller figure. All arithmetic is `Decimal`
   `MSEK`, `MEUR`, ...), percentage points for margins and growth (unit `%`).
   The band is `1` for an amount and `0.5` for a margin or growth.
 * Only guidance for a **fiscal year or a quarter** counts. Long-term targets
-  ("an EBIT margin above 15% over time") do not: never read one as guidance.
+  ("an EBIT margin above 15% over time", "SEK 1.6 billion by 2030") do not:
+  never read one as guidance.
 * The profile's `guidance` section (`in_force`), when it has one, is a source
   for the guidance in force: verify it against the previous reports and cite it
   as for any profile fact.
@@ -194,13 +234,25 @@ low end is the smaller figure. All arithmetic is `Decimal`
 | What was found | Effect |
 | -- | -- |
 | Guidance lowered by more than 1% (or 0.5 pp for a margin or growth) | `Veto`: no buy, however good the quarter |
-| Guidance raised by more than that | `SupportsBuy` |
-| Within that band, or explicitly unchanged | `None` |
-| No guidance found in the release | Recorded as `missing`, effect `None` |
+| Guidance **withdrawn** ("we withdraw our outlook", "no longer expect to reach") | `Veto` |
+| Guidance raised by more than the band | `SupportsBuy` |
+| Within the band, or explicitly unchanged | `None` |
+| No guidance statement found in the release | Recorded as `missing`, effect `None` |
 
-So a cut beyond the band makes the decision `no_buy` whatever the other
-metrics say, and the reason names the guidance key
-(`"revenue_guidance cut by -5.93% against the previous guidance"`).
+So a cut beyond the band, or a withdrawal, makes the decision `no_buy` whatever
+the other metrics say, and the reason names the guidance key
+(`"revenue_guidance cut by -5.93% against the previous guidance"`,
+`"revenue_guidance withdrawn"`).
+
+A **withdrawn** guidance has no point to report, and `decide` sees only the
+metrics: `find` returns the guidance metric **without** `current` and with
+`unit` `"withdrawn"`, and `decide` gives it `Driver::missing(key, expected,
+Effect::Veto)`. Read withdrawal only from the company's explicit wording.
+
+**Missing guidance never makes the kernel abstain.** It is the one exception to
+"a metric the rule needs that is missing means abstain": with no guidance
+statement in the release, the guidance driver is `missing` with effect `None`,
+and the rest of the rule decides exactly as without the metric.
 
 **Missing is missing, not unchanged.** When `find` cannot find or verify the
 guidance, it leaves the metric out: it never makes up a value, and never
@@ -210,14 +262,14 @@ metric.
 
 ### Testing it
 
-* If the company's previous reports contain guidance, test the guidance metric
-  against them in `check_fixtures` like every other metric, so the kernel is
+* Test the guidance metric against the company's previous reports that contain
+  guidance, in `check_fixtures` like every other metric, so the kernel is
   shown to read the company's real wording; declare those values in
-  `fixtures`. A company without any guidance has no fixture value for it, and
-  that is accepted.
+  `fixtures`.
 * The `decision_cases` include a lowered guidance with an otherwise strong
-  quarter, which gives `no_buy` with a `Veto` from the guidance, and missing
-  guidance, which gives the same decision as without the metric.
+  quarter (`no_buy`, `Veto` from the guidance), a withdrawn guidance (`Veto`),
+  and missing guidance (the same decision as without the metric, never
+  `abstain` because of it).
 * The template's `guidance_wording` and `a_guidance_cut_vetoes_a_buy` tests
   show the pattern; replace them with the company's own wording.
 
@@ -374,9 +426,10 @@ Keep these in mind whenever your lookup is broader than a fixed line:
   report**: `find` must return no `current` value for any of your keys.
 * `harness::assert_decisions` (or `check_decisions`) on `decide` with
   **invented metrics**: at least one case that gives `buy`, one `no_buy`, and
-  one `abstain` because a metric is missing, plus the two guidance cases (a cut
-  with a strong quarter is `no_buy` with a guidance `Veto`; missing guidance
-  decides as without it). These are the `decision_cases` of
+  one `abstain` because a metric is missing, plus, with a guidance metric, the
+  three guidance cases (a cut with a strong quarter is `no_buy` with a guidance
+  `Veto`; a withdrawal is a `Veto`; missing guidance decides as without it,
+  never `abstain`). These are the `decision_cases` of
   `kernel.json`. They test that the code does what your rule says, not that
   the rule makes money.
 * `harness::assert_drivers` (or `check_drivers`) on the same cases: each gives
@@ -411,9 +464,10 @@ the scheduler gives you another attempt with the failures listed:
    `context` metric is checked the same way.
 6. **lookahead**: no `expected.source_date` is after the date of the
    preparation's start (for a test run, the run's cutoff).
-7. **guidance**: at least one metric has `"guidance": true` and role
-   `primary`, and every `guidance` flag is `true`, `false` or absent. No
-   fixture needs a value for it.
+7. **guidance**: `kernel.json` has exactly one of a metric with
+   `"guidance": true` and role `primary`, or a non-empty `no_guidance_reason`
+   (neither, or both, is rejected); every `guidance` flag is `true`, `false`
+   or absent. No fixture needs a value for it.
 8. **find**: on each own-company fixture, `verdict_find` reports every expected
    `key`, and its `current` and `prior` equal the expected ones as decimals
    (`1234.50` equals `1234.5`). An expected `null` means the field must be absent.

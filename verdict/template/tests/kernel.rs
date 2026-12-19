@@ -13,7 +13,7 @@
 //!   with tests of this company's own guidance wording from its previous
 //!   reports, when they contain guidance.
 
-use verdict_kernel::{decide, find, EBITDA, GUIDANCE, KEYS};
+use verdict_kernel::{decide, find, EBITDA, GUIDANCE, KEYS, WITHDRAWN};
 use verdict_sdk::harness::{
     assert_abstains, assert_decisions, assert_drivers, assert_fixtures, time_per_release,
     DecisionCase, Fixture,
@@ -41,10 +41,18 @@ fn metric(key: &'static str, current: Option<&str>, prior: Option<&str>) -> Metr
     metric
 }
 
+fn withdrawn() -> Metric {
+    let mut metric = Metric::new(GUIDANCE);
+    metric.unit = Some(WITHDRAWN.to_owned());
+    metric
+}
+
 /// Invented metrics and the decision the rule gives for them. Replace these
-/// with cases for your rule, keeping the two guidance cases: a lowered
-/// guidance with a strong quarter is `no_buy` with a `Veto` from the guidance,
-/// and missing guidance gives the same decision as without the metric.
+/// with cases for your rule, keeping the three guidance cases when the kernel
+/// has a guidance metric: a lowered guidance with a strong quarter is `no_buy`
+/// with a `Veto` from the guidance, a withdrawn guidance is a `Veto`, and
+/// missing guidance gives the same decision as without the metric, never
+/// `abstain` because of it.
 fn decision_cases() -> Vec<DecisionCase<'static>> {
     vec![
         DecisionCase {
@@ -56,6 +64,15 @@ fn decision_cases() -> Vec<DecisionCase<'static>> {
             expected_decision: Decision::NoBuy,
             expected_drivers: vec![
                 (GUIDANCE, DriverVerdict::Miss, Effect::Veto),
+                (EBITDA, DriverVerdict::Beat, Effect::None),
+            ],
+        },
+        DecisionCase {
+            name: "a strong quarter with the guidance withdrawn",
+            metrics: vec![withdrawn(), metric(EBITDA, Some("14"), Some("8"))],
+            expected_decision: Decision::NoBuy,
+            expected_drivers: vec![
+                (GUIDANCE, DriverVerdict::Missing, Effect::Veto),
                 (EBITDA, DriverVerdict::Beat, Effect::None),
             ],
         },
@@ -119,7 +136,8 @@ fn decision_cases() -> Vec<DecisionCase<'static>> {
     ]
 }
 
-/// Missing guidance gives the decision the rule gives without the metric.
+/// Missing guidance gives the decision the rule gives without the metric,
+/// and never an abstain of its own.
 #[test]
 fn missing_guidance_changes_nothing() {
     for ebitda in ["14", "10.2", "6"] {
@@ -129,6 +147,7 @@ fn missing_guidance_changes_nothing() {
             metric(EBITDA, Some(ebitda), Some("8")),
         ]);
         assert_eq!(without.decision, unreadable.decision, "{ebitda}");
+        assert_ne!(unreadable.decision, Decision::Abstain, "{ebitda}");
     }
 }
 
@@ -188,6 +207,29 @@ fn release(outlook: &str) -> String {
         "Example AB: Interim report January–September 2025\n\n\
          EBITDA was SEK 14.2 million (8.1).\n\nOutlook\n{outlook}\n"
     )
+}
+
+#[test]
+fn withdrawn_guidance_is_read_and_vetoes() {
+    for outlook in [
+        "Given the market situation we withdraw our outlook for 2025.",
+        "For 2025 we expect revenue to fall, and we no longer expect to reach SEK 540 million.",
+    ] {
+        let text = release(outlook);
+        let metrics = find(&Report {
+            text: &text,
+            lang: Lang::En,
+        });
+        let guidance = metrics
+            .iter()
+            .find(|metric| metric.key == GUIDANCE)
+            .expect("a guidance metric");
+        assert_eq!(guidance.current, None, "{outlook}");
+        assert_eq!(guidance.unit.as_deref(), Some(WITHDRAWN), "{outlook}");
+        let decided = decide(&metrics);
+        assert_eq!(decided.decision, Decision::NoBuy, "{outlook}");
+        assert_eq!(decided.reason, "revenue_guidance withdrawn");
+    }
 }
 
 #[test]

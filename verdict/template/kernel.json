@@ -8,6 +8,7 @@
   "fallback_p50_us": null,
   "fallback_p99_us": null,
   "metrics": [],
+  "no_guidance_reason": null,
   "decision_rule": null,
   "languages": [],
   "fixtures": [],

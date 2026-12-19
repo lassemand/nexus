@@ -90,10 +90,22 @@ This is a **test run**. The report below has in fact already been published; pre
      a phrase in each language the company uses, a value pattern, or something else. Check your
      choice on every previous report in every language, not just one.
 
-   **One of them is always the new guidance** (the guide's "Guidance: always a primary metric"):
-   declare at least one metric with `"guidance": true` and role `primary` (revenue, an EBIT
-   margin, whatever the company guides on), also when the company has given no guidance so far;
-   the metric is then simply missing. `find` reads the new guidance's figures and wording in the
+   **Decide whether the company has meaningful guidance** (the guide's "Guidance: a primary
+   metric when it is meaningful"), from your research before the cutoff: guidance in force at the
+   cutoff that is a **number or a range**, for a **financial figure** (revenue or sales, organic
+   growth, EBIT/EBITDA or their margin, earnings per share, order intake, or a comparable key
+   figure reported every period), for the **current or next fiscal year, or a quarter**, issued or
+   confirmed in the **last 12 months**. Not meaningful: no guidance or only words, long-term
+   targets ("an EBIT margin above 15% over time", "SEK 1.6 billion by 2030"), non-financial or
+   pre-revenue guidance (milestones, trial readouts, launch dates, cash runway), or guidance on a
+   figure the release does not report.
+   * **Meaningful:** one of your metrics is the new guidance: at least one metric with
+     `"guidance": true` and role `primary`, for the figure the company guides on.
+   * **Not meaningful:** no guidance metric; write `no_guidance_reason` in `kernel.json`, one
+     sentence naming the case (`"pre-revenue; only guides on clinical milestones"`, `"no numeric
+     guidance in the last four reports"`).
+
+   For a guidance metric, `find` reads the new guidance's figures and wording in the
    release's language and turns them into one point: "lower part / lower end of" a range is 25%
    into it, "around the middle / mid" 50%, "upper part / higher end / top end of" 75%, a range
    with no such wording its midpoint, a single figure, "approximately X", "at least / above /
@@ -110,14 +122,18 @@ This is a **test run**. The report below has in fact already been published; pre
    | What was found | Effect |
    | -- | -- |
    | Guidance lowered by more than the band | `veto`: `no_buy`, however good the quarter |
+   | Guidance withdrawn ("we withdraw our outlook", "no longer expect to reach") | `veto` |
    | Guidance raised by more than the band | `supports_buy` |
    | Within the band, or explicitly unchanged | `none` |
-   | No guidance found in the release | `missing`, effect `none` |
+   | No guidance statement found in the release | `missing`, effect `none` |
 
-   **Missing is missing, not unchanged**: when the guidance is not found or not verified, `find`
-   leaves it out and never makes up a value, so the decision is the same as without it. If the
-   previous reports contain guidance, assert the guidance metric on them in the fixtures like any
-   other metric. The template's example kernel shows all of this.
+   A withdrawn guidance is the guidance metric with no `current` and `unit` `"withdrawn"`, which
+   `decide` turns into `Driver::missing(key, expected, Effect::Veto)`. **Missing is missing, not
+   unchanged**: when the guidance is not found or not verified, `find` leaves it out and never
+   makes up a value. **Missing guidance never makes the kernel abstain**, the one exception to "a
+   metric the rule needs that is missing means abstain": the rest of the rule decides exactly as
+   without it. Assert the guidance metric on the previous reports that contain guidance, in the
+   fixtures like any other metric. The template's example kernel shows all of this.
 5. **Write the decision rule** as plain text first. Then implement the lookups and the number
    reading in `find`, and the rule in `decide`, in `src/lib.rs`. `find` returns only verified
    metrics: read numbers exactly (`Decimal` only, in this company's format, parentheses and minus
@@ -169,6 +185,7 @@ This is a **test run**. The report below has in fact already been published; pre
       "located_by": "free text: how the kernel finds it"
     }
   ],
+  "no_guidance_reason": null,
   "decision_rule": "the rule in plain text",
   "languages": ["en", "sv"],
   "fixtures": [
@@ -192,7 +209,8 @@ This is a **test run**. The report below has in fact already been published; pre
 ```
 
    * `guidance` is `true` on the guidance metric (at least one, with role `primary`) and `false`
-     or absent on every other metric.
+     or absent on every other metric. `no_guidance_reason` is `null` when there is a guidance
+     metric, and one sentence when the company has no meaningful guidance: exactly one of the two.
    * `role` is `primary`, `secondary` or `context`. `expected` is required for `primary` and
      `secondary` (`source_url` may be left out); a `context` metric may have `null`. Drop a metric
      from `primary` or `secondary` when you found no figure you trust for it.
@@ -201,9 +219,10 @@ This is a **test run**. The report below has in fact already been published; pre
      and `lang` are those of the fixture's file name. `current` and `prior` are exact decimal
      strings, or `null` when the report has none (then `find` must leave that field out).
    * `decision_cases` are invented metrics and the decision your rule gives for them: at least 3,
-     with at least one `buy`, one `no_buy`, and one `abstain` because a metric is missing, plus a
-     lowered guidance with a strong quarter (`no_buy`, a guidance `veto`) and missing guidance (the
-     same decision as without the metric). `metrics`
+     with at least one `buy`, one `no_buy`, and one `abstain` because a metric is missing, plus,
+     with a guidance metric, a lowered guidance with a strong quarter (`no_buy`, a guidance
+     `veto`), a withdrawn guidance (`veto`) and missing guidance (the same decision as without the
+     metric, never `abstain` because of it). `metrics`
      is the array `decide` gets (`key`, `current`, `prior`, `unit`); `why` says which part of the
      rule applies.
    * `profile_facts_used` lists the `{section, key}` of every `input.json` `profile` fact you used to
@@ -224,8 +243,9 @@ This is a **test run**. The report below has in fact already been published; pre
     * **expectation**: every `primary` and `secondary` metric has `expected` with a decimal-string
       `value`, a `unit`, a `source` and a `source_date` (`YYYY-MM-DD`);
     * **lookahead**: no `expected.source_date` is after the date of `prep_started_at`;
-    * **guidance**: at least one metric has `"guidance": true` and role `primary` (no fixture
-      needs a value for it), and every `guidance` flag is `true`, `false` or absent;
+    * **guidance**: exactly one of a metric with `"guidance": true` and role `primary`, or a
+      non-empty `no_guidance_reason` (neither, or both, is rejected); every `guidance` flag is
+      `true`, `false` or absent; no fixture needs a value for it;
     * **find**: on each own-company fixture, `find` reports every expected key with that `current`
       and `prior`, equal as decimals (`1234.50` equals `1234.5`); an expected `null` must be absent;
     * **undeclared_key**: `find` reports no key missing from `metrics`;
