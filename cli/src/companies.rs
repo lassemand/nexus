@@ -17,9 +17,10 @@ use serde::Serialize;
 
 /// One message read from the topic, or the offset of one that cannot be decoded.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Read {
     /// A decoded registration with its Kafka timestamp in milliseconds, if it has one.
-    Message(Option<i64>, Box<TickerRegistration>),
+    Message(Option<i64>, TickerRegistration),
     /// The offset of a message that is not a `TickerRegistration`.
     Undecodable(i64),
 }
@@ -90,7 +91,7 @@ pub fn build(messages: impl IntoIterator<Item = Read>, only_mic: Option<&str>) -
     let mut decoded = Vec::new();
     for m in messages {
         match m {
-            Read::Message(ts, r) => decoded.push((ts, *r)),
+            Read::Message(ts, r) => decoded.push((ts, r)),
             Read::Undecodable(offset) => {
                 warnings.push(format!("message at offset {offset} cannot be decoded"))
             }
@@ -289,7 +290,7 @@ pub fn read_topic(brokers: &str, topic: &str, timeout: Duration) -> Result<Vec<R
                     continue;
                 };
                 match TickerRegistration::decode(payload) {
-                    Ok(r) => out.push(Read::Message(msg.timestamp().to_millis(), Box::new(r))),
+                    Ok(r) => out.push(Read::Message(msg.timestamp().to_millis(), r)),
                     Err(_) => out.push(Read::Undecodable(msg.offset())),
                 }
             }
@@ -353,7 +354,7 @@ mod tests {
     fn msgs(v: Vec<TickerRegistration>) -> Vec<Read> {
         v.into_iter()
             .enumerate()
-            .map(|(i, r)| Read::Message(Some(1_700_000_000_000 + i as i64 * 1000), Box::new(r)))
+            .map(|(i, r)| Read::Message(Some(1_700_000_000_000 + i as i64 * 1000), r))
             .collect()
     }
 
