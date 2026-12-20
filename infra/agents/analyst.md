@@ -110,11 +110,6 @@ the share price**, from `kernel.json` alone. Every metric declares:
   change the decision) or `context` (recorded, never decides).
 * `guidance`: `true` on the guidance metric (below), which is `primary`; leave
   it out, or `false`, on every other metric.
-
-`kernel.json` has **either** a guidance metric **or**, when the company has no
-meaningful guidance, a top-level `no_guidance_reason`: one sentence naming
-which case applies (`"pre-revenue; only guides on clinical milestones"`,
-`"no numeric guidance in the last four reports"`). Never both, never neither.
 * `why`, for every `primary` and `secondary` metric: the **mechanism**, at least
   one sentence on how a deviation from the expectation moves this company's
   share price, not what the metric is.
@@ -131,6 +126,11 @@ which case applies (`"pre-revenue; only guides on clinical milestones"`,
   expectation was published. It must be on or before the date of the
   preparation's start (`prep_started_at`, UTC): a later one is look-ahead and
   rejects the kernel.
+
+`kernel.json` has **either** a guidance metric **or**, when the company has no
+meaningful guidance, a top-level `no_guidance_reason`: one sentence naming
+which case applies (`"pre-revenue; only guides on clinical milestones"`,
+`"no numeric guidance in the last four reports"`). Never both, never neither.
 
 `decide` cannot read `kernel.json`: write each expectation into the code as a
 constant, the same value as `expected.value`.
