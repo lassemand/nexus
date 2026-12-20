@@ -11,7 +11,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::money::{Currency, Money};
+use super::money::{Currency, Quantity};
 use super::parse::{parse_order, OrderInput, OrderKind, Parsed};
 
 /// A company announcement as signal stores it, with its daily reaction.
@@ -103,8 +103,9 @@ pub struct HistoryRow {
     pub title: String,
     /// The order's kind.
     pub kind: OrderKind,
-    /// The order's value, when the parser read one.
-    pub value: Option<Money>,
+    /// The order's size (a value, or a capacity in MW), when the parser read
+    /// one.
+    pub value: Option<Quantity>,
     /// What the parser read.
     #[serde(skip)]
     pub parsed: Parsed,
@@ -290,6 +291,18 @@ pub(crate) mod tests {
             move_pct: Some(Decimal::from_str(move_pct).expect("move")),
             data_status: Some("ok".to_owned()),
             needs_review: Some(false),
+        }
+    }
+
+    pub(crate) fn order_in_mw(id: &str, day: u32, mw: u32, move_pct: &str) -> PastAnnouncement {
+        PastAnnouncement {
+            news_id: id.to_owned(),
+            lang: "en".to_owned(),
+            title: format!("The company wins {mw} MW order in Germany"),
+            text: format!(
+                "The company has received a firm order for {mw} MW of V150-4.2 MW turbines."
+            ),
+            ..order(id, day, 1, move_pct)
         }
     }
 

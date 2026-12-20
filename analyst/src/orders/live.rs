@@ -32,7 +32,7 @@ use tracing::{error, info, info_span, warn, Instrument, Span};
 
 use super::decide::{decide, Decision, FxRate};
 use super::limits::{ActiveLimits, LimitsBook};
-use super::money::{Currency, Money};
+use super::money::{Currency, Quantity, Unit};
 use super::parse::{parse_order, NoValue, OrderInput as ParseInput, OrderKind, Parsed};
 use crate::clock::Clock;
 use crate::decision::DecisionKind;
@@ -203,8 +203,8 @@ pub struct NewOrderDecision {
     pub reason: String,
     /// The order's kind, as the parser read it.
     pub kind: Option<OrderKind>,
-    /// The order's value, as the parser read it.
-    pub value: Option<Money>,
+    /// The order's size (a number and its unit), as the parser read it.
+    pub value: Option<Quantity>,
     /// Why the parser read no value.
     pub parse_reason: Option<NoValue>,
     /// The sentence the value came from.
@@ -213,7 +213,8 @@ pub struct NewOrderDecision {
     pub limits: Option<ActiveLimits>,
     /// The limit the value was compared with.
     pub limit_value: Option<Decimal>,
-    /// The value in the limits' currency.
+    /// The order's size in the limits' unit (converted with a fixed rate
+    /// when it is in another currency).
     pub converted_value: Option<Decimal>,
     /// The fixed rate used for the conversion.
     pub fx_rate: Option<FxRate>,
@@ -262,7 +263,7 @@ pub struct RecentDecision {
     /// The decision as stored.
     pub decision: String,
     /// The value, when read.
-    pub value: Option<Money>,
+    pub value: Option<Quantity>,
     /// True once it was upgraded.
     pub upgraded: bool,
     /// True for a `language_version` row.
@@ -307,8 +308,8 @@ impl PgOrderStore {
 
 const INSERT_DECISION: &str = "INSERT INTO order_decisions
      (news_id, ticker, exchange_mic, lang, title, published_at, received_at, decided_at, decision,
-      reason, kind, value_amount, value_currency, parse_reason, evidence, limit_version_id,
-      limit_version, limit_currency, limit_value, converted_value, fx_rate, fx_rate_as_of,
+      reason, kind, value_amount, value_unit, parse_reason, evidence, limit_version_id,
+      limit_version, limit_unit, limit_value, converted_value, fx_rate, fx_rate_as_of,
       fx_rate_source, hold_minutes, language_version_of, trace_id, url)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
              $20, $21, $22, $23, $24, $25, $26, $27)
@@ -333,16 +334,12 @@ fn bind_decision<'q>(
         .bind(&d.reason)
         .bind(d.kind.map(|k| k.as_str()))
         .bind(d.value.map(|v| v.amount))
-        .bind(d.value.map(|v| v.currency.as_str().to_owned()))
+        .bind(d.value.map(|v| v.unit.as_str().to_owned()))
         .bind(d.parse_reason.map(|r| r.as_str()))
         .bind(&d.evidence)
         .bind(d.limits.as_ref().map(|l| l.version_id))
         .bind(d.limits.as_ref().map(|l| l.version))
-        .bind(
-            d.limits
-                .as_ref()
-                .map(|l| l.limits.currency.as_str().to_owned()),
-        )
+        .bind(d.limits.as_ref().map(|l| l.limits.unit.as_str().to_owned()))
         .bind(d.limit_value)
         .bind(d.converted_value)
         .bind(d.fx_rate.as_ref().map(|r| r.rate))
@@ -397,8 +394,8 @@ impl OrderStore for PgOrderStore {
             let d = upgraded;
             sqlx::query(
                 "UPDATE order_decisions SET decision = $2, reason = $3, kind = $4,
-                     value_amount = $5, value_currency = $6, parse_reason = $7, evidence = $8,
-                     limit_version_id = $9, limit_version = $10, limit_currency = $11,
+                     value_amount = $5, value_unit = $6, parse_reason = $7, evidence = $8,
+                     limit_version_id = $9, limit_version = $10, limit_unit = $11,
                      limit_value = $12, converted_value = $13, fx_rate = $14, fx_rate_as_of = $15,
                      fx_rate_source = $16, upgraded_from = decision, upgraded_at = $17,
                      upgraded_by = $18
@@ -409,16 +406,12 @@ impl OrderStore for PgOrderStore {
             .bind(&d.reason)
             .bind(d.kind.map(|k| k.as_str()))
             .bind(d.value.map(|v| v.amount))
-            .bind(d.value.map(|v| v.currency.as_str().to_owned()))
+            .bind(d.value.map(|v| v.unit.as_str().to_owned()))
             .bind(d.parse_reason.map(|r| r.as_str()))
             .bind(&d.evidence)
             .bind(d.limits.as_ref().map(|l| l.version_id))
             .bind(d.limits.as_ref().map(|l| l.version))
-            .bind(
-                d.limits
-                    .as_ref()
-                    .map(|l| l.limits.currency.as_str().to_owned()),
-            )
+            .bind(d.limits.as_ref().map(|l| l.limits.unit.as_str().to_owned()))
             .bind(d.limit_value)
             .bind(d.converted_value)
             .bind(d.fx_rate.as_ref().map(|r| r.rate))
@@ -461,7 +454,7 @@ impl OrderStore for PgOrderStore {
     async fn recent(&self, since: DateTime<Utc>) -> Result<Vec<RecentDecision>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT id, news_id, ticker, exchange_mic, lang, published_at, decision, value_amount,
-                    value_currency, upgraded_at IS NOT NULL AS upgraded,
+                    value_unit, upgraded_at IS NOT NULL AS upgraded,
                     language_version_of IS NOT NULL AS is_version
              FROM order_decisions WHERE published_at >= $1 ORDER BY published_at, id",
         )
@@ -471,7 +464,7 @@ impl OrderStore for PgOrderStore {
         rows.iter()
             .map(|row| {
                 let amount: Option<Decimal> = row.try_get("value_amount")?;
-                let currency: Option<String> = row.try_get("value_currency")?;
+                let unit: Option<String> = row.try_get("value_unit")?;
                 Ok(RecentDecision {
                     id: row.try_get("id")?,
                     news_id: row.try_get("news_id")?,
@@ -480,8 +473,8 @@ impl OrderStore for PgOrderStore {
                     lang: row.try_get("lang")?,
                     published_at: row.try_get("published_at")?,
                     decision: row.try_get("decision")?,
-                    value: match (amount, currency.as_deref().and_then(Currency::new)) {
-                        (Some(amount), Some(currency)) => Some(Money { amount, currency }),
+                    value: match (amount, unit.as_deref().and_then(Unit::parse)) {
+                        (Some(amount), Some(unit)) => Some(Quantity { amount, unit }),
                         _ => None,
                     },
                     upgraded: row.try_get("upgraded")?,
@@ -499,7 +492,7 @@ struct Recent {
     lang: String,
     published_at: DateTime<Utc>,
     decision: OrderDecision,
-    value: Option<Money>,
+    value: Option<Quantity>,
     upgraded: bool,
     row: DecisionHandle,
 }
@@ -521,8 +514,8 @@ struct Tracker {
     seen: HashMap<String, DateTime<Utc>>,
 }
 
-fn conflicting(a: Option<Money>, b: Option<Money>) -> bool {
-    matches!((a, b), (Some(a), Some(b)) if a.currency == b.currency && a.amount != b.amount)
+fn conflicting(a: Option<Quantity>, b: Option<Quantity>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a.unit == b.unit && a.amount != b.amount)
 }
 
 impl Tracker {
@@ -541,7 +534,12 @@ impl Tracker {
         self.seen.insert(news_id.to_owned(), now).is_none()
     }
 
-    fn twin(&mut self, input: &OrderInput, decision: OrderDecision, value: Option<Money>) -> Twin {
+    fn twin(
+        &mut self,
+        input: &OrderInput,
+        decision: OrderDecision,
+        value: Option<Quantity>,
+    ) -> Twin {
         let window = ChronoDuration::from_std(LANGUAGE_WINDOW).unwrap_or(ChronoDuration::MAX);
         let key = (input.ticker.clone(), input.exchange_mic.clone());
         let entries = self.recent.entry(key).or_default();
@@ -575,7 +573,7 @@ impl Tracker {
         &mut self,
         input: &OrderInput,
         decision: OrderDecision,
-        value: Option<Money>,
+        value: Option<Quantity>,
         row: DecisionHandle,
     ) {
         self.recent
@@ -765,7 +763,7 @@ impl OrderProcessor {
         let limits = self.book.get(&input.ticker, &input.exchange_mic);
         let home = input
             .home_currency
-            .or_else(|| limits.as_ref().map(|l| l.limits.currency))
+            .or_else(|| limits.as_ref().and_then(|l| l.limits.currency()))
             .unwrap_or(Currency::EUR);
         let decide_span = info_span!("analyst.order_decide");
         let parsed = decide_span.in_scope(|| {
@@ -814,16 +812,15 @@ impl OrderProcessor {
         } else if let Some(active) = &limits {
             let l = &active.limits;
             let decision = decide(l, &parsed);
-            new.limit_value = match order.kind {
-                OrderKind::Firm => Some(l.min_firm_value),
-                OrderKind::Framework => l.min_framework_value,
-                _ => None,
-            };
+            new.limit_value = l.limit_for(order.kind);
             new.converted_value = order.value.and_then(|v| l.convert(v));
             new.fx_rate = order
                 .value
-                .filter(|v| v.currency != l.currency)
-                .and_then(|v| l.fx_rates.iter().find(|r| r.from == v.currency).cloned());
+                .filter(|v| v.unit != l.unit)
+                .and_then(|v| match v.unit {
+                    Unit::Currency(from) => l.fx_rates.iter().find(|r| r.from == from).cloned(),
+                    Unit::Mw => None,
+                });
             new.hold_minutes = i32::try_from(l.hold_minutes).ok();
             new.reason = reason_of(&decision);
             new.decision = match decision {
@@ -1024,7 +1021,7 @@ impl OrderProcessor {
                 news_id = %decision.news_id,
                 decision = decision.decision.as_str(),
                 reason = %decision.reason,
-                value = decision.value.map(|v| format!("{} {}", v.amount.normalize(), v.currency)).unwrap_or_default(),
+                value = decision.value.map(|v| format!("{} {}", v.amount.normalize(), v.unit)).unwrap_or_default(),
                 converted = decision.converted_value.map(|v| v.normalize().to_string()).unwrap_or_default(),
                 limit = decision.limit_value.map(|v| v.normalize().to_string()).unwrap_or_default(),
                 "order decision"
@@ -1071,10 +1068,10 @@ mod tests {
         }
     }
 
-    fn sek(msek: i64) -> Option<Money> {
-        Some(Money {
+    fn sek(msek: i64) -> Option<Quantity> {
+        Some(Quantity {
             amount: Decimal::from(msek * 1_000_000),
-            currency: Currency::SEK,
+            unit: Unit::Currency(Currency::SEK),
         })
     }
 
@@ -1085,7 +1082,7 @@ mod tests {
         })
     }
 
-    fn tracker_with(first: OrderDecision, value: Option<Money>) -> Tracker {
+    fn tracker_with(first: OrderDecision, value: Option<Quantity>) -> Tracker {
         let mut tracker = Tracker::default();
         tracker.remember(&input("a", "sv", 0), first, value, handle());
         tracker
@@ -1123,9 +1120,9 @@ mod tests {
             t.twin(&input("d", "en", 60), OrderDecision::Buy, sek(35)),
             Twin::Alone
         ));
-        let eur = Some(Money {
+        let eur = Some(Quantity {
             amount: Decimal::from_str("2000000").expect("decimal"),
-            currency: Currency::EUR,
+            unit: Unit::Currency(Currency::EUR),
         });
         assert!(
             matches!(

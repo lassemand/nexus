@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "442",
+      "unit": "MW"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "Danish 442 MW-ordre"
+}

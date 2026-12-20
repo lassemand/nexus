@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "184",
+      "unit": "MW"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "passes 1 GW of orders is a running total and must never be read; the order is 184 MW"
+}

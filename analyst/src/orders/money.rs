@@ -98,6 +98,89 @@ pub struct Money {
     pub currency: Currency,
 }
 
+/// The unit of an order's size and of a company's limits: a currency, or
+/// `MW` for an order that states the rated power sold rather than a value
+/// (NEX-364). Written as the currency's ISO code or `MW`. The code treats
+/// every unit alike: sizes are compared only in the same unit, or converted
+/// between currencies with the limits' fixed rates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unit {
+    /// A currency.
+    Currency(Currency),
+    /// Megawatts of capacity.
+    Mw,
+}
+
+impl Unit {
+    /// The unit as stored and shown: `SEK`, `DKK`, ... or `MW`.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Unit::Currency(currency) => currency.as_str(),
+            Unit::Mw => "MW",
+        }
+    }
+
+    /// The unit written `code`: `MW`, or a currency's ISO code.
+    pub fn parse(code: &str) -> Option<Unit> {
+        if code == "MW" {
+            return Some(Unit::Mw);
+        }
+        Currency::new(code).map(Unit::Currency)
+    }
+
+    /// The currency, for a unit that is one.
+    pub fn currency(&self) -> Option<Currency> {
+        match self {
+            Unit::Currency(currency) => Some(*currency),
+            Unit::Mw => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Unit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Unit {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Unit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Unit, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        Unit::parse(&code).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "'{code}' is not a unit: an ISO currency code like SEK, or MW"
+            ))
+        })
+    }
+}
+
+/// An order's size: a number and its unit, a currency or `MW`. Serialised
+/// with the amount as a decimal string (`{"amount": "20000000", "unit":
+/// "SEK"}`), never a float.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quantity {
+    /// The number, in whole units (not millions).
+    #[serde(with = "decimal_string")]
+    pub amount: Decimal,
+    /// Its unit.
+    pub unit: Unit,
+}
+
+impl From<Money> for Quantity {
+    fn from(money: Money) -> Quantity {
+        Quantity {
+            amount: money.amount,
+            unit: Unit::Currency(money.currency),
+        }
+    }
+}
+
 pub(crate) mod decimal_string {
     use std::str::FromStr;
 

@@ -23,6 +23,7 @@ use super::checks::{check, check_ranges, CheckReport, CheckSettings, MoveBasis};
 use super::decide::{FxRate, Limits};
 use super::history::{assemble, History, PostMove, PostMoves};
 use super::money::Currency;
+use super::money::Unit;
 use crate::calendar::SessionsCache;
 use crate::clock::Clock;
 use crate::config::Horizon;
@@ -295,28 +296,29 @@ pub struct OrderLimits {
 }
 
 const VERSION_COLUMNS: &str =
-    "id, ticker, exchange_mic, version, origin, currency, min_firm_value, \
-     min_framework_value, hold_minutes, fx_rates, rationale, sources, proposed_by, created_at, \
-     status, status_changed_at";
+    "id, ticker, exchange_mic, version, origin, unit, min_firm_value, min_framework_value, \
+     hold_minutes, fx_rates, rationale, sources, proposed_by, created_at, status, \
+     status_changed_at";
 
 fn version_of(row: &sqlx::postgres::PgRow) -> Result<Version, sqlx::Error> {
-    let currency: String = row.try_get("currency")?;
+    let unit: String = row.try_get("unit")?;
     let fx: Value = row.try_get("fx_rates")?;
     let fx_rates: Vec<FxRate> =
         serde_json::from_value(fx).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
     let hold: i32 = row.try_get("hold_minutes")?;
+    let limits = Limits {
+        unit: Unit::parse(&unit)
+            .ok_or_else(|| sqlx::Error::Decode(format!("bad limit unit {unit}").into()))?,
+        min_firm_value: row.try_get("min_firm_value")?,
+        min_framework_value: row.try_get("min_framework_value")?,
+        hold_minutes: u32::try_from(hold).unwrap_or(0),
+        fx_rates,
+    };
     Ok(Version {
         id: row.try_get("id")?,
         version: row.try_get("version")?,
         origin: row.try_get("origin")?,
-        limits: Limits {
-            currency: Currency::new(&currency)
-                .ok_or_else(|| sqlx::Error::Decode(format!("bad currency {currency}").into()))?,
-            min_firm_value: row.try_get("min_firm_value")?,
-            min_framework_value: row.try_get("min_framework_value")?,
-            hold_minutes: u32::try_from(hold).unwrap_or(0),
-            fx_rates,
-        },
+        limits,
         rationale: row.try_get("rationale")?,
         sources: row.try_get("sources")?,
         proposed_by: row.try_get("proposed_by")?,
@@ -1116,7 +1118,7 @@ impl OrderLimits {
         let limits = &proposed.limits;
         let row = sqlx::query(&format!(
             "INSERT INTO order_limit_versions
-                 (ticker, exchange_mic, version, origin, currency, min_firm_value,
+                 (ticker, exchange_mic, version, origin, unit, min_firm_value,
                   min_framework_value, hold_minutes, fx_rates, rationale, sources, proposed_by,
                   created_at, status, status_changed_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $13)
@@ -1126,7 +1128,7 @@ impl OrderLimits {
         .bind(exchange_mic)
         .bind(next)
         .bind(origin.as_str())
-        .bind(limits.currency.as_str())
+        .bind(limits.unit.as_str().to_owned())
         .bind(limits.min_firm_value)
         .bind(limits.min_framework_value)
         .bind(i32::try_from(limits.hold_minutes).unwrap_or(i32::MAX))
@@ -1436,18 +1438,44 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn proposed_limits_take_a_currency_or_mw_as_unit() {
+        let proposed: ProposedLimits = serde_json::from_value(serde_json::json!({
+            "unit": "MW",
+            "min_firm_value": "300",
+            "hold_minutes": 120,
+            "rationale": "orders are stated in MW",
+            "sources": ["owner"]
+        }))
+        .expect("limits in MW");
+        assert_eq!(
+            proposed.limits,
+            Limits::new(Unit::Mw, Decimal::from(300), None, 120, Vec::new())
+        );
+        let json = serde_json::to_value(&proposed).expect("json");
+        assert_eq!(json["unit"], "MW");
+        assert_eq!(json["min_firm_value"], "300");
+        assert_eq!(json["rationale"], "orders are stated in MW");
+        let money: ProposedLimits = serde_json::from_value(serde_json::json!({
+            "currency": "SEK", "min_firm_value": "20000000", "hold_minutes": 120,
+            "rationale": "r", "sources": []
+        }))
+        .expect("an old proposal with currency");
+        assert_eq!(money.limits.unit, Unit::Currency(Currency::SEK));
+    }
+
     fn version(status: &str, origin: &str) -> Version {
         Version {
             id: 1,
             version: 1,
             origin: origin.into(),
-            limits: Limits {
-                currency: Currency::SEK,
-                min_firm_value: Decimal::ONE,
-                min_framework_value: None,
-                hold_minutes: 120,
-                fx_rates: Vec::new(),
-            },
+            limits: Limits::new(
+                Unit::Currency(Currency::SEK),
+                Decimal::ONE,
+                None,
+                120,
+                Vec::new(),
+            ),
             rationale: String::new(),
             sources: Value::Null,
             proposed_by: None,

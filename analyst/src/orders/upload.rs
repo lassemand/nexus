@@ -31,6 +31,7 @@ use tracing::{info, warn};
 
 use super::decide::Limits;
 use super::limits::{OrderError, OrderLimits, ProposedLimits};
+use super::money::Unit;
 use super::runs::{OrderRun, OrderRuns, RunEnd, MAX_UPLOADS};
 use crate::api::{bearer, clipped, constant_time_eq, MAX_UPLOAD_BYTES};
 use crate::clock::Clock;
@@ -48,6 +49,7 @@ const TOP_LEVEL: &[&str] = &[
     "rate_limit_resets_at",
 ];
 const LIMITS_FIELDS: &[&str] = &[
+    "unit",
     "currency",
     "min_firm_value",
     "min_framework_value",
@@ -143,16 +145,34 @@ pub fn shape_problems(body: &Value) -> Vec<String> {
             problems.push("limits".to_owned());
         }
         problems.extend(unknown(limits, LIMITS_FIELDS, "limits."));
-        for field in [
-            "currency",
-            "min_firm_value",
-            "hold_minutes",
-            "rationale",
-            "sources",
-        ] {
+        let unit = match (limits.get("unit"), limits.get("currency")) {
+            (Some(_), Some(_)) => {
+                problems.push("limits.currency".to_owned());
+                None
+            }
+            (Some(unit), None) | (None, Some(unit)) => {
+                let parsed = unit.as_str().and_then(Unit::parse);
+                if parsed.is_none() {
+                    problems.push("limits.unit".to_owned());
+                }
+                parsed
+            }
+            (None, None) => {
+                problems.push("limits.unit".to_owned());
+                None
+            }
+        };
+        for field in ["min_firm_value", "hold_minutes", "rationale", "sources"] {
             if limits.get(field).is_none() {
                 problems.push(format!("limits.{field}"));
             }
+        }
+        let rates = limits
+            .get("fx_rates")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if unit.is_some_and(|u| u.currency().is_none()) && rates > 0 {
+            problems.push("limits.fx_rates".to_owned());
         }
         if let Some(rates) = limits.get("fx_rates").and_then(Value::as_array) {
             for (i, rate) in rates.iter().enumerate() {
@@ -489,6 +509,42 @@ async fn abort(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unit_is_a_currency_or_mw() {
+        let mw = json!({
+            "limits": {"unit": "MW", "min_firm_value": "250", "hold_minutes": 60,
+                       "rationale": "orders are stated in MW", "sources": ["x"]}
+        });
+        assert_eq!(shape_problems(&mw), Vec::<String>::new());
+        let old = json!({
+            "limits": {"currency": "SEK", "min_firm_value": "1", "hold_minutes": 60,
+                       "rationale": "r", "sources": ["x"]}
+        });
+        assert_eq!(shape_problems(&old), Vec::<String>::new());
+        let both = json!({
+            "limits": {"unit": "MW", "currency": "DKK", "min_firm_value": "250",
+                       "hold_minutes": 60, "rationale": "r", "sources": ["x"]}
+        });
+        assert_eq!(shape_problems(&both), vec!["limits.currency".to_owned()]);
+        let rates = json!({
+            "limits": {"unit": "MW", "min_firm_value": "250", "hold_minutes": 60,
+                       "fx_rates": [{"from": "EUR", "rate": "1", "as_of": "2026-12-01", "source": "x"}],
+                       "rationale": "r", "sources": ["x"]}
+        });
+        assert_eq!(shape_problems(&rates), vec!["limits.fx_rates".to_owned()]);
+        for bad in [json!("GW"), json!("mw"), json!(5)] {
+            let body = json!({
+                "limits": {"unit": bad, "min_firm_value": "250", "hold_minutes": 60,
+                           "rationale": "r", "sources": ["x"]}
+            });
+            assert_eq!(
+                shape_problems(&body),
+                vec!["limits.unit".to_owned()],
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn unknown_and_missing_fields_are_named() {

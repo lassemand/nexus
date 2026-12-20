@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "442",
+      "unit": "MW"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "442 MW order; 3,680 MW is the customer's programme"
+}

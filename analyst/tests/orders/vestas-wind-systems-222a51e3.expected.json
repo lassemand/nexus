@@ -1,0 +1,16 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "1000",
+      "unit": "MW"
+    },
+    {
+      "amount": "1001",
+      "unit": "MW"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "Danish twin of the 1 GW order: GW joined to ordre by a hyphen"
+}

@@ -550,9 +550,16 @@ fn set_by(version: &Value) -> String {
     }
 }
 
+fn unit_of(limits: &Value) -> String {
+    opt_str(limits, "unit")
+        .or_else(|| opt_str(limits, "currency"))
+        .unwrap_or("")
+        .to_owned()
+}
+
 fn money(limits: &Value, key: &str) -> String {
     match opt_str(limits, key) {
-        Some(value) => format!("{} {}", grouped(value), str_of(limits, "currency")),
+        Some(value) => format!("{} {}", grouped(value), unit_of(limits)),
         None => "never".to_owned(),
     }
 }
@@ -788,7 +795,7 @@ fn render_limits(version: &Value, mic: &str, out: &mut String) {
             out.push_str(&format!(
                 "  fixed rate {} → {}: {} (as of {}, {})\n",
                 str_of(rate, "from"),
-                str_of(limits, "currency"),
+                unit_of(limits),
                 str_of(rate, "rate"),
                 str_of(rate, "as_of"),
                 str_of(rate, "source")
@@ -848,7 +855,7 @@ fn amount(value: &Value) -> String {
     format!(
         "{} {}",
         grouped(&str_of(value, "amount")),
-        str_of(value, "currency")
+        opt_str(value, "unit").unwrap_or(&str_of(value, "currency"))
     )
 }
 
@@ -949,7 +956,7 @@ pub fn render_show(shown: &Shown) -> String {
             format!(
                 "{} {}",
                 grouped(&str_of(d, "value_amount")),
-                str_of(d, "value_currency")
+                opt_str(d, "value_unit").unwrap_or(&str_of(d, "value_currency"))
             )
         };
         out.push_str(&format!(
@@ -1100,8 +1107,8 @@ pub struct SetArgs {
     pub min_value: String,
     /// `--min-framework-value`.
     pub min_framework_value: Option<String>,
-    /// `--currency`.
-    pub currency: String,
+    /// `--unit` (also `--currency`): an ISO currency code, or `MW`.
+    pub unit: String,
     /// `--hold`.
     pub hold: Option<String>,
     /// `--reason`.
@@ -1110,20 +1117,25 @@ pub struct SetArgs {
 
 /// The limits `set` sends, and the lines that show them back in full.
 pub fn limits_from(args: &SetArgs) -> Result<(Value, Vec<String>)> {
-    let currency = args.currency.trim().to_uppercase();
-    if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_uppercase()) {
-        bail!("'{}' is not an ISO currency code like SEK", args.currency);
+    let unit = args.unit.trim().to_uppercase();
+    let hold = match &args.hold {
+        Some(hold) => parse_hold(hold)?,
+        None => DEFAULT_HOLD_MINUTES,
+    };
+    let is_currency = unit.len() == 3 && unit.chars().all(|c| c.is_ascii_uppercase());
+    if unit != "MW" && !is_currency {
+        bail!(
+            "'{}' is not a unit: an ISO currency code like SEK, or MW",
+            args.unit
+        );
     }
+    let currency = unit;
     let firm = parse_amount(&args.min_value)?;
     let framework = args
         .min_framework_value
         .as_deref()
         .map(parse_amount)
         .transpose()?;
-    let hold = match &args.hold {
-        Some(hold) => parse_hold(hold)?,
-        None => DEFAULT_HOLD_MINUTES,
-    };
     let mut lines = vec![
         format!("firm orders from {} {currency}", grouped(&firm.value)),
         match &framework {
@@ -1132,13 +1144,16 @@ pub fn limits_from(args: &SetArgs) -> Result<(Value, Vec<String>)> {
         },
         format!("hold {hold} trading minutes"),
     ];
-    for amount in std::iter::once(&firm).chain(framework.as_ref()) {
+    for amount in std::iter::once(&firm)
+        .chain(framework.as_ref())
+        .filter(|_| is_currency)
+    {
         if let Some(warning) = small_amount_warning(amount, &currency) {
             lines.push(warning);
         }
     }
     let limits = json!({
-        "currency": currency,
+        "unit": currency,
         "min_firm_value": firm.value,
         "min_framework_value": framework.map(|f| f.value),
         "hold_minutes": hold,
@@ -1296,14 +1311,14 @@ mod tests {
         let (limits, lines) = limits_from(&SetArgs {
             min_value: "50".into(),
             min_framework_value: Some("1.2bn".into()),
-            currency: "sek".into(),
+            unit: "sek".into(),
             hold: Some("90m".into()),
             reason: None,
         })
         .unwrap();
         assert_eq!(
             limits,
-            json!({"currency": "SEK", "min_firm_value": "50", "min_framework_value": "1200000000",
+            json!({"unit": "SEK", "min_firm_value": "50", "min_framework_value": "1200000000",
                    "hold_minutes": 90, "fx_rates": []})
         );
         assert_eq!(lines[0], "firm orders from 50 SEK");
@@ -1313,11 +1328,70 @@ mod tests {
         assert!(limits_from(&SetArgs {
             min_value: "5m".into(),
             min_framework_value: None,
-            currency: "kronor".into(),
+            unit: "kronor".into(),
             hold: None,
             reason: None,
         })
         .is_err());
+    }
+
+    #[test]
+    fn set_takes_mw_as_the_unit() {
+        let (limits, lines) = limits_from(&SetArgs {
+            min_value: "300".into(),
+            min_framework_value: Some("1000".into()),
+            unit: "mw".into(),
+            hold: Some("2h".into()),
+            reason: None,
+        })
+        .unwrap();
+        assert_eq!(
+            limits,
+            json!({"unit": "MW", "min_firm_value": "300", "min_framework_value": "1000",
+                   "hold_minutes": 120, "fx_rates": []})
+        );
+        assert_eq!(lines[0], "firm orders from 300 MW");
+        assert_eq!(lines[1], "framework agreements from 1 000 MW");
+        assert!(
+            lines.iter().all(|l| !l.starts_with("warning")),
+            "no million warning for MW"
+        );
+        assert!(limits_from(&SetArgs {
+            min_value: "300".into(),
+            min_framework_value: None,
+            unit: "GW".into(),
+            hold: None,
+            reason: None,
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn show_and_list_print_mw() {
+        let now = Utc::now();
+        let limits = json!({"unit": "MW", "min_firm_value": "250", "min_framework_value": null,
+                            "hold_minutes": 120, "fx_rates": []});
+        let company = json!({
+            "ticker": "VWS", "exchange_mic": "XCSE", "enabled": true, "state": "active",
+            "active": {"id": 3, "version": 3, "origin": "override", "created_at": now.to_rfc3339(),
+                       "limits": limits},
+            "latest": {"id": 3, "version": 3, "status": "active", "limits": limits},
+            "history": {"as_of": now.to_rfc3339(), "rows": [
+                {"published_at": now.to_rfc3339(), "kind": "firm", "title": "Vestas wins 293 MW order",
+                 "value": {"amount": "293", "unit": "MW"}, "move_pct": "2", "excluded": null}
+            ]}
+        });
+        let list = render_list(std::slice::from_ref(&company), false, now);
+        assert!(list.lines().nth(1).unwrap().contains("250 MW"), "{list}");
+        let mut shown = shown(company);
+        shown.decisions = vec![json!({
+            "published_at": now.to_rfc3339(), "decision": "buy", "limit_unit": "MW",
+            "value_amount": "293.0000", "value_unit": "MW", "title": "Vestas wins 293 MW order",
+            "reason": "at_or_above_limit"})];
+        let text = render_show(&shown);
+        assert!(text.contains("firm orders from 250 MW"), "{text}");
+        assert!(text.contains("293 MW"), "{text}");
+        assert!(!text.contains("no value"), "{text}");
     }
 
     #[derive(Default)]
@@ -1629,7 +1703,7 @@ mod tests {
         let args = SetArgs {
             min_value: "50m".into(),
             min_framework_value: None,
-            currency: "SEK".into(),
+            unit: "SEK".into(),
             hold: Some("90m".into()),
             reason: Some("my view".into()),
         };

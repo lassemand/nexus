@@ -14,7 +14,7 @@ use analyst::orders::limits::{CompanyState, OrderLimits, OrderSettings, Proposed
 use analyst::orders::runs::{OrderRun, OrderRuns, Queued, RunTrigger, MAX_ATTEMPTS, RETRY_AFTER};
 use analyst::orders::setup::OrderLimitScheduler;
 use analyst::orders::upload::UploadState;
-use analyst::orders::Currency;
+use analyst::orders::{Currency, Unit};
 use analyst::pause::{Admission, ClaudePause, JobKind, PauseSettings};
 use analyst::scheduler::{LaunchError, LaunchInfo};
 use analyst::testrun::bars::{BarSource, Bars, BarsError};
@@ -289,13 +289,13 @@ fn limits_body(min_msek: u32) -> Value {
 
 fn proposed(min_msek: u32) -> ProposedLimits {
     ProposedLimits {
-        limits: analyst::orders::decide::Limits {
-            currency: Currency::SEK,
-            min_firm_value: Decimal::from(min_msek) * Decimal::from(1_000_000),
-            min_framework_value: None,
-            hold_minutes: 120,
-            fx_rates: Vec::new(),
-        },
+        limits: analyst::orders::decide::Limits::new(
+            Unit::Currency(Currency::SEK),
+            Decimal::from(min_msek) * Decimal::from(1_000_000),
+            None,
+            120,
+            Vec::new(),
+        ),
         rationale: "test".into(),
         sources: vec!["https://example.com".into()],
         proposed_by: Some("test".into()),

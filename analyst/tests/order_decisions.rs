@@ -9,7 +9,7 @@ use analyst::orders::limits::ActiveLimits;
 use analyst::orders::live::{
     NewOrderDecision, OrderDecision, OrderStore, PgOrderStore, Stored, Upgraded,
 };
-use analyst::orders::{Currency, Money, NoValue, OrderKind};
+use analyst::orders::{Currency, NoValue, OrderKind, Quantity, Unit};
 use analyst::{NewTrade, Store, TradeStatus};
 use chrono::{DateTime, TimeZone, Utc};
 use rust_decimal::Decimal;
@@ -26,9 +26,9 @@ fn at(minute: u32) -> DateTime<Utc> {
 }
 
 fn decision(news: &str, lang: &str, decision: OrderDecision) -> NewOrderDecision {
-    let value = (decision != OrderDecision::Undetermined).then(|| Money {
+    let value = (decision != OrderDecision::Undetermined).then(|| Quantity {
         amount: dec("25000000"),
-        currency: Currency::SEK,
+        unit: Unit::Currency(Currency::SEK),
     });
     NewOrderDecision {
         news_id: news.into(),
@@ -89,7 +89,7 @@ async fn the_stored_row_explains_the_decision_and_a_redelivery_is_a_duplicate(po
     .await
     .expect("company");
     let version: i64 = sqlx::query_scalar(
-        "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, currency,
+        "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, unit,
              min_firm_value, hold_minutes, rationale, created_at, status, status_changed_at)
          VALUES ('AAA', 'XSTO', 2, 'override', 'SEK', 20000000, 15, 'test', now(), 'active', now())
          RETURNING id",
@@ -101,13 +101,13 @@ async fn the_stored_row_explains_the_decision_and_a_redelivery_is_a_duplicate(po
         version_id: version,
         version: 2,
         origin: "override".into(),
-        limits: Limits {
-            currency: Currency::SEK,
-            min_firm_value: dec("20000000"),
-            min_framework_value: None,
-            hold_minutes: 15,
-            fx_rates: Vec::new(),
-        },
+        limits: Limits::new(
+            Unit::Currency(Currency::SEK),
+            dec("20000000"),
+            None,
+            15,
+            Vec::new(),
+        ),
     });
     let id = inserted(&store, &d).await;
     assert_eq!(
@@ -127,7 +127,7 @@ async fn the_stored_row_explains_the_decision_and_a_redelivery_is_a_duplicate(po
         String,
         String,
     ) = sqlx::query_as(
-        "SELECT decision, reason, kind, value_amount, value_currency, limit_value, converted_value,
+        "SELECT decision, reason, kind, value_amount, value_unit, limit_value, converted_value,
                     limit_version, limit_version_id, evidence, trace_id
              FROM order_decisions WHERE id = $1",
     )
@@ -275,5 +275,58 @@ async fn order_trades_are_kept_apart_from_report_trades(pool: PgPool) {
             .expect("create")
             .is_none(),
         "a stale decision has no trade"
+    );
+}
+
+#[sqlx::test]
+async fn a_decision_in_mw_stores_its_size_and_the_limit_with_their_unit(pool: PgPool) {
+    let store = PgOrderStore::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO order_companies (ticker, exchange_mic, enabled, updated_at) VALUES ('AAA', 'XSTO', TRUE, now())",
+    )
+    .execute(&pool)
+    .await
+    .expect("company");
+    let version: i64 = sqlx::query_scalar(
+        "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, unit,
+             min_firm_value, hold_minutes, rationale, created_at, status, status_changed_at)
+         VALUES ('AAA', 'XSTO', 1, 'override', 'MW', 250, 15, 'test', now(), 'active', now())
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("version in MW");
+    let mut d = decision("mw", "da", OrderDecision::Buy);
+    d.value = Some(Quantity {
+        amount: dec("293"),
+        unit: Unit::Mw,
+    });
+    d.limit_value = Some(dec("250"));
+    d.converted_value = Some(dec("293"));
+    d.limits = Some(ActiveLimits {
+        version_id: version,
+        version: 1,
+        origin: "override".into(),
+        limits: Limits::new(Unit::Mw, dec("250"), None, 15, Vec::new()),
+    });
+    let id = inserted(&store, &d).await;
+    let row: (Decimal, String, Decimal, String) = sqlx::query_as(
+        "SELECT value_amount, value_unit, limit_value, limit_unit FROM order_decisions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("row");
+    assert_eq!(row, (dec("293"), "MW".into(), dec("250"), "MW".into()));
+    let recent = store
+        .recent(at(0) - chrono::Duration::hours(1))
+        .await
+        .expect("recent");
+    assert_eq!(
+        recent[0].value,
+        Some(Quantity {
+            amount: dec("293"),
+            unit: Unit::Mw
+        })
     );
 }

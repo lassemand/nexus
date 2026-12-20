@@ -437,7 +437,7 @@ async fn seed_orders(pool: &PgPool) {
         let status = status.to_owned();
         async move {
             sqlx::query_scalar::<_, i64>(
-                "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, currency,
+                "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, unit,
                      min_firm_value, hold_minutes, rationale, sources, proposed_by, created_at, status,
                      status_changed_at)
                  VALUES ($1, 'XSTO', 1, 'agent', 'SEK', 50000000, 120, 'ten per cent of revenue',
@@ -494,8 +494,8 @@ async fn seed_orders(pool: &PgPool) {
     {
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO order_decisions (news_id, ticker, exchange_mic, title, url, published_at,
-                 received_at, decided_at, decision, reason, kind, value_amount, value_currency,
-                 limit_value, limit_currency, converted_value, evidence)
+                 received_at, decided_at, decision, reason, kind, value_amount, value_unit,
+                 limit_value, limit_unit, converted_value, evidence)
              VALUES ($1, 'AAA', 'XSTO', 'AAA wins an order', 'https://mfn.se/a/aaa/' || $1,
                      now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour',
                      $2, 'reason', 'firm', $3::numeric, 'SEK', 50000000, 'SEK', $3::numeric,
@@ -631,5 +631,53 @@ async fn the_orders_dashboard_shows_seeded_companies_decisions_and_results(pool:
             .get::<Option<String>, _>("in_sample_note")
             .as_deref(),
         Some("in-sample; too few orders to conclude from (5)")
+    );
+}
+
+#[sqlx::test]
+async fn the_orders_dashboard_shows_capacity_limits_in_mw(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO order_companies (ticker, exchange_mic, enabled, enabled_at, updated_at)
+         VALUES ('VVV', 'XCSE', TRUE, now() - interval '10 days', now())",
+    )
+    .execute(&pool)
+    .await
+    .expect("company");
+    sqlx::query(
+        "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, unit,
+             min_firm_value, hold_minutes, rationale, created_at, status, status_changed_at)
+         VALUES ('VVV', 'XCSE', 1, 'override', 'MW', 250, 120, 'orders state MW',
+                 now() - interval '1 day', 'active', now() - interval '1 day')",
+    )
+    .execute(&pool)
+    .await
+    .expect("capacity version");
+    sqlx::query(
+        "INSERT INTO order_decisions (news_id, ticker, exchange_mic, title, published_at,
+             received_at, decided_at, decision, reason, kind, value_amount, value_unit,
+             limit_value, limit_unit, converted_value, evidence)
+         VALUES ('mw1', 'VVV', 'XCSE', 'VVV wins 293 MW order', now() - interval '1 hour',
+                 now() - interval '1 hour', now() - interval '1 hour', 'buy', 'at_or_above_limit',
+                 'firm', 293, 'MW', 250, 'MW', 293, 'VVV wins 293 MW order')",
+    )
+    .execute(&pool)
+    .await
+    .expect("decision");
+    let rows = rows_by_title(&pool).await;
+    let company = rows["Companies"]
+        .iter()
+        .find(|r| r.get::<String, _>("company") == "VVV:XCSE")
+        .expect("VVV is listed");
+    assert_eq!(company.get::<String, _>("unit"), "MW");
+    assert_eq!(company.get::<String, _>("firm_limit"), "250.0000");
+    assert_eq!(company.get::<String, _>("framework_limit"), "never");
+    let decision = rows["Decisions"]
+        .iter()
+        .find(|r| r.get::<String, _>("title") == "VVV wins 293 MW order")
+        .expect("the decision");
+    assert_eq!(decision.get::<String, _>("value"), "293.0000 MW");
+    assert_eq!(
+        decision.get::<Option<String>, _>("limit").as_deref(),
+        Some("250.0000 MW")
     );
 }

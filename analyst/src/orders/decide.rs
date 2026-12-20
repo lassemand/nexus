@@ -6,8 +6,8 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::money::{Currency, Money};
-use super::parse::{NoValue, OrderKind, Parsed};
+use super::money::{Currency, Quantity, Unit};
+use super::parse::{NoValue, Order, OrderKind, Parsed};
 
 /// A fixed exchange rate from one order currency to the limits' currency.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,9 +26,12 @@ pub struct FxRate {
 /// The limits of one company, as one version stores them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
-    /// The currency of the limits, normally the company's reporting currency.
-    pub currency: Currency,
-    /// Buy when a `firm` order is at least this big.
+    /// The unit of the limits, chosen by the setup agent or the owner.
+    /// `currency` is read as the same field, for proposals written before
+    /// NEX-364.
+    #[serde(alias = "currency")]
+    pub unit: Unit,
+    /// Buy when a `firm` order is at least this big, in `unit`.
     #[serde(with = "super::money::decimal_string")]
     pub min_firm_value: Decimal,
     /// The same for `framework` orders; `None`: never buy on those.
@@ -36,20 +39,63 @@ pub struct Limits {
     pub min_framework_value: Option<Decimal>,
     /// How long to hold, in trading minutes (capped at the session close).
     pub hold_minutes: u32,
-    /// Fixed rates from other order currencies to `currency`.
+    /// Fixed rates from other currencies to `unit`, when `unit` is one.
     #[serde(default)]
     pub fx_rates: Vec<FxRate>,
 }
 
 impl Limits {
-    /// `money` in the limits' currency, with the fixed rate when it is in
-    /// another; `None` when there is no rate for its currency.
-    pub fn convert(&self, money: Money) -> Option<Decimal> {
-        if money.currency == self.currency {
-            return Some(money.amount);
+    /// Limits in `unit`.
+    pub fn new(
+        unit: Unit,
+        min_firm_value: Decimal,
+        min_framework_value: Option<Decimal>,
+        hold_minutes: u32,
+        fx_rates: Vec<FxRate>,
+    ) -> Limits {
+        Limits {
+            unit,
+            min_firm_value,
+            min_framework_value,
+            hold_minutes,
+            fx_rates,
         }
-        let rate = self.fx_rates.iter().find(|r| r.from == money.currency)?;
-        money.amount.checked_mul(rate.rate)
+    }
+
+    /// The limits' unit, when it is a currency.
+    pub fn currency(&self) -> Option<Currency> {
+        self.unit.currency()
+    }
+
+    /// The limit for an order of `kind`; `None` for a kind never bought.
+    pub fn limit_for(&self, kind: OrderKind) -> Option<Decimal> {
+        match kind {
+            OrderKind::Firm => Some(self.min_firm_value),
+            OrderKind::Framework => self.min_framework_value,
+            OrderKind::Option | OrderKind::Intent | OrderKind::Negative => None,
+        }
+    }
+
+    /// `size` in the limits' unit: as it is when its unit is theirs, with a
+    /// fixed rate when both are currencies; `None` otherwise (another unit,
+    /// or a currency without a rate).
+    pub fn convert(&self, size: Quantity) -> Option<Decimal> {
+        if size.unit == self.unit {
+            return Some(size.amount);
+        }
+        let (Unit::Currency(from), Unit::Currency(_)) = (size.unit, self.unit) else {
+            return None;
+        };
+        let rate = self.fx_rates.iter().find(|r| r.from == from)?;
+        size.amount.checked_mul(rate.rate)
+    }
+
+    /// The order's size in the limits' unit, or why there is none.
+    pub fn size_of(&self, order: &Order) -> Result<Decimal, Undetermined> {
+        let value = order.value.ok_or(Undetermined::NoValue(
+            order.reason.unwrap_or(NoValue::NoAmount),
+        ))?;
+        self.convert(value).ok_or(Undetermined::NoFxRate)
     }
 }
 
@@ -85,7 +131,8 @@ impl NoBuy {
 pub enum Undetermined {
     /// The order's value could not be read (the parser's reason).
     NoValue(NoValue),
-    /// The order is in a currency the limits have no rate for.
+    /// The order's size is in another unit than the limits', and no fixed
+    /// rate converts it (a currency without a rate, or MW against a currency).
     NoFxRate,
 }
 
@@ -105,7 +152,8 @@ impl Undetermined {
 pub enum Decision {
     /// Buy: the order is at least the limit of its kind.
     Buy {
-        /// The order's value in the limits' currency.
+        /// The order's size in the limits' unit: its value in the limits'
+        /// currency, or its capacity in MW.
         #[serde(with = "super::money::decimal_string")]
         value: Decimal,
     },
@@ -128,8 +176,8 @@ impl Decision {
     }
 }
 
-/// Decides on `parsed` with `limits`. A value exactly at the limit is a buy;
-/// `option`, `intent` and `negative` orders are never bought.
+/// Decides on `parsed` with `limits`. A value (or capacity) exactly at the
+/// limit is a buy; `option`, `intent` and `negative` orders are never bought.
 pub fn decide(limits: &Limits, parsed: &Parsed) -> Decision {
     let order = match parsed {
         Parsed::NotAnOrder => {
@@ -155,15 +203,9 @@ pub fn decide(limits: &Limits, parsed: &Parsed) -> Decision {
             }
         }
     };
-    let Some(value) = order.value else {
-        return Decision::Undetermined {
-            reason: Undetermined::NoValue(order.reason.unwrap_or(NoValue::NoAmount)),
-        };
-    };
-    let Some(value) = limits.convert(value) else {
-        return Decision::Undetermined {
-            reason: Undetermined::NoFxRate,
-        };
+    let value = match limits.size_of(order) {
+        Ok(value) => value,
+        Err(reason) => return Decision::Undetermined { reason },
     };
     if value >= limit {
         Decision::Buy { value }
@@ -186,26 +228,42 @@ mod tests {
     }
 
     fn limits() -> Limits {
-        Limits {
-            currency: Currency::SEK,
-            min_firm_value: d("20000000"),
-            min_framework_value: None,
-            hold_minutes: 120,
-            fx_rates: vec![FxRate {
+        Limits::new(
+            Unit::Currency(Currency::SEK),
+            d("20000000"),
+            None,
+            120,
+            vec![FxRate {
                 from: Currency::EUR,
                 rate: d("11.5"),
                 as_of: NaiveDate::from_ymd_opt(2026, 12, 1).expect("date"),
                 source: "test".into(),
             }],
-        }
+        )
+    }
+
+    fn limits_in_mw(framework: Option<&str>) -> Limits {
+        Limits::new(Unit::Mw, d("250"), framework.map(d), 120, Vec::new())
+    }
+
+    fn order_in_mw(kind: OrderKind, mw: Option<&str>) -> Parsed {
+        Parsed::Order(Order {
+            kind,
+            value: mw.map(|mw| Quantity {
+                amount: d(mw),
+                unit: Unit::Mw,
+            }),
+            evidence: None,
+            reason: mw.is_none().then_some(NoValue::AmbiguousValue),
+        })
     }
 
     fn order(kind: OrderKind, value: Option<(&str, Currency)>) -> Parsed {
         Parsed::Order(Order {
             kind,
-            value: value.map(|(amount, currency)| Money {
+            value: value.map(|(amount, currency)| Quantity {
                 amount: d(amount),
-                currency,
+                unit: Unit::Currency(currency),
             }),
             evidence: None,
             reason: value.is_none().then_some(NoValue::AmbiguousValue),
@@ -310,5 +368,99 @@ mod tests {
         assert_eq!(json["fx_rates"][0]["rate"], "11.5");
         let back: Limits = serde_json::from_value(json).expect("back");
         assert_eq!(back, limits());
+    }
+
+    #[test]
+    fn capacity_limits_decide_on_megawatts() {
+        let limits = limits_in_mw(None);
+        assert_eq!(
+            decide(&limits, &order_in_mw(OrderKind::Firm, Some("293"))),
+            Decision::Buy { value: d("293") }
+        );
+        assert_eq!(
+            decide(&limits, &order_in_mw(OrderKind::Firm, Some("250"))),
+            Decision::Buy { value: d("250") },
+            "a capacity exactly at the limit is a buy"
+        );
+        assert_eq!(
+            decide(&limits, &order_in_mw(OrderKind::Firm, Some("68"))),
+            Decision::NoBuy {
+                reason: NoBuy::BelowLimit
+            }
+        );
+        assert_eq!(
+            decide(&limits, &order_in_mw(OrderKind::Framework, Some("900"))),
+            Decision::NoBuy {
+                reason: NoBuy::FrameworkNotBought
+            }
+        );
+        assert!(decide(
+            &limits_in_mw(Some("500")),
+            &order_in_mw(OrderKind::Framework, Some("900"))
+        )
+        .is_buy());
+        assert_eq!(
+            decide(&limits, &order_in_mw(OrderKind::Intent, Some("1200"))),
+            Decision::NoBuy {
+                reason: NoBuy::KindNotBought
+            }
+        );
+    }
+
+    #[test]
+    fn a_size_in_another_unit_is_undetermined() {
+        let decision = decide(
+            &limits_in_mw(None),
+            &order(OrderKind::Firm, Some(("900000000", Currency::SEK))),
+        );
+        assert_eq!(
+            decision,
+            Decision::Undetermined {
+                reason: Undetermined::NoFxRate
+            }
+        );
+        assert_eq!(decision_reason(&decision), "no_fx_rate");
+        assert_eq!(
+            decide(&limits(), &order_in_mw(OrderKind::Firm, Some("900"))),
+            Decision::Undetermined {
+                reason: Undetermined::NoFxRate
+            },
+            "a fixed rate never converts MW"
+        );
+        assert_eq!(
+            decide(&limits_in_mw(None), &order_in_mw(OrderKind::Firm, None)),
+            Decision::Undetermined {
+                reason: Undetermined::NoValue(NoValue::AmbiguousValue)
+            }
+        );
+    }
+
+    fn decision_reason(decision: &Decision) -> &'static str {
+        match decision {
+            Decision::Undetermined { reason } => reason.as_str(),
+            _ => "",
+        }
+    }
+
+    #[test]
+    fn the_unit_is_a_currency_or_mw() {
+        let json = serde_json::to_value(limits_in_mw(Some("500"))).expect("json");
+        assert_eq!(json["unit"], "MW");
+        assert_eq!(json["min_firm_value"], "250");
+        assert_eq!(json["min_framework_value"], "500");
+        let back: Limits = serde_json::from_value(json).expect("back");
+        assert_eq!(back, limits_in_mw(Some("500")));
+        assert_eq!(serde_json::to_value(limits()).expect("json")["unit"], "SEK");
+        let old = serde_json::json!({"currency": "SEK", "min_firm_value": "1", "hold_minutes": 60});
+        assert_eq!(
+            serde_json::from_value::<Limits>(old)
+                .expect("currency is read as the unit")
+                .unit,
+            Unit::Currency(Currency::SEK)
+        );
+        for bad in ["mw", "GW", "kronor", ""] {
+            let json = serde_json::json!({"unit": bad, "min_firm_value": "1", "hold_minutes": 60});
+            assert!(serde_json::from_value::<Limits>(json).is_err(), "{bad}");
+        }
     }
 }

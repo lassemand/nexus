@@ -1,0 +1,16 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "1000",
+      "unit": "MW"
+    },
+    {
+      "amount": "1001",
+      "unit": "MW"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "1 GW in the title, 1001 MW in the lead; 3.45 MW and 3.6 MW are turbine ratings"
+}

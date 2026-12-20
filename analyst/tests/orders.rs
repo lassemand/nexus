@@ -3,8 +3,9 @@
 //!
 //! Each fixture is `<company>-<id>.release.json` (title, text, MFN language
 //! tag, listing currency, taken from MFN's public feed) and
-//! `<company>-<id>.expected.json` (kind, the accepted values, whether the
-//! release states the order's value, and whether it is in the holdout third,
+//! `<company>-<id>.expected.json` (kind, the accepted values, each a number
+//! and a unit, a currency or `MW` (NEX-364), whether the release states the
+//! order's value, and whether it is in the holdout third,
 //! chosen by SHA-256 of the news id before the rules were tuned).
 //!
 //! Asserted: no value is wrong (a value the parser returns is one of the
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use analyst::orders::{parse_order, Currency, Money, OrderInput, OrderKind, Parsed};
+use analyst::orders::{parse_order, Currency, OrderInput, OrderKind, Parsed, Quantity, Unit};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_decimal::Decimal;
@@ -37,7 +38,8 @@ struct Release {
 #[derive(Deserialize)]
 struct ExpectedValue {
     amount: String,
-    currency: String,
+    #[serde(alias = "currency")]
+    unit: String,
 }
 
 #[derive(Deserialize)]
@@ -94,13 +96,13 @@ fn parse(release: &Release) -> Parsed {
     })
 }
 
-fn accepted(expected: &Expected) -> Vec<Money> {
+fn accepted(expected: &Expected) -> Vec<Quantity> {
     expected
         .values
         .iter()
-        .map(|v| Money {
+        .map(|v| Quantity {
             amount: Decimal::from_str(&v.amount).expect("expected amount"),
-            currency: Currency::new(&v.currency).expect("expected currency"),
+            unit: Unit::parse(&v.unit).expect("expected unit"),
         })
         .collect()
 }
@@ -149,7 +151,7 @@ fn describe(parsed: &Parsed) -> String {
         Parsed::Order(order) => {
             let value = order
                 .value
-                .map(|m| format!("{} {}", m.amount.normalize(), m.currency))
+                .map(|m| format!("{} {}", m.amount.normalize(), m.unit))
                 .unwrap_or_else(|| {
                     format!(
                         "no value ({})",
@@ -186,10 +188,10 @@ fn evaluate(fixture: &Fixture, parsed: &Parsed, tally: &mut Tally) -> bool {
                 "{}: read {} {}, accepted {:?}",
                 fixture.name,
                 value.amount.normalize(),
-                value.currency,
+                value.unit,
                 accepted
                     .iter()
-                    .map(|m| format!("{} {}", m.amount.normalize(), m.currency))
+                    .map(|m| format!("{} {}", m.amount.normalize(), m.unit))
                     .collect::<Vec<_>>()
             ));
             ok = false;
@@ -282,6 +284,27 @@ fn the_accuracy_set_covers_every_kind_and_language() {
         );
     }
     assert!(kinds.get("option").copied().unwrap_or(0) >= 1, "{kinds:?}");
+}
+
+/// A value read in the wrong unit, or of the wrong size, fails: the 113 MW
+/// order is accepted as 113 MW only.
+#[test]
+fn a_wrong_value_in_mw_fails() {
+    let mut fixture = fixtures()
+        .into_iter()
+        .find(|f| f.name == "vestas-wind-systems-f792ca08")
+        .expect("the 113 MW fixture");
+    let parsed = parse(&fixture.release);
+    assert!(evaluate(&fixture, &parsed, &mut Tally::default()));
+    for wrong in [("4.2", "MW"), ("113", "DKK")] {
+        fixture.expected.values = vec![ExpectedValue {
+            amount: wrong.0.to_owned(),
+            unit: wrong.1.to_owned(),
+        }];
+        let mut tally = Tally::default();
+        assert!(!evaluate(&fixture, &parsed, &mut tally), "{wrong:?}");
+        assert_eq!(tally.wrong_values.len(), 1);
+    }
 }
 
 fn twenty_kb_release() -> (String, String) {

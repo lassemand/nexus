@@ -394,7 +394,9 @@ enum OrdersAction {
 
     /// Set the owner's own limits; they win over the agent's.
     ///
-    /// Amounts in whole units of the currency: 50m, 1.2bn, 500k or 50000000.
+    /// In a currency (--unit SEK; amounts in whole units: 50m, 1.2bn, 500k or
+    /// 50000000), or in MW (--unit MW --min-value 300) for a company whose
+    /// orders state a capacity rather than a value.
     Set {
         /// Ticker of an enabled company.
         ticker: String,
@@ -403,13 +405,13 @@ enum OrdersAction {
         #[arg(long)]
         mic: Option<String>,
 
-        /// Buy on a firm order of at least this value, e.g. 50m.
+        /// Buy on a firm order of at least this value, e.g. 50m (or 300 with --unit MW).
         #[arg(long)]
         min_value: String,
 
-        /// The ISO currency of the amounts, e.g. SEK.
-        #[arg(long)]
-        currency: String,
+        /// The unit of the limits: an ISO currency, e.g. SEK, or MW.
+        #[arg(long, alias = "currency")]
+        unit: String,
 
         /// Buy on a framework agreement of at least this value; without it, never.
         #[arg(long)]
@@ -1398,7 +1400,7 @@ async fn cmd_orders(action: OrdersAction, common: AnalystCommon) -> Result<()> {
                 ticker,
                 mic,
                 min_value,
-                currency,
+                unit,
                 min_framework_value,
                 hold,
                 reason,
@@ -1407,7 +1409,7 @@ async fn cmd_orders(action: OrdersAction, common: AnalystCommon) -> Result<()> {
                 let args = orders::SetArgs {
                     min_value,
                     min_framework_value,
-                    currency,
+                    unit,
                     hold,
                     reason,
                 };
@@ -1802,7 +1804,7 @@ mod tests {
             action:
                 OrdersAction::Set {
                     min_value,
-                    currency,
+                    unit,
                     min_framework_value,
                     hold,
                     ..
@@ -1826,7 +1828,7 @@ mod tests {
         else {
             panic!("not orders set")
         };
-        assert_eq!((min_value.as_str(), currency.as_str()), ("50m", "SEK"));
+        assert_eq!((min_value.as_str(), unit.as_str()), ("50m", "SEK"));
         assert_eq!(min_framework_value.as_deref(), Some("1.2bn"));
         assert_eq!(hold.as_deref(), Some("90m"));
         assert_eq!(common.context, "orbstack");
@@ -1848,6 +1850,15 @@ mod tests {
             &["orders", "list", "--all"],
             &["orders", "show", "<A>", "--json"],
             &["orders", "unset", "<A>", "--mic", "XSTO"],
+            &[
+                "orders",
+                "set",
+                "<A>",
+                "--min-value",
+                "300MW",
+                "--unit",
+                "MW",
+            ],
         ] {
             assert!(parse(ok).is_ok(), "{ok:?}");
         }

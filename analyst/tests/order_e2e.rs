@@ -25,7 +25,7 @@ use analyst::orders::live::{
 use analyst::orders::runs::{OrderRun, OrderRuns};
 use analyst::orders::setup::OrderLimitScheduler;
 use analyst::orders::upload::UploadState;
-use analyst::orders::Currency;
+use analyst::orders::{Currency, Unit};
 use analyst::release::Receipt;
 use analyst::scheduler::{LaunchError, LaunchInfo};
 use analyst::{
@@ -366,7 +366,7 @@ fn recorded(fixture: &str, news_id: &str, ticker: &str, at: DateTime<Utc>) -> Or
 
 async fn decision_row(pool: &PgPool, news_id: &str) -> sqlx::postgres::PgRow {
     sqlx::query(
-        "SELECT decision, reason, kind, value_amount, value_currency, limit_value, converted_value,
+        "SELECT decision, reason, kind, value_amount, value_unit, limit_value, converted_value,
                 fx_rate, limit_version_id, parse_reason, language_version_of, url, evidence
          FROM order_decisions WHERE news_id = $1",
     )
@@ -518,7 +518,7 @@ async fn recorded_announcements_are_decided_stored_and_traded_to_the_close(pool:
         Some(bbb_version)
     );
     let eur = decision_row(&pool, "eur").await;
-    assert_eq!(eur.get::<String, _>("value_currency"), "EUR");
+    assert_eq!(eur.get::<String, _>("value_unit"), "EUR");
     assert_eq!(eur.get::<Decimal, _>("value_amount"), dec("7700000"));
     assert_eq!(eur.get::<Decimal, _>("fx_rate"), dec("11.50"));
     assert_eq!(
@@ -792,13 +792,13 @@ async fn later_announcements_prices_and_limit_versions_change_nothing_earlier(po
             "AAA",
             "XSTO",
             analyst::orders::limits::ProposedLimits {
-                limits: analyst::orders::decide::Limits {
-                    currency: Currency::SEK,
-                    min_firm_value: dec("50000000"),
-                    min_framework_value: None,
-                    hold_minutes: 60,
-                    fx_rates: Vec::new(),
-                },
+                limits: analyst::orders::decide::Limits::new(
+                    Unit::Currency(Currency::SEK),
+                    dec("50000000"),
+                    None,
+                    60,
+                    Vec::new(),
+                ),
                 rationale: "a newer version".into(),
                 sources: Vec::new(),
                 proposed_by: Some("owner".into()),

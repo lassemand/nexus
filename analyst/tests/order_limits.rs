@@ -14,6 +14,7 @@ use analyst::orders::limits::{
     CompanyState, OrderError, OrderLimits, OrderSettings, ProposedLimits,
 };
 use analyst::orders::Currency;
+use analyst::orders::Unit;
 use analyst::testrun::bars::{Bar, BarSource, Bars, BarsError, PriceKind};
 use analyst::SessionsCache;
 use async_trait::async_trait;
@@ -167,13 +168,13 @@ async fn six_orders(w: &World) {
 
 fn limits(min_msek: &str) -> ProposedLimits {
     ProposedLimits {
-        limits: Limits {
-            currency: Currency::SEK,
-            min_firm_value: dec(min_msek) * Decimal::from(1_000_000),
-            min_framework_value: None,
-            hold_minutes: 120,
-            fx_rates: Vec::new(),
-        },
+        limits: Limits::new(
+            Unit::Currency(Currency::SEK),
+            dec(min_msek) * Decimal::from(1_000_000),
+            None,
+            120,
+            Vec::new(),
+        ),
         rationale: "orders above 20 MSEK moved the share".into(),
         sources: vec!["https://example.com/annual-report".into()],
         proposed_by: Some("test".into()),
@@ -753,7 +754,7 @@ async fn the_admin_api(pool: PgPool) {
     assert_eq!(decisions, serde_json::json!({"decisions": []}));
     sqlx::query(
         "INSERT INTO order_decisions (news_id, ticker, exchange_mic, published_at, received_at,
-             decided_at, decision, kind, value_amount, value_currency, limit_value,
+             decided_at, decision, kind, value_amount, value_unit, limit_value,
              converted_value, fx_rate)
          VALUES ('d1', 'AAA', 'XSTO', $1, $1, $1, 'buy', 'firm', 12345678901234.5678, 'EUR',
                  50000000, 135802467913580.2458, 11.0000000001)",
@@ -906,4 +907,147 @@ async fn nothing_from_before_a_no_limits_answer_is_restored(pool: PgPool) {
     let restored = orders.remove_override("AAA", "XSTO").await.expect("remove");
     assert!(restored.is_none(), "{restored:?}");
     assert_eq!(active_count(&w).await, 0);
+}
+
+/// A turbine order of `mw` MW on 2026-03-`day`, moving `pct` that day.
+async fn order_in_mw(w: &World, id: &str, day: u32, mw: u32, pct: &str) {
+    announcement(
+        w,
+        id,
+        utc(2026, 3, day, 7, 0),
+        &format!("AAA erhåller order på {mw} MW i Tyskland"),
+        &format!("AAA har erhållit en fast order på {mw} MW med V150-4,2 MW turbiner."),
+        Some(pct),
+    )
+    .await;
+}
+
+/// Six turbine orders (68 to 600 MW) and the six money orders.
+async fn mw_orders(w: &World) {
+    for (day, mw, pct) in [
+        (10, 68, "-1"),
+        (11, 120, "1"),
+        (12, 250, "3"),
+        (13, 293, "4"),
+        (16, 400, "2"),
+        (17, 600, "5"),
+    ] {
+        order_in_mw(w, &format!("m{day}"), day, mw, pct).await;
+    }
+}
+
+fn limits_in_mw(min_mw: &str) -> ProposedLimits {
+    ProposedLimits {
+        limits: Limits::new(Unit::Mw, dec(min_mw), None, 120, Vec::new()),
+        rationale: "orders are stated in MW, not in money".into(),
+        sources: vec!["https://example.com/annual-report".into()],
+        proposed_by: Some("test".into()),
+    }
+}
+
+#[sqlx::test]
+async fn capacity_limits_are_stored_checked_and_read_back(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    mw_orders(&w).await;
+    let stored = orders
+        .propose("AAA", "XSTO", limits_in_mw("250"))
+        .await
+        .expect("propose");
+    assert_eq!(
+        stored.report.outcome,
+        Outcome::Passed,
+        "{:?}",
+        stored.report.failed()
+    );
+    assert_eq!(stored.report.orders_with_value, 12);
+    assert_eq!(stored.report.orders_bought, 4);
+    assert_eq!(stored.report.largest_order, Some(dec("600")));
+    assert_eq!(
+        stored.report.unconverted, 6,
+        "the six orders in SEK have no rate to MW"
+    );
+    assert!(stored
+        .report
+        .checks
+        .iter()
+        .any(|c| c.name == "min_firm_value_at_most_largest_order" && c.passed));
+    assert_eq!(
+        stored.version.limits,
+        Limits::new(Unit::Mw, dec("250"), None, 120, Vec::new())
+    );
+    let row: (String, Decimal) =
+        sqlx::query_as("SELECT unit, min_firm_value FROM order_limit_versions WHERE id = $1")
+            .bind(stored.version.id)
+            .fetch_one(&w.analyst)
+            .await
+            .expect("version row");
+    assert_eq!(row, ("MW".into(), dec("250")));
+    let active = orders.book().get("AAA", "XSTO").expect("active");
+    assert_eq!(
+        active.limits,
+        Limits::new(Unit::Mw, dec("250"), None, 120, Vec::new())
+    );
+
+    let history = orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("history");
+    let row = history
+        .rows
+        .iter()
+        .find(|r| r.news_id == "m13")
+        .expect("the 293 MW order");
+    assert_eq!(
+        row.value,
+        Some(analyst::orders::Quantity {
+            amount: dec("293"),
+            unit: analyst::orders::Unit::Mw
+        })
+    );
+
+    let too_high = orders
+        .propose("AAA", "XSTO", limits_in_mw("700"))
+        .await
+        .expect("propose");
+    assert_eq!(too_high.version.status, "rejected");
+    assert!(too_high
+        .report
+        .failed()
+        .iter()
+        .any(|c| c.name == "min_firm_value_at_most_largest_order"));
+}
+
+#[sqlx::test]
+async fn the_unit_is_a_currency_or_mw_without_rates(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    let set = orders
+        .set_override("AAA", "XSTO", limits_in_mw("300"))
+        .await
+        .expect("capacity override");
+    assert_eq!(set.version.status, "active");
+    for (unit, rates) in [
+        (
+            "MW",
+            r#"[{"from": "EUR", "rate": "11", "as_of": "2026-03-20", "source": "x"}]"#,
+        ),
+        ("GW", "[]"),
+        ("mw", "[]"),
+        ("kronor", "[]"),
+    ] {
+        let inserted = sqlx::query(
+            "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, unit,
+                 min_firm_value, hold_minutes, fx_rates, rationale, created_at, status,
+                 status_changed_at)
+             VALUES ('AAA', 'XSTO', 90, 'override', $1, 300, 120, $2::jsonb, 'r', now(),
+                     'rejected', now())",
+        )
+        .bind(unit)
+        .bind(rates)
+        .execute(&w.analyst)
+        .await;
+        assert!(inserted.is_err(), "{unit} with {rates} was stored");
+    }
+    let zero = orders.set_override("AAA", "XSTO", limits_in_mw("0")).await;
+    assert!(matches!(zero, Err(OrderError::OutOfRange(_))));
 }

@@ -246,6 +246,14 @@ trading announces an order at or above its limit (NEX-351; limits in `analyst/RE
 (`orders::parse_order`) reads the announcement and `orders::decide::decide` compares it with
 the company's active limits in memory. Nothing is traded for real.
 
+An order's size is one number with one unit: a currency, or `MW` for a company whose orders
+state a capacity rather than a value (a wind turbine maker's "1,089 MW order"; NEX-364). A
+company's limits are in one unit too, and an order is compared only in that unit (or converted
+between currencies with the limits' fixed rates). The code treats every unit alike; the setup
+agent chooses the unit and says why in its rationale, and the owner sets it with `nexus orders
+set --unit`. What counts as an order's capacity (never a turbine's rating, MWh, a running total
+or a service agreement): `analyst/README.md`, "Capacity".
+
 ```
 special.events (company_announcement, own group analyst-orders)
    ─► enabled? parse ─► decide with the limits in memory ─► hand off: entry quote read from the quote book
@@ -255,9 +263,9 @@ special.events (company_announcement, own group analyst-orders)
 
 | Situation | Decision | Trade |
 |---|---|---|
-| Value at or above the limit | `buy` | yes |
+| Value at or above the limit (in the limits' unit) | `buy` | yes |
 | Below the limit, or a kind never bought (`option`, `intent`, `negative`, a framework without its limit) | `no_buy` | shadow |
-| No readable or convertible value | `undetermined` | shadow |
+| No readable value, or none in the limits' unit or convertible to it (`no_fx_rate`) | `undetermined` | shadow |
 | An enabled company without active limits | `no_limits` | shadow, held for `HOLD` |
 | Published more than `MAX_RELEASE_AGE` before it was consumed | `stale` | none |
 | Another language version of an announcement already decided | `language_version` | none |
@@ -284,10 +292,11 @@ JSON document on stdout, progress on stderr). Everything is simulated: no comman
 |---|---|
 | `nexus orders enable <TICKER>... [--mic <MIC>]` | Enables the companies and queues each one's setup run. Every ticker is tried, one line each; exit 1 if any failed. |
 | `nexus orders disable <TICKER>... [--mic <MIC>]` | No new simulated trades; open ones finish. Same output and exit code. |
-| `nexus orders list [--all]` | The enabled companies (`--all`: also the disabled ones) with state, firm and framework limit, hold, age of the limits and who set them (`owner`, or `agent` with its run). |
-| `nexus orders show <TICKER> [--mic <MIC>]` | In plain words why it is (not) trading, then the active limits with the agent's reasons and sources, the newest version's checks (labelled in-sample), the past orders with their moves (20 newest; `--json` has all), the latest setup run and the latest decisions. |
+| `nexus orders list [--all]` | The enabled companies (`--all`: also the disabled ones) with state, firm and framework limit (an amount with its unit: a currency, or MW), hold, age of the limits and who set them (`owner`, or `agent` with its run). |
+| `nexus orders show <TICKER> [--mic <MIC>]` | In plain words why it is (not) trading, then the active limits (with their unit) with the agent's reasons and sources, the newest version's checks (labelled in-sample), the past orders with their value and unit, and moves (20 newest; `--json` has all), the latest setup run and the latest decisions. |
 | `nexus orders refresh <TICKER> [--mic <MIC>] [--no-follow]` | Queues a setup run (or follows the one already queued or running), prints its id and follows it every 5 s until it ends. Ctrl-C stops following, not the run; `--no-follow` returns at once. Exit 1 for a rejected, failed, timed-out or cancelled run. |
-| `nexus orders set <TICKER> --min-value 50m --currency <CUR> [--min-framework-value <AMOUNT>] [--hold 90m] [--reason <TEXT>]` | The owner's limits, which win over the agent's. The amounts are shown back in full first, then what the limits would have bought on the company's past orders (in-sample: the same history, no forecast), then they are set. |
+| `nexus orders set <TICKER> --min-value 50m --unit <CUR> [--min-framework-value <AMOUNT>] [--hold 90m] [--reason <TEXT>]` (`--currency` is the same as `--unit`) | The owner's limits, which win over the agent's. The amounts are shown back in full first, then what the limits would have bought on the company's past orders (in-sample: the same history, no forecast), then they are set. |
+| `nexus orders set <TICKER> --unit MW --min-value 300 [--min-framework-value 1000] [--hold 2h] [--reason <TEXT>]` | The same in MW (NEX-364), for a company whose orders state a capacity rather than a value. Every unit is handled alike: an order is compared in the limits' unit only, so an order stated in another unit is not bought (`undetermined`, `no_fx_rate`). |
 | `nexus orders unset <TICKER> [--mic <MIC>]` | Removes the owner's limits. The newest agent version that passed its checks while they were set applies again, else the one active before them, never one from before the agent's last "no limits". |
 
 A ticker listed on two exchanges needs `--mic`; the error names both. Amounts are whole units

@@ -16,10 +16,12 @@ use analyst::orders::live::{
     RecentDecision, Stored, Upgraded,
 };
 use analyst::orders::Currency;
+use analyst::orders::Unit;
 use analyst::quote_book::key;
 use analyst::release::Receipt;
 use analyst::{
-    NewTrade, Quote, QuoteError, TradeHandOff, TradeRunner, TradeSignal, TradeStatus, TradeStore,
+    Clock, NewTrade, Quote, QuoteError, TradeHandOff, TradeRunner, TradeSignal, TradeStatus,
+    TradeStore,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -125,13 +127,13 @@ fn limits() -> ActiveLimits {
         version_id: 7,
         version: 2,
         origin: "agent".into(),
-        limits: Limits {
-            currency: Currency::SEK,
-            min_firm_value: dec("20000000"),
-            min_framework_value: None,
-            hold_minutes: HOLD_MINUTES,
-            fx_rates: Vec::new(),
-        },
+        limits: Limits::new(
+            Unit::Currency(Currency::SEK),
+            dec("20000000"),
+            None,
+            HOLD_MINUTES,
+            Vec::new(),
+        ),
     }
 }
 
@@ -589,4 +591,80 @@ async fn changed_limits_apply_to_the_next_announcement_only() {
         "the open trade keeps its hold"
     );
     assert_eq!(trades[1].hold_minutes, Decimal::from(45));
+}
+
+fn mw_announcement(news: &str, mw: u32, at: DateTime<Utc>) -> OrderInput {
+    OrderInput {
+        title: format!("AAA erhåller order på {mw} MW i Tyskland"),
+        text: format!("AAA har erhållit en fast order på {mw} MW med V150-4,2 MW turbiner."),
+        ..announcement(news, "sv", Some(1), at, "XSTO")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn limits_in_mw_decide_on_the_megawatts_read() {
+    let at = sto(11, 10, 11, 0, 0);
+    let w = world(at, true, &["XSTO"], flat("99.50", "100.00"));
+    let mut active = limits();
+    active.limits = Limits::new(Unit::Mw, dec("250"), None, HOLD_MINUTES, Vec::new());
+    w.processor.book().set(
+        [(("AAA".to_owned(), "XSTO".to_owned()), active)]
+            .into_iter()
+            .collect(),
+        [(("AAA".to_owned(), "XSTO".to_owned()), Some(Currency::SEK))]
+            .into_iter()
+            .collect(),
+    );
+    for (news, input, expected) in [
+        ("big", mw_announcement("", 293, at), OrderDecision::Buy),
+        ("at", mw_announcement("", 250, at), OrderDecision::Buy),
+        ("small", mw_announcement("", 68, at), OrderDecision::NoBuy),
+        (
+            "money",
+            announcement("", "sv", Some(900), at, "XSTO"),
+            OrderDecision::Undetermined,
+        ),
+    ] {
+        tokio::time::advance(Duration::from_secs(180)).await;
+        let input = OrderInput {
+            news_id: news.into(),
+            published_at: w.rig.clock.now() - ChronoDuration::milliseconds(800),
+            ..input
+        };
+        assert_eq!(
+            process(&w, &input).await,
+            OrderProcessed::Decided(expected),
+            "{news}"
+        );
+    }
+    settle().await;
+    let rows = w.store.rows();
+    let row = |news: &str| {
+        rows.iter()
+            .map(|(_, d, _)| d)
+            .find(|d| d.news_id == news)
+            .expect("row")
+            .clone()
+    };
+    let big = row("big");
+    assert_eq!(
+        big.value,
+        Some(analyst::orders::Quantity {
+            amount: dec("293"),
+            unit: analyst::orders::Unit::Mw
+        })
+    );
+    assert_eq!(big.limit_value, Some(dec("250")));
+    assert_eq!(big.converted_value, Some(dec("293")));
+    assert_eq!(
+        big.evidence.as_deref(),
+        Some("AAA erhåller order på 293 MW i Tyskland")
+    );
+    assert_eq!(row("at").reason, "at_or_above_limit");
+    assert_eq!(row("small").reason, "below_limit");
+    assert_eq!(
+        row("money").reason,
+        "no_fx_rate",
+        "an order in SEK has no rate to MW"
+    );
 }

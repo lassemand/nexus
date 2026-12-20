@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "1380",
+      "unit": "MW"
+    }
+  ],
+  "stated_value": true,
+  "holdout": false,
+  "note": "1.38 GW in the title, 1,380 MW in the lead; the 15 MW turbine rating is not the order"
+}
