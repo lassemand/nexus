@@ -76,8 +76,14 @@ spec:
               name: image.repository
               tag: image.tag
         # analyst.prepImage is one "repository:tag" string (PREP_IMAGE).
+        # forceUpdate: no pod of the app runs this image (only the Jobs the
+        # analyst starts do), so without it the updater skips the image as
+        # "not in the application" and never bumps it (NEX-363). Write-back
+        # makes no commit when the value is already the newest tag.
         - alias: prep
           imageName: lmapwns/nexus-analyst-prep
+          commonUpdateSettings:
+            forceUpdate: true
           manifestTargets:
             helm:
               spec: analyst.prepImage
