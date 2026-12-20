@@ -133,12 +133,14 @@ This is a **test run**. The report below has in fact already been published; pre
       "key": "as in the kernel's KEYS and the Metric key",
       "label": "human name",
       "role": "primary",
+      "guidance": false,
       "why": "the mechanism: how a deviation from the expectation moves this share price",
       "expected": {"value": "123.4", "unit": "MSEK", "source": "consensus compiled by ...",
                    "source_url": "https://...", "source_date": "YYYY-MM-DD"},
       "located_by": "free text: how the kernel finds it"
     }
   ],
+  "no_guidance_reason": null,
   "decision_rule": "the rule in plain text",
   "languages": ["en", "sv"],
   "fixtures": [
@@ -161,6 +163,9 @@ This is a **test run**. The report below has in fact already been published; pre
 }
 ```
 
+   * `guidance` is `true` on the guidance metric (at least one, with role `primary`) and `false`
+     or absent on every other metric. `no_guidance_reason` is `null` when there is a guidance
+     metric, and one sentence when the company has no meaningful guidance: exactly one of the two.
    * `role` is `primary`, `secondary` or `context`. `expected` is required for `primary` and
      `secondary` (`source_url` may be left out); a `context` metric may have `null`. Drop a metric
      from `primary` or `secondary` when you found no figure you trust for it.
@@ -169,7 +174,10 @@ This is a **test run**. The report below has in fact already been published; pre
      and `lang` are those of the fixture's file name. `current` and `prior` are exact decimal
      strings, or `null` when the report has none (then `find` must leave that field out).
    * `decision_cases` are invented metrics and the decision your rule gives for them: at least 3,
-     with at least one `buy`, one `no_buy`, and one `abstain` because a metric is missing. `metrics`
+     with at least one `buy`, one `no_buy`, and one `abstain` because a metric is missing, plus,
+     with a guidance metric, a lowered guidance with a strong quarter (`no_buy`, a guidance
+     `veto`), a withdrawn guidance (`veto`) and missing guidance (the same decision as without the
+     metric, never `abstain` because of it). `metrics`
      is the array `decide` gets (`key`, `current`, `prior`, `unit`); `why` says which part of the
      rule applies.
    * `profile_facts_used` lists the `{section, key}` of every `input.json` `profile` fact you used to
@@ -190,6 +198,9 @@ This is a **test run**. The report below has in fact already been published; pre
     * **expectation**: every `primary` and `secondary` metric has `expected` with a decimal-string
       `value`, a `unit`, a `source` and a `source_date` (`YYYY-MM-DD`);
     * **lookahead**: no `expected.source_date` is after the date of `prep_started_at`;
+    * **guidance**: exactly one of a metric with `"guidance": true` and role `primary`, or a
+      non-empty `no_guidance_reason` (neither, or both, is rejected); every `guidance` flag is
+      `true`, `false` or absent; no fixture needs a value for it;
     * **find**: on each own-company fixture, `find` reports every expected key with that `current`
       and `prior`, equal as decimals (`1234.50` equals `1234.5`); an expected `null` must be absent;
     * **undeclared_key**: `find` reports no key missing from `metrics`;

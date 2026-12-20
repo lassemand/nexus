@@ -12,8 +12,9 @@ report, compiled to WASM, run once by the `analyst` service inside `wasmtime`
 when the release arrives, then kept for audit. The decision feeds a
 **simulated** trade.
 
-You edit `verdict/template` (crate `verdict-kernel`). The worked example is
-`verdict/kernels/sample` (crate `verdict-sample`) is the same skeleton. The SDK
+You edit `verdict/template` (crate `verdict-kernel`), a skeleton that reads
+nothing; `verdict/kernels/sample` (crate `verdict-sample`) is the same
+skeleton. The SDK
 (`verdict/sdk`) holds only the ABI, the types and a test and timing harness.
 
 ## The principle
@@ -27,7 +28,9 @@ whenever one is possible.
 
 **What you look for is yours too.** The SDK and the sample assume no language
 and read nothing: there is no standard list of metrics, labels or phrases, and
-no number or language handling. Which metrics matter for this company and
+no number or language handling. The one rule about what to read is the new
+guidance, when the company gives meaningful guidance (below); how you find and
+read it is still yours. Which metrics matter for this company and
 this report, and whether you find each one by a position (the third line), a
 phrase (`Net sales`), a value (a figure you expect near last year's), or
 something else, is your decision, taken from the company's previous reports.
@@ -74,7 +77,9 @@ pub fn decide(metrics: &[Metric]) -> Decided
   returned and nothing else: **never** the release text, and no other state.
   Apply your written decision rule and return
   `Decided::new(decision, reason, drivers)`. A metric the rule needs that is
-  missing, or has no figure, means `Decided::abstain(reason, drivers)`.
+  missing, or has no figure, means `Decided::abstain(reason, drivers)`, with
+  one exception: a missing guidance metric never makes the kernel abstain (see
+  "Guidance: a primary metric when it is meaningful").
 * **`decide` says what drove it.** `drivers` has one `Driver` per metric the
   rule used: `{key, expected, found, surprise, verdict, effect}`.
   `Driver::compare(key, expected, found, unit, band, higher_is_better)` fills
@@ -103,6 +108,8 @@ the share price**, from `kernel.json` alone. Every metric declares:
 
 * `role`: `primary` (it drives the decision; at least one), `secondary` (it can
   change the decision) or `context` (recorded, never decides).
+* `guidance`: `true` on the guidance metric (below), which is `primary`; leave
+  it out, or `false`, on every other metric.
 * `why`, for every `primary` and `secondary` metric: the **mechanism**, at least
   one sentence on how a deviation from the expectation moves this company's
   share price, not what the metric is.
@@ -120,8 +127,153 @@ the share price**, from `kernel.json` alone. Every metric declares:
   preparation's start (`prep_started_at`, UTC): a later one is look-ahead and
   rejects the kernel.
 
+`kernel.json` has **either** a guidance metric **or**, when the company has no
+meaningful guidance, a top-level `no_guidance_reason`: one sentence naming
+which case applies (`"pre-revenue; only guides on clinical milestones"`,
+`"no numeric guidance in the last four reports"`). Never both, never neither.
+
 `decide` cannot read `kernel.json`: write each expectation into the code as a
 constant, the same value as `expected.value`.
+
+## Guidance: a primary metric when it is meaningful
+
+The company's **new guidance** in the report (its own forecast, such as
+"revenue of SEK 540–640 million this year") often moves the share price more
+than the quarter itself. Three test runs turned on it: a `buy` on a better
+EBITDA while revenue guidance went from SEK 540–640 million to "the lower part
+of our SEK 540–600 million range" (−5.9%; the share fell 10% by the close),
+"the higher end of" a range that was not read, and a raised guidance ignored
+because the quarter was mixed.
+
+Not every company gives meaningful guidance: many give none, some only words,
+and pre-revenue companies usually guide only on milestones or cash runway.
+
+### When guidance is included
+
+Decide from your research before the cutoff (the earlier reports, the profile).
+The company has **meaningful guidance** when guidance like this is in force at
+the cutoff:
+
+* a **number or a range** (not only words such as "continued growth");
+* for a **financial figure**: revenue or sales, organic growth, EBIT/EBITDA or
+  their margin, earnings per share, order intake, or a comparable key figure
+  the company reports every period;
+* for the **current or next fiscal year, or a quarter**;
+* issued or confirmed in the **last 12 months**.
+
+It does **not** count:
+
+* no guidance at all, or only qualitative wording;
+* long-term targets ("an EBIT margin above 15% over time", "SEK 1.6 billion
+  by 2030");
+* non-financial or pre-revenue guidance: milestones, trial readouts, launch
+  dates, cash runway;
+* guidance on a figure the release does not report, so it cannot be checked.
+
+**If it is meaningful:** declare at least one guidance metric, with
+`"guidance": true` and role `primary`, for the figure the company guides on, as
+below. It needs a dated `expected` like every `primary` metric.
+
+**If not:** no guidance metric. Write `no_guidance_reason` in `kernel.json`, one
+sentence naming which case applies, for example `"pre-revenue; only guides on
+clinical milestones"` or `"no numeric guidance in the last four reports"`.
+
+The analyst rejects a kernel with neither, or with both (check `guidance`). It
+only reads the declared fields: it never judges whether the guidance is
+meaningful and never needs a fixture value for the guidance metric.
+
+### Reading the new guidance (`found`)
+
+Read the figures and the wording yourself, in the release's language (English,
+Swedish, Danish, Finnish, Norwegian), with the company's own phrases from its
+previous reports, and turn them into **one point**:
+
+| Wording | Point |
+| -- | -- |
+| "lower part / lower end of" the range | 25% into the range |
+| "around the middle / mid" | 50% |
+| "upper part / higher end / top end of" | 75% |
+| A range with no such wording | The midpoint |
+| A single figure, or "approximately X" | X |
+| "At least X", "above X", "more than X" | X |
+| "At most X", "below X" | X |
+| "Unchanged", "reiterated", "maintained" | The old point, so the change is 0 |
+
+A range written high to low (`SEK 600–540 million`) is read the same way: the
+low end is the smaller figure. All arithmetic is `Decimal`
+(`low + (high - low) * fraction`, `checked_*`), never `f64`.
+
+### What it is compared with (`expected`)
+
+* **Guidance for the same period as before** (a narrowed or moved range for
+  this year): `expected` is the point of the guidance in force before the
+  cutoff, read with the same table, with its source and date (the previous
+  report, or the release that last changed it). Example: 540–640 gives 590; the
+  new "lower part of our SEK 540–600 million range" gives 555; the change is
+  −5.93%.
+* **Guidance for a new period** (usually next year's guidance in a year-end
+  report): `found` is the growth, in `%`, from this year's actual figure, which
+  is in the same release, to the new point; `find` reads both and computes it.
+  `expected` is the growth that counts as neutral, from your research before
+  the cutoff. Without a better source, that is the growth of the last completed
+  year, from the previous annual report.
+* Compare with `Driver::compare`: the relative change in % for amounts (unit
+  `MSEK`, `MEUR`, ...), percentage points for margins and growth (unit `%`).
+  The band is `1` for an amount and `0.5` for a margin or growth.
+* Only guidance for a **fiscal year or a quarter** counts. Long-term targets
+  ("an EBIT margin above 15% over time", "SEK 1.6 billion by 2030") do not:
+  never read one as guidance.
+* The profile's `guidance` section (`in_force`), when it has one, is a source
+  for the guidance in force: verify it against the previous reports and cite it
+  as for any profile fact.
+
+### Effect on the decision
+
+| What was found | Effect |
+| -- | -- |
+| Guidance lowered by more than 1% (or 0.5 pp for a margin or growth) | `Veto`: no buy, however good the quarter |
+| Guidance **withdrawn** ("we withdraw our outlook", "no longer expect to reach") | `Veto` |
+| Guidance raised by more than the band | `SupportsBuy` |
+| Within the band, or explicitly unchanged | `None` |
+| No guidance statement found in the release | Recorded as `missing`, effect `None` |
+
+So a cut beyond the band, or a withdrawal, makes the decision `no_buy` whatever
+the other metrics say, and the reason names the guidance key
+(`"revenue_guidance cut by -5.93% against the previous guidance"`,
+`"revenue_guidance withdrawn"`).
+
+A **withdrawn** guidance has no point to report, and `decide` sees only the
+metrics: `find` returns the guidance metric **without** `current` and with
+`unit` `"withdrawn"`, and `decide` gives it `Driver::missing(key, expected,
+Effect::Veto)`. Read withdrawal only from the company's explicit wording.
+
+**Missing guidance never makes the kernel abstain.** It is the one exception to
+"a metric the rule needs that is missing means abstain": with no guidance
+statement in the release, the guidance driver is `missing` with effect `None`,
+and the rest of the rule decides exactly as without the metric.
+
+**Missing is missing, not unchanged.** When `find` cannot find or verify the
+guidance, it leaves the metric out: it never makes up a value, and never
+reports the old point unless the release says the guidance is unchanged. A
+misread then shows as `missing`, and the decision is the same as without the
+metric.
+
+### Testing it
+
+* Test the guidance metric against the company's previous reports that contain
+  guidance, in `check_fixtures` like every other metric, so the kernel is
+  shown to read the company's real wording; declare those values in
+  `fixtures`.
+* The `decision_cases` include a lowered guidance with an otherwise strong
+  quarter (`no_buy`, `Veto` from the guidance), a withdrawn guidance (`Veto`),
+  and missing guidance (the same decision as without the metric, never
+  `abstain` because of it).
+* Test the reading on the wording itself too, one case per phrase the company
+  uses: the previous guidance's own sentence gives its point (540–640 gives
+  590), the new wording gives the right point and change ("the lower part of
+  our SEK 540–600 million range" gives 555, −5.93%, a `Veto`), and a sentence
+  with an unrelated "maintain" or "unchanged" ("we maintain our cost focus")
+  gives no value, so an "unchanged" phrase must name the guidance.
 
 ## The company profile
 
@@ -133,7 +285,8 @@ company's upcoming reports and recent insider transactions), each with its `sour
 * Take the `watched_kpis` as your first list of candidate metrics and the reason the market watches each
   (that reason is raw material for the metric's `why`, the mechanism, which you must still state for **this**
   report and check against the company's previous reports).
-* Take `guidance` and the guidance and consensus context as where to begin on a metric's `expected`.
+* Take `guidance` and the guidance and consensus context as where to begin on a metric's `expected`, and
+  on the guidance in force that the guidance metric is compared with.
 * **Do not trust a fact blindly.** It is a lead with a source and a date. Verify it against the previous
   reports or a source of your own, and when an `expected` comes from a profile fact, cite that fact's own
   source and date as the expectation's `source` and `source_date` (the `lookahead` check still applies to it).
@@ -275,7 +428,10 @@ Keep these in mind whenever your lookup is broader than a fixed line:
   report**: `find` must return no `current` value for any of your keys.
 * `harness::assert_decisions` (or `check_decisions`) on `decide` with
   **invented metrics**: at least one case that gives `buy`, one `no_buy`, and
-  one `abstain` because a metric is missing. These are the `decision_cases` of
+  one `abstain` because a metric is missing, plus, with a guidance metric, the
+  three guidance cases (a cut with a strong quarter is `no_buy` with a guidance
+  `Veto`; a withdrawal is a `Veto`; missing guidance decides as without it,
+  never `abstain`). These are the `decision_cases` of
   `kernel.json`. They test that the code does what your rule says, not that
   the rule makes money.
 * `harness::assert_drivers` (or `check_drivers`) on the same cases: each gives
@@ -310,19 +466,23 @@ the scheduler gives you another attempt with the failures listed:
    `context` metric is checked the same way.
 6. **lookahead**: no `expected.source_date` is after the date of the
    preparation's start (for a test run, the run's cutoff).
-7. **find**: on each own-company fixture, `verdict_find` reports every expected
+7. **guidance**: `kernel.json` has exactly one of a metric with
+   `"guidance": true` and role `primary`, or a non-empty `no_guidance_reason`
+   (neither, or both, is rejected); every `guidance` flag is `true`, `false`
+   or absent. No fixture needs a value for it.
+8. **find**: on each own-company fixture, `verdict_find` reports every expected
    `key`, and its `current` and `prior` equal the expected ones as decimals
    (`1234.50` equals `1234.5`). An expected `null` means the field must be absent.
-8. **undeclared_key**: `find` reports no key that is not in `kernel.json`'s
+9. **undeclared_key**: `find` reports no key that is not in `kernel.json`'s
    `metrics`.
-9. **foreign**: on the other company's fixture (`foreign: true`), `find`
+10. **foreign**: on the other company's fixture (`foreign: true`), `find`
    returns no `current` value for any declared key.
-10. **decide**: for each `decision_cases` entry, `verdict_decide(metrics)`
+11. **decide**: for each `decision_cases` entry, `verdict_decide(metrics)`
    returns `expected_decision`.
-11. **drivers**: for each `decision_cases` entry, the result has at least one
+12. **drivers**: for each `decision_cases` entry, the result has at least one
    driver, every driver's key is a declared metric, a `context` driver has
    effect `none`, and the `reason` names the key of a driver.
-12. **consistency**: `verdict_run` on each own-company fixture returns the same
+13. **consistency**: `verdict_run` on each own-company fixture returns the same
    metrics as `verdict_find`.
 
 ## Corpus
