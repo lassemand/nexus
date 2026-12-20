@@ -49,8 +49,6 @@ const TOP_LEVEL: &[&str] = &[
 ];
 const LIMITS_FIELDS: &[&str] = &[
     "unit",
-    "min_firm_capacity_mw",
-    "min_framework_capacity_mw",
     "currency",
     "min_firm_value",
     "min_framework_value",
@@ -146,44 +144,34 @@ pub fn shape_problems(body: &Value) -> Vec<String> {
             problems.push("limits".to_owned());
         }
         problems.extend(unknown(limits, LIMITS_FIELDS, "limits."));
-        let unit = match limits.get("unit") {
-            None | Some(Value::Null) => Some(LimitUnit::Money),
-            Some(unit) => unit.as_str().and_then(LimitUnit::parse),
-        };
-        let (required, foreign): (&[&str], &[&str]) = match unit {
-            Some(LimitUnit::Money) => (
-                &["currency", "min_firm_value"],
-                &["min_firm_capacity_mw", "min_framework_capacity_mw"],
-            ),
-            Some(LimitUnit::CapacityMw) => (
-                &["min_firm_capacity_mw"],
-                &[
-                    "currency",
-                    "min_firm_value",
-                    "min_framework_value",
-                    "fx_rates",
-                ],
-            ),
-            None => {
+        let unit = match (limits.get("unit"), limits.get("currency")) {
+            (Some(_), Some(_)) => {
+                problems.push("limits.currency".to_owned());
+                None
+            }
+            (Some(unit), None) | (None, Some(unit)) => {
+                let parsed = unit.as_str().and_then(LimitUnit::parse);
+                if parsed.is_none() {
+                    problems.push("limits.unit".to_owned());
+                }
+                parsed
+            }
+            (None, None) => {
                 problems.push("limits.unit".to_owned());
-                (&[], &[])
+                None
             }
         };
-        for field in required
-            .iter()
-            .chain(&["hold_minutes", "rationale", "sources"])
-        {
-            if limits.get(*field).is_none() {
+        for field in ["min_firm_value", "hold_minutes", "rationale", "sources"] {
+            if limits.get(field).is_none() {
                 problems.push(format!("limits.{field}"));
             }
         }
-        for field in foreign {
-            if limits
-                .get(*field)
-                .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
-            {
-                problems.push(format!("limits.{field}"));
-            }
+        let rates = limits
+            .get("fx_rates")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if unit == Some(LimitUnit::Mw) && rates > 0 {
+            problems.push("limits.fx_rates".to_owned());
         }
         if let Some(rates) = limits.get("fx_rates").and_then(Value::as_array) {
             for (i, rate) in rates.iter().enumerate() {
@@ -522,46 +510,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capacity_limits_have_their_own_fields() {
-        let capacity = json!({
-            "limits": {"unit": "capacity_mw", "min_firm_capacity_mw": "250", "hold_minutes": 60,
+    fn the_unit_is_a_currency_or_mw() {
+        let mw = json!({
+            "limits": {"unit": "MW", "min_firm_value": "250", "hold_minutes": 60,
                        "rationale": "orders are stated in MW", "sources": ["x"]}
         });
-        assert_eq!(shape_problems(&capacity), Vec::<String>::new());
-        let mixed = json!({
-            "limits": {"unit": "capacity_mw", "currency": "DKK", "min_firm_capacity_mw": "250",
-                       "min_firm_value": "1", "hold_minutes": 60, "rationale": "r",
-                       "sources": ["x"]}
+        assert_eq!(shape_problems(&mw), Vec::<String>::new());
+        let old = json!({
+            "limits": {"currency": "SEK", "min_firm_value": "1", "hold_minutes": 60,
+                       "rationale": "r", "sources": ["x"]}
         });
-        let problems = shape_problems(&mixed);
-        assert!(
-            problems.contains(&"limits.currency".to_owned()),
-            "{problems:?}"
-        );
-        assert!(
-            problems.contains(&"limits.min_firm_value".to_owned()),
-            "{problems:?}"
-        );
-        let missing = json!({
-            "limits": {"unit": "capacity_mw", "hold_minutes": 60, "rationale": "r",
-                       "sources": ["x"]}
-        });
-        assert_eq!(
-            shape_problems(&missing),
-            vec!["limits.min_firm_capacity_mw".to_owned()]
-        );
-        let money_with_mw = json!({
-            "limits": {"currency": "DKK", "min_firm_value": "1", "min_firm_capacity_mw": "250",
+        assert_eq!(shape_problems(&old), Vec::<String>::new());
+        let both = json!({
+            "limits": {"unit": "MW", "currency": "DKK", "min_firm_value": "250",
                        "hold_minutes": 60, "rationale": "r", "sources": ["x"]}
         });
-        assert_eq!(
-            shape_problems(&money_with_mw),
-            vec!["limits.min_firm_capacity_mw".to_owned()]
-        );
-        let bad_unit = json!({
-            "limits": {"unit": "gw", "hold_minutes": 60, "rationale": "r", "sources": ["x"]}
+        assert_eq!(shape_problems(&both), vec!["limits.currency".to_owned()]);
+        let rates = json!({
+            "limits": {"unit": "MW", "min_firm_value": "250", "hold_minutes": 60,
+                       "fx_rates": [{"from": "EUR", "rate": "1", "as_of": "2026-12-01", "source": "x"}],
+                       "rationale": "r", "sources": ["x"]}
         });
-        assert_eq!(shape_problems(&bad_unit), vec!["limits.unit".to_owned()]);
+        assert_eq!(shape_problems(&rates), vec!["limits.fx_rates".to_owned()]);
+        for bad in [json!("GW"), json!("mw"), json!(5)] {
+            let body = json!({
+                "limits": {"unit": bad, "min_firm_value": "250", "hold_minutes": 60,
+                           "rationale": "r", "sources": ["x"]}
+            });
+            assert_eq!(
+                shape_problems(&body),
+                vec!["limits.unit".to_owned()],
+                "{bad}"
+            );
+        }
     }
 
     #[test]

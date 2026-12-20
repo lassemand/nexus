@@ -30,7 +30,7 @@ use sqlx::{PgPool, Row};
 use telemetry::trace::OpenTelemetrySpanExt;
 use tracing::{error, info, info_span, warn, Instrument, Span};
 
-use super::decide::{decide, Decision, FxRate, LimitSize, LimitUnit};
+use super::decide::{decide, Decision, FxRate, LimitUnit};
 use super::limits::{ActiveLimits, LimitsBook};
 use super::money::{Currency, Money};
 use super::parse::{parse_order, NoCapacity, NoValue, OrderInput as ParseInput, OrderKind, Parsed};
@@ -215,11 +215,10 @@ pub struct NewOrderDecision {
     pub evidence: Option<String>,
     /// The limits applied.
     pub limits: Option<ActiveLimits>,
-    /// The limit the value was compared with (money limits).
+    /// The limit the order was compared with, in the limits' unit.
     pub limit_value: Option<Decimal>,
-    /// The limit the capacity was compared with (capacity limits).
-    pub limit_capacity_mw: Option<Decimal>,
-    /// The value in the limits' currency.
+    /// The order's size in the limits' unit: its value converted to their
+    /// currency, or its capacity for limits in MW.
     pub converted_value: Option<Decimal>,
     /// The fixed rate used for the conversion.
     pub fx_rate: Option<FxRate>,
@@ -232,14 +231,14 @@ pub struct NewOrderDecision {
 impl NewOrderDecision {
     /// The unit of the limits applied.
     pub fn limit_unit(&self) -> Option<LimitUnit> {
-        self.limits.as_ref().map(|l| l.limits.unit())
+        self.limits.as_ref().map(|l| l.limits.unit)
     }
 
     /// The parser's reason stored in `parse_reason`: why there is no
     /// capacity under capacity limits, else why there is no value.
     pub fn parse_reason_code(&self) -> Option<&'static str> {
         match self.limit_unit() {
-            Some(LimitUnit::CapacityMw) => self.capacity_reason.map(|r| r.as_str()),
+            Some(LimitUnit::Mw) => self.capacity_reason.map(|r| r.as_str()),
             _ => self.parse_reason.map(|r| r.as_str()),
         }
     }
@@ -248,16 +247,15 @@ impl NewOrderDecision {
     /// capacity under capacity limits, else its value.
     pub fn size_read(&self) -> bool {
         match self.limit_unit() {
-            Some(LimitUnit::CapacityMw) => self.capacity_mw.is_some(),
+            Some(LimitUnit::Mw) => self.capacity_mw.is_some(),
             _ => self.value.is_some(),
         }
     }
 
-    fn limit_currency(&self) -> Option<String> {
+    fn limit_unit_code(&self) -> Option<String> {
         self.limits
             .as_ref()
-            .and_then(|l| l.limits.currency())
-            .map(|c| c.as_str().to_owned())
+            .map(|l| l.limits.unit.as_str().to_owned())
     }
 }
 
@@ -348,11 +346,10 @@ impl PgOrderStore {
 const INSERT_DECISION: &str = "INSERT INTO order_decisions
      (news_id, ticker, exchange_mic, lang, title, published_at, received_at, decided_at, decision,
       reason, kind, value_amount, value_currency, parse_reason, evidence, limit_version_id,
-      limit_version, limit_currency, limit_value, converted_value, fx_rate, fx_rate_as_of,
-      fx_rate_source, hold_minutes, language_version_of, trace_id, url, capacity_mw, limit_unit,
-      limit_capacity_mw)
+      limit_version, limit_unit, limit_value, converted_value, fx_rate, fx_rate_as_of,
+      fx_rate_source, hold_minutes, language_version_of, trace_id, url, capacity_mw)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
-             $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
+             $20, $21, $22, $23, $24, $25, $26, $27, $28)
      ON CONFLICT (news_id) DO NOTHING RETURNING id";
 
 fn bind_decision<'q>(
@@ -379,7 +376,7 @@ fn bind_decision<'q>(
         .bind(&d.evidence)
         .bind(d.limits.as_ref().map(|l| l.version_id))
         .bind(d.limits.as_ref().map(|l| l.version))
-        .bind(d.limit_currency())
+        .bind(d.limit_unit_code())
         .bind(d.limit_value)
         .bind(d.converted_value)
         .bind(d.fx_rate.as_ref().map(|r| r.rate))
@@ -390,8 +387,6 @@ fn bind_decision<'q>(
         .bind(&d.trace_id)
         .bind(&d.url)
         .bind(d.capacity_mw)
-        .bind(d.limit_unit().map(|u| u.as_str()))
-        .bind(d.limit_capacity_mw)
 }
 
 #[async_trait]
@@ -438,11 +433,10 @@ impl OrderStore for PgOrderStore {
             sqlx::query(
                 "UPDATE order_decisions SET decision = $2, reason = $3, kind = $4,
                      value_amount = $5, value_currency = $6, parse_reason = $7, evidence = $8,
-                     limit_version_id = $9, limit_version = $10, limit_currency = $11,
+                     limit_version_id = $9, limit_version = $10, limit_unit = $11,
                      limit_value = $12, converted_value = $13, fx_rate = $14, fx_rate_as_of = $15,
                      fx_rate_source = $16, upgraded_from = decision, upgraded_at = $17,
-                     upgraded_by = $18, capacity_mw = $19, limit_unit = $20,
-                     limit_capacity_mw = $21
+                     upgraded_by = $18, capacity_mw = $19
                  WHERE id = $1",
             )
             .bind(first)
@@ -455,7 +449,7 @@ impl OrderStore for PgOrderStore {
             .bind(&d.evidence)
             .bind(d.limits.as_ref().map(|l| l.version_id))
             .bind(d.limits.as_ref().map(|l| l.version))
-            .bind(d.limit_currency())
+            .bind(d.limit_unit_code())
             .bind(d.limit_value)
             .bind(d.converted_value)
             .bind(d.fx_rate.as_ref().map(|r| r.rate))
@@ -464,8 +458,6 @@ impl OrderStore for PgOrderStore {
             .bind(d.decided_at)
             .bind(&version.news_id)
             .bind(d.capacity_mw)
-            .bind(d.limit_unit().map(|u| u.as_str()))
-            .bind(d.limit_capacity_mw)
             .execute(&mut *tx)
             .await?;
             sqlx::query(
@@ -864,7 +856,6 @@ impl OrderProcessor {
             evidence: order.evidence.clone(),
             limits: limits.clone(),
             limit_value: None,
-            limit_capacity_mw: None,
             converted_value: None,
             fx_rate: None,
             hold_minutes: Some(default_hold),
@@ -876,24 +867,16 @@ impl OrderProcessor {
         } else if let Some(active) = &limits {
             let l = &active.limits;
             let decision = decide(l, &parsed);
-            let limit = l.limit_for(order.kind);
-            match &l.size {
-                LimitSize::Money(money) => {
-                    new.limit_value = limit;
-                    new.converted_value = order.value.and_then(|v| l.convert(v));
+            new.limit_value = l.limit_for(order.kind);
+            new.converted_value = l.size_of(order).ok();
+            match l.unit {
+                LimitUnit::Currency(currency) => {
                     new.fx_rate = order
                         .value
-                        .filter(|v| v.currency != money.currency)
-                        .and_then(|v| {
-                            money
-                                .fx_rates
-                                .iter()
-                                .find(|r| r.from == v.currency)
-                                .cloned()
-                        });
+                        .filter(|v| v.currency != currency)
+                        .and_then(|v| l.fx_rates.iter().find(|r| r.from == v.currency).cloned());
                 }
-                LimitSize::CapacityMw(_) => {
-                    new.limit_capacity_mw = limit;
+                LimitUnit::Mw => {
                     new.evidence = order.capacity_evidence.clone();
                 }
             }

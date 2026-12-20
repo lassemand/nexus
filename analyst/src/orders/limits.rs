@@ -14,14 +14,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use model::session::Day;
-use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use tracing::{info, warn};
 
 use super::checks::{check, check_ranges, CheckReport, CheckSettings, MoveBasis};
-use super::decide::{FxRate, LimitSize, LimitUnit, Limits};
+use super::decide::{FxRate, LimitUnit, Limits};
 use super::history::{assemble, History, PostMove, PostMoves};
 use super::money::Currency;
 use crate::calendar::SessionsCache;
@@ -296,43 +295,23 @@ pub struct OrderLimits {
 }
 
 const VERSION_COLUMNS: &str =
-    "id, ticker, exchange_mic, version, origin, unit, currency, min_firm_value, \
-     min_framework_value, min_firm_capacity_mw, min_framework_capacity_mw, hold_minutes, \
-     fx_rates, rationale, sources, proposed_by, created_at, status, status_changed_at";
+    "id, ticker, exchange_mic, version, origin, unit, min_firm_value, min_framework_value, \
+     hold_minutes, fx_rates, rationale, sources, proposed_by, created_at, status, \
+     status_changed_at";
 
 fn version_of(row: &sqlx::postgres::PgRow) -> Result<Version, sqlx::Error> {
-    let decode = |what: String| sqlx::Error::Decode(what.into());
     let unit: String = row.try_get("unit")?;
+    let fx: Value = row.try_get("fx_rates")?;
+    let fx_rates: Vec<FxRate> =
+        serde_json::from_value(fx).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
     let hold: i32 = row.try_get("hold_minutes")?;
-    let hold_minutes = u32::try_from(hold).unwrap_or(0);
-    let limits = match LimitUnit::parse(&unit) {
-        Some(LimitUnit::Money) => {
-            let currency: Option<String> = row.try_get("currency")?;
-            let currency = currency.unwrap_or_default();
-            let fx: Value = row.try_get("fx_rates")?;
-            let fx_rates: Vec<FxRate> =
-                serde_json::from_value(fx).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
-            let min_firm_value: Option<Decimal> = row.try_get("min_firm_value")?;
-            Limits::money(
-                Currency::new(&currency)
-                    .ok_or_else(|| decode(format!("bad currency {currency}")))?,
-                min_firm_value
-                    .ok_or_else(|| decode("money limits without min_firm_value".into()))?,
-                row.try_get("min_framework_value")?,
-                hold_minutes,
-                fx_rates,
-            )
-        }
-        Some(LimitUnit::CapacityMw) => {
-            let min_firm: Option<Decimal> = row.try_get("min_firm_capacity_mw")?;
-            Limits::capacity(
-                min_firm
-                    .ok_or_else(|| decode("capacity limits without min_firm_capacity_mw".into()))?,
-                row.try_get("min_framework_capacity_mw")?,
-                hold_minutes,
-            )
-        }
-        None => return Err(decode(format!("bad limit unit {unit}"))),
+    let limits = Limits {
+        unit: LimitUnit::parse(&unit)
+            .ok_or_else(|| sqlx::Error::Decode(format!("bad limit unit {unit}").into()))?,
+        min_firm_value: row.try_get("min_firm_value")?,
+        min_framework_value: row.try_get("min_framework_value")?,
+        hold_minutes: u32::try_from(hold).unwrap_or(0),
+        fx_rates,
     };
     Ok(Version {
         id: row.try_get("id")?,
@@ -490,8 +469,7 @@ impl OrderLimits {
                         'limit_value', d.limit_value::text,
                         'converted_value', d.converted_value::text,
                         'fx_rate', d.fx_rate::text,
-                        'capacity_mw', d.capacity_mw::text,
-                        'limit_capacity_mw', d.limit_capacity_mw::text)
+                        'capacity_mw', d.capacity_mw::text)
              FROM order_decisions d
              WHERE d.ticker = $1 AND d.exchange_mic = $2
              ORDER BY d.published_at DESC, d.id DESC LIMIT $3",
@@ -1138,37 +1116,28 @@ impl OrderLimits {
         .fetch_one(&mut *tx)
         .await?;
         let limits = &proposed.limits;
-        let (money, capacity) = match &limits.size {
-            LimitSize::Money(m) => (Some(m), None),
-            LimitSize::CapacityMw(c) => (None, Some(c)),
-        };
         let row = sqlx::query(&format!(
             "INSERT INTO order_limit_versions
-                 (ticker, exchange_mic, version, origin, currency, min_firm_value,
+                 (ticker, exchange_mic, version, origin, unit, min_firm_value,
                   min_framework_value, hold_minutes, fx_rates, rationale, sources, proposed_by,
-                  created_at, status, status_changed_at, unit, min_firm_capacity_mw,
-                  min_framework_capacity_mw)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $13, $15, $16,
-                     $17)
+                  created_at, status, status_changed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $13)
              RETURNING {VERSION_COLUMNS}"
         ))
         .bind(ticker)
         .bind(exchange_mic)
         .bind(next)
         .bind(origin.as_str())
-        .bind(limits.currency().map(|c| c.as_str().to_owned()))
-        .bind(money.map(|m| m.min_firm_value))
-        .bind(money.and_then(|m| m.min_framework_value))
+        .bind(limits.unit.as_str().to_owned())
+        .bind(limits.min_firm_value)
+        .bind(limits.min_framework_value)
         .bind(i32::try_from(limits.hold_minutes).unwrap_or(i32::MAX))
-        .bind(serde_json::to_value(limits.fx_rates()).unwrap_or(Value::Null))
+        .bind(serde_json::to_value(&limits.fx_rates).unwrap_or(Value::Null))
         .bind(&proposed.rationale)
         .bind(serde_json::to_value(&proposed.sources).unwrap_or(Value::Null))
         .bind(&proposed.proposed_by)
         .bind(now)
         .bind(status)
-        .bind(limits.unit().as_str())
-        .bind(capacity.map(|c| c.min_firm_capacity_mw))
-        .bind(capacity.and_then(|c| c.min_framework_capacity_mw))
         .fetch_one(&mut *tx)
         .await?;
         let version = version_of(&row)?;
@@ -1470,34 +1439,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proposed_capacity_limits_read_flat_json() {
+    fn proposed_limits_take_a_currency_or_mw_as_unit() {
         let proposed: ProposedLimits = serde_json::from_value(serde_json::json!({
-            "unit": "capacity_mw",
-            "min_firm_capacity_mw": "300",
+            "unit": "MW",
+            "min_firm_value": "300",
             "hold_minutes": 120,
             "rationale": "orders are stated in MW",
             "sources": ["owner"]
         }))
-        .expect("capacity limits");
+        .expect("limits in MW");
         assert_eq!(
             proposed.limits,
             Limits::capacity(Decimal::from(300), None, 120)
         );
         let json = serde_json::to_value(&proposed).expect("json");
-        assert_eq!(json["unit"], "capacity_mw");
-        assert_eq!(json["min_firm_capacity_mw"], "300");
+        assert_eq!(json["unit"], "MW");
+        assert_eq!(json["min_firm_value"], "300");
         assert_eq!(json["rationale"], "orders are stated in MW");
         let money: ProposedLimits = serde_json::from_value(serde_json::json!({
             "currency": "SEK", "min_firm_value": "20000000", "hold_minutes": 120,
             "rationale": "r", "sources": []
         }))
-        .expect("money limits without a unit");
-        assert_eq!(money.limits.unit(), LimitUnit::Money);
-        assert!(serde_json::from_value::<ProposedLimits>(serde_json::json!({
-            "unit": "capacity_mw", "currency": "DKK", "min_firm_capacity_mw": "300",
-            "hold_minutes": 120, "rationale": "r"
-        }))
-        .is_err());
+        .expect("an old proposal with currency");
+        assert_eq!(money.limits.unit, LimitUnit::Currency(Currency::SEK));
     }
 
     fn version(status: &str, origin: &str) -> Version {

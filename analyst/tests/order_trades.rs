@@ -570,9 +570,7 @@ async fn changed_limits_apply_to_the_next_announcement_only() {
     process(&w, &announcement("n1", "sv", Some(25), at, "XSTO")).await;
     let mut changed = limits();
     changed.limits.hold_minutes = 45;
-    if let analyst::orders::decide::LimitSize::Money(money) = &mut changed.limits.size {
-        money.min_firm_value = dec("30000000");
-    }
+    changed.limits.min_firm_value = dec("30000000");
     w.processor.book().set(
         [(("AAA".to_owned(), "XSTO".to_owned()), changed)]
             .into_iter()
@@ -650,10 +648,12 @@ async fn capacity_limits_decide_on_the_megawatts_read() {
     };
     let big = row("big");
     assert_eq!(big.capacity_mw, Some(dec("293")));
-    assert_eq!(big.limit_capacity_mw, Some(dec("250")));
-    assert_eq!(big.limit_value, None);
-    assert_eq!(big.converted_value, None);
-    assert_eq!(big.limit_unit().map(|u| u.as_str()), Some("capacity_mw"));
+    assert_eq!(big.limit_value, Some(dec("250")));
+    assert_eq!(big.converted_value, Some(dec("293")));
+    assert_eq!(
+        big.limit_unit().map(|u| u.to_string()).as_deref(),
+        Some("MW")
+    );
     assert_eq!(
         big.evidence.as_deref(),
         Some("AAA erhåller order på 293 MW i Tyskland")

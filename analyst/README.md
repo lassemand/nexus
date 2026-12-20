@@ -936,21 +936,16 @@ company disables it (`disabled_reason = 'unregistered'`): at once through the
 `company.tickers` consumer (`ProfileTriggers::unregister`, when profile runs are on) and, in any
 case, through a sweep every minute that disables enabled companies signal no longer has.
 
-**Limits.** One version (`order_limit_versions`) is in one `unit` (NEX-364):
-
-* `money` (every version before NEX-364): `currency`, `min_firm_value` (buy a `firm` order
-  at least this big), `min_framework_value` (the same for `framework`, or null: never) and
-  `fx_rates` (below);
-* `capacity_mw`: `min_firm_capacity_mw` and `min_framework_capacity_mw` (or null), compared
-  with the capacity the parser read, for a company whose orders state MW rather than a value
-  (a wind turbine maker). It has no currency and no rates.
-
-A check constraint keeps the shape (`order_limit_versions_unit_shape`), and the JSON is flat
-(`unit`, `money` when absent, then the unit's own fields; the mix is refused). Both units have
-`hold_minutes` (trading minutes, capped at the session close, so 480 in practice
-means "until the close"), `fx_rates` (fixed rates from other order currencies to `currency`,
-each `{from, rate, as_of, source}`: nexus has no exchange-rate source), `rationale` and
-`sources`. `option`, `intent` and `negative` orders are never bought.
+**Limits.** One version (`order_limit_versions`) holds `unit` (an ISO currency code, normally the
+company's reporting currency, or `MW`, NEX-364), `min_firm_value` (buy a `firm` order at least
+this big, in `unit`), `min_framework_value` (the same for `framework`, or null: never),
+`hold_minutes` (trading minutes, capped at the session close, so 480 in practice means "until
+the close"), `fx_rates` (fixed rates from other order currencies to `unit`, each `{from, rate,
+as_of, source}`: nexus has no exchange-rate source; none for `MW`, a check constraint keeps it
+so), `rationale` and `sources`. Limits in `MW` are for a company whose orders state a capacity
+rather than a value (a wind turbine maker): they are compared with the capacity the parser read.
+The unit was the `currency` column before NEX-364; existing versions keep their currency as their
+unit, and an upload or override that still names it `currency` is read the same. `option`, `intent` and `negative` orders are never bought.
 
 **The decision** is one pure function, `orders::decide::decide(limits, parsed) -> Buy {value} |
 NoBuy {reason} | Undetermined {reason}`, used by the checks and the live path. A value exactly
@@ -958,7 +953,7 @@ at the limit is a buy. `NoBuy` reasons: `not_an_order`, `kind_not_bought`,
 `framework_not_bought`, `below_limit`. `Undetermined`: `no_value` (the parser's reason) and
 `no_fx_rate` (the order is in a currency the version has no rate for), and, for limits in MW,
 `no_capacity` (the parser read no capacity: an order stating only a value is never bought by
-capacity limits, nor a capacity by money limits). A capacity exactly at the limit is a buy.
+limits in MW, nor a capacity by limits in a currency). A capacity exactly at the limit is a buy.
 `Buy {value}` is the order's size in the limits' unit.
 
 **History.** One row per past order announcement of the company (signal's `special_events`,
@@ -987,11 +982,10 @@ are settings:
 | `mean_move` | their mean move is above ... (percent) | `ORDER_MIN_MEAN_MOVE_PCT` (0) |
 | `median_move` | their median move is above ... | `ORDER_MIN_MEDIAN_MOVE_PCT` (0) |
 | `min_firm_value_positive`, `min_framework_value_positive` | above 0 | |
-| `min_firm_value_at_most_largest_order` | no more than the largest past order (in the limits' currency) | |
-| `min_firm_capacity_positive`, `min_framework_capacity_positive`, `min_firm_capacity_at_most_largest_order` | the same for limits in MW (instead of the three above) | |
+| `min_firm_value_at_most_largest_order` | no more than the largest past order (in the limits' unit) | |
 | `hold_minutes_range` | from ... to ... | `ORDER_HOLD_MIN_MINUTES` (5), `ORDER_HOLD_MAX_MINUTES` (480) |
 | `hold_minutes_with_bars` | only for a hold other than `HOLD`: past orders with minute bars at least ... | `ORDER_MIN_BAR_ORDERS` (5) |
-| `fx_rates` | positive, one per currency, dated at most ... before today; money only | `ORDER_FX_MAX_AGE` (`7d`) |
+| `fx_rates` | positive, one per currency, dated at most ... before today; none for `MW` | `ORDER_FX_MAX_AGE` (`7d`) |
 
 The moves are the minute-bar moves at the hold's horizon (the close for a hold of
 `ORDER_HOLD_MAX_MINUTES` or more, else the longest of 5, 15, 30, 60, 120 minutes not longer
@@ -1044,10 +1038,9 @@ known limits and counts `analyst_order_limits_reload_failures_total`.
   latest check, and the history as of now (cached minute moves only); 404 if never enabled.
 * `POST /orders/companies/<ticker>/<mic>/enable` and `.../disable`: 200 `{"enabled", "changed"}`;
   enable gives 422 for a company that is not registered.
-* `PUT /orders/companies/<ticker>/<mic>/override` with `{"currency", "min_firm_value",
-  "min_framework_value", "hold_minutes", "fx_rates", "rationale", "sources"}`, or for limits in
-  MW `{"unit": "capacity_mw", "min_firm_capacity_mw", "min_framework_capacity_mw",
-  "hold_minutes", "rationale", "sources"}` (amounts as decimal strings; 400 for a mix): 201 with the version and its checks; 422 with the failed range checks; 409
+* `PUT /orders/companies/<ticker>/<mic>/override` with `{"unit", "min_firm_value",
+  "min_framework_value", "hold_minutes", "fx_rates", "rationale", "sources"}` (`unit` a currency
+  or `MW`, also read as `currency`; amounts as decimal strings): 201 with the version and its checks; 422 with the failed range checks; 409
   when the company is not enabled.
 * `DELETE /orders/companies/<ticker>/<mic>/override`: 200 with the restored agent version, if
   any; 404 without an active override.
@@ -1058,9 +1051,8 @@ known limits and counts `analyst_order_limits_reload_failures_total`.
 * `GET /orders/runs/<id>`: one order-limit run; 404 for an unknown id.
 * `GET /orders/companies/<ticker>/<mic>/decisions?limit=`: its newest live order decisions
   (default 10, at most 100).
-* `POST /orders/companies/<ticker>/<mic>/check` with limits (`{currency, min_firm_value,
-  min_framework_value?, hold_minutes, fx_rates?}` or `{unit: "capacity_mw",
-  min_firm_capacity_mw, min_framework_capacity_mw?, hold_minutes}`): the checks against the history as of now,
+* `POST /orders/companies/<ticker>/<mic>/check` with limits (`{unit, min_firm_value,
+  min_framework_value?, hold_minutes, fx_rates?}`): the checks against the history as of now,
   stored nowhere: what the limits would have bought, in-sample (`nexus orders set` shows it);
   422 for a company that is not registered.
 * `GET /orders/listings/<ticker>`: the registered listings of a ticker, case-insensitive
@@ -1139,7 +1131,7 @@ Exactly one of:
 
 | Body | Answer |
 |---|---|
-| `{"limits": {currency, min_firm_value, min_framework_value?, hold_minutes, fx_rates?, rationale, sources}}`, or in MW `{"limits": {unit: "capacity_mw", min_firm_capacity_mw, min_framework_capacity_mw?, hold_minutes, rationale, sources}}` (`unit` defaults to `money`; a capacity field with money limits, or a currency, value or rate with capacity limits, is a 400 naming the fields) | The checks of "Order limits" run. Passed: 201 `{"status", "version", "checks"}`, the run `succeeded` (`active`, or `held` under the owner's override). Failed: 422 `{"status": "failed_checks", "outcome", "failed": [{check, expected, actual}], "uploads_left"}` and the run keeps running; the third failed upload answers `"status": "rejected"` and ends the run `rejected`. The active limits never change on a failed upload. |
+| `{"limits": {unit, min_firm_value, min_framework_value?, hold_minutes, fx_rates?, rationale, sources}}` (`unit` a currency or `MW`; `currency` from an older prep image is read as `unit`, both at once is a 400, and so are fixed rates with `MW`) | The checks of "Order limits" run. Passed: 201 `{"status", "version", "checks"}`, the run `succeeded` (`active`, or `held` under the owner's override). Failed: 422 `{"status": "failed_checks", "outcome", "failed": [{check, expected, actual}], "uploads_left"}` and the run keeps running; the third failed upload answers `"status": "rejected"` and ends the run `rejected`. The active limits never change on a failed upload. |
 | `{"no_limits": "<reason>"}` | 201; the run ends `no_limits`, a success. The company's active and held agent versions (and its newest agent version if an override superseded it, so removing the override restores nothing) become `withdrawn`, the reason is kept on the company (`declined_at`, `declined_reason`) and its state is `declined` until a newer version. An owner's override stays active. |
 | `{"abort": "<reason>"}` | 200 `{"status": "aborted", "retry"}`; the run `failed` and is retried. With `failure_reason: "rate_limited"` (and optionally `rate_limit_resets_at`) it starts the shared pause and goes back to the queue without using an attempt. |
 
@@ -1204,9 +1196,9 @@ company without active limits), `stale` (published more than `MAX_RELEASE_AGE` b
 consumed; no trade) and `language_version` (below; no trade). Not an order: no row, only
 counted. Each row stores the announcement (news id, title, release URL, language, publish,
 receipt and decision times), what the parser read (kind, value, capacity in MW, parser reason,
-evidence sentence), the comparison (limit version, `limit_unit`, the limit applied: `limit_value`
-in money or `limit_capacity_mw`, the converted value, the fixed rate with its date and source,
-the hold), the reason code and the trace id. A redelivered announcement gives no
+evidence sentence), the comparison (limit version, `limit_unit` (a currency or `MW`; it was
+`limit_currency`), the limit applied, the order's size in that unit (`converted_value`: its
+converted value, or its capacity), the fixed rate with its date and source, the hold), the reason code and the trace id. A redelivered announcement gives no
 second decision or trade: the news ids of the last 24 h are kept in memory (read back from the
 table at startup), and the table's unique news id stops the write (the trade, waiting for its
 row, is then never created).

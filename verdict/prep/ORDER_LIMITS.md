@@ -58,12 +58,12 @@ company), say so: that is a good answer, not a failure.
 ## Money or capacity
 
 Limits are in one **unit**. Most companies state an order's value, and their
-limits are in **money** (`currency`, `min_firm_value`). Some companies never
-state a value but always state a **capacity**: a wind turbine maker announces
-"a 300 MW order", not its price. For such a company you may propose limits in
-**capacity** (`"unit": "capacity_mw"`, `min_firm_capacity_mw`): every order is
-then compared by the MW it states and never by its value, and an order without
-a readable capacity is not bought. Choose capacity only when the history shows
+limits are in a **currency** (`"unit": "SEK"`). Some companies never state a
+value but always state a **capacity**: a wind turbine maker announces "a 300 MW
+order", not its price. For such a company you may propose limits in **MW**
+(`"unit": "MW"`, with `min_firm_value` in MW): every order is then compared by
+the MW it states and never by its value, and an order without a readable
+capacity is not bought. Choose capacity only when the history shows
 that the company's orders state MW (`capacity` is filled and `value` mostly
 null), and judge the limit the same way, against the company's size: its
 annual deliveries or order intake in MW, or its revenue per MW. Say in the
@@ -78,7 +78,7 @@ Write exactly one of these files in this directory.
 ```json
 {
   "limits": {
-    "currency": "SEK",
+    "unit": "SEK",
     "min_firm_value": "40000000",
     "min_framework_value": null,
     "hold_minutes": 120,
@@ -91,11 +91,10 @@ Write exactly one of these files in this directory.
 }
 ```
 
-- `unit`: `money` (the default when left out) or `capacity_mw`.
-- `currency`: the currency of the limits, normally the company's reporting
-  currency (ISO code). Money only.
-- `min_firm_value`: buy on a `firm` order of at least this value, in
-  `currency`, as a decimal string of whole units (not thousands or millions).
+- `unit`: the unit of the limits: normally the company's reporting currency
+  (ISO code), or `MW` (see "Money or capacity").
+- `min_firm_value`: buy on a `firm` order of at least this value, in `unit`,
+  as a decimal string of whole units (not thousands or millions; MW for `MW`).
 - `min_framework_value`: the same for `framework` agreements, or `null` to
   never buy on one (the usual choice: a framework has no committed volume).
   Options, letters of intent and negative news are never bought.
@@ -103,13 +102,9 @@ Write exactly one of these files in this directory.
   `hold_min_minutes` and `hold_max_minutes`; the position is closed at the
   session close at the latest. Use the `moves` to choose it.
 - `fx_rates`: fixed rates from other currencies the company's orders come in to
-  `currency` (units of `currency` per one unit of `from`), with the date and
-  where you read it. An order in a currency without a rate is never bought.
-  Money only.
-- `min_firm_capacity_mw` and `min_framework_capacity_mw` (or `null`): the same
-  limits in MW, as decimal strings, for `"unit": "capacity_mw"`. Capacity
-  limits take no `currency`, `min_firm_value`, `min_framework_value` or
-  `fx_rates`: the service refuses the mix.
+  `unit` (units of `unit` per one unit of `from`), with the date and where you
+  read it. An order in a currency without a rate is never bought. Leave it
+  empty for `MW`: the service refuses rates there.
 - `rationale`: why these values, in a few sentences: the unit and why, revenue,
   backlog, normal order size, what the history shows. Say that the check
   numbers are in-sample.
@@ -122,14 +117,14 @@ usable link. The company is then not traded until a later run finds one.
 `abort.json`: `{"abort": "<reason>"}` only when you cannot work at all (the
 input is unusable). Not for "no link": that is `no_limits.json`.
 
-Capacity limits look like this:
+Limits in MW look like this:
 
 ```json
 {
   "limits": {
-    "unit": "capacity_mw",
-    "min_firm_capacity_mw": "300",
-    "min_framework_capacity_mw": null,
+    "unit": "MW",
+    "min_firm_value": "300",
+    "min_framework_value": null,
     "hold_minutes": 120,
     "rationale": "The company states MW, never a value, in its order announcements ...",
     "sources": ["https://... annual report 2025, p. 4"]

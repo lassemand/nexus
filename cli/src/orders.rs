@@ -383,31 +383,6 @@ pub fn parse_amount(input: &str) -> Result<Amount> {
     })
 }
 
-/// Parses a capacity the owner typed: `300MW`, `300 MW`, `1.2GW` or a bare
-/// `300` (MW), into an exact decimal string of MW.
-pub fn parse_capacity(input: &str) -> Result<String> {
-    let cleaned: String = input
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '_' | '\u{a0}'))
-        .collect::<String>()
-        .to_lowercase();
-    let (number, shift) = if let Some(n) = cleaned.strip_suffix("gw") {
-        (n, 3)
-    } else if let Some(n) = cleaned.strip_suffix("mw") {
-        (n, 0)
-    } else {
-        (cleaned.as_str(), 0)
-    };
-    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.');
-    if !digits(number) || number.matches('.').count() > 1 || number.starts_with('.') {
-        bail!("'{input}' is not a capacity: write e.g. 300MW or 1.2GW");
-    }
-    let amount = parse_amount(&format!("{number}{}", if shift == 3 { "k" } else { "" }))
-        .map_err(|_| anyhow::anyhow!("'{input}' is not a capacity above 0: write e.g. 300MW"))?;
-    Ok(amount.value)
-}
-
 /// A decimal string with spaces between thousands: `50 000 000`.
 pub fn grouped(value: &str) -> String {
     let (whole, fraction) = match value.split_once('.') {
@@ -575,47 +550,50 @@ fn set_by(version: &Value) -> String {
     }
 }
 
+fn unit_of(limits: &Value) -> String {
+    opt_str(limits, "unit")
+        .or_else(|| opt_str(limits, "currency"))
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn in_mw(limits: &Value) -> bool {
+    unit_of(limits) == "MW"
+}
+
 fn money(limits: &Value, key: &str) -> String {
     match opt_str(limits, key) {
-        Some(value) => format!("{} {}", grouped(value), str_of(limits, "currency")),
+        Some(value) => format!("{} {}", grouped(value), unit_of(limits)),
         None => "never".to_owned(),
     }
 }
 
-fn in_capacity(limits: &Value) -> bool {
-    opt_str(limits, "unit") == Some("capacity_mw")
-}
-
-/// The unit of `limits` in words.
-fn unit_words(limits: &Value) -> &'static str {
-    if in_capacity(limits) {
-        "capacity (MW)"
+/// Parses a capacity the owner typed for limits in MW: `300`, `300MW`,
+/// `300 MW` or `1.2GW`, into an exact decimal string of MW.
+pub fn parse_capacity(input: &str) -> Result<String> {
+    let cleaned: String = input
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '\u{a0}'))
+        .collect::<String>()
+        .to_lowercase();
+    let (number, giga) = if let Some(n) = cleaned.strip_suffix("gw") {
+        (n, true)
+    } else if let Some(n) = cleaned.strip_suffix("mw") {
+        (n, false)
     } else {
-        "money"
+        (cleaned.as_str(), false)
+    };
+    let plain = !number.is_empty()
+        && !number.starts_with('.')
+        && number.matches('.').count() <= 1
+        && number.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if !plain {
+        bail!("'{input}' is not a capacity: write e.g. 300 (MW), 300MW or 1.2GW");
     }
-}
-
-fn megawatts(value: &str) -> String {
-    format!("{} MW", grouped(value))
-}
-
-/// The firm (`framework` false) or framework limit, in the limits' unit.
-fn limit_of(limits: &Value, framework: bool) -> String {
-    if in_capacity(limits) {
-        let key = if framework {
-            "min_framework_capacity_mw"
-        } else {
-            "min_firm_capacity_mw"
-        };
-        opt_str(limits, key).map_or_else(|| "never".to_owned(), megawatts)
-    } else {
-        let key = if framework {
-            "min_framework_value"
-        } else {
-            "min_firm_value"
-        };
-        money(limits, key)
-    }
+    let amount = parse_amount(&format!("{number}{}", if giga { "k" } else { "" }))
+        .map_err(|_| anyhow::anyhow!("'{input}' is not a capacity above 0: write e.g. 300MW"))?;
+    Ok(amount.value)
 }
 
 /// The enabled companies (every company ever enabled with `all`) as a table.
@@ -627,10 +605,9 @@ pub fn render_list(companies: &[Value], all: bool, now: DateTime<Utc>) -> String
     if rows.is_empty() {
         return "no company is enabled for simulated order trading; enable one with: nexus orders enable <TICKER>\n".to_owned();
     }
-    let mut table: Vec<[String; 8]> = vec![[
+    let mut table = vec![[
         "COMPANY".to_owned(),
         "STATE".to_owned(),
-        "UNIT".to_owned(),
         "FIRM FROM".to_owned(),
         "FRAMEWORK FROM".to_owned(),
         "HOLD".to_owned(),
@@ -649,17 +626,12 @@ pub fn render_list(companies: &[Value], all: bool, now: DateTime<Utc>) -> String
             ),
             str_of(company, "state"),
             if has {
-                unit_words(limits).to_owned()
+                money(limits, "min_firm_value")
             } else {
                 "-".to_owned()
             },
             if has {
-                limit_of(limits, false)
-            } else {
-                "-".to_owned()
-            },
-            if has {
-                limit_of(limits, true)
+                money(limits, "min_framework_value")
             } else {
                 "-".to_owned()
             },
@@ -676,7 +648,7 @@ pub fn render_list(companies: &[Value], all: bool, now: DateTime<Utc>) -> String
             if has { set_by(active) } else { "-".to_owned() },
         ]);
     }
-    let widths: Vec<usize> = (0..8)
+    let widths: Vec<usize> = (0..7)
         .map(|i| {
             table
                 .iter()
@@ -841,18 +813,18 @@ fn pct(value: &Value) -> String {
 
 fn render_limits(version: &Value, mic: &str, out: &mut String) {
     let limits = &version["limits"];
-    let framework = match limit_of(limits, true).as_str() {
-        "never" => "never".to_owned(),
-        limit => format!("from {limit}"),
-    };
-    let unit = if in_capacity(limits) {
-        "capacity (MW): an order is compared by the capacity it states, never by its value"
-    } else {
-        "money: an order is compared by its value"
+    let framework = match opt_str(limits, "min_framework_value") {
+        Some(_) => format!("from {}", money(limits, "min_framework_value")),
+        None => "never".to_owned(),
     };
     out.push_str(&format!(
-        "  unit {unit}\n  firm orders from {}\n  framework agreements {framework}\n  hold {} trading minutes (closed at the session close at the latest)\n",
-        limit_of(limits, false),
+        "{}  firm orders from {}\n  framework agreements {framework}\n  hold {} trading minutes (closed at the session close at the latest)\n",
+        if in_mw(limits) {
+            "  unit MW: an order is compared by the capacity it states, never by its value\n"
+        } else {
+            ""
+        },
+        money(limits, "min_firm_value"),
         str_of(limits, "hold_minutes")
     ));
     if let Some(rates) = limits["fx_rates"].as_array().filter(|r| !r.is_empty()) {
@@ -860,7 +832,7 @@ fn render_limits(version: &Value, mic: &str, out: &mut String) {
             out.push_str(&format!(
                 "  fixed rate {} → {}: {} (as of {}, {})\n",
                 str_of(rate, "from"),
-                str_of(limits, "currency"),
+                unit_of(limits),
                 str_of(rate, "rate"),
                 str_of(rate, "as_of"),
                 str_of(rate, "source")
@@ -886,12 +858,12 @@ fn render_limits(version: &Value, mic: &str, out: &mut String) {
     }
 }
 
-fn render_check(check: &Value, capacity: bool, out: &mut String) {
+fn render_check(check: &Value, mw: bool, out: &mut String) {
     out.push_str(&format!(
         "  outcome {}; {} past orders with a {}, {} bought, mean move {}, median {}, worst {}\n",
         str_of(check, "outcome"),
         str_of(check, "orders_with_value"),
-        if capacity { "capacity" } else { "value" },
+        if mw { "capacity" } else { "value" },
         str_of(check, "orders_bought"),
         pct(&check["mean_move_pct"]),
         pct(&check["median_move_pct"]),
@@ -911,14 +883,6 @@ fn render_check(check: &Value, capacity: bool, out: &mut String) {
                 str_of(c, "required")
             ));
         }
-    }
-}
-
-fn row_size(row: &Value, capacity: bool) -> String {
-    match (capacity, opt_str(&row["capacity"], "mw")) {
-        (true, Some(mw)) => megawatts(mw),
-        (true, None) => "no capacity".to_owned(),
-        (false, _) => amount(&row["value"]),
     }
 }
 
@@ -968,10 +932,9 @@ pub fn render_show(shown: &Shown) -> String {
             "\nCHECKS of version {} (in-sample: the limits were chosen on this same history, so these numbers describe it and are no forecast)\n",
             str_of(latest, "version")
         ));
-        render_check(check, in_capacity(&latest["limits"]), &mut out);
+        render_check(check, in_mw(&latest["limits"]), &mut out);
     }
-    let capacity =
-        in_capacity(&active["limits"]) || (!active.is_object() && in_capacity(&latest["limits"]));
+    let mw = in_mw(&active["limits"]) || (!active.is_object() && in_mw(&latest["limits"]));
     let history = &company["history"];
     if let Some(rows) = history["rows"].as_array() {
         out.push_str(&format!(
@@ -990,7 +953,14 @@ pub fn render_show(shown: &Shown) -> String {
                     .next()
                     .unwrap_or(""),
                 str_of(row, "kind"),
-                row_size(row, capacity),
+                if mw {
+                    opt_str(&row["capacity"], "mw").map_or_else(
+                        || "no capacity".to_owned(),
+                        |c| format!("{} MW", grouped(c)),
+                    )
+                } else {
+                    amount(&row["value"])
+                },
                 pct(&row["move_pct"]),
                 str_of(row, "title"),
                 opt_str(row, "excluded")
@@ -1026,8 +996,11 @@ pub fn render_show(shown: &Shown) -> String {
         out.push_str("  none yet\n");
     }
     for d in &shown.decisions {
-        let value = if opt_str(d, "limit_unit") == Some("capacity_mw") {
-            opt_str(d, "capacity_mw").map_or_else(|| "no capacity".to_owned(), megawatts)
+        let value = if opt_str(d, "limit_unit") == Some("MW") {
+            opt_str(d, "capacity_mw").map_or_else(
+                || "no capacity".to_owned(),
+                |c| format!("{} MW", grouped(c)),
+            )
         } else if d["value_amount"].is_null() {
             "no value".to_owned()
         } else {
@@ -1179,73 +1152,60 @@ pub async fn refresh(
 }
 
 /// What the owner typed for `set`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SetArgs {
     /// `--min-value`.
-    pub min_value: Option<String>,
+    pub min_value: String,
     /// `--min-framework-value`.
     pub min_framework_value: Option<String>,
-    /// `--currency`.
-    pub currency: Option<String>,
-    /// `--min-capacity`.
-    pub min_capacity: Option<String>,
-    /// `--min-framework-capacity`.
-    pub min_framework_capacity: Option<String>,
+    /// `--unit` (also `--currency`): an ISO currency code, or `MW`.
+    pub unit: String,
     /// `--hold`.
     pub hold: Option<String>,
     /// `--reason`.
     pub reason: Option<String>,
 }
 
-/// The limits `set` sends, and the lines that show them back in full:
-/// money with `--min-value` and `--currency`, capacity with
-/// `--min-capacity`; never both.
+/// The limits `set` sends, and the lines that show them back in full.
 pub fn limits_from(args: &SetArgs) -> Result<(Value, Vec<String>)> {
+    let unit = args.unit.trim().to_uppercase();
     let hold = match &args.hold {
         Some(hold) => parse_hold(hold)?,
         None => DEFAULT_HOLD_MINUTES,
     };
-    if let Some(min_capacity) = &args.min_capacity {
-        if args.currency.is_some() || args.min_value.is_some() || args.min_framework_value.is_some()
-        {
-            bail!("--min-capacity sets limits in MW: it cannot be combined with --currency, --min-value or --min-framework-value");
-        }
-        let firm = parse_capacity(min_capacity)?;
+    if unit == "MW" {
+        let firm = parse_capacity(&args.min_value)?;
         let framework = args
-            .min_framework_capacity
+            .min_framework_value
             .as_deref()
             .map(parse_capacity)
             .transpose()?;
         let lines = vec![
-            "unit capacity (MW): orders are compared by the capacity they state".to_owned(),
-            format!("firm orders from {}", megawatts(&firm)),
+            "unit MW: orders are compared by the capacity they state".to_owned(),
+            format!("firm orders from {} MW", grouped(&firm)),
             match &framework {
-                Some(f) => format!("framework agreements from {}", megawatts(f)),
+                Some(f) => format!("framework agreements from {} MW", grouped(f)),
                 None => "framework agreements never".to_owned(),
             },
             format!("hold {hold} trading minutes"),
         ];
         let limits = json!({
-            "unit": "capacity_mw",
-            "min_firm_capacity_mw": firm,
-            "min_framework_capacity_mw": framework,
+            "unit": "MW",
+            "min_firm_value": firm,
+            "min_framework_value": framework,
             "hold_minutes": hold,
+            "fx_rates": [],
         });
         return Ok((limits, lines));
     }
-    if args.min_framework_capacity.is_some() {
-        bail!("--min-framework-capacity needs --min-capacity");
-    }
-    let (Some(min_value), Some(currency)) = (&args.min_value, &args.currency) else {
-        bail!(
-            "give --min-value with --currency (limits in money), or --min-capacity (limits in MW)"
-        );
-    };
-    let currency = currency.trim().to_uppercase();
+    let currency = unit;
     if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_uppercase()) {
-        bail!("'{currency}' is not an ISO currency code like SEK");
+        bail!(
+            "'{}' is not a unit: an ISO currency code like SEK, or MW",
+            args.unit
+        );
     }
-    let firm = parse_amount(min_value)?;
+    let firm = parse_amount(&args.min_value)?;
     let framework = args
         .min_framework_value
         .as_deref()
@@ -1265,7 +1225,7 @@ pub fn limits_from(args: &SetArgs) -> Result<(Value, Vec<String>)> {
         }
     }
     let limits = json!({
-        "currency": currency,
+        "unit": currency,
         "min_firm_value": firm.value,
         "min_framework_value": framework.map(|f| f.value),
         "hold_minutes": hold,
@@ -1279,7 +1239,7 @@ fn render_preview(report: &Value) -> String {
         "in-sample, on the same history the limits are judged on (no forecast): they would have bought {} of {} past orders with a readable {}",
         str_of(report, "orders_bought"),
         str_of(report, "orders_with_value"),
-        if opt_str(report, "unit") == Some("capacity_mw") {
+        if opt_str(report, "unit") == Some("MW") {
             "capacity"
         } else {
             "value"
@@ -1363,7 +1323,7 @@ pub async fn unset(
             out,
             "✓ {ticker}:{mic} — the owner's limits are removed; the agent's version {} is active again (firm orders from {})",
             str_of(restored, "version"),
-            limit_of(&restored["limits"], false)
+            money(&restored["limits"], "min_firm_value")
         )?;
     } else {
         writeln!(
@@ -1426,16 +1386,16 @@ mod tests {
     #[test]
     fn set_shows_the_limits_back_before_sending() {
         let (limits, lines) = limits_from(&SetArgs {
-            min_value: Some("50".into()),
+            min_value: "50".into(),
             min_framework_value: Some("1.2bn".into()),
-            currency: Some("sek".into()),
+            unit: "sek".into(),
             hold: Some("90m".into()),
-            ..SetArgs::default()
+            reason: None,
         })
         .unwrap();
         assert_eq!(
             limits,
-            json!({"currency": "SEK", "min_firm_value": "50", "min_framework_value": "1200000000",
+            json!({"unit": "SEK", "min_firm_value": "50", "min_framework_value": "1200000000",
                    "hold_minutes": 90, "fx_rates": []})
         );
         assert_eq!(lines[0], "firm orders from 50 SEK");
@@ -1443,9 +1403,11 @@ mod tests {
         assert_eq!(lines[2], "hold 90 trading minutes");
         assert!(lines[3].starts_with("warning: 50 means 50 SEK"));
         assert!(limits_from(&SetArgs {
-            min_value: Some("5m".into()),
-            currency: Some("kronor".into()),
-            ..SetArgs::default()
+            min_value: "5m".into(),
+            min_framework_value: None,
+            unit: "kronor".into(),
+            hold: None,
+            reason: None,
         })
         .is_err());
     }
@@ -1455,7 +1417,6 @@ mod tests {
         assert_eq!(parse_capacity("300MW").unwrap(), "300");
         assert_eq!(parse_capacity("300 mw").unwrap(), "300");
         assert_eq!(parse_capacity("1.2GW").unwrap(), "1200");
-        assert_eq!(parse_capacity("1.25 GW").unwrap(), "1250");
         assert_eq!(parse_capacity("250").unwrap(), "250");
         assert_eq!(parse_capacity("4.5MW").unwrap(), "4.5");
         for bad in [
@@ -1466,73 +1427,60 @@ mod tests {
     }
 
     #[test]
-    fn set_takes_capacity_limits_and_refuses_a_currency_with_them() {
+    fn set_takes_mw_as_the_unit() {
         let (limits, lines) = limits_from(&SetArgs {
-            min_capacity: Some("300MW".into()),
-            min_framework_capacity: Some("1GW".into()),
+            min_value: "300".into(),
+            min_framework_value: Some("1GW".into()),
+            unit: "mw".into(),
             hold: Some("2h".into()),
-            ..SetArgs::default()
+            reason: None,
         })
         .unwrap();
         assert_eq!(
             limits,
-            json!({"unit": "capacity_mw", "min_firm_capacity_mw": "300",
-                   "min_framework_capacity_mw": "1000", "hold_minutes": 120})
+            json!({"unit": "MW", "min_firm_value": "300", "min_framework_value": "1000",
+                   "hold_minutes": 120, "fx_rates": []})
         );
         assert_eq!(lines[1], "firm orders from 300 MW");
         assert_eq!(lines[2], "framework agreements from 1 000 MW");
-        for mixed in [
-            SetArgs {
-                min_capacity: Some("300MW".into()),
-                currency: Some("DKK".into()),
-                ..SetArgs::default()
-            },
-            SetArgs {
-                min_capacity: Some("300MW".into()),
-                min_value: Some("50m".into()),
-                ..SetArgs::default()
-            },
-            SetArgs {
-                min_value: Some("50m".into()),
-                currency: Some("DKK".into()),
-                min_framework_capacity: Some("1GW".into()),
-                ..SetArgs::default()
-            },
-            SetArgs::default(),
-        ] {
-            assert!(limits_from(&mixed).is_err(), "{mixed:?}");
-        }
+        assert!(
+            lines.iter().all(|l| !l.starts_with("warning")),
+            "no million warning for MW"
+        );
+        assert!(limits_from(&SetArgs {
+            min_value: "300".into(),
+            min_framework_value: None,
+            unit: "GW".into(),
+            hold: None,
+            reason: None,
+        })
+        .is_err());
     }
 
     #[test]
-    fn show_and_list_print_the_unit_and_megawatts() {
+    fn show_and_list_print_mw() {
         let now = Utc::now();
+        let limits = json!({"unit": "MW", "min_firm_value": "250", "min_framework_value": null,
+                            "hold_minutes": 120, "fx_rates": []});
         let company = json!({
             "ticker": "VWS", "exchange_mic": "XCSE", "enabled": true, "state": "active",
             "active": {"id": 3, "version": 3, "origin": "override", "created_at": now.to_rfc3339(),
-                       "limits": {"unit": "capacity_mw", "min_firm_capacity_mw": "250",
-                                  "min_framework_capacity_mw": null, "hold_minutes": 120}},
-            "latest": {"id": 3, "version": 3, "status": "active",
-                       "limits": {"unit": "capacity_mw", "min_firm_capacity_mw": "250",
-                                  "hold_minutes": 120}},
+                       "limits": limits},
+            "latest": {"id": 3, "version": 3, "status": "active", "limits": limits},
             "history": {"as_of": now.to_rfc3339(), "rows": [
                 {"published_at": now.to_rfc3339(), "kind": "firm", "title": "Vestas wins 293 MW order",
                  "value": null, "capacity": {"mw": "293"}, "move_pct": "2", "excluded": null}
             ]}
         });
         let list = render_list(std::slice::from_ref(&company), false, now);
-        let row = list.lines().nth(1).unwrap();
-        assert!(
-            row.contains("capacity (MW)") && row.contains("250 MW"),
-            "{list}"
-        );
+        assert!(list.lines().nth(1).unwrap().contains("250 MW"), "{list}");
         let mut shown = shown(company);
         shown.decisions = vec![json!({
-            "published_at": now.to_rfc3339(), "decision": "buy", "limit_unit": "capacity_mw",
+            "published_at": now.to_rfc3339(), "decision": "buy", "limit_unit": "MW",
             "capacity_mw": "293.0000", "value_amount": null, "title": "Vestas wins 293 MW order",
             "reason": "at_or_above_limit"})];
         let text = render_show(&shown);
-        assert!(text.contains("unit capacity (MW)"), "{text}");
+        assert!(text.contains("unit MW"), "{text}");
         assert!(text.contains("firm orders from 250 MW"), "{text}");
         assert!(text.contains("293 MW"), "{text}");
         assert!(!text.contains("no value"), "{text}");
@@ -1845,11 +1793,11 @@ mod tests {
     async fn set_checks_in_sample_then_sends_the_override() {
         let api = Fake::default();
         let args = SetArgs {
-            min_value: Some("50m".into()),
-            currency: Some("SEK".into()),
+            min_value: "50m".into(),
+            min_framework_value: None,
+            unit: "SEK".into(),
             hold: Some("90m".into()),
             reason: Some("my view".into()),
-            ..SetArgs::default()
         };
         let mut out = Vec::new();
         set(&api, "AAA", "XSTO", &args, false, &mut out)

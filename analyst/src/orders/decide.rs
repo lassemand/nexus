@@ -23,193 +23,90 @@ pub struct FxRate {
     pub source: String,
 }
 
-/// The unit a company's limits are in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The unit of a company's limits: a currency for limits on an order's
+/// value, or `MW` for limits on its capacity (NEX-364), for companies whose
+/// orders state the rated power sold rather than a value. Written as the
+/// currency's ISO code or `MW`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LimitUnit {
-    /// An order's value, in the limits' currency.
-    Money,
-    /// An order's capacity, in MW (NEX-364): for companies whose orders state
-    /// the rated power sold rather than a value, such as wind turbine makers.
-    CapacityMw,
+    /// An order's value in this currency.
+    Currency(Currency),
+    /// An order's capacity in MW.
+    Mw,
 }
 
 impl LimitUnit {
-    /// The unit as stored in `order_limit_versions.unit` and shown.
-    pub fn as_str(&self) -> &'static str {
+    /// The unit as stored and shown: `SEK`, `DKK`, ... or `MW`.
+    pub fn as_str(&self) -> &str {
         match self {
-            LimitUnit::Money => "money",
-            LimitUnit::CapacityMw => "capacity_mw",
+            LimitUnit::Currency(currency) => currency.as_str(),
+            LimitUnit::Mw => "MW",
         }
     }
 
-    /// The unit named `name` (`money`, `capacity_mw`).
-    pub fn parse(name: &str) -> Option<LimitUnit> {
-        match name {
-            "money" => Some(LimitUnit::Money),
-            "capacity_mw" => Some(LimitUnit::CapacityMw),
-            _ => None,
+    /// The unit written `code`: `MW`, or a currency's ISO code.
+    pub fn parse(code: &str) -> Option<LimitUnit> {
+        if code == "MW" {
+            return Some(LimitUnit::Mw);
+        }
+        Currency::new(code).map(LimitUnit::Currency)
+    }
+
+    /// The currency, for a unit that is one.
+    pub fn currency(&self) -> Option<Currency> {
+        match self {
+            LimitUnit::Currency(currency) => Some(*currency),
+            LimitUnit::Mw => None,
         }
     }
 }
 
-/// Limits on an order's value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MoneyLimits {
-    /// The currency of the limits, normally the company's reporting currency.
-    pub currency: Currency,
-    /// Buy when a `firm` order is worth at least this.
-    pub min_firm_value: Decimal,
-    /// The same for `framework` orders; `None`: never buy on those.
-    pub min_framework_value: Option<Decimal>,
-    /// Fixed rates from other order currencies to `currency`.
-    pub fx_rates: Vec<FxRate>,
+impl std::fmt::Display for LimitUnit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
-/// Limits on an order's capacity, in MW.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapacityLimits {
-    /// Buy when a `firm` order is at least this many MW.
-    pub min_firm_capacity_mw: Decimal,
-    /// The same for `framework` orders; `None`: never buy on those.
-    pub min_framework_capacity_mw: Option<Decimal>,
+impl Serialize for LimitUnit {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
-/// What a company's limits measure an order by.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LimitSize {
-    /// Its value.
-    Money(MoneyLimits),
-    /// Its capacity.
-    CapacityMw(CapacityLimits),
-}
-
-/// The limits of one company, as one version stores them. In JSON they are
-/// flat: `unit` (`money` when absent), then `currency`, `min_firm_value`,
-/// `min_framework_value` and `fx_rates` for money, or `min_firm_capacity_mw`
-/// and `min_framework_capacity_mw` for capacity; mixing the two is an error.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "LimitsWire", into = "LimitsWire")]
-pub struct Limits {
-    /// What orders are measured by, and the minimum of each kind.
-    pub size: LimitSize,
-    /// How long to hold, in trading minutes (capped at the session close).
-    pub hold_minutes: u32,
-}
-
-/// [`Limits`] as written in JSON.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct LimitsWire {
-    /// `money` (the default) or `capacity_mw`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unit: Option<LimitUnit>,
-    /// Money only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub currency: Option<Currency>,
-    /// Money only.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "super::money::optional_decimal_string"
-    )]
-    pub min_firm_value: Option<Decimal>,
-    /// Money only.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "super::money::optional_decimal_string"
-    )]
-    pub min_framework_value: Option<Decimal>,
-    /// Money only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fx_rates: Option<Vec<FxRate>>,
-    /// Capacity only.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "super::money::optional_decimal_string"
-    )]
-    pub min_firm_capacity_mw: Option<Decimal>,
-    /// Capacity only.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "super::money::optional_decimal_string"
-    )]
-    pub min_framework_capacity_mw: Option<Decimal>,
-    /// Both.
-    pub hold_minutes: u32,
-}
-
-impl TryFrom<LimitsWire> for Limits {
-    type Error = String;
-
-    fn try_from(wire: LimitsWire) -> Result<Limits, String> {
-        let unit = wire.unit.unwrap_or(LimitUnit::Money);
-        let size = match unit {
-            LimitUnit::Money => {
-                if wire.min_firm_capacity_mw.is_some() || wire.min_framework_capacity_mw.is_some() {
-                    return Err("capacity limits need unit capacity_mw".to_owned());
-                }
-                LimitSize::Money(MoneyLimits {
-                    currency: wire
-                        .currency
-                        .ok_or_else(|| "money limits need a currency".to_owned())?,
-                    min_firm_value: wire
-                        .min_firm_value
-                        .ok_or_else(|| "money limits need min_firm_value".to_owned())?,
-                    min_framework_value: wire.min_framework_value,
-                    fx_rates: wire.fx_rates.unwrap_or_default(),
-                })
-            }
-            LimitUnit::CapacityMw => {
-                if wire.currency.is_some()
-                    || wire.min_firm_value.is_some()
-                    || wire.min_framework_value.is_some()
-                    || wire.fx_rates.as_ref().is_some_and(|r| !r.is_empty())
-                {
-                    return Err("capacity limits take no currency, value or fx_rates".to_owned());
-                }
-                LimitSize::CapacityMw(CapacityLimits {
-                    min_firm_capacity_mw: wire
-                        .min_firm_capacity_mw
-                        .ok_or_else(|| "capacity limits need min_firm_capacity_mw".to_owned())?,
-                    min_framework_capacity_mw: wire.min_framework_capacity_mw,
-                })
-            }
-        };
-        Ok(Limits {
-            size,
-            hold_minutes: wire.hold_minutes,
+impl<'de> Deserialize<'de> for LimitUnit {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<LimitUnit, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        LimitUnit::parse(&code).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "'{code}' is not a unit: an ISO currency code like SEK, or MW"
+            ))
         })
     }
 }
 
-impl From<Limits> for LimitsWire {
-    fn from(limits: Limits) -> LimitsWire {
-        let mut wire = LimitsWire {
-            unit: Some(limits.unit()),
-            hold_minutes: limits.hold_minutes,
-            ..LimitsWire::default()
-        };
-        match limits.size {
-            LimitSize::Money(m) => {
-                wire.currency = Some(m.currency);
-                wire.min_firm_value = Some(m.min_firm_value);
-                wire.min_framework_value = m.min_framework_value;
-                wire.fx_rates = Some(m.fx_rates);
-            }
-            LimitSize::CapacityMw(c) => {
-                wire.min_firm_capacity_mw = Some(c.min_firm_capacity_mw);
-                wire.min_framework_capacity_mw = c.min_framework_capacity_mw;
-            }
-        }
-        wire
-    }
+/// The limits of one company, as one version stores them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    /// The unit of the limits: normally the company's reporting currency, or
+    /// `MW` for a company whose orders state a capacity. `currency` is read
+    /// as the same field, for proposals written before NEX-364.
+    #[serde(alias = "currency")]
+    pub unit: LimitUnit,
+    /// Buy when a `firm` order is at least this big, in `unit`.
+    #[serde(with = "super::money::decimal_string")]
+    pub min_firm_value: Decimal,
+    /// The same for `framework` orders; `None`: never buy on those.
+    #[serde(default, with = "super::money::optional_decimal_string")]
+    pub min_framework_value: Option<Decimal>,
+    /// How long to hold, in trading minutes (capped at the session close).
+    pub hold_minutes: u32,
+    /// Fixed rates from other order currencies to `unit`; none for `MW`.
+    #[serde(default)]
+    pub fx_rates: Vec<FxRate>,
 }
 
 impl Limits {
-    /// Money limits.
+    /// Limits on an order's value in `currency`.
     pub fn money(
         currency: Currency,
         min_firm_value: Decimal,
@@ -218,110 +115,70 @@ impl Limits {
         fx_rates: Vec<FxRate>,
     ) -> Limits {
         Limits {
-            size: LimitSize::Money(MoneyLimits {
-                currency,
-                min_firm_value,
-                min_framework_value,
-                fx_rates,
-            }),
+            unit: LimitUnit::Currency(currency),
+            min_firm_value,
+            min_framework_value,
             hold_minutes,
+            fx_rates,
         }
     }
 
-    /// Capacity limits, in MW.
+    /// Limits on an order's capacity, in MW.
     pub fn capacity(
-        min_firm_capacity_mw: Decimal,
-        min_framework_capacity_mw: Option<Decimal>,
+        min_firm_value: Decimal,
+        min_framework_value: Option<Decimal>,
         hold_minutes: u32,
     ) -> Limits {
         Limits {
-            size: LimitSize::CapacityMw(CapacityLimits {
-                min_firm_capacity_mw,
-                min_framework_capacity_mw,
-            }),
+            unit: LimitUnit::Mw,
+            min_firm_value,
+            min_framework_value,
             hold_minutes,
+            fx_rates: Vec::new(),
         }
     }
 
-    /// The unit of the limits.
-    pub fn unit(&self) -> LimitUnit {
-        match self.size {
-            LimitSize::Money(_) => LimitUnit::Money,
-            LimitSize::CapacityMw(_) => LimitUnit::CapacityMw,
-        }
-    }
-
-    /// The limits' currency; `None` for capacity limits.
+    /// The limits' currency; `None` for limits in MW.
     pub fn currency(&self) -> Option<Currency> {
-        match &self.size {
-            LimitSize::Money(m) => Some(m.currency),
-            LimitSize::CapacityMw(_) => None,
-        }
-    }
-
-    /// The fixed rates; empty for capacity limits.
-    pub fn fx_rates(&self) -> &[FxRate] {
-        match &self.size {
-            LimitSize::Money(m) => &m.fx_rates,
-            LimitSize::CapacityMw(_) => &[],
-        }
-    }
-
-    /// The firm limit, in the limits' unit.
-    pub fn min_firm(&self) -> Decimal {
-        match &self.size {
-            LimitSize::Money(m) => m.min_firm_value,
-            LimitSize::CapacityMw(c) => c.min_firm_capacity_mw,
-        }
-    }
-
-    /// The framework limit, in the limits' unit; `None`: never bought.
-    pub fn min_framework(&self) -> Option<Decimal> {
-        match &self.size {
-            LimitSize::Money(m) => m.min_framework_value,
-            LimitSize::CapacityMw(c) => c.min_framework_capacity_mw,
-        }
+        self.unit.currency()
     }
 
     /// The limit for an order of `kind`; `None` for a kind never bought.
     pub fn limit_for(&self, kind: OrderKind) -> Option<Decimal> {
         match kind {
-            OrderKind::Firm => Some(self.min_firm()),
-            OrderKind::Framework => self.min_framework(),
+            OrderKind::Firm => Some(self.min_firm_value),
+            OrderKind::Framework => self.min_framework_value,
             OrderKind::Option | OrderKind::Intent | OrderKind::Negative => None,
         }
     }
 
     /// `money` in the limits' currency, with the fixed rate when it is in
     /// another; `None` when there is no rate for its currency, or the limits
-    /// are in capacity.
+    /// are in MW.
     pub fn convert(&self, money: Money) -> Option<Decimal> {
-        let LimitSize::Money(m) = &self.size else {
-            return None;
-        };
-        if money.currency == m.currency {
+        let currency = self.currency()?;
+        if money.currency == currency {
             return Some(money.amount);
         }
-        let rate = m.fx_rates.iter().find(|r| r.from == money.currency)?;
+        let rate = self.fx_rates.iter().find(|r| r.from == money.currency)?;
         money.amount.checked_mul(rate.rate)
     }
 
-    /// The order's size in the limits' unit, or why there is none.
+    /// The order's size in the limits' unit, or why there is none: its value
+    /// for limits in a currency, its capacity for limits in MW.
     pub fn size_of(&self, order: &Order) -> Result<Decimal, Undetermined> {
-        match &self.size {
-            LimitSize::Money(_) => {
+        match self.unit {
+            LimitUnit::Currency(_) => {
                 let value = order.value.ok_or(Undetermined::NoValue(
                     order.reason.unwrap_or(NoValue::NoAmount),
                 ))?;
                 self.convert(value).ok_or(Undetermined::NoFxRate)
             }
-            LimitSize::CapacityMw(_) => {
-                order.capacity.map(|c| c.mw).ok_or(Undetermined::NoCapacity(
-                    order
-                        .capacity_reason
-                        .unwrap_or(NoCapacity::NoCapacityFigure),
-                ))
-            }
+            LimitUnit::Mw => order.capacity.map(|c| c.mw).ok_or(Undetermined::NoCapacity(
+                order
+                    .capacity_reason
+                    .unwrap_or(NoCapacity::NoCapacityFigure),
+            )),
         }
     }
 }
@@ -418,8 +275,8 @@ pub fn decide(limits: &Limits, parsed: &Parsed) -> Decision {
         Parsed::Order(order) => order,
     };
     let limit = match order.kind {
-        OrderKind::Firm => limits.min_firm(),
-        OrderKind::Framework => match limits.min_framework() {
+        OrderKind::Firm => limits.min_firm_value,
+        OrderKind::Framework => match limits.min_framework_value {
             Some(limit) => limit,
             None => {
                 return Decision::NoBuy {
@@ -580,9 +437,7 @@ mod tests {
             }
         );
         let mut with = limits();
-        if let LimitSize::Money(m) = &mut with.size {
-            m.min_framework_value = Some(d("40000000"));
-        }
+        with.min_framework_value = Some(d("40000000"));
         assert!(decide(&with, &framework).is_buy());
     }
 
@@ -678,28 +533,24 @@ mod tests {
     }
 
     #[test]
-    fn capacity_limits_round_trip_and_reject_a_currency() {
+    fn the_unit_is_a_currency_or_mw() {
         let json = serde_json::to_value(mw_limits(Some("500"))).expect("json");
-        assert_eq!(json["unit"], "capacity_mw");
-        assert_eq!(json["min_firm_capacity_mw"], "250");
-        assert_eq!(json["min_framework_capacity_mw"], "500");
-        assert!(json.get("currency").is_none());
+        assert_eq!(json["unit"], "MW");
+        assert_eq!(json["min_firm_value"], "250");
+        assert_eq!(json["min_framework_value"], "500");
         let back: Limits = serde_json::from_value(json).expect("back");
         assert_eq!(back, mw_limits(Some("500")));
-        let mixed = serde_json::json!({
-            "unit": "capacity_mw", "currency": "DKK", "min_firm_capacity_mw": "250",
-            "hold_minutes": 60
-        });
-        assert!(serde_json::from_value::<Limits>(mixed).is_err());
-        let no_unit = serde_json::json!({"min_firm_capacity_mw": "250", "hold_minutes": 60});
-        assert!(serde_json::from_value::<Limits>(no_unit).is_err());
-        let money =
-            serde_json::json!({"currency": "SEK", "min_firm_value": "1", "hold_minutes": 60});
+        assert_eq!(serde_json::to_value(limits()).expect("json")["unit"], "SEK");
+        let old = serde_json::json!({"currency": "SEK", "min_firm_value": "1", "hold_minutes": 60});
         assert_eq!(
-            serde_json::from_value::<Limits>(money)
-                .expect("money")
-                .unit(),
-            LimitUnit::Money
+            serde_json::from_value::<Limits>(old)
+                .expect("currency is read as the unit")
+                .unit,
+            LimitUnit::Currency(Currency::SEK)
         );
+        for bad in ["mw", "GW", "kronor", ""] {
+            let json = serde_json::json!({"unit": bad, "min_firm_value": "1", "hold_minutes": 60});
+            assert!(serde_json::from_value::<Limits>(json).is_err(), "{bad}");
+        }
     }
 }

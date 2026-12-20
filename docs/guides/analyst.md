@@ -249,7 +249,7 @@ the company's active limits in memory. Nothing is traded for real.
 Limits are in money, or, for a company whose orders state a capacity rather than a value (a wind
 turbine maker's "1,089 MW order"), in MW (NEX-364): the parser reads both for every company, and
 the limits' `unit` says which one is compared. The setup agent may choose MW and says why in its
-rationale; the owner sets it with `nexus orders set --min-capacity`. What counts as an order's
+rationale; the owner sets it with `nexus orders set --unit MW`. What counts as an order's
 capacity (never a turbine's rating, MWh, a running total or a service agreement):
 `analyst/README.md`, "Capacity".
 
@@ -291,11 +291,11 @@ JSON document on stdout, progress on stderr). Everything is simulated: no comman
 |---|---|
 | `nexus orders enable <TICKER>... [--mic <MIC>]` | Enables the companies and queues each one's setup run. Every ticker is tried, one line each; exit 1 if any failed. |
 | `nexus orders disable <TICKER>... [--mic <MIC>]` | No new simulated trades; open ones finish. Same output and exit code. |
-| `nexus orders list [--all]` | The enabled companies (`--all`: also the disabled ones) with state, the limits' unit (`money` or `capacity (MW)`), firm and framework limit (an amount in the currency, or MW), hold, age of the limits and who set them (`owner`, or `agent` with its run). |
-| `nexus orders show <TICKER> [--mic <MIC>]` | In plain words why it is (not) trading, then the active limits (their unit first) with the agent's reasons and sources, the newest version's checks (labelled in-sample), the past orders with their value, or their capacity for limits in MW, and moves (20 newest; `--json` has all), the latest setup run and the latest decisions. |
+| `nexus orders list [--all]` | The enabled companies (`--all`: also the disabled ones) with state, firm and framework limit (an amount with its unit: a currency, or MW), hold, age of the limits and who set them (`owner`, or `agent` with its run). |
+| `nexus orders show <TICKER> [--mic <MIC>]` | In plain words why it is (not) trading, then the active limits (in their unit, a currency or MW) with the agent's reasons and sources, the newest version's checks (labelled in-sample), the past orders with their value, or their capacity for limits in MW, and moves (20 newest; `--json` has all), the latest setup run and the latest decisions. |
 | `nexus orders refresh <TICKER> [--mic <MIC>] [--no-follow]` | Queues a setup run (or follows the one already queued or running), prints its id and follows it every 5 s until it ends. Ctrl-C stops following, not the run; `--no-follow` returns at once. Exit 1 for a rejected, failed, timed-out or cancelled run. |
-| `nexus orders set <TICKER> --min-value 50m --currency <CUR> [--min-framework-value <AMOUNT>] [--hold 90m] [--reason <TEXT>]` | The owner's limits, which win over the agent's. The amounts are shown back in full first, then what the limits would have bought on the company's past orders (in-sample: the same history, no forecast), then they are set. |
-| `nexus orders set <TICKER> --min-capacity 300MW [--min-framework-capacity 1GW] [--hold 2h] [--reason <TEXT>]` | The same in capacity (NEX-364), for a company whose orders state MW rather than a value (a wind turbine maker): an order is bought when the capacity it states is at least the limit, and an order that states only a value is not bought (`undetermined`, `no_capacity`). `300MW`, `300 MW`, `1.2GW` or a bare number of MW. Combined with `--currency`, `--min-value` or `--min-framework-value` it is an error. |
+| `nexus orders set <TICKER> --min-value 50m --unit <CUR> [--min-framework-value <AMOUNT>] [--hold 90m] [--reason <TEXT>]` (`--currency` is the same as `--unit`) | The owner's limits, which win over the agent's. The amounts are shown back in full first, then what the limits would have bought on the company's past orders (in-sample: the same history, no forecast), then they are set. |
+| `nexus orders set <TICKER> --unit MW --min-value 300MW [--min-framework-value 1GW] [--hold 2h] [--reason <TEXT>]` | The same in MW (NEX-364), for a company whose orders state a capacity rather than a value (a wind turbine maker): an order is bought when the capacity it states is at least the limit, and an order that states only a value is not bought (`undetermined`, `no_capacity`). `300`, `300MW`, `300 MW` or `1.2GW`. |
 | `nexus orders unset <TICKER> [--mic <MIC>]` | Removes the owner's limits. The newest agent version that passed its checks while they were set applies again, else the one active before them, never one from before the agent's last "no limits". |
 
 A ticker listed on two exchanges needs `--mic`; the error names both. Amounts are whole units

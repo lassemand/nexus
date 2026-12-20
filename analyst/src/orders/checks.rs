@@ -12,7 +12,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::decide::{decide, Decision, LimitSize, LimitUnit, Limits};
+use super::decide::{decide, Decision, LimitUnit, Limits};
 use super::history::History;
 use super::parse::Parsed;
 
@@ -141,9 +141,10 @@ pub struct CheckReport {
     pub as_of: Option<DateTime<Utc>>,
     /// Past order announcements, the excluded ones too.
     pub orders_total: usize,
-    /// The unit of the limits checked.
-    #[serde(default = "money_unit")]
-    pub unit: LimitUnit,
+    /// The unit of the limits checked; `None` in reports stored before
+    /// NEX-364.
+    #[serde(default)]
+    pub unit: Option<LimitUnit>,
     /// Included past orders with a readable size in the limits' unit: a value
     /// for money limits, a capacity for capacity limits.
     pub orders_with_value: usize,
@@ -181,10 +182,6 @@ impl CheckReport {
     pub fn failed(&self) -> Vec<&CheckResult> {
         self.checks.iter().filter(|c| !c.passed).collect()
     }
-}
-
-fn money_unit() -> LimitUnit {
-    LimitUnit::Money
 }
 
 fn result(name: &str, passed: bool, found: impl ToString, required: impl ToString) -> CheckResult {
@@ -239,32 +236,25 @@ pub fn statistics(values: &[Decimal]) -> Option<(Decimal, Decimal, Decimal)> {
 }
 
 /// The checks that apply to every version, the owner's override too: the
-/// limit ranges and, for money limits, the fixed rates. `today` dates the
-/// rates.
+/// value ranges and the fixed rates (none for limits in MW). `today` dates
+/// the rates.
 pub fn range_checks(
     limits: &Limits,
     settings: &CheckSettings,
     today: NaiveDate,
 ) -> Vec<CheckResult> {
     let mut checks = Vec::new();
-    let (firm, framework) = match limits.unit() {
-        LimitUnit::Money => ("min_firm_value_positive", "min_framework_value_positive"),
-        LimitUnit::CapacityMw => (
-            "min_firm_capacity_positive",
-            "min_framework_capacity_positive",
-        ),
-    };
     checks.push(result(
-        firm,
-        limits.min_firm() > Decimal::ZERO,
-        limits.min_firm().normalize(),
+        "min_firm_value_positive",
+        limits.min_firm_value > Decimal::ZERO,
+        limits.min_firm_value.normalize(),
         "above 0",
     ));
-    if let Some(limit) = limits.min_framework() {
+    if let Some(framework) = limits.min_framework_value {
         checks.push(result(
-            framework,
-            limit > Decimal::ZERO,
-            limit.normalize(),
+            "min_framework_value_positive",
+            framework > Decimal::ZERO,
+            framework.normalize(),
             "above 0",
         ));
     }
@@ -277,10 +267,16 @@ pub fn range_checks(
             settings.hold_min_minutes, settings.hold_max_minutes
         ),
     ));
-    let LimitSize::Money(money) = &limits.size else {
+    let Some(currency) = limits.currency() else {
+        checks.push(result(
+            "fx_rates",
+            limits.fx_rates.is_empty(),
+            format!("{} rates", limits.fx_rates.len()),
+            "none: limits in MW are compared with capacities, never converted",
+        ));
         return checks;
     };
-    let stale: Vec<String> = money
+    let stale: Vec<String> = limits
         .fx_rates
         .iter()
         .filter(|rate| {
@@ -290,17 +286,16 @@ pub fn range_checks(
         .map(|rate| format!("{} {} ({})", rate.from, rate.rate.normalize(), rate.as_of))
         .collect();
     let currencies_unique = {
-        let mut seen: Vec<_> = money.fx_rates.iter().map(|r| r.from).collect();
+        let mut seen: Vec<_> = limits.fx_rates.iter().map(|r| r.from).collect();
         seen.sort();
         seen.dedup();
-        seen.len() == money.fx_rates.len()
-            && !money.fx_rates.iter().any(|r| r.from == money.currency)
+        seen.len() == limits.fx_rates.len() && !limits.fx_rates.iter().any(|r| r.from == currency)
     };
     checks.push(result(
         "fx_rates",
         stale.is_empty() && currencies_unique,
         if stale.is_empty() && currencies_unique {
-            format!("{} rates", money.fx_rates.len())
+            format!("{} rates", limits.fx_rates.len())
         } else if !currencies_unique {
             "a currency twice, or the limits' own".to_owned()
         } else {
@@ -326,7 +321,7 @@ pub fn check_ranges(limits: &Limits, settings: &CheckSettings, today: NaiveDate)
         outcome,
         in_sample: true,
         as_of: None,
-        unit: limits.unit(),
+        unit: Some(limits.unit),
         orders_total: 0,
         orders_with_value: 0,
         orders_bought: 0,
@@ -346,12 +341,12 @@ pub fn check_ranges(limits: &Limits, settings: &CheckSettings, today: NaiveDate)
 /// Replays `limits` over `history` and runs every check.
 pub fn check(limits: &Limits, history: &History, settings: &CheckSettings) -> CheckReport {
     let today = history.as_of.date_naive();
-    let unit = limits.unit();
+    let unit = limits.unit;
     let with_value: Vec<_> = history
         .included()
         .filter(|row| match unit {
-            LimitUnit::Money => row.value.is_some(),
-            LimitUnit::CapacityMw => row.capacity.is_some(),
+            LimitUnit::Currency(_) => row.value.is_some(),
+            LimitUnit::Mw => row.capacity.is_some(),
         })
         .collect();
     let mut unconverted = 0;
@@ -424,14 +419,11 @@ pub fn check(limits: &Limits, history: &History, settings: &CheckSettings) -> Ch
             format!("above {}", settings.min_median_move_pct.normalize()),
         ),
         result(
-            match unit {
-                LimitUnit::Money => "min_firm_value_at_most_largest_order",
-                LimitUnit::CapacityMw => "min_firm_capacity_at_most_largest_order",
-            },
-            largest.is_some_and(|l| limits.min_firm() <= l),
+            "min_firm_value_at_most_largest_order",
+            largest.is_some_and(|l| limits.min_firm_value <= l),
             format!(
                 "{} against {}",
-                limits.min_firm().normalize(),
+                limits.min_firm_value.normalize(),
                 shown(largest)
             ),
             "no more than the largest past order",
@@ -460,7 +452,7 @@ pub fn check(limits: &Limits, history: &History, settings: &CheckSettings) -> Ch
         outcome,
         in_sample: true,
         as_of: Some(history.as_of),
-        unit,
+        unit: Some(unit),
         orders_total: history.rows.len(),
         orders_with_value: with_value.len(),
         orders_bought: bought.len(),
@@ -497,9 +489,7 @@ mod tests {
     }
 
     fn set_firm(limits: &mut Limits, value: Decimal) {
-        if let LimitSize::Money(m) = &mut limits.size {
-            m.min_firm_value = value;
-        }
+        limits.min_firm_value = value;
     }
 
     /// Six orders on separate days: 10, 20, 30, 40, 50 and 60 MSEK, moving
@@ -720,9 +710,7 @@ mod tests {
             (rate("11.4", 21), false),
         ] {
             let mut l = limits();
-            if let LimitSize::Money(m) = &mut l.size {
-                m.fx_rates = vec![fx];
-            }
+            l.fx_rates = vec![fx];
             let report = check(&l, &history(), &CheckSettings::default());
             assert_eq!(
                 named(&report, "fx_rates").passed,
@@ -776,7 +764,7 @@ mod tests {
     fn capacity_limits_are_checked_on_the_orders_with_a_capacity() {
         let limits = Limits::capacity(d("250"), None, 120);
         let report = check(&limits, &mw_history(), &CheckSettings::default());
-        assert_eq!(report.unit, LimitUnit::CapacityMw);
+        assert_eq!(report.unit, Some(LimitUnit::Mw));
         assert_eq!(
             report.orders_with_value, 6,
             "the money-only order is left out"
@@ -785,10 +773,9 @@ mod tests {
         assert_eq!(report.largest_order, Some(d("600")));
         assert_eq!(report.unconverted, 0);
         assert_eq!(report.outcome, Outcome::Passed, "{:?}", report.failed());
-        assert!(named(&report, "min_firm_capacity_positive").passed);
-        assert!(named(&report, "min_firm_capacity_at_most_largest_order").passed);
-        assert!(report.checks.iter().all(|c| c.name != "fx_rates"));
-        assert!(report.checks.iter().all(|c| !c.name.contains("value")));
+        assert!(named(&report, "min_firm_value_positive").passed);
+        assert!(named(&report, "min_firm_value_at_most_largest_order").passed);
+        assert!(named(&report, "fx_rates").passed);
         let row = mw_history()
             .rows
             .into_iter()
@@ -801,11 +788,23 @@ mod tests {
     fn capacity_limit_checks_fail() {
         let too_high = Limits::capacity(d("600.5"), None, 120);
         let report = check(&too_high, &mw_history(), &CheckSettings::default());
-        assert!(!named(&report, "min_firm_capacity_at_most_largest_order").passed);
+        assert!(!named(&report, "min_firm_value_at_most_largest_order").passed);
         let zero = Limits::capacity(Decimal::ZERO, Some(Decimal::ZERO), 120);
         let report = check_ranges(&zero, &CheckSettings::default(), date(20));
         assert_eq!(report.outcome, Outcome::Failed);
-        assert!(!named(&report, "min_firm_capacity_positive").passed);
-        assert!(!named(&report, "min_framework_capacity_positive").passed);
+        assert!(!named(&report, "min_firm_value_positive").passed);
+        assert!(!named(&report, "min_framework_value_positive").passed);
+        let mut with_rate = Limits::capacity(d("250"), None, 120);
+        with_rate.fx_rates = vec![FxRate {
+            from: Currency::EUR,
+            rate: d("11.5"),
+            as_of: date(20),
+            source: "x".into(),
+        }];
+        let report = check_ranges(&with_rate, &CheckSettings::default(), date(20));
+        assert!(
+            !named(&report, "fx_rates").passed,
+            "limits in MW take no rates"
+        );
     }
 }

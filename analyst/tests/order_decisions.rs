@@ -46,7 +46,6 @@ fn decision(news: &str, lang: &str, decision: OrderDecision) -> NewOrderDecision
         value,
         capacity_mw: None,
         capacity_reason: None,
-        limit_capacity_mw: None,
         parse_reason: value.is_none().then_some(NoValue::AmbiguousValue),
         evidence: Some("Ordervärdet uppgår till 25 MSEK.".into()),
         limits: None,
@@ -92,7 +91,7 @@ async fn the_stored_row_explains_the_decision_and_a_redelivery_is_a_duplicate(po
     .await
     .expect("company");
     let version: i64 = sqlx::query_scalar(
-        "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, currency,
+        "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, unit,
              min_firm_value, hold_minutes, rationale, created_at, status, status_changed_at)
          VALUES ('AAA', 'XSTO', 2, 'override', 'SEK', 20000000, 15, 'test', now(), 'active', now())
          RETURNING id",
@@ -279,8 +278,8 @@ type CapacityRow = (
     Option<Decimal>,
     Option<String>,
     Option<Decimal>,
-    Option<String>,
     Option<Decimal>,
+    Option<String>,
 );
 
 #[sqlx::test]
@@ -294,8 +293,8 @@ async fn a_capacity_decision_stores_the_megawatts_and_the_unit(pool: PgPool) {
     .expect("company");
     let version: i64 = sqlx::query_scalar(
         "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, unit,
-             min_firm_capacity_mw, hold_minutes, rationale, created_at, status, status_changed_at)
-         VALUES ('AAA', 'XSTO', 1, 'override', 'capacity_mw', 250, 15, 'test', now(), 'active',
+             min_firm_value, hold_minutes, rationale, created_at, status, status_changed_at)
+         VALUES ('AAA', 'XSTO', 1, 'override', 'MW', 250, 15, 'test', now(), 'active',
                  now())
          RETURNING id",
     )
@@ -311,13 +310,13 @@ async fn a_capacity_decision_stores_the_megawatts_and_the_unit(pool: PgPool) {
     let mut buy = decision("mw", "da", OrderDecision::Buy);
     buy.value = None;
     buy.converted_value = None;
-    buy.limit_value = None;
+    buy.limit_value = Some(dec("250"));
+    buy.converted_value = Some(dec("293"));
     buy.capacity_mw = Some(dec("293"));
-    buy.limit_capacity_mw = Some(dec("250"));
     buy.limits = Some(active.clone());
     let id = inserted(&store, &buy).await;
     let row: CapacityRow = sqlx::query_as(
-        "SELECT capacity_mw, limit_unit, limit_capacity_mw, limit_currency, limit_value
+        "SELECT capacity_mw, limit_unit, limit_value, converted_value, value_currency
          FROM order_decisions WHERE id = $1",
     )
     .bind(id)
@@ -328,9 +327,9 @@ async fn a_capacity_decision_stores_the_megawatts_and_the_unit(pool: PgPool) {
         row,
         (
             Some(dec("293")),
-            Some("capacity_mw".into()),
+            Some("MW".into()),
             Some(dec("250")),
-            None,
+            Some(dec("293")),
             None
         )
     );
