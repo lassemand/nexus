@@ -44,6 +44,9 @@ fn decision(news: &str, lang: &str, decision: OrderDecision) -> NewOrderDecision
         reason: "at_or_above_limit".into(),
         kind: Some(OrderKind::Firm),
         value,
+        capacity_mw: None,
+        capacity_reason: None,
+        limit_capacity_mw: None,
         parse_reason: value.is_none().then_some(NoValue::AmbiguousValue),
         evidence: Some("Ordervärdet uppgår till 25 MSEK.".into()),
         limits: None,
@@ -101,13 +104,7 @@ async fn the_stored_row_explains_the_decision_and_a_redelivery_is_a_duplicate(po
         version_id: version,
         version: 2,
         origin: "override".into(),
-        limits: Limits {
-            currency: Currency::SEK,
-            min_firm_value: dec("20000000"),
-            min_framework_value: None,
-            hold_minutes: 15,
-            fx_rates: Vec::new(),
-        },
+        limits: Limits::money(Currency::SEK, dec("20000000"), None, 15, Vec::new()),
     });
     let id = inserted(&store, &d).await;
     assert_eq!(
@@ -276,4 +273,78 @@ async fn order_trades_are_kept_apart_from_report_trades(pool: PgPool) {
             .is_none(),
         "a stale decision has no trade"
     );
+}
+
+type CapacityRow = (
+    Option<Decimal>,
+    Option<String>,
+    Option<Decimal>,
+    Option<String>,
+    Option<Decimal>,
+);
+
+#[sqlx::test]
+async fn a_capacity_decision_stores_the_megawatts_and_the_unit(pool: PgPool) {
+    let store = PgOrderStore::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO order_companies (ticker, exchange_mic, enabled, updated_at) VALUES ('AAA', 'XSTO', TRUE, now())",
+    )
+    .execute(&pool)
+    .await
+    .expect("company");
+    let version: i64 = sqlx::query_scalar(
+        "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, unit,
+             min_firm_capacity_mw, hold_minutes, rationale, created_at, status, status_changed_at)
+         VALUES ('AAA', 'XSTO', 1, 'override', 'capacity_mw', 250, 15, 'test', now(), 'active',
+                 now())
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("capacity version");
+    let active = ActiveLimits {
+        version_id: version,
+        version: 1,
+        origin: "override".into(),
+        limits: Limits::capacity(dec("250"), None, 15),
+    };
+    let mut buy = decision("mw", "da", OrderDecision::Buy);
+    buy.value = None;
+    buy.converted_value = None;
+    buy.limit_value = None;
+    buy.capacity_mw = Some(dec("293"));
+    buy.limit_capacity_mw = Some(dec("250"));
+    buy.limits = Some(active.clone());
+    let id = inserted(&store, &buy).await;
+    let row: CapacityRow = sqlx::query_as(
+        "SELECT capacity_mw, limit_unit, limit_capacity_mw, limit_currency, limit_value
+         FROM order_decisions WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("row");
+    assert_eq!(
+        row,
+        (
+            Some(dec("293")),
+            Some("capacity_mw".into()),
+            Some(dec("250")),
+            None,
+            None
+        )
+    );
+
+    let mut unread = decision("money-only", "da", OrderDecision::Undetermined);
+    unread.reason = "no_capacity".into();
+    unread.capacity_reason = Some(analyst::orders::NoCapacity::AmbiguousCapacity);
+    unread.limits = Some(active);
+    let id = inserted(&store, &unread).await;
+    let parse_reason: Option<String> =
+        sqlx::query_scalar("SELECT parse_reason FROM order_decisions WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("parse reason");
+    assert_eq!(parse_reason.as_deref(), Some("ambiguous_capacity"));
 }

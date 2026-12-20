@@ -107,6 +107,7 @@ pub(crate) const SV: Lexicon = Lexicon {
         &["avbryt"],
         &["makuler"],
     ],
+    conditional: &[&["villkorad"], &["villkorat"]],
     intent: &[
         &["avsiktsförklaring"],
         &["~förhandl"],

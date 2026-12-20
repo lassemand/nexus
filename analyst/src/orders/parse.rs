@@ -3,6 +3,7 @@
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use super::capacity::{self, Capacity, Style};
 use super::da::DA;
 use super::en::EN;
 use super::fi::FI;
@@ -53,7 +54,9 @@ pub enum Parsed {
     Order(Order),
 }
 
-/// An order announcement.
+/// An order announcement. Its size may be stated in money, in capacity (MW),
+/// or both; both are read for every company, and `decide` uses the one the
+/// company's limits are in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Order {
     /// What kind of order.
@@ -64,6 +67,45 @@ pub struct Order {
     pub evidence: Option<String>,
     /// Why there is no value.
     pub reason: Option<NoValue>,
+    /// The order's capacity (the rated power sold), when it could be read
+    /// with certainty.
+    #[serde(default)]
+    pub capacity: Option<Capacity>,
+    /// The sentence the capacity was read from.
+    #[serde(default)]
+    pub capacity_evidence: Option<String>,
+    /// Why there is no capacity.
+    #[serde(default)]
+    pub capacity_reason: Option<NoCapacity>,
+}
+
+/// Why an order has no capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoCapacity {
+    /// No capacity of the order is stated.
+    NoCapacityFigure,
+    /// Two or more different figures could be the order's capacity, or one
+    /// cannot be read with certainty.
+    AmbiguousCapacity,
+    /// The figure is the capacity a service agreement covers, not turbines
+    /// sold.
+    Service,
+    /// The language versions (or the word lists of two languages) read
+    /// different capacities.
+    LanguageMismatch,
+}
+
+impl NoCapacity {
+    /// The reason as written in fixtures and logs (`ambiguous_capacity`, ...).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NoCapacity::NoCapacityFigure => "no_capacity_figure",
+            NoCapacity::AmbiguousCapacity => "ambiguous_capacity",
+            NoCapacity::Service => "service",
+            NoCapacity::LanguageMismatch => "language_mismatch",
+        }
+    }
 }
 
 /// The kind of an order.
@@ -358,10 +400,20 @@ struct Found {
 }
 
 fn role_of(doc: &Doc, lexs: &[&Lexicon], sentence: usize, m: &Mention) -> (Role, bool) {
+    role_at(doc, lexs, sentence, m.start, m.end)
+}
+
+fn role_at(
+    doc: &Doc,
+    lexs: &[&Lexicon],
+    sentence: usize,
+    start: usize,
+    end: usize,
+) -> (Role, bool) {
     let (ws, we) = doc.sentence_words[sentence];
     let words = &doc.words;
-    let k = ws + words[ws..we].partition_point(|w| w.start < m.start);
-    let a0 = ws + words[ws..we].partition_point(|w| w.start < m.end);
+    let k = ws + words[ws..we].partition_point(|w| w.start < start);
+    let a0 = ws + words[ws..we].partition_point(|w| w.start < end);
     let lo = k.saturating_sub(BACK_WINDOW).max(ws);
     let window = &words[..we];
     let mut role = Role::Neutral;
@@ -586,7 +638,9 @@ fn kind_of(doc: &Doc, lexs: &[&Lexicon], home: Currency) -> Option<OrderKind> {
     if found(lexs, |l| l.cooperation, title) && !strong_title {
         return None;
     }
-    let intent_cue = found(lexs, |l| l.intent, title) || found(lexs, |l| l.intent, lead);
+    let intent_cue = found(lexs, |l| l.intent, title)
+        || found(lexs, |l| l.intent, lead)
+        || found(lexs, |l| l.conditional, title);
     let weak_up_front = found(lexs, order_weak, lead) && amount_up_front(doc, home);
     let signal = strong_title
         || found(lexs, order_strong, lead)
@@ -825,6 +879,151 @@ fn value_of(
     }
 }
 
+/// Words just before a figure that make it a running total, not an order
+/// (`passes 1 GW of orders`, `surpasses 2.1 GW`).
+const CUMULATIVE: &[&str] = &[
+    "surpass", "passes", "passed", "passing", "exceed", "overstig", "passerer", "passerar",
+    "ylittä", "ylitti", "rundar",
+];
+
+/// Words near a figure that make it something other than turbines sold: a
+/// fleet, an installed base, orders not announced, a disclosure threshold.
+const NOT_SOLD: &[&str] = &[
+    "fleet",
+    "flåde",
+    "flotta",
+    "flotte",
+    "installed",
+    "installeret",
+    "installerad",
+    "installert",
+    "asennet",
+    "unannounced",
+    "uannonceret",
+    "uannonsert",
+    "ilmoittamat",
+    "threshold",
+    "tærskel",
+    "tröskel",
+    "terskel",
+    "kynnys",
+];
+
+/// Words just before a figure that make it a bound, not the order's size
+/// (`above 1 GW`, `more than 25 GW`).
+const BOUND: &[&str] = &["above", "over", "beyond", "exceeding", "mere", "mer", "yli"];
+
+/// Words that name a service agreement (`service contract`, `serviceaftale`,
+/// `huoltosopimus`).
+fn is_service_word(word: &str) -> bool {
+    word.starts_with("service") || word.starts_with("huolto")
+}
+
+struct CapFound {
+    mw: Option<Decimal>,
+    sentence: usize,
+    in_title: bool,
+    usable: bool,
+    service: bool,
+}
+
+fn capacity_found(doc: &Doc, lexs: &[&Lexicon], kind: OrderKind) -> Vec<CapFound> {
+    let style = Style::of(lexs[0].code);
+    let mut out = Vec::new();
+    for i in 0..doc.lead_end {
+        let sentence = doc.sentences[i];
+        let text = doc.sentence_text(i);
+        let (ws, we) = doc.sentence_words[i];
+        let words = &doc.words;
+        for figure in capacity::scan(text, style) {
+            if figure.rating {
+                continue;
+            }
+            let (start, end) = (figure.start + sentence.start, figure.end + sentence.start);
+            let (role, _) = role_at(doc, lexs, i, start, end);
+            let k = ws + words[ws..we].partition_point(|w| w.start < start);
+            let a0 = ws + words[ws..we].partition_point(|w| w.start < end);
+            let back = k.saturating_sub(BACK_WINDOW).max(ws);
+            let window = &words[..we];
+            let service = (back..k).any(|w| {
+                is_service_word(&words[w].text)
+                    && !((w + 4)..k).any(|j| {
+                        hit(lexs, order_strong, window, j) || hit(lexs, order_weak, window, j)
+                    })
+            });
+            let bound =
+                (k.saturating_sub(2).max(ws)..k).any(|w| BOUND.contains(&words[w].text.as_str()));
+            let cumulative = (k.saturating_sub(3).max(ws)..k)
+                .any(|w| CUMULATIVE.iter().any(|c| words[w].text.starts_with(c)));
+            let after = (a0..(a0 + AFTER_WINDOW).min(we)).chain(back..k).any(|w| {
+                NOT_SOLD.iter().any(|n| words[w].text.starts_with(n))
+                    || hit(lexs, intake, window, w)
+                    || hit(lexs, backlog, window, w)
+            });
+            let role_ok = match role {
+                Role::Order | Role::Neutral | Role::OwnShare | Role::Financial | Role::Revenue => {
+                    true
+                }
+                Role::Framework => matches!(kind, OrderKind::Framework | OrderKind::Intent),
+                Role::Option => kind == OrderKind::Option,
+                _ => false,
+            };
+            out.push(CapFound {
+                mw: figure.mw,
+                sentence: i,
+                in_title: sentence.in_title,
+                usable: role_ok && !service && !cumulative && !after && !bound,
+                service,
+            });
+        }
+    }
+    out
+}
+
+/// The order's capacity: the one figure in the title, else the one in the
+/// lead; two different figures, or one that cannot be read, give none. A
+/// cancellation's capacity is read from its title only: its lead tells what
+/// is left of the backlog or the customer's plans.
+fn capacity_of(
+    doc: &Doc,
+    lexs: &[&Lexicon],
+    kind: OrderKind,
+) -> (Option<Capacity>, Option<String>, Option<NoCapacity>) {
+    let found = capacity_found(doc, lexs, kind);
+    if found.iter().any(|f| f.in_title && f.service) {
+        return (None, None, Some(NoCapacity::Service));
+    }
+    let tiers: [&dyn Fn(&CapFound) -> bool; 2] = [&|f| f.in_title, &|f| !f.in_title];
+    let read = if kind == OrderKind::Negative { 1 } else { 2 };
+    for tier in tiers.into_iter().take(read) {
+        let usable: Vec<&CapFound> = found.iter().filter(|f| f.usable && tier(f)).collect();
+        if usable.is_empty() {
+            continue;
+        }
+        let mut values: Vec<Decimal> = Vec::new();
+        for f in &usable {
+            match f.mw {
+                Some(mw) if !values.contains(&mw) => values.push(mw),
+                Some(_) => {}
+                None => return (None, None, Some(NoCapacity::AmbiguousCapacity)),
+            }
+        }
+        if values.len() > 1 {
+            return (None, None, Some(NoCapacity::AmbiguousCapacity));
+        }
+        let chosen = usable[0];
+        let evidence =
+            clip(&squeeze(doc.sentence_text(chosen.sentence)), EVIDENCE_BYTES).to_string();
+        return (Some(Capacity { mw: values[0] }), Some(evidence), None);
+    }
+    let reason = if found.iter().any(|f| f.service) {
+        NoCapacity::Service
+    } else {
+        NoCapacity::NoCapacityFigure
+    };
+    (None, None, Some(reason))
+}
+
 fn classify(doc: &Doc, lexs: &[&Lexicon], home: Currency) -> Parsed {
     let Some(kind) = kind_of(doc, lexs, home) else {
         return Parsed::NotAnOrder;
@@ -833,11 +1032,15 @@ fn classify(doc: &Doc, lexs: &[&Lexicon], home: Currency) -> Parsed {
         || found(lexs, |l| l.exercised, doc.lead_words());
     let all = mentions(doc, lexs, home, exercised && kind != OrderKind::Option);
     let (kind, value, evidence, reason) = value_of(doc, kind, &all, home);
+    let (capacity, capacity_evidence, capacity_reason) = capacity_of(doc, lexs, kind);
     Parsed::Order(Order {
         kind,
         value,
         evidence,
         reason,
+        capacity,
+        capacity_evidence,
+        capacity_reason,
     })
 }
 
@@ -899,18 +1102,52 @@ pub fn parse_order(input: &OrderInput<'_>) -> Parsed {
     if results.iter().all(|r| *r == first) {
         return first;
     }
-    match results.iter().find_map(|r| match r {
-        Parsed::Order(order) => Some(order.kind),
-        Parsed::NotAnOrder => None,
-    }) {
-        Some(kind) => Parsed::Order(Order {
-            kind,
-            value: None,
-            evidence: None,
-            reason: Some(NoValue::LanguagesDisagree),
-        }),
-        None => Parsed::NotAnOrder,
+    let orders: Vec<&Order> = results
+        .iter()
+        .filter_map(|r| match r {
+            Parsed::Order(order) => Some(order),
+            Parsed::NotAnOrder => None,
+        })
+        .collect();
+    let Some(head) = orders.first() else {
+        return Parsed::NotAnOrder;
+    };
+    let all_orders = orders.len() == results.len();
+    let same_value = all_orders
+        && orders.iter().all(|o| {
+            (o.kind, o.value, &o.evidence, o.reason)
+                == (head.kind, head.value, &head.evidence, head.reason)
+        });
+    let same_capacity = all_orders
+        && orders.iter().all(|o| {
+            (o.kind, o.capacity, &o.capacity_evidence, o.capacity_reason)
+                == (
+                    head.kind,
+                    head.capacity,
+                    &head.capacity_evidence,
+                    head.capacity_reason,
+                )
+        });
+    let mut merged = Order {
+        kind: head.kind,
+        value: None,
+        evidence: None,
+        reason: Some(NoValue::LanguagesDisagree),
+        capacity: None,
+        capacity_evidence: None,
+        capacity_reason: Some(NoCapacity::LanguageMismatch),
+    };
+    if same_value {
+        merged.value = head.value;
+        merged.evidence = head.evidence.clone();
+        merged.reason = head.reason;
     }
+    if same_capacity {
+        merged.capacity = head.capacity;
+        merged.capacity_evidence = head.capacity_evidence.clone();
+        merged.capacity_reason = head.capacity_reason;
+    }
+    Parsed::Order(merged)
 }
 
 #[cfg(test)]
@@ -1185,5 +1422,141 @@ mod tests {
         assert_eq!(json["kind"], "firm");
         assert_eq!(json["value"]["amount"], "20000000");
         assert_eq!(json["value"]["currency"], "SEK");
+    }
+
+    fn mw(title: &str, text: &str) -> (Option<String>, Option<NoCapacity>) {
+        let danish = ["får", "ordre", "modtaget"]
+            .iter()
+            .any(|w| title.contains(w) || text.contains(w));
+        let parsed = parse_order(&OrderInput {
+            title,
+            text,
+            lang: Some(if danish { "da" } else { "en" }),
+            home_currency: Currency::DKK,
+        });
+        let Parsed::Order(order) = parsed else {
+            panic!("{title}: not an order");
+        };
+        (
+            order.capacity.map(|c| c.mw.normalize().to_string()),
+            order.capacity_reason,
+        )
+    }
+
+    fn some(mw: &str) -> (Option<String>, Option<NoCapacity>) {
+        (Some(mw.to_owned()), None)
+    }
+
+    #[test]
+    fn the_order_capacity_is_read_from_the_title_then_the_lead() {
+        assert_eq!(
+            mw(
+                "Vestas wins 113 MW order with V150-4.2 MW turbines in Sweden",
+                "Vestas has secured an order for the 113 MW wind project."
+            ),
+            some("113")
+        );
+        assert_eq!(
+            mw(
+                "Vestas secures order in Germany",
+                "Vestas has received a firm order for 27 V150-4.2 MW turbines, a total of 113 MW."
+            ),
+            some("113")
+        );
+        assert_eq!(
+            mw(
+                "Vestas får 1 GW-ordre i Norge",
+                "Vestas har modtaget en fast ordre."
+            ),
+            some("1000")
+        );
+        assert_eq!(
+            mw(
+                "Vestas får 1,38 GW-ordre i Storbritannien",
+                "Vestas har modtaget en fast ordre på 1.380 MW."
+            ),
+            some("1380")
+        );
+    }
+
+    #[test]
+    fn ratings_energy_totals_and_service_are_never_the_order_capacity() {
+        let none = (None, Some(NoCapacity::NoCapacityFigure));
+        assert_eq!(
+            mw(
+                "Vestas secures order for 25 V163-4.5 MW turbines",
+                "The turbines will be delivered in 2027."
+            ),
+            none
+        );
+        assert_eq!(
+            mw(
+                "Company wins order for battery storage",
+                "The order covers a 400 MWh battery storage system."
+            ),
+            none
+        );
+        assert_eq!(
+            mw(
+                "Vestas expands footprint with order and passes 1 GW of orders in 2018",
+                "The order was signed today."
+            ),
+            none
+        );
+        assert_eq!(
+            mw(
+                "Vestas receives order",
+                "With this order, Vestas' installed fleet exceeds 3,500 MW in the country."
+            ),
+            none
+        );
+        assert_eq!(
+            mw(
+                "Vestas receives a 15-year service contract extension for 570 MW in the USA",
+                "Vestas has received an extension to a service agreement."
+            ),
+            (None, Some(NoCapacity::Service))
+        );
+        assert_eq!(
+            mw(
+                "Vestas receives 202 MW order with a service agreement",
+                "The order includes a 20-year service agreement."
+            ),
+            some("202")
+        );
+    }
+
+    #[test]
+    fn two_different_capacities_are_ambiguous() {
+        assert_eq!(
+            mw(
+                "Vestas wins orders of 150 MW and 200 MW in the USA",
+                "Vestas has received two orders."
+            ),
+            (None, Some(NoCapacity::AmbiguousCapacity))
+        );
+        assert_eq!(
+            mw(
+                "Vestas wins orders of 150 MW and 0.15 GW in the USA",
+                "Vestas has received an order."
+            ),
+            some("150")
+        );
+    }
+
+    #[test]
+    fn a_conditional_agreement_in_the_title_is_intent() {
+        let conditional = order(
+            "Vestas has signed a conditional agreement for an up to 1.2 GW offshore project",
+            "Vestas has entered into a conditional agreement to deliver wind turbines.",
+            Currency::DKK,
+        );
+        assert_eq!(conditional.kind, OrderKind::Intent);
+        let firm = order(
+            "Vestas receives 1,089 MW onshore order in the USA",
+            "The conditional onshore order in the USA has now become firm and unconditional.",
+            Currency::DKK,
+        );
+        assert_eq!(firm.kind, OrderKind::Firm);
     }
 }

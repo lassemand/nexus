@@ -73,6 +73,7 @@ pub(crate) const FI: Lexicon = Lexicon {
         &["irtisano"],
         &["lykk"],
     ],
+    conditional: &[&["ehdollinen"], &["ehdollise"]],
     intent: &[
         &["~aiesopimu"],
         &["valittu"],

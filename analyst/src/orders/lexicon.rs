@@ -37,6 +37,10 @@ pub(crate) struct Lexicon {
     pub firm_order: &'static [Phrase],
     /// Cancelled, reduced or postponed.
     pub cancel: &'static [Phrase],
+    /// In the title: a conditional agreement or order, never a firm order
+    /// (`conditional agreement`, `betinget aftale`). Only the title counts: a
+    /// firm order's lead may say its conditional order became unconditional.
+    pub conditional: &'static [Phrase],
     /// Letter of intent, selected supplier, negotiations, standstill.
     pub intent: &'static [Phrase],
     /// Read anywhere in the text: the award can still be appealed.

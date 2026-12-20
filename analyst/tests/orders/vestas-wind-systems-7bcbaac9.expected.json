@@ -1,0 +1,11 @@
+{
+  "kind": "firm",
+  "values": [],
+  "stated_value": false,
+  "capacities": [
+    "1089"
+  ],
+  "stated_capacity": true,
+  "holdout": false,
+  "note": "a conditional order became firm: conditional only in the lead, so firm; 4.5 MW is the rating"
+}

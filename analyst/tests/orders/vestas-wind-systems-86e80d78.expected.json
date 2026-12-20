@@ -1,0 +1,9 @@
+{
+  "kind": "intent",
+  "values": [],
+  "stated_value": false,
+  "capacities": [],
+  "stated_capacity": false,
+  "holdout": false,
+  "note": "conditional agreement above the 1 GW disclosure threshold: a bound, not a capacity"
+}

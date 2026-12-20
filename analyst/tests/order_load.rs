@@ -118,13 +118,7 @@ async fn fifty_announcements_in_a_second_over_thirty_companies_meet_the_entry_bu
         Duration::from_secs(15 * 60),
         Duration::from_secs(30 * 60),
     ));
-    let limits = Limits {
-        currency: Currency::SEK,
-        min_firm_value: dec("20000000"),
-        min_framework_value: None,
-        hold_minutes: 15,
-        fx_rates: Vec::new(),
-    };
+    let limits = Limits::money(Currency::SEK, dec("20000000"), None, 15, Vec::new());
     processor.book().set(
         names
             .iter()

@@ -1143,8 +1143,9 @@ groups:
             not at all, and their simulated entries come too late. See the analyst
             logs (`order consumer`) and the "Order announcements" dashboard.
 
-      # More than half of at least 10 order announcements in 7 days had no value the
-      # parser could read: the word lists or a new release layout need a look.
+      # More than half of at least 10 order announcements in 7 days had no value (no
+      # capacity, for limits in MW) the parser could read: the word lists or a new
+      # release layout need a look.
       - alert: AnalystOrderValuesUnread
         expr: >
           (

@@ -792,13 +792,13 @@ async fn later_announcements_prices_and_limit_versions_change_nothing_earlier(po
             "AAA",
             "XSTO",
             analyst::orders::limits::ProposedLimits {
-                limits: analyst::orders::decide::Limits {
-                    currency: Currency::SEK,
-                    min_firm_value: dec("50000000"),
-                    min_framework_value: None,
-                    hold_minutes: 60,
-                    fx_rates: Vec::new(),
-                },
+                limits: analyst::orders::decide::Limits::money(
+                    Currency::SEK,
+                    dec("50000000"),
+                    None,
+                    60,
+                    Vec::new(),
+                ),
                 rationale: "a newer version".into(),
                 sources: Vec::new(),
                 proposed_by: Some("owner".into()),

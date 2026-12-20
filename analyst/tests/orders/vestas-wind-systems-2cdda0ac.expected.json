@@ -1,0 +1,11 @@
+{
+  "kind": "firm",
+  "values": [],
+  "stated_value": false,
+  "capacities": [
+    "62"
+  ],
+  "stated_capacity": true,
+  "holdout": false,
+  "note": "one order in a Q1 intake round-up; the title names this order"
+}

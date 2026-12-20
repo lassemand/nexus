@@ -1,0 +1,9 @@
+{
+  "kind": "not_an_order",
+  "values": [],
+  "stated_value": false,
+  "capacities": [],
+  "stated_capacity": false,
+  "holdout": true,
+  "note": "adds 505 MW to the quarter's order intake: an intake round-up"
+}

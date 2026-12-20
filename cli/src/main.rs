@@ -394,7 +394,9 @@ enum OrdersAction {
 
     /// Set the owner's own limits; they win over the agent's.
     ///
-    /// Amounts in whole units of the currency: 50m, 1.2bn, 500k or 50000000.
+    /// In money (--min-value with --currency; amounts in whole units of the
+    /// currency: 50m, 1.2bn, 500k or 50000000), or in capacity (--min-capacity
+    /// 300MW or 1.2GW) for a company whose orders state MW rather than a value.
     Set {
         /// Ticker of an enabled company.
         ticker: String,
@@ -403,17 +405,34 @@ enum OrdersAction {
         #[arg(long)]
         mic: Option<String>,
 
-        /// Buy on a firm order of at least this value, e.g. 50m.
-        #[arg(long)]
-        min_value: String,
+        /// Buy on a firm order of at least this value, e.g. 50m (limits in money).
+        #[arg(
+            long,
+            required_unless_present = "min_capacity",
+            conflicts_with = "min_capacity"
+        )]
+        min_value: Option<String>,
 
-        /// The ISO currency of the amounts, e.g. SEK.
-        #[arg(long)]
-        currency: String,
+        /// The ISO currency of the amounts, e.g. SEK (limits in money).
+        #[arg(
+            long,
+            required_unless_present = "min_capacity",
+            conflicts_with = "min_capacity"
+        )]
+        currency: Option<String>,
 
         /// Buy on a framework agreement of at least this value; without it, never.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "min_capacity")]
         min_framework_value: Option<String>,
+
+        /// Buy on a firm order of at least this capacity, e.g. 300MW or 1.2GW
+        /// (limits in MW, for companies whose orders state a capacity, not a value).
+        #[arg(long)]
+        min_capacity: Option<String>,
+
+        /// Buy on a framework agreement of at least this capacity; without it, never.
+        #[arg(long, requires = "min_capacity", conflicts_with_all = ["min_value", "currency"])]
+        min_framework_capacity: Option<String>,
 
         /// How long to hold, in trading minutes: 90m, 2h, 1h30m (default 2h).
         #[arg(long)]
@@ -1400,6 +1419,8 @@ async fn cmd_orders(action: OrdersAction, common: AnalystCommon) -> Result<()> {
                 min_value,
                 currency,
                 min_framework_value,
+                min_capacity,
+                min_framework_capacity,
                 hold,
                 reason,
             } => {
@@ -1408,6 +1429,8 @@ async fn cmd_orders(action: OrdersAction, common: AnalystCommon) -> Result<()> {
                     min_value,
                     min_framework_value,
                     currency,
+                    min_capacity,
+                    min_framework_capacity,
                     hold,
                     reason,
                 };
@@ -1826,7 +1849,10 @@ mod tests {
         else {
             panic!("not orders set")
         };
-        assert_eq!((min_value.as_str(), currency.as_str()), ("50m", "SEK"));
+        assert_eq!(
+            (min_value.as_deref(), currency.as_deref()),
+            (Some("50m"), Some("SEK"))
+        );
         assert_eq!(min_framework_value.as_deref(), Some("1.2bn"));
         assert_eq!(hold.as_deref(), Some("90m"));
         assert_eq!(common.context, "orbstack");
@@ -1848,6 +1874,18 @@ mod tests {
             &["orders", "list", "--all"],
             &["orders", "show", "<A>", "--json"],
             &["orders", "unset", "<A>", "--mic", "XSTO"],
+            &["orders", "set", "<A>", "--min-capacity", "300MW"],
+            &[
+                "orders",
+                "set",
+                "<A>",
+                "--min-capacity",
+                "300MW",
+                "--min-framework-capacity",
+                "1GW",
+                "--hold",
+                "2h",
+            ],
         ] {
             assert!(parse(ok).is_ok(), "{ok:?}");
         }
@@ -1855,6 +1893,35 @@ mod tests {
             &["orders"][..],
             &["orders", "enable"],
             &["orders", "set", "<A>", "--min-value", "50m"],
+            &[
+                "orders",
+                "set",
+                "<A>",
+                "--min-capacity",
+                "300MW",
+                "--currency",
+                "DKK",
+            ],
+            &[
+                "orders",
+                "set",
+                "<A>",
+                "--min-capacity",
+                "300MW",
+                "--min-value",
+                "50m",
+            ],
+            &[
+                "orders",
+                "set",
+                "<A>",
+                "--min-value",
+                "50m",
+                "--currency",
+                "DKK",
+                "--min-framework-capacity",
+                "1GW",
+            ],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

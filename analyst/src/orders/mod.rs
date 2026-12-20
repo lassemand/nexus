@@ -10,6 +10,7 @@
 //! crate README, "Order announcements".
 
 pub mod admin;
+mod capacity;
 pub mod checks;
 pub mod consumer;
 mod da;
@@ -30,7 +31,9 @@ mod text;
 pub mod upload;
 pub mod watch;
 
+pub use capacity::Capacity;
 pub use money::{Currency, Money};
 pub use parse::{
-    parse_order, NoValue, Order, OrderInput, OrderKind, Parsed, MAX_TEXT_BYTES, MAX_TITLE_BYTES,
+    parse_order, NoCapacity, NoValue, Order, OrderInput, OrderKind, Parsed, MAX_TEXT_BYTES,
+    MAX_TITLE_BYTES,
 };

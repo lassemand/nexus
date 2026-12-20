@@ -7,6 +7,10 @@
     }
   ],
   "stated_value": false,
+  "capacities": [
+    "40"
+  ],
+  "stated_capacity": true,
   "holdout": false,
   "note": "purchase order cancelled"
 }

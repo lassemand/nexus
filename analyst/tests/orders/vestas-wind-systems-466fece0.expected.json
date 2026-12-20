@@ -1,0 +1,11 @@
+{
+  "kind": "intent",
+  "values": [],
+  "stated_value": false,
+  "capacities": [
+    "1200"
+  ],
+  "stated_capacity": true,
+  "holdout": true,
+  "note": "conditional agreement for up to 1.2 GW: intent, not a firm order"
+}

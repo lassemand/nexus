@@ -89,6 +89,7 @@ pub(crate) const DA: Lexicon = Lexicon {
         &["aflys"],
         &["reducer"],
     ],
+    conditional: &[&["betinget"], &["vilkårsbetinget"]],
     intent: &[
         &["hensigtserklæring"],
         &["~forhandling"],

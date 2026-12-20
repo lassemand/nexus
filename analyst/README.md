@@ -738,8 +738,8 @@ test upload is not counted in the live `analyst_kernel_*` metrics.
 ## Order announcements
 
 `analyst::orders::parse_order` reads a company announcement (title, text, language tag and
-the listing country's currency) and says whether it is an order, of what kind, and its
-value. It is plain code, no AI: the same function reads past announcements when a company's
+the listing country's currency) and says whether it is an order, of what kind, its value and
+its capacity in MW (NEX-364, below). It is plain code, no AI: the same function reads past announcements when a company's
 limits are prepared and live ones when deciding, so the two cannot differ. It is pure (no
 I/O, no clock, no database) and amounts are `rust_decimal::Decimal`, never floats. Of a
 `company_announcement` on `special.events`, the title is `description` and the body `text`;
@@ -753,7 +753,9 @@ buy), so anything unclear gives `value: None` with a `reason`.
 use analyst::orders::{parse_order, Currency, OrderInput, Parsed};
 
 let parsed = parse_order(&OrderInput { title, text, lang: Some("sv"), home_currency: Currency::SEK });
-// Parsed::NotAnOrder, or Parsed::Order(Order { kind, value: Option<Money>, evidence, reason })
+// Parsed::NotAnOrder, or Parsed::Order(Order { kind, value: Option<Money>, evidence, reason,
+//                                              capacity: Option<Capacity>, capacity_evidence,
+//                                              capacity_reason })
 ```
 
 | Kind | Meaning |
@@ -821,28 +823,65 @@ it names a company.
   title is `framework`; a received order in the first sentence is `firm`; a framework word in the
   lead is `framework`; anything else is `firm`. An exercised option (`exercised`, `utnyttjat`,
   `lösts ut`, `udnyttet`, `lunastettu`, "continues") makes its option amounts the order's.
+* **Conditional agreements.** `conditional`, `betinget`, `villkorad`, `ehdollinen` (and their
+  forms) in the **title** make the order `intent`; in the lead they do not, because a firm
+  order's lead often says that a conditional order "has now become firm and unconditional".
 * **Language.** The tag is only a hint: the language is detected from stop words, because
   tags are sometimes wrong (an English release tagged `fi`). Its word lists are read together
   with the English ones. With no stop words at all, the tagged language is used, or, with no
   tag, each language alone; if they disagree, the order has no value (`languages_disagree`).
 
+### Capacity
+
+Some companies never state an order's value but always its capacity: a wind turbine maker
+announces "a 1,089 MW order". The parser reads that capacity for every company, beside the
+value (`src/orders/capacity.rs` finds the figures, `parse.rs` chooses one); which of the two
+counts is the company's limits' unit ("Order limits"). As for values, a wrong capacity is worse
+than none, so anything unclear gives `capacity: None` with a `capacity_reason`:
+`no_capacity_figure`, `ambiguous_capacity`, `service` or `language_mismatch`.
+
+* **Units.** `MW`, `GW` (x 1000), `megawatt(s)`, `gigawatt(s)` and their Nordic forms
+  (`megawattia`), also joined to a word by a hyphen (`1 GW-ordre`). Numbers follow the
+  language: `1,089 MW` and `1.38 GW` in English, `1.089 MW` and `1,38 GW` in Danish, Swedish and
+  Finnish; anything else is unclear. Never read: `MWh`, `GWh`, `MWp`, `MWac`, `MWe`, or more
+  than 100 GW.
+* **Not the order's capacity.** A turbine model or rating (`V163-4.5 MW`, `4.5 MW turbines`,
+  `15 MW platform`, `2 MW and 4 MW platform turbines`, `216 stk. 2,0 MW-møller`); a running
+  total (`passes 1 GW of orders`); a bound (`above 1 GW`); order intake, backlog, an installed
+  base, a fleet, unannounced orders or a disclosure threshold near the figure; and figures in
+  the same roles that exclude a value (revenue, option, earlier orders).
+* **Service.** A service agreement or its extension covers turbines already sold: a capacity
+  next to `service`/`huolto` words, or any service figure in the title, gives no capacity with
+  reason `service`. An order "with a service agreement" keeps its capacity.
+* **Which figure.** The distinct capacities in the title (`1 GW` and `1,000 MW` are one); one
+  is the capacity, more is `ambiguous_capacity`. With none in the title, the same rule on the
+  lead. A cancellation's capacity is read from its title only. When the languages read
+  differently (or a language version disagrees, below), there is no capacity
+  (`language_mismatch`); the value is then kept if the languages agree on it.
+
 **Latency.** Under 5 ms on a 20 KB release in a release build
 (`cargo test --release -p analyst --test orders a_20_kb -- --nocapture`): 0.4 ms (worst of 20 runs;
 1.5 ms while other builds ran on the machine); 2.5 ms in a debug build, where the test allows 250 ms.
+Reading capacities did not make it measurably slower: 0.33 to 0.39 ms before NEX-364 and 0.33 to
+0.40 ms after, three runs each on the same machine.
 
 ### Accuracy
 
-`tests/orders/` holds 91 real announcements from 43 companies, taken from MFN's public feed
+`tests/orders/` holds 115 real announcements from 44 companies, taken from MFN's public feed
 (`mfn.se/all/a/<slug>.json`), each trimmed of its attachment list, with the hand-checked result
 beside it (`<company>-<id>.release.json`, `<company>-<id>.expected.json`: kind, the accepted
-values, whether the release states the order's value, holdout). By the language of the text:
-26 Swedish, 21 Danish, 21 Finnish and 23 English (three are tagged with the wrong language on
-MFN); 24 are not orders; kinds: 38 firm, 9 framework, 10 intent, 9 negative, 1 option. A
+values, whether the release states the order's value, the accepted capacities in MW
+(`capacities`, none when absent) and whether it states the order's capacity, holdout). By the
+language of the text: 26 Swedish, 26 Danish, 21 Finnish and 42 English (three are tagged with
+the wrong language on MFN); 26 are not orders; kinds: 57 firm, 9 framework, 13 intent, 9
+negative, 1 option. A
 "stated value" is one order value in a certain currency (31 firm orders); two separate orders in
 one release, or an amount in "dollars" without `USD`, are not.
 
 `tests/orders.rs` asserts that **no value is wrong** (every value read is one of the accepted
-ones) and that **at least 80% of the firm orders with a stated value are read**; it prints the
+ones) and that **at least 80% of the firm orders with a stated value are read**, and the same
+for capacities (a capacity read where the label has none is wrong too, and
+`a_wrong_capacity_fails` proves the assertion bites); it prints the
 report (`cargo test -p analyst --test orders -- --nocapture`).
 
 The fixtures were chosen and labelled before the rules were written (commit "order announcement
@@ -864,6 +903,16 @@ no stated value when that definition was written down (two separate orders in on
 "dollaria" without `USD`); both are still asserted to give no wrong value. The two firm orders not read are both left
 undetermined, never wrong: six orders of a week with a combined total, and a value given with a
 second figure "at standard metal prices".
+
+**Capacity** (NEX-364): 24 Vestas releases (19 English, 5 Danish), chosen from its MFN feed to
+cover every rule above: orders in MW and GW in both languages, turbine models, platforms, a
+running total, a disclosure threshold, service agreements and extensions, conditional
+agreements and intake round-ups. Unlike the value fixtures they were chosen and labelled while
+the capacity rules were written, so the holdout split below is reported but is no independent
+test. Of the 115 releases, 17 capacities are read and none is wrong; 13 of the 14 firm orders
+with a stated capacity are read (the one missed is the 184 MW order of a release titled with a
+running total, left without a capacity). Every kind and value of the 91 earlier fixtures is
+unchanged. Two Nel releases name the cancelled order's capacity (40 MW) and are labelled so.
 
 Known limits: real announcements of an option that is not yet exercised are rare (one in
 about 75,000 MFN releases searched), so the `option` kind rests on one real release and the unit
@@ -887,9 +936,18 @@ company disables it (`disabled_reason = 'unregistered'`): at once through the
 `company.tickers` consumer (`ProfileTriggers::unregister`, when profile runs are on) and, in any
 case, through a sweep every minute that disables enabled companies signal no longer has.
 
-**Limits.** One version (`order_limit_versions`) holds `currency`, `min_firm_value` (buy a
-`firm` order at least this big), `min_framework_value` (the same for `framework`, or null:
-never), `hold_minutes` (trading minutes, capped at the session close, so 480 in practice
+**Limits.** One version (`order_limit_versions`) is in one `unit` (NEX-364):
+
+* `money` (every version before NEX-364): `currency`, `min_firm_value` (buy a `firm` order
+  at least this big), `min_framework_value` (the same for `framework`, or null: never) and
+  `fx_rates` (below);
+* `capacity_mw`: `min_firm_capacity_mw` and `min_framework_capacity_mw` (or null), compared
+  with the capacity the parser read, for a company whose orders state MW rather than a value
+  (a wind turbine maker). It has no currency and no rates.
+
+A check constraint keeps the shape (`order_limit_versions_unit_shape`), and the JSON is flat
+(`unit`, `money` when absent, then the unit's own fields; the mix is refused). Both units have
+`hold_minutes` (trading minutes, capped at the session close, so 480 in practice
 means "until the close"), `fx_rates` (fixed rates from other order currencies to `currency`,
 each `{from, rate, as_of, source}`: nexus has no exchange-rate source), `rationale` and
 `sources`. `option`, `intent` and `negative` orders are never bought.
@@ -898,11 +956,14 @@ each `{from, rate, as_of, source}`: nexus has no exchange-rate source), `rationa
 NoBuy {reason} | Undetermined {reason}`, used by the checks and the live path. A value exactly
 at the limit is a buy. `NoBuy` reasons: `not_an_order`, `kind_not_bought`,
 `framework_not_bought`, `below_limit`. `Undetermined`: `no_value` (the parser's reason) and
-`no_fx_rate` (the order is in a currency the version has no rate for).
+`no_fx_rate` (the order is in a currency the version has no rate for), and, for limits in MW,
+`no_capacity` (the parser read no capacity: an order stating only a value is never bought by
+capacity limits, nor a capacity by money limits). A capacity exactly at the limit is a buy.
+`Buy {value}` is the order's size in the limits' unit.
 
 **History.** One row per past order announcement of the company (signal's `special_events`,
 `company_announcement`, language twins merged, English preferred), read through the
-read-only signal pool and the order parser: publish time, title, kind, value, the stored daily
+read-only signal pool and the order parser: publish time, title, kind, value, capacity, the stored daily
 reaction (`move_pct`), release session, reaction day, and the moves after 5, 15, 30, 60 and 120
 minutes and at the close, where minute bars exist. The minute moves use the test runs'
 convention (`testrun/sim.rs`, saxo-stream's `GET /bars`): entry at the high of the release
@@ -921,15 +982,16 @@ are settings:
 
 | Check (`checks[].name`) | Passes when | Setting (default) |
 |---|---|---|
-| `past_orders` | included past orders with a readable value are at least ... | `ORDER_MIN_PAST_ORDERS` (5) |
+| `past_orders` | included past orders with a readable value (a capacity, for limits in MW) are at least ... | `ORDER_MIN_PAST_ORDERS` (5) |
 | `orders_bought` | of those, the ones the version would have bought are at least ... | `ORDER_MIN_BOUGHT` (3) |
 | `mean_move` | their mean move is above ... (percent) | `ORDER_MIN_MEAN_MOVE_PCT` (0) |
 | `median_move` | their median move is above ... | `ORDER_MIN_MEDIAN_MOVE_PCT` (0) |
 | `min_firm_value_positive`, `min_framework_value_positive` | above 0 | |
 | `min_firm_value_at_most_largest_order` | no more than the largest past order (in the limits' currency) | |
+| `min_firm_capacity_positive`, `min_framework_capacity_positive`, `min_firm_capacity_at_most_largest_order` | the same for limits in MW (instead of the three above) | |
 | `hold_minutes_range` | from ... to ... | `ORDER_HOLD_MIN_MINUTES` (5), `ORDER_HOLD_MAX_MINUTES` (480) |
 | `hold_minutes_with_bars` | only for a hold other than `HOLD`: past orders with minute bars at least ... | `ORDER_MIN_BAR_ORDERS` (5) |
-| `fx_rates` | positive, one per currency, dated at most ... before today | `ORDER_FX_MAX_AGE` (`7d`) |
+| `fx_rates` | positive, one per currency, dated at most ... before today; money only | `ORDER_FX_MAX_AGE` (`7d`) |
 
 The moves are the minute-bar moves at the hold's horizon (the close for a hold of
 `ORDER_HOLD_MAX_MINUTES` or more, else the longest of 5, 15, 30, 60, 120 minutes not longer
@@ -937,7 +999,8 @@ than the hold) when at least `ORDER_MIN_POST_ENTRY_MOVES` (5) bought orders have
 daily `move_pct`, which runs from the previous close to the reaction day's close and so
 includes whatever happened before an intraday release; `move_basis` and `move_horizon` say
 which was used. Each check run is stored in `order_limit_checks` (counts, mean, median, worst
-move, largest order, exclusions, every check with what was found and required) and labelled
+move, largest order in the limits' unit, exclusions, every check with what was found and
+required; `unconverted` is always 0 for limits in MW) and labelled
 **in-sample** (`in_sample = true`): the limits were chosen on the same history, so the numbers
 describe it and are no forecast.
 
@@ -982,8 +1045,9 @@ known limits and counts `analyst_order_limits_reload_failures_total`.
 * `POST /orders/companies/<ticker>/<mic>/enable` and `.../disable`: 200 `{"enabled", "changed"}`;
   enable gives 422 for a company that is not registered.
 * `PUT /orders/companies/<ticker>/<mic>/override` with `{"currency", "min_firm_value",
-  "min_framework_value", "hold_minutes", "fx_rates", "rationale", "sources"}` (amounts as
-  decimal strings): 201 with the version and its checks; 422 with the failed range checks; 409
+  "min_framework_value", "hold_minutes", "fx_rates", "rationale", "sources"}`, or for limits in
+  MW `{"unit": "capacity_mw", "min_firm_capacity_mw", "min_framework_capacity_mw",
+  "hold_minutes", "rationale", "sources"}` (amounts as decimal strings; 400 for a mix): 201 with the version and its checks; 422 with the failed range checks; 409
   when the company is not enabled.
 * `DELETE /orders/companies/<ticker>/<mic>/override`: 200 with the restored agent version, if
   any; 404 without an active override.
@@ -995,7 +1059,8 @@ known limits and counts `analyst_order_limits_reload_failures_total`.
 * `GET /orders/companies/<ticker>/<mic>/decisions?limit=`: its newest live order decisions
   (default 10, at most 100).
 * `POST /orders/companies/<ticker>/<mic>/check` with limits (`{currency, min_firm_value,
-  min_framework_value?, hold_minutes, fx_rates?}`): the checks against the history as of now,
+  min_framework_value?, hold_minutes, fx_rates?}` or `{unit: "capacity_mw",
+  min_firm_capacity_mw, min_framework_capacity_mw?, hold_minutes}`): the checks against the history as of now,
   stored nowhere: what the limits would have bought, in-sample (`nexus orders set` shows it);
   422 for a company that is not registered.
 * `GET /orders/listings/<ticker>`: the registered listings of a ticker, case-insensitive
@@ -1074,7 +1139,7 @@ Exactly one of:
 
 | Body | Answer |
 |---|---|
-| `{"limits": {currency, min_firm_value, min_framework_value?, hold_minutes, fx_rates?, rationale, sources}}` | The checks of "Order limits" run. Passed: 201 `{"status", "version", "checks"}`, the run `succeeded` (`active`, or `held` under the owner's override). Failed: 422 `{"status": "failed_checks", "outcome", "failed": [{check, expected, actual}], "uploads_left"}` and the run keeps running; the third failed upload answers `"status": "rejected"` and ends the run `rejected`. The active limits never change on a failed upload. |
+| `{"limits": {currency, min_firm_value, min_framework_value?, hold_minutes, fx_rates?, rationale, sources}}`, or in MW `{"limits": {unit: "capacity_mw", min_firm_capacity_mw, min_framework_capacity_mw?, hold_minutes, rationale, sources}}` (`unit` defaults to `money`; a capacity field with money limits, or a currency, value or rate with capacity limits, is a 400 naming the fields) | The checks of "Order limits" run. Passed: 201 `{"status", "version", "checks"}`, the run `succeeded` (`active`, or `held` under the owner's override). Failed: 422 `{"status": "failed_checks", "outcome", "failed": [{check, expected, actual}], "uploads_left"}` and the run keeps running; the third failed upload answers `"status": "rejected"` and ends the run `rejected`. The active limits never change on a failed upload. |
 | `{"no_limits": "<reason>"}` | 201; the run ends `no_limits`, a success. The company's active and held agent versions (and its newest agent version if an override superseded it, so removing the override restores nothing) become `withdrawn`, the reason is kept on the company (`declined_at`, `declined_reason`) and its state is `declined` until a newer version. An owner's override stays active. |
 | `{"abort": "<reason>"}` | 200 `{"status": "aborted", "retry"}`; the run `failed` and is retried. With `failure_reason: "rate_limited"` (and optionally `rate_limit_resets_at`) it starts the shared pause and goes back to the queue without using an attempt. |
 
@@ -1133,13 +1198,15 @@ quote from the book at once (not for an entry at the next open or through the fa
 **Decisions** (`order_decisions`, one row per news id: the row alone explains the decision):
 `buy` (at or above the limit; a value exactly at the limit is a buy), `no_buy` (below, or a kind
 never bought: `option`, `intent`, `negative`, or a framework without `min_framework_value`),
-`undetermined` (no readable value, or no fixed rate for its currency), `no_limits` (an enabled
+`undetermined` (no readable value, or no fixed rate for its currency; for limits in MW, no
+readable capacity: `no_capacity`), `no_limits` (an enabled
 company without active limits), `stale` (published more than `MAX_RELEASE_AGE` before it was
 consumed; no trade) and `language_version` (below; no trade). Not an order: no row, only
 counted. Each row stores the announcement (news id, title, release URL, language, publish,
-receipt and decision times), what the parser read (kind, value, parser reason, evidence sentence), the
-comparison (limit version, the limit applied, the converted value, the fixed rate with its date
-and source, the hold), the reason code and the trace id. A redelivered announcement gives no
+receipt and decision times), what the parser read (kind, value, capacity in MW, parser reason,
+evidence sentence), the comparison (limit version, `limit_unit`, the limit applied: `limit_value`
+in money or `limit_capacity_mw`, the converted value, the fixed rate with its date and source,
+the hold), the reason code and the trace id. A redelivered announcement gives no
 second decision or trade: the news ids of the last 24 h are kept in memory (read back from the
 table at startup), and the table's unique news id stops the write (the trade, waiting for its
 row, is then never created).
@@ -1165,9 +1232,11 @@ trades' quotes.
 **Language versions.** Two announcements are language versions of one only when they are by the
 same company, in different languages, published within 120 s of each other, and have no
 conflicting values (the same currency with different amounts; values in different currencies are
-not compared). The first version decides and trades; a later one is stored as
+not compared) or capacities (two different MW figures). For limits in MW, `parse_reason` and the
+evidence sentence are the capacity's. The first version decides and trades; a later one is stored as
 `language_version` (with `language_version_of`) and has no trade, with one exception: when the
-first version is `undetermined` and a later one has a value, the first is upgraded once, its row
+first version is `undetermined` and a later one has its size (a value, or a capacity for limits
+in MW), the first is upgraded once, its row
 and its trade row changed in one transaction (`upgraded_from`, `upgraded_at`, `upgraded_by`), so
 the trade keeps its entry (a second entry would be at a later price) and follows the new decision
 and `shadow`. A `buy` is never withdrawn. Two announcements in the same language within a minute

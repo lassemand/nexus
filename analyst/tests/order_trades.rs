@@ -19,7 +19,8 @@ use analyst::orders::Currency;
 use analyst::quote_book::key;
 use analyst::release::Receipt;
 use analyst::{
-    NewTrade, Quote, QuoteError, TradeHandOff, TradeRunner, TradeSignal, TradeStatus, TradeStore,
+    Clock, NewTrade, Quote, QuoteError, TradeHandOff, TradeRunner, TradeSignal, TradeStatus,
+    TradeStore,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -88,6 +89,7 @@ impl OrderStore for FakeOrders {
                 published_at: d.published_at,
                 decision: d.decision.as_str().to_owned(),
                 value: d.value,
+                capacity_mw: d.capacity_mw,
                 upgraded: false,
                 is_version: of.is_some(),
             })
@@ -125,13 +127,13 @@ fn limits() -> ActiveLimits {
         version_id: 7,
         version: 2,
         origin: "agent".into(),
-        limits: Limits {
-            currency: Currency::SEK,
-            min_firm_value: dec("20000000"),
-            min_framework_value: None,
-            hold_minutes: HOLD_MINUTES,
-            fx_rates: Vec::new(),
-        },
+        limits: Limits::money(
+            Currency::SEK,
+            dec("20000000"),
+            None,
+            HOLD_MINUTES,
+            Vec::new(),
+        ),
     }
 }
 
@@ -568,7 +570,9 @@ async fn changed_limits_apply_to_the_next_announcement_only() {
     process(&w, &announcement("n1", "sv", Some(25), at, "XSTO")).await;
     let mut changed = limits();
     changed.limits.hold_minutes = 45;
-    changed.limits.min_firm_value = dec("30000000");
+    if let analyst::orders::decide::LimitSize::Money(money) = &mut changed.limits.size {
+        money.min_firm_value = dec("30000000");
+    }
     w.processor.book().set(
         [(("AAA".to_owned(), "XSTO".to_owned()), changed)]
             .into_iter()
@@ -589,4 +593,75 @@ async fn changed_limits_apply_to_the_next_announcement_only() {
         "the open trade keeps its hold"
     );
     assert_eq!(trades[1].hold_minutes, Decimal::from(45));
+}
+
+fn mw_announcement(news: &str, mw: u32, at: DateTime<Utc>) -> OrderInput {
+    OrderInput {
+        title: format!("AAA erhåller order på {mw} MW i Tyskland"),
+        text: format!("AAA har erhållit en fast order på {mw} MW med V150-4,2 MW turbiner."),
+        ..announcement(news, "sv", Some(1), at, "XSTO")
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn capacity_limits_decide_on_the_megawatts_read() {
+    let at = sto(11, 10, 11, 0, 0);
+    let w = world(at, true, &["XSTO"], flat("99.50", "100.00"));
+    let mut active = limits();
+    active.limits = Limits::capacity(dec("250"), None, HOLD_MINUTES);
+    w.processor.book().set(
+        [(("AAA".to_owned(), "XSTO".to_owned()), active)]
+            .into_iter()
+            .collect(),
+        [(("AAA".to_owned(), "XSTO".to_owned()), Some(Currency::SEK))]
+            .into_iter()
+            .collect(),
+    );
+    for (news, input, expected) in [
+        ("big", mw_announcement("", 293, at), OrderDecision::Buy),
+        ("at", mw_announcement("", 250, at), OrderDecision::Buy),
+        ("small", mw_announcement("", 68, at), OrderDecision::NoBuy),
+        (
+            "money",
+            announcement("", "sv", Some(900), at, "XSTO"),
+            OrderDecision::Undetermined,
+        ),
+    ] {
+        tokio::time::advance(Duration::from_secs(180)).await;
+        let input = OrderInput {
+            news_id: news.into(),
+            published_at: w.rig.clock.now() - ChronoDuration::milliseconds(800),
+            ..input
+        };
+        assert_eq!(
+            process(&w, &input).await,
+            OrderProcessed::Decided(expected),
+            "{news}"
+        );
+    }
+    settle().await;
+    let rows = w.store.rows();
+    let row = |news: &str| {
+        rows.iter()
+            .map(|(_, d, _)| d)
+            .find(|d| d.news_id == news)
+            .expect("row")
+            .clone()
+    };
+    let big = row("big");
+    assert_eq!(big.capacity_mw, Some(dec("293")));
+    assert_eq!(big.limit_capacity_mw, Some(dec("250")));
+    assert_eq!(big.limit_value, None);
+    assert_eq!(big.converted_value, None);
+    assert_eq!(big.limit_unit().map(|u| u.as_str()), Some("capacity_mw"));
+    assert_eq!(
+        big.evidence.as_deref(),
+        Some("AAA erhåller order på 293 MW i Tyskland")
+    );
+    assert_eq!(row("at").reason, "at_or_above_limit");
+    assert_eq!(row("small").reason, "below_limit");
+    let money = row("money");
+    assert_eq!(money.reason, "no_capacity");
+    assert_eq!(money.parse_reason_code(), Some("no_capacity_figure"));
+    assert_eq!(money.value.map(|v| v.amount), Some(dec("900000000")));
 }

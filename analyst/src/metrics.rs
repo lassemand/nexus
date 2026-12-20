@@ -226,8 +226,8 @@ pub const ORDER_EVENTS_TOTAL: &str = "analyst_order_events_total";
 /// `undetermined`, `no_limits`, `stale`, `language_version`).
 pub const ORDER_DECISIONS_TOTAL: &str = "analyst_order_decisions_total";
 /// Counter: order announcements decided (each once, language versions not
-/// counted), labelled `read` (`yes`: the parser read a value, `no`: it could
-/// not), and `read="upgraded"` once for each `no` that a later language
+/// counted), labelled `read` (`yes`: the parser read a value, or a capacity
+/// for a company whose limits are in MW; `no`: it could not), and `read="upgraded"` once for each `no` that a later language
 /// version with a value upgraded (so `no - upgraded` is what stays unread).
 /// The alert `AnalystOrderValuesUnread` reads it.
 pub const ORDER_VALUES_TOTAL: &str = "analyst_order_values_total";

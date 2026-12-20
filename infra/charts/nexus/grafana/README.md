@@ -32,7 +32,10 @@ authentication failed"; reset its password and the Vault key together if so). Wi
 panel of the "Order announcements" dashboard fails with a permission error. On
 `order_limit_runs` the grant is per column on purpose: the role cannot read
 `upload_token_hash`, `job_name` or the run's numbers, and no transcript table is granted. A
-column added to `order_limit_runs` later that the dashboard reads needs its own grant.
+column added to `order_limit_runs` later that the dashboard reads needs its own grant. The columns NEX-364 added to `order_limit_versions` and `order_decisions` (`unit`, the
+`*_capacity_mw` limits, `capacity_mw`, `limit_unit`) need no new grant: those two tables are granted
+whole. The dashboard reads them as `to_jsonb(row)->>'<column>'`, so it also works on a database the
+migration has not reached yet (money is then assumed).
 
 Grant `SELECT` on any new table the dashboard reads in the same way. On `kernels` the grant is per column on purpose: the role cannot read `source`, `wasm` or `prep_transcripts`. It can read `metadata`, which holds `kernel.json` and, until the retention sweep clears it after 30 days, the kernel's tests; the dashboard selects only `metadata->'metrics'`, and shows no code. If that is too wide, grant a view that exposes only `metadata->'metrics'` instead. A column added later (for example `code_cleared_at`) needs its own grant. The "Analyst prep" dashboard filters `test_run_id IS NULL` on every read of `prep_runs` and `kernels`, so it needs `kernels.test_run_id`; an existing role gets it with `GRANT SELECT (test_run_id) ON kernels TO grafana_analyst;` **before** this dashboard change is deployed, or its panels fail with a permission error. The "Analyst tests" dashboard (`nexus-analyst-tests`) reads the four test tables and the same `kernels` columns. The "Order announcements" dashboard (`nexus-analyst-orders`) reads the order tables above, `sim_trades` and `sim_observations`.
 

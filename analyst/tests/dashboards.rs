@@ -633,3 +633,55 @@ async fn the_orders_dashboard_shows_seeded_companies_decisions_and_results(pool:
         Some("in-sample; too few orders to conclude from (5)")
     );
 }
+
+#[sqlx::test]
+async fn the_orders_dashboard_shows_capacity_limits_in_mw(pool: PgPool) {
+    sqlx::query(
+        "INSERT INTO order_companies (ticker, exchange_mic, enabled, enabled_at, updated_at)
+         VALUES ('VVV', 'XCSE', TRUE, now() - interval '10 days', now())",
+    )
+    .execute(&pool)
+    .await
+    .expect("company");
+    sqlx::query(
+        "INSERT INTO order_limit_versions (ticker, exchange_mic, version, origin, unit,
+             min_firm_capacity_mw, hold_minutes, rationale, created_at, status, status_changed_at)
+         VALUES ('VVV', 'XCSE', 1, 'override', 'capacity_mw', 250, 120, 'orders state MW',
+                 now() - interval '1 day', 'active', now() - interval '1 day')",
+    )
+    .execute(&pool)
+    .await
+    .expect("capacity version");
+    sqlx::query(
+        "INSERT INTO order_decisions (news_id, ticker, exchange_mic, title, published_at,
+             received_at, decided_at, decision, reason, kind, capacity_mw, limit_unit,
+             limit_capacity_mw, evidence)
+         VALUES ('mw1', 'VVV', 'XCSE', 'VVV wins 293 MW order', now() - interval '1 hour',
+                 now() - interval '1 hour', now() - interval '1 hour', 'buy', 'at_or_above_limit',
+                 'firm', 293, 'capacity_mw', 250, 'VVV wins 293 MW order')",
+    )
+    .execute(&pool)
+    .await
+    .expect("decision");
+    let rows = rows_by_title(&pool).await;
+    let company = rows["Companies"]
+        .iter()
+        .find(|r| r.get::<String, _>("company") == "VVV:XCSE")
+        .expect("VVV is listed");
+    assert_eq!(company.get::<String, _>("unit"), "capacity_mw");
+    assert_eq!(company.get::<String, _>("firm_limit"), "250 MW");
+    assert_eq!(company.get::<String, _>("framework_limit"), "never");
+    let decision = rows["Decisions"]
+        .iter()
+        .find(|r| r.get::<String, _>("title") == "VVV wins 293 MW order")
+        .expect("the decision");
+    assert_eq!(
+        decision.get::<Option<String>, _>("capacity").as_deref(),
+        Some("293 MW")
+    );
+    assert_eq!(
+        decision.get::<Option<String>, _>("limit").as_deref(),
+        Some("250 MW")
+    );
+    assert_eq!(decision.get::<String, _>("value"), "not read");
+}

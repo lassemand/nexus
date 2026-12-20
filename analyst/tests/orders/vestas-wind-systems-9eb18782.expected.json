@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [],
+  "stated_value": false,
+  "capacities": [
+    "1089",
+    "1100"
+  ],
+  "stated_capacity": true,
+  "holdout": true,
+  "note": "1,089 MW in the title, 1.1 GW in the lead"
+}

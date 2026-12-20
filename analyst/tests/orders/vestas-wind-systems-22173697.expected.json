@@ -1,0 +1,11 @@
+{
+  "kind": "firm",
+  "values": [],
+  "stated_value": false,
+  "capacities": [
+    "97"
+  ],
+  "stated_capacity": true,
+  "holdout": false,
+  "note": "two orders stated as a total of 97 MW"
+}

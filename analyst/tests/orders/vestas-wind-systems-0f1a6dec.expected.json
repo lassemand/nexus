@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [],
+  "stated_value": false,
+  "capacities": [
+    "80",
+    "79.8"
+  ],
+  "stated_capacity": true,
+  "holdout": false,
+  "note": "80 MW in the title, 79.8 MW in the lead; V150-4.2 MW is a turbine model"
+}

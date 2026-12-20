@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [],
+  "stated_value": false,
+  "capacities": [
+    "1000",
+    "1001"
+  ],
+  "stated_capacity": true,
+  "holdout": false,
+  "note": "Danish twin of the 1 GW order: GW joined to ordre by a hyphen"
+}

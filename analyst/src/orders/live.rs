@@ -30,10 +30,10 @@ use sqlx::{PgPool, Row};
 use telemetry::trace::OpenTelemetrySpanExt;
 use tracing::{error, info, info_span, warn, Instrument, Span};
 
-use super::decide::{decide, Decision, FxRate};
+use super::decide::{decide, Decision, FxRate, LimitSize, LimitUnit};
 use super::limits::{ActiveLimits, LimitsBook};
 use super::money::{Currency, Money};
-use super::parse::{parse_order, NoValue, OrderInput as ParseInput, OrderKind, Parsed};
+use super::parse::{parse_order, NoCapacity, NoValue, OrderInput as ParseInput, OrderKind, Parsed};
 use crate::clock::Clock;
 use crate::decision::DecisionKind;
 use crate::handoff::{
@@ -207,12 +207,18 @@ pub struct NewOrderDecision {
     pub value: Option<Money>,
     /// Why the parser read no value.
     pub parse_reason: Option<NoValue>,
-    /// The sentence the value came from.
+    /// The order's capacity in MW, as the parser read it.
+    pub capacity_mw: Option<Decimal>,
+    /// Why the parser read no capacity.
+    pub capacity_reason: Option<NoCapacity>,
+    /// The sentence the value came from, or the capacity for limits in MW.
     pub evidence: Option<String>,
     /// The limits applied.
     pub limits: Option<ActiveLimits>,
-    /// The limit the value was compared with.
+    /// The limit the value was compared with (money limits).
     pub limit_value: Option<Decimal>,
+    /// The limit the capacity was compared with (capacity limits).
+    pub limit_capacity_mw: Option<Decimal>,
     /// The value in the limits' currency.
     pub converted_value: Option<Decimal>,
     /// The fixed rate used for the conversion.
@@ -221,6 +227,38 @@ pub struct NewOrderDecision {
     pub hold_minutes: Option<i32>,
     /// The announcement's trace.
     pub trace_id: Option<String>,
+}
+
+impl NewOrderDecision {
+    /// The unit of the limits applied.
+    pub fn limit_unit(&self) -> Option<LimitUnit> {
+        self.limits.as_ref().map(|l| l.limits.unit())
+    }
+
+    /// The parser's reason stored in `parse_reason`: why there is no
+    /// capacity under capacity limits, else why there is no value.
+    pub fn parse_reason_code(&self) -> Option<&'static str> {
+        match self.limit_unit() {
+            Some(LimitUnit::CapacityMw) => self.capacity_reason.map(|r| r.as_str()),
+            _ => self.parse_reason.map(|r| r.as_str()),
+        }
+    }
+
+    /// True when the parser read the order's size in the limits' unit: its
+    /// capacity under capacity limits, else its value.
+    pub fn size_read(&self) -> bool {
+        match self.limit_unit() {
+            Some(LimitUnit::CapacityMw) => self.capacity_mw.is_some(),
+            _ => self.value.is_some(),
+        }
+    }
+
+    fn limit_currency(&self) -> Option<String> {
+        self.limits
+            .as_ref()
+            .and_then(|l| l.limits.currency())
+            .map(|c| c.as_str().to_owned())
+    }
 }
 
 /// How writing a decision went.
@@ -263,6 +301,8 @@ pub struct RecentDecision {
     pub decision: String,
     /// The value, when read.
     pub value: Option<Money>,
+    /// The capacity in MW, when read.
+    pub capacity_mw: Option<Decimal>,
     /// True once it was upgraded.
     pub upgraded: bool,
     /// True for a `language_version` row.
@@ -309,9 +349,10 @@ const INSERT_DECISION: &str = "INSERT INTO order_decisions
      (news_id, ticker, exchange_mic, lang, title, published_at, received_at, decided_at, decision,
       reason, kind, value_amount, value_currency, parse_reason, evidence, limit_version_id,
       limit_version, limit_currency, limit_value, converted_value, fx_rate, fx_rate_as_of,
-      fx_rate_source, hold_minutes, language_version_of, trace_id, url)
+      fx_rate_source, hold_minutes, language_version_of, trace_id, url, capacity_mw, limit_unit,
+      limit_capacity_mw)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
-             $20, $21, $22, $23, $24, $25, $26, $27)
+             $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
      ON CONFLICT (news_id) DO NOTHING RETURNING id";
 
 fn bind_decision<'q>(
@@ -334,15 +375,11 @@ fn bind_decision<'q>(
         .bind(d.kind.map(|k| k.as_str()))
         .bind(d.value.map(|v| v.amount))
         .bind(d.value.map(|v| v.currency.as_str().to_owned()))
-        .bind(d.parse_reason.map(|r| r.as_str()))
+        .bind(d.parse_reason_code())
         .bind(&d.evidence)
         .bind(d.limits.as_ref().map(|l| l.version_id))
         .bind(d.limits.as_ref().map(|l| l.version))
-        .bind(
-            d.limits
-                .as_ref()
-                .map(|l| l.limits.currency.as_str().to_owned()),
-        )
+        .bind(d.limit_currency())
         .bind(d.limit_value)
         .bind(d.converted_value)
         .bind(d.fx_rate.as_ref().map(|r| r.rate))
@@ -352,6 +389,9 @@ fn bind_decision<'q>(
         .bind(language_version_of)
         .bind(&d.trace_id)
         .bind(&d.url)
+        .bind(d.capacity_mw)
+        .bind(d.limit_unit().map(|u| u.as_str()))
+        .bind(d.limit_capacity_mw)
 }
 
 #[async_trait]
@@ -401,7 +441,8 @@ impl OrderStore for PgOrderStore {
                      limit_version_id = $9, limit_version = $10, limit_currency = $11,
                      limit_value = $12, converted_value = $13, fx_rate = $14, fx_rate_as_of = $15,
                      fx_rate_source = $16, upgraded_from = decision, upgraded_at = $17,
-                     upgraded_by = $18
+                     upgraded_by = $18, capacity_mw = $19, limit_unit = $20,
+                     limit_capacity_mw = $21
                  WHERE id = $1",
             )
             .bind(first)
@@ -410,15 +451,11 @@ impl OrderStore for PgOrderStore {
             .bind(d.kind.map(|k| k.as_str()))
             .bind(d.value.map(|v| v.amount))
             .bind(d.value.map(|v| v.currency.as_str().to_owned()))
-            .bind(d.parse_reason.map(|r| r.as_str()))
+            .bind(d.parse_reason_code())
             .bind(&d.evidence)
             .bind(d.limits.as_ref().map(|l| l.version_id))
             .bind(d.limits.as_ref().map(|l| l.version))
-            .bind(
-                d.limits
-                    .as_ref()
-                    .map(|l| l.limits.currency.as_str().to_owned()),
-            )
+            .bind(d.limit_currency())
             .bind(d.limit_value)
             .bind(d.converted_value)
             .bind(d.fx_rate.as_ref().map(|r| r.rate))
@@ -426,6 +463,9 @@ impl OrderStore for PgOrderStore {
             .bind(d.fx_rate.as_ref().map(|r| r.source.clone()))
             .bind(d.decided_at)
             .bind(&version.news_id)
+            .bind(d.capacity_mw)
+            .bind(d.limit_unit().map(|u| u.as_str()))
+            .bind(d.limit_capacity_mw)
             .execute(&mut *tx)
             .await?;
             sqlx::query(
@@ -461,7 +501,7 @@ impl OrderStore for PgOrderStore {
     async fn recent(&self, since: DateTime<Utc>) -> Result<Vec<RecentDecision>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT id, news_id, ticker, exchange_mic, lang, published_at, decision, value_amount,
-                    value_currency, upgraded_at IS NOT NULL AS upgraded,
+                    value_currency, capacity_mw, upgraded_at IS NOT NULL AS upgraded,
                     language_version_of IS NOT NULL AS is_version
              FROM order_decisions WHERE published_at >= $1 ORDER BY published_at, id",
         )
@@ -484,6 +524,7 @@ impl OrderStore for PgOrderStore {
                         (Some(amount), Some(currency)) => Some(Money { amount, currency }),
                         _ => None,
                     },
+                    capacity_mw: row.try_get("capacity_mw")?,
                     upgraded: row.try_get("upgraded")?,
                     is_version: row.try_get("is_version")?,
                 })
@@ -500,8 +541,18 @@ struct Recent {
     published_at: DateTime<Utc>,
     decision: OrderDecision,
     value: Option<Money>,
+    capacity: Option<Decimal>,
     upgraded: bool,
     row: DecisionHandle,
+}
+
+/// What the parser read of an order's size, to tell its language versions
+/// apart, and whether the limits could use it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Read {
+    value: Option<Money>,
+    capacity: Option<Decimal>,
+    sized: bool,
 }
 
 /// What a new announcement is to the ones decided before it.
@@ -525,6 +576,10 @@ fn conflicting(a: Option<Money>, b: Option<Money>) -> bool {
     matches!((a, b), (Some(a), Some(b)) if a.currency == b.currency && a.amount != b.amount)
 }
 
+fn conflicting_capacity(a: Option<Decimal>, b: Option<Decimal>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if a != b)
+}
+
 impl Tracker {
     fn prune(&mut self, now: DateTime<Utc>) {
         let window = ChronoDuration::from_std(LANGUAGE_WINDOW).unwrap_or(ChronoDuration::MAX);
@@ -541,7 +596,7 @@ impl Tracker {
         self.seen.insert(news_id.to_owned(), now).is_none()
     }
 
-    fn twin(&mut self, input: &OrderInput, decision: OrderDecision, value: Option<Money>) -> Twin {
+    fn twin(&mut self, input: &OrderInput, decision: OrderDecision, read: Read) -> Twin {
         let window = ChronoDuration::from_std(LANGUAGE_WINDOW).unwrap_or(ChronoDuration::MAX);
         let key = (input.ticker.clone(), input.exchange_mic.clone());
         let entries = self.recent.entry(key).or_default();
@@ -550,18 +605,20 @@ impl Tracker {
                 && !input.lang.is_empty()
                 && !e.lang.eq_ignore_ascii_case(&input.lang)
                 && (input.published_at - e.published_at).abs() <= window
-                && !conflicting(e.value, value)
+                && !conflicting(e.value, read.value)
+                && !conflicting_capacity(e.capacity, read.capacity)
         });
         match found {
             Some(first) => {
                 if first.decision == OrderDecision::Undetermined
                     && !first.upgraded
-                    && value.is_some()
+                    && read.sized
                     && decision != OrderDecision::Undetermined
                 {
                     first.upgraded = true;
                     first.decision = decision;
-                    first.value = value;
+                    first.value = read.value;
+                    first.capacity = read.capacity;
                     Twin::Upgrade(first.row.clone())
                 } else {
                     Twin::Version(first.row.clone())
@@ -575,7 +632,7 @@ impl Tracker {
         &mut self,
         input: &OrderInput,
         decision: OrderDecision,
-        value: Option<Money>,
+        read: Read,
         row: DecisionHandle,
     ) {
         self.recent
@@ -585,7 +642,8 @@ impl Tracker {
                 lang: input.lang.clone(),
                 published_at: input.published_at,
                 decision,
-                value,
+                value: read.value,
+                capacity: read.capacity,
                 upgraded: false,
                 row,
             });
@@ -734,6 +792,7 @@ impl OrderProcessor {
                     published_at: row.published_at,
                     decision,
                     value: row.value,
+                    capacity: row.capacity_mw,
                     upgraded: row.upgraded,
                     row: DecisionHandle::ready(Persisted {
                         id: row.id,
@@ -765,7 +824,7 @@ impl OrderProcessor {
         let limits = self.book.get(&input.ticker, &input.exchange_mic);
         let home = input
             .home_currency
-            .or_else(|| limits.as_ref().map(|l| l.limits.currency))
+            .or_else(|| limits.as_ref().and_then(|l| l.limits.currency()))
             .unwrap_or(Currency::EUR);
         let decide_span = info_span!("analyst.order_decide");
         let parsed = decide_span.in_scope(|| {
@@ -800,9 +859,12 @@ impl OrderProcessor {
             kind: Some(order.kind),
             value: order.value,
             parse_reason: order.reason,
+            capacity_mw: order.capacity.map(|c| c.mw),
+            capacity_reason: order.capacity_reason,
             evidence: order.evidence.clone(),
             limits: limits.clone(),
             limit_value: None,
+            limit_capacity_mw: None,
             converted_value: None,
             fx_rate: None,
             hold_minutes: Some(default_hold),
@@ -814,16 +876,27 @@ impl OrderProcessor {
         } else if let Some(active) = &limits {
             let l = &active.limits;
             let decision = decide(l, &parsed);
-            new.limit_value = match order.kind {
-                OrderKind::Firm => Some(l.min_firm_value),
-                OrderKind::Framework => l.min_framework_value,
-                _ => None,
-            };
-            new.converted_value = order.value.and_then(|v| l.convert(v));
-            new.fx_rate = order
-                .value
-                .filter(|v| v.currency != l.currency)
-                .and_then(|v| l.fx_rates.iter().find(|r| r.from == v.currency).cloned());
+            let limit = l.limit_for(order.kind);
+            match &l.size {
+                LimitSize::Money(money) => {
+                    new.limit_value = limit;
+                    new.converted_value = order.value.and_then(|v| l.convert(v));
+                    new.fx_rate = order
+                        .value
+                        .filter(|v| v.currency != money.currency)
+                        .and_then(|v| {
+                            money
+                                .fx_rates
+                                .iter()
+                                .find(|r| r.from == v.currency)
+                                .cloned()
+                        });
+                }
+                LimitSize::CapacityMw(_) => {
+                    new.limit_capacity_mw = limit;
+                    new.evidence = order.capacity_evidence.clone();
+                }
+            }
             new.hold_minutes = i32::try_from(l.hold_minutes).ok();
             new.reason = reason_of(&decision);
             new.decision = match decision {
@@ -835,7 +908,14 @@ impl OrderProcessor {
             new.reason = "no_limits".to_owned();
         }
         let twin = if new.decision.traded() {
-            self.tracker().twin(input, new.decision, order.value)
+            let read = Read {
+                value: order.value,
+                capacity: new.capacity_mw,
+                sized: limits
+                    .as_ref()
+                    .is_some_and(|l| l.limits.size_of(order).is_ok()),
+            };
+            self.tracker().twin(input, new.decision, read)
         } else {
             Twin::Alone
         };
@@ -911,7 +991,16 @@ impl OrderProcessor {
             });
         });
         let mut tracker = self.tracker();
-        tracker.remember(input, new.decision, new.value, handle);
+        tracker.remember(
+            input,
+            new.decision,
+            Read {
+                value: new.value,
+                capacity: new.capacity_mw,
+                sized: false,
+            },
+            handle,
+        );
         slot
     }
 
@@ -941,7 +1030,7 @@ impl OrderProcessor {
                             });
                         }
                         metrics::order_decision(decision.decision.as_str());
-                        metrics::order_value(decision.value.is_some());
+                        metrics::order_value(decision.size_read());
                         OrderProcessed::Decided(decision.decision)
                     }
                     Ok(Stored::Duplicate) => {
@@ -1085,9 +1174,63 @@ mod tests {
         })
     }
 
+    fn read(value: Option<Money>) -> Read {
+        Read {
+            value,
+            capacity: None,
+            sized: value.is_some(),
+        }
+    }
+
+    fn mw(capacity: &str) -> Read {
+        Read {
+            value: None,
+            capacity: Some(Decimal::from_str(capacity).expect("mw")),
+            sized: true,
+        }
+    }
+
+    #[test]
+    fn language_versions_with_different_capacities_are_different_orders() {
+        let mut t = Tracker::default();
+        t.remember(
+            &input("a", "da", 0),
+            OrderDecision::Buy,
+            mw("300"),
+            handle(),
+        );
+        assert!(matches!(
+            t.twin(&input("b", "en", 30), OrderDecision::Buy, mw("300")),
+            Twin::Version(_)
+        ));
+        assert!(matches!(
+            t.twin(&input("c", "en", 40), OrderDecision::Buy, mw("450")),
+            Twin::Alone
+        ));
+        let mut t = Tracker::default();
+        t.remember(
+            &input("a", "da", 0),
+            OrderDecision::Undetermined,
+            Read::default(),
+            handle(),
+        );
+        assert!(matches!(
+            t.twin(&input("b", "en", 30), OrderDecision::Buy, mw("300")),
+            Twin::Upgrade(_)
+        ));
+    }
+
     fn tracker_with(first: OrderDecision, value: Option<Money>) -> Tracker {
         let mut tracker = Tracker::default();
-        tracker.remember(&input("a", "sv", 0), first, value, handle());
+        tracker.remember(
+            &input("a", "sv", 0),
+            first,
+            Read {
+                value,
+                ..Read::default()
+            },
+            handle(),
+        );
         tracker
     }
 
@@ -1095,13 +1238,17 @@ mod tests {
     fn another_language_within_the_window_is_a_version() {
         let mut t = tracker_with(OrderDecision::Buy, sek(20));
         assert!(matches!(
-            t.twin(&input("b", "en", 90), OrderDecision::Buy, sek(20)),
+            t.twin(&input("b", "en", 90), OrderDecision::Buy, read(sek(20))),
             Twin::Version(_)
         ));
         let mut t = tracker_with(OrderDecision::Buy, sek(20));
         assert!(
             matches!(
-                t.twin(&input("b", "en", 90), OrderDecision::Undetermined, None),
+                t.twin(
+                    &input("b", "en", 90),
+                    OrderDecision::Undetermined,
+                    read(None)
+                ),
                 Twin::Version(_)
             ),
             "a buy is never withdrawn"
@@ -1112,15 +1259,15 @@ mod tests {
     fn the_same_language_or_too_far_apart_or_conflicting_values_are_separate() {
         let mut t = tracker_with(OrderDecision::Buy, sek(20));
         assert!(matches!(
-            t.twin(&input("b", "sv", 30), OrderDecision::Buy, sek(20)),
+            t.twin(&input("b", "sv", 30), OrderDecision::Buy, read(sek(20))),
             Twin::Alone
         ));
         assert!(matches!(
-            t.twin(&input("c", "en", 121), OrderDecision::Buy, sek(20)),
+            t.twin(&input("c", "en", 121), OrderDecision::Buy, read(sek(20))),
             Twin::Alone
         ));
         assert!(matches!(
-            t.twin(&input("d", "en", 60), OrderDecision::Buy, sek(35)),
+            t.twin(&input("d", "en", 60), OrderDecision::Buy, read(sek(35))),
             Twin::Alone
         ));
         let eur = Some(Money {
@@ -1129,7 +1276,7 @@ mod tests {
         });
         assert!(
             matches!(
-                t.twin(&input("e", "en", 60), OrderDecision::Buy, eur),
+                t.twin(&input("e", "en", 60), OrderDecision::Buy, read(eur)),
                 Twin::Version(_)
             ),
             "different currencies cannot be compared, so they do not conflict"
@@ -1140,17 +1287,21 @@ mod tests {
     fn an_undetermined_first_version_is_upgraded_once() {
         let mut t = tracker_with(OrderDecision::Undetermined, None);
         assert!(matches!(
-            t.twin(&input("b", "en", 30), OrderDecision::Buy, sek(20)),
+            t.twin(&input("b", "en", 30), OrderDecision::Buy, read(sek(20))),
             Twin::Upgrade(_)
         ));
         assert!(matches!(
-            t.twin(&input("c", "fi", 40), OrderDecision::NoBuy, sek(20)),
+            t.twin(&input("c", "fi", 40), OrderDecision::NoBuy, read(sek(20))),
             Twin::Version(_)
         ));
         let mut t = tracker_with(OrderDecision::Undetermined, None);
         assert!(
             matches!(
-                t.twin(&input("b", "en", 30), OrderDecision::Undetermined, None),
+                t.twin(
+                    &input("b", "en", 30),
+                    OrderDecision::Undetermined,
+                    read(None)
+                ),
                 Twin::Version(_)
             ),
             "no value: nothing to upgrade with"

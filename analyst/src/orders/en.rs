@@ -137,6 +137,7 @@ pub(crate) const EN: Lexicon = Lexicon {
         &["withdraw"],
         &["awarded", "to", "another"],
     ],
+    conditional: &[&["conditional"], &["conditionally"]],
     intent: &[
         &["letter", "of", "intent"],
         &["loi$"],

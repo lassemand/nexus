@@ -1,0 +1,11 @@
+{
+  "kind": "intent",
+  "values": [],
+  "stated_value": false,
+  "capacities": [
+    "1300"
+  ],
+  "stated_capacity": true,
+  "holdout": true,
+  "note": "Danish betinget aftale: intent, 1,3 GW"
+}
