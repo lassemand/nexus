@@ -205,7 +205,8 @@ by hand) closes the issue.
   the GitHub Release and the issues use `GITHUB_TOKEN` (`contents: write`,
   `issues: write`).
 - Deployment: argocd-image-updater (`infra/charts/argocd/argocd-image-updater`)
-  tracks `lmapwns/nexus` (semver) for signal, chronicle, market and insight,
-  and `lmapwns/nexus-conductor` for conductor, so their releases deploy with no
-  chart change. The `analyst` chart (`lmapwns/nexus` and its pinned
-  `analyst.prepImage`) is not tracked: its tag is still bumped by hand.
+  tracks `lmapwns/nexus` (semver) for signal, chronicle, market, insight and
+  analyst, `lmapwns/nexus-conductor` for conductor, and
+  `lmapwns/nexus-analyst-prep` into the analyst chart's `analyst.prepImage`
+  (with `forceUpdate`, because only the analyst's Jobs run that image, NEX-363),
+  so their releases deploy with no chart change.

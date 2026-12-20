@@ -91,7 +91,12 @@ would differ only in name.
 namespace was empty, so no existing Application changed owners. The `ImageUpdater`
 CR tracks two images for it: `lmapwns/nexus` into `image.tag`, and
 `lmapwns/nexus-analyst-prep` into `analyst.prepImage` (one `repository:tag`
-string, written through the helm target's `spec`).
+string, written through the helm target's `spec`). The prep image has
+`forceUpdate: true`: Image Updater only bumps images it finds in the
+Application's running images (`status.summary.images`), and no pod of the app
+runs the prep image, only the Jobs the analyst starts from `PREP_IMAGE`; without
+it the image was skipped on every cycle and stayed at `0.4.0` (NEX-363). The
+write-back makes no commit when the value is already the newest tag.
 
 ### Coverage check
 
