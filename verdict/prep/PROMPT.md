@@ -198,9 +198,6 @@ This is a **test run**. The report below has in fact already been published; pre
     * **expectation**: every `primary` and `secondary` metric has `expected` with a decimal-string
       `value`, a `unit`, a `source` and a `source_date` (`YYYY-MM-DD`);
     * **lookahead**: no `expected.source_date` is after the date of `prep_started_at`;
-    * **guidance**: exactly one of a metric with `"guidance": true` and role `primary`, or a
-      non-empty `no_guidance_reason` (neither, or both, is rejected); every `guidance` flag is
-      `true`, `false` or absent; no fixture needs a value for it;
     * **find**: on each own-company fixture, `find` reports every expected key with that `current`
       and `prior`, equal as decimals (`1234.50` equals `1234.5`); an expected `null` must be absent;
     * **undeclared_key**: `find` reports no key missing from `metrics`;

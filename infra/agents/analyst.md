@@ -178,10 +178,6 @@ below. It needs a dated `expected` like every `primary` metric.
 sentence naming which case applies, for example `"pre-revenue; only guides on
 clinical milestones"` or `"no numeric guidance in the last four reports"`.
 
-The analyst rejects a kernel with neither, or with both (check `guidance`). It
-only reads the declared fields: it never judges whether the guidance is
-meaningful and never needs a fixture value for the guidance metric.
-
 ### Reading the new guidance (`found`)
 
 Read the figures and the wording yourself, in the release's language (English,
@@ -466,23 +462,19 @@ the scheduler gives you another attempt with the failures listed:
    `context` metric is checked the same way.
 6. **lookahead**: no `expected.source_date` is after the date of the
    preparation's start (for a test run, the run's cutoff).
-7. **guidance**: `kernel.json` has exactly one of a metric with
-   `"guidance": true` and role `primary`, or a non-empty `no_guidance_reason`
-   (neither, or both, is rejected); every `guidance` flag is `true`, `false`
-   or absent. No fixture needs a value for it.
-8. **find**: on each own-company fixture, `verdict_find` reports every expected
+7. **find**: on each own-company fixture, `verdict_find` reports every expected
    `key`, and its `current` and `prior` equal the expected ones as decimals
    (`1234.50` equals `1234.5`). An expected `null` means the field must be absent.
-9. **undeclared_key**: `find` reports no key that is not in `kernel.json`'s
+8. **undeclared_key**: `find` reports no key that is not in `kernel.json`'s
    `metrics`.
-10. **foreign**: on the other company's fixture (`foreign: true`), `find`
+9. **foreign**: on the other company's fixture (`foreign: true`), `find`
    returns no `current` value for any declared key.
-11. **decide**: for each `decision_cases` entry, `verdict_decide(metrics)`
+10. **decide**: for each `decision_cases` entry, `verdict_decide(metrics)`
    returns `expected_decision`.
-12. **drivers**: for each `decision_cases` entry, the result has at least one
+11. **drivers**: for each `decision_cases` entry, the result has at least one
    driver, every driver's key is a declared metric, a `context` driver has
    effect `none`, and the `reason` names the key of a driver.
-13. **consistency**: `verdict_run` on each own-company fixture returns the same
+12. **consistency**: `verdict_run` on each own-company fixture returns the same
    metrics as `verdict_find`.
 
 ## Corpus
