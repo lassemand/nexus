@@ -6,8 +6,8 @@ use chrono::NaiveDate;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::money::{Currency, Money};
-use super::parse::{NoCapacity, NoValue, Order, OrderKind, Parsed};
+use super::money::{Currency, Quantity, Unit};
+use super::parse::{NoValue, Order, OrderKind, Parsed};
 
 /// A fixed exchange rate from one order currency to the limits' currency.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,67 +23,6 @@ pub struct FxRate {
     pub source: String,
 }
 
-/// The unit of a company's limits: a currency for limits on an order's
-/// value, or `MW` for limits on its capacity (NEX-364), for companies whose
-/// orders state the rated power sold rather than a value. Written as the
-/// currency's ISO code or `MW`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LimitUnit {
-    /// An order's value in this currency.
-    Currency(Currency),
-    /// An order's capacity in MW.
-    Mw,
-}
-
-impl LimitUnit {
-    /// The unit as stored and shown: `SEK`, `DKK`, ... or `MW`.
-    pub fn as_str(&self) -> &str {
-        match self {
-            LimitUnit::Currency(currency) => currency.as_str(),
-            LimitUnit::Mw => "MW",
-        }
-    }
-
-    /// The unit written `code`: `MW`, or a currency's ISO code.
-    pub fn parse(code: &str) -> Option<LimitUnit> {
-        if code == "MW" {
-            return Some(LimitUnit::Mw);
-        }
-        Currency::new(code).map(LimitUnit::Currency)
-    }
-
-    /// The currency, for a unit that is one.
-    pub fn currency(&self) -> Option<Currency> {
-        match self {
-            LimitUnit::Currency(currency) => Some(*currency),
-            LimitUnit::Mw => None,
-        }
-    }
-}
-
-impl std::fmt::Display for LimitUnit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl Serialize for LimitUnit {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for LimitUnit {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<LimitUnit, D::Error> {
-        let code = String::deserialize(deserializer)?;
-        LimitUnit::parse(&code).ok_or_else(|| {
-            serde::de::Error::custom(format!(
-                "'{code}' is not a unit: an ISO currency code like SEK, or MW"
-            ))
-        })
-    }
-}
-
 /// The limits of one company, as one version stores them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
@@ -91,7 +30,7 @@ pub struct Limits {
     /// `MW` for a company whose orders state a capacity. `currency` is read
     /// as the same field, for proposals written before NEX-364.
     #[serde(alias = "currency")]
-    pub unit: LimitUnit,
+    pub unit: Unit,
     /// Buy when a `firm` order is at least this big, in `unit`.
     #[serde(with = "super::money::decimal_string")]
     pub min_firm_value: Decimal,
@@ -115,7 +54,7 @@ impl Limits {
         fx_rates: Vec<FxRate>,
     ) -> Limits {
         Limits {
-            unit: LimitUnit::Currency(currency),
+            unit: Unit::Currency(currency),
             min_firm_value,
             min_framework_value,
             hold_minutes,
@@ -130,7 +69,7 @@ impl Limits {
         hold_minutes: u32,
     ) -> Limits {
         Limits {
-            unit: LimitUnit::Mw,
+            unit: Unit::Mw,
             min_firm_value,
             min_framework_value,
             hold_minutes,
@@ -152,34 +91,26 @@ impl Limits {
         }
     }
 
-    /// `money` in the limits' currency, with the fixed rate when it is in
-    /// another; `None` when there is no rate for its currency, or the limits
-    /// are in MW.
-    pub fn convert(&self, money: Money) -> Option<Decimal> {
-        let currency = self.currency()?;
-        if money.currency == currency {
-            return Some(money.amount);
+    /// `size` in the limits' unit: as it is when its unit is theirs, with a
+    /// fixed rate when both are currencies; `None` otherwise (another unit,
+    /// or a currency without a rate).
+    pub fn convert(&self, size: Quantity) -> Option<Decimal> {
+        if size.unit == self.unit {
+            return Some(size.amount);
         }
-        let rate = self.fx_rates.iter().find(|r| r.from == money.currency)?;
-        money.amount.checked_mul(rate.rate)
+        let (Unit::Currency(from), Unit::Currency(_)) = (size.unit, self.unit) else {
+            return None;
+        };
+        let rate = self.fx_rates.iter().find(|r| r.from == from)?;
+        size.amount.checked_mul(rate.rate)
     }
 
-    /// The order's size in the limits' unit, or why there is none: its value
-    /// for limits in a currency, its capacity for limits in MW.
+    /// The order's size in the limits' unit, or why there is none.
     pub fn size_of(&self, order: &Order) -> Result<Decimal, Undetermined> {
-        match self.unit {
-            LimitUnit::Currency(_) => {
-                let value = order.value.ok_or(Undetermined::NoValue(
-                    order.reason.unwrap_or(NoValue::NoAmount),
-                ))?;
-                self.convert(value).ok_or(Undetermined::NoFxRate)
-            }
-            LimitUnit::Mw => order.capacity.map(|c| c.mw).ok_or(Undetermined::NoCapacity(
-                order
-                    .capacity_reason
-                    .unwrap_or(NoCapacity::NoCapacityFigure),
-            )),
-        }
+        let value = order.value.ok_or(Undetermined::NoValue(
+            order.reason.unwrap_or(NoValue::NoAmount),
+        ))?;
+        self.convert(value).ok_or(Undetermined::NoFxRate)
     }
 }
 
@@ -215,11 +146,9 @@ impl NoBuy {
 pub enum Undetermined {
     /// The order's value could not be read (the parser's reason).
     NoValue(NoValue),
-    /// The order is in a currency the limits have no rate for.
+    /// The order's size is in another unit than the limits', and no fixed
+    /// rate converts it (a currency without a rate, or MW against a currency).
     NoFxRate,
-    /// The limits are in capacity and the order's capacity could not be read
-    /// (the parser's reason).
-    NoCapacity(NoCapacity),
 }
 
 impl Undetermined {
@@ -228,7 +157,6 @@ impl Undetermined {
         match self {
             Undetermined::NoValue(_) => "no_value",
             Undetermined::NoFxRate => "no_fx_rate",
-            Undetermined::NoCapacity(_) => "no_capacity",
         }
     }
 }
@@ -307,7 +235,7 @@ pub fn decide(limits: &Limits, parsed: &Parsed) -> Decision {
 mod tests {
     use std::str::FromStr;
 
-    use super::super::parse::{NoCapacity, Order};
+    use super::super::parse::Order;
     use super::*;
 
     fn d(s: &str) -> Decimal {
@@ -336,27 +264,24 @@ mod tests {
     fn mw_order(kind: OrderKind, mw: Option<&str>) -> Parsed {
         Parsed::Order(Order {
             kind,
-            value: None,
+            value: mw.map(|mw| Quantity {
+                amount: d(mw),
+                unit: Unit::Mw,
+            }),
             evidence: None,
-            reason: Some(NoValue::NoAmount),
-            capacity: mw.map(|mw| super::super::Capacity { mw: d(mw) }),
-            capacity_evidence: None,
-            capacity_reason: mw.is_none().then_some(NoCapacity::AmbiguousCapacity),
+            reason: mw.is_none().then_some(NoValue::AmbiguousValue),
         })
     }
 
     fn order(kind: OrderKind, value: Option<(&str, Currency)>) -> Parsed {
         Parsed::Order(Order {
             kind,
-            value: value.map(|(amount, currency)| Money {
+            value: value.map(|(amount, currency)| Quantity {
                 amount: d(amount),
-                currency,
+                unit: Unit::Currency(currency),
             }),
             evidence: None,
             reason: value.is_none().then_some(NoValue::AmbiguousValue),
-            capacity: None,
-            capacity_evidence: None,
-            capacity_reason: Some(NoCapacity::NoCapacityFigure),
         })
     }
 
@@ -498,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn an_order_with_only_a_value_is_undetermined_under_capacity_limits() {
+    fn a_size_in_another_unit_is_undetermined() {
         let decision = decide(
             &mw_limits(None),
             &order(OrderKind::Firm, Some(("900000000", Currency::SEK))),
@@ -506,22 +431,22 @@ mod tests {
         assert_eq!(
             decision,
             Decision::Undetermined {
-                reason: Undetermined::NoCapacity(NoCapacity::NoCapacityFigure)
+                reason: Undetermined::NoFxRate
             }
         );
-        assert_eq!(decision_reason(&decision), "no_capacity");
-        assert_eq!(
-            decide(&mw_limits(None), &mw_order(OrderKind::Firm, None)),
-            Decision::Undetermined {
-                reason: Undetermined::NoCapacity(NoCapacity::AmbiguousCapacity)
-            }
-        );
+        assert_eq!(decision_reason(&decision), "no_fx_rate");
         assert_eq!(
             decide(&limits(), &mw_order(OrderKind::Firm, Some("900"))),
             Decision::Undetermined {
-                reason: Undetermined::NoValue(NoValue::NoAmount)
+                reason: Undetermined::NoFxRate
             },
-            "money limits never use a capacity"
+            "a fixed rate never converts MW"
+        );
+        assert_eq!(
+            decide(&mw_limits(None), &mw_order(OrderKind::Firm, None)),
+            Decision::Undetermined {
+                reason: Undetermined::NoValue(NoValue::AmbiguousValue)
+            }
         );
     }
 
@@ -546,7 +471,7 @@ mod tests {
             serde_json::from_value::<Limits>(old)
                 .expect("currency is read as the unit")
                 .unit,
-            LimitUnit::Currency(Currency::SEK)
+            Unit::Currency(Currency::SEK)
         );
         for bad in ["mw", "GW", "kronor", ""] {
             let json = serde_json::json!({"unit": bad, "min_firm_value": "1", "hold_minutes": 60});

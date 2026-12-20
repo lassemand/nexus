@@ -2,8 +2,6 @@
   "kind": "firm",
   "values": [],
   "stated_value": false,
-  "capacities": [],
-  "stated_capacity": false,
   "holdout": false,
   "note": "Danish service extension for 570 MW: reason service"
 }

@@ -1,11 +1,12 @@
 {
   "kind": "firm",
-  "values": [],
-  "stated_value": false,
-  "capacities": [
-    "37"
+  "values": [
+    {
+      "amount": "37",
+      "unit": "MW"
+    }
   ],
-  "stated_capacity": true,
+  "stated_value": true,
   "holdout": false,
   "note": "37 MW order; 2 MW and 4 MW are platforms"
 }

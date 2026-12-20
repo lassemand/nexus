@@ -356,7 +356,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT round(100.0 * count(*) FILTER (WHERE CASE WHEN to_jsonb(d)->>'limit_unit' = 'MW' THEN to_jsonb(d)->>'capacity_mw' IS NULL ELSE d.value_amount IS NULL END) / nullif(count(*), 0), 1) AS unread_pct, count(*) AS orders FROM order_decisions d WHERE d.decision NOT IN ('language_version') AND $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
+              "rawSql": "SELECT round(100.0 * count(*) FILTER (WHERE d.value_amount IS NULL) / nullif(count(*), 0), 1) AS unread_pct, count(*) AS orders FROM order_decisions d WHERE d.decision NOT IN ('language_version') AND $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company))"
             }
           ],
           "fieldConfig": {
@@ -371,7 +371,7 @@ data:
             "w": 5,
             "h": 4
           },
-          "description": "Share of the period's order announcements whose value (capacity, for limits in MW) the parser could not read (decided undetermined, or no_limits without a value). Alert AnalystOrderValuesUnread: over half of at least 10 in 7 days.",
+          "description": "Share of the period's order announcements whose value (a number with its unit, a currency or MW) the parser could not read (decided undetermined, or no_limits without a value). Alert AnalystOrderValuesUnread: over half of at least 10 in 7 days.",
           "options": {
             "reduceOptions": {
               "calcs": [
@@ -476,7 +476,7 @@ data:
             "w": 24,
             "h": 8
           },
-          "description": "One row per company ever enabled. Limits are the active version's, in its unit: whole units of a currency, or MW for a company whose orders state a capacity rather than a value (NEX-364; framework 'never': framework agreements are not bought), hold in trading minutes, set by the agent (with its setup run) or the owner, age in days. past_orders_used is the past orders with a value (a capacity, for limits in MW) the limits were judged on; in_sample_mean_pct is the mean move of the in_sample_moves orders those limits would have bought (below 10 the note says that is too few to conclude from). Both come from choosing the limits on the company's own past orders: **in-sample**, no forecast; live results are in \"Do the limits work?\". why_not_trading is empty while the company trades."
+          "description": "One row per company ever enabled. Limits are the active version's, in its unit: whole units of a currency, or MW for a company whose orders state a capacity rather than a value (NEX-364; framework 'never': framework agreements are not bought), hold in trading minutes, set by the agent (with its setup run) or the owner, age in days. past_orders_used is the past orders with a value the limits were judged on; in_sample_mean_pct is the mean move of the in_sample_moves orders those limits would have bought (below 10 the note says that is too few to conclude from). Both come from choosing the limits on the company's own past orders: **in-sample**, no forecast; live results are in \"Do the limits work?\". why_not_trading is empty while the company trades."
         },
         {
           "type": "row",
@@ -509,7 +509,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT d.published_at AS time, d.ticker || ':' || d.exchange_mic AS company, d.title, to_jsonb(d)->>'url' AS url, d.kind, CASE WHEN d.value_amount IS NULL THEN 'not read' ELSE d.value_amount::text || ' ' || d.value_currency END AS value, (to_jsonb(d)->>'capacity_mw') || ' MW' AS capacity, CASE WHEN d.limit_value IS NULL THEN NULL ELSE d.limit_value::text || ' ' || coalesce(to_jsonb(d)->>'limit_unit', to_jsonb(d)->>'limit_currency') END AS \"limit\", d.decision, d.reason, d.evidence, CASE WHEN t.id IS NULL THEN 'no trade' WHEN t.status = 'closed' THEN t.pnl_pct::text || ' %' ELSE t.status END AS result, CASE WHEN t.entry_at IS NULL THEN NULL ELSE round(extract(epoch FROM t.entry_at - d.published_at), 1) END AS seconds_to_entry FROM order_decisions d LEFT JOIN sim_trades t ON t.order_decision_id = d.id WHERE $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (d.decision IN ($decision) OR '__all__' IN ($decision)) ORDER BY d.published_at DESC LIMIT 500"
+              "rawSql": "SELECT d.published_at AS time, d.ticker || ':' || d.exchange_mic AS company, d.title, to_jsonb(d)->>'url' AS url, d.kind, CASE WHEN d.value_amount IS NULL THEN 'not read' ELSE d.value_amount::text || ' ' || coalesce(to_jsonb(d)->>'value_unit', to_jsonb(d)->>'value_currency') END AS value, CASE WHEN d.limit_value IS NULL THEN NULL ELSE d.limit_value::text || ' ' || coalesce(to_jsonb(d)->>'limit_unit', to_jsonb(d)->>'limit_currency') END AS \"limit\", d.decision, d.reason, d.evidence, CASE WHEN t.id IS NULL THEN 'no trade' WHEN t.status = 'closed' THEN t.pnl_pct::text || ' %' ELSE t.status END AS result, CASE WHEN t.entry_at IS NULL THEN NULL ELSE round(extract(epoch FROM t.entry_at - d.published_at), 1) END AS seconds_to_entry FROM order_decisions d LEFT JOIN sim_trades t ON t.order_decision_id = d.id WHERE $__timeFilter(d.published_at) AND (d.ticker || ':' || d.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (d.decision IN ($decision) OR '__all__' IN ($decision)) ORDER BY d.published_at DESC LIMIT 500"
             }
           ],
           "fieldConfig": {
@@ -583,7 +583,7 @@ data:
             "w": 24,
             "h": 12
           },
-          "description": "One row per order announcement, newest first: the value the parser read (or 'not read'), the capacity it read (MW, when the release states one), the limit it was compared with (in the version's unit: a currency or MW), the decision and its reason, and the evidence sentence the value (or, for limits in MW, the capacity) was read from. result is the simulated trade's pnl_pct once closed (per share, no fees; for no_buy, undetermined and no_limits a shadow trade), else its status. seconds_to_entry runs from MFN's publication to the entry quote. Click a title to open the release."
+          "description": "One row per order announcement, newest first: the value the parser read with its unit (a currency, or MW for an order that states only a capacity; or 'not read'), the limit it was compared with (in the version's unit), the decision and its reason, and the evidence sentence the value was read from. result is the simulated trade's pnl_pct once closed (per share, no fees; for no_buy, undetermined and no_limits a shadow trade), else its status. seconds_to_entry runs from MFN's publication to the entry quote. Click a title to open the release."
         },
         {
           "type": "row",
@@ -740,7 +740,7 @@ data:
             "w": 12,
             "h": 7
           },
-          "description": "Live only: closed simulated trades by the order's size in the limits' unit (its value converted to their currency, or its capacity for limits in MW) divided by the limit it was compared with. Orders at 1x and above were bought. Decision filter applies."
+          "description": "Live only: closed simulated trades by the order's value in the limits' unit (converted with a fixed rate when it is in another currency) divided by the limit it was compared with. Orders at 1x and above were bought. Decision filter applies."
         },
         {
           "type": "table",

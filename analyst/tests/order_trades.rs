@@ -89,7 +89,6 @@ impl OrderStore for FakeOrders {
                 published_at: d.published_at,
                 decision: d.decision.as_str().to_owned(),
                 value: d.value,
-                capacity_mw: d.capacity_mw,
                 upgraded: false,
                 is_version: of.is_some(),
             })
@@ -602,7 +601,7 @@ fn mw_announcement(news: &str, mw: u32, at: DateTime<Utc>) -> OrderInput {
 }
 
 #[tokio::test(start_paused = true)]
-async fn capacity_limits_decide_on_the_megawatts_read() {
+async fn limits_in_mw_decide_on_the_megawatts_read() {
     let at = sto(11, 10, 11, 0, 0);
     let w = world(at, true, &["XSTO"], flat("99.50", "100.00"));
     let mut active = limits();
@@ -647,21 +646,24 @@ async fn capacity_limits_decide_on_the_megawatts_read() {
             .clone()
     };
     let big = row("big");
-    assert_eq!(big.capacity_mw, Some(dec("293")));
+    assert_eq!(
+        big.value,
+        Some(analyst::orders::Quantity {
+            amount: dec("293"),
+            unit: analyst::orders::Unit::Mw
+        })
+    );
     assert_eq!(big.limit_value, Some(dec("250")));
     assert_eq!(big.converted_value, Some(dec("293")));
-    assert_eq!(
-        big.limit_unit().map(|u| u.to_string()).as_deref(),
-        Some("MW")
-    );
     assert_eq!(
         big.evidence.as_deref(),
         Some("AAA erhåller order på 293 MW i Tyskland")
     );
     assert_eq!(row("at").reason, "at_or_above_limit");
     assert_eq!(row("small").reason, "below_limit");
-    let money = row("money");
-    assert_eq!(money.reason, "no_capacity");
-    assert_eq!(money.parse_reason_code(), Some("no_capacity_figure"));
-    assert_eq!(money.value.map(|v| v.amount), Some(dec("900000000")));
+    assert_eq!(
+        row("money").reason,
+        "no_fx_rate",
+        "an order in SEK has no rate to MW"
+    );
 }

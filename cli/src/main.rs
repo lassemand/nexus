@@ -395,7 +395,7 @@ enum OrdersAction {
     /// Set the owner's own limits; they win over the agent's.
     ///
     /// In a currency (--unit SEK; amounts in whole units: 50m, 1.2bn, 500k or
-    /// 50000000), or in MW (--unit MW --min-value 300MW) for a company whose
+    /// 50000000), or in MW (--unit MW --min-value 300) for a company whose
     /// orders state a capacity rather than a value.
     Set {
         /// Ticker of an enabled company.
@@ -405,7 +405,7 @@ enum OrdersAction {
         #[arg(long)]
         mic: Option<String>,
 
-        /// Buy on a firm order of at least this value, e.g. 50m (or 300MW).
+        /// Buy on a firm order of at least this value, e.g. 50m (or 300 with --unit MW).
         #[arg(long)]
         min_value: String,
 

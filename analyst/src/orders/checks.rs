@@ -12,9 +12,9 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::decide::{decide, Decision, LimitUnit, Limits};
+use super::decide::{decide, Decision, Limits};
 use super::history::History;
-use super::parse::Parsed;
+use super::money::Unit;
 
 /// The minute-bar horizons a history row can have, shortest first.
 pub const HORIZONS: [(&str, u32); 5] = [
@@ -144,9 +144,8 @@ pub struct CheckReport {
     /// The unit of the limits checked; `None` in reports stored before
     /// NEX-364.
     #[serde(default)]
-    pub unit: Option<LimitUnit>,
-    /// Included past orders with a readable size in the limits' unit: a value
-    /// for money limits, a capacity for capacity limits.
+    pub unit: Option<Unit>,
+    /// Included past orders with a readable size (a value or a capacity).
     pub orders_with_value: usize,
     /// Of those, the ones the limits would have bought.
     pub orders_bought: usize,
@@ -168,8 +167,8 @@ pub struct CheckReport {
     /// The largest past order in the limits' unit.
     #[serde(with = "super::money::optional_decimal_string")]
     pub largest_order: Option<Decimal>,
-    /// Past orders whose currency the limits have no rate for; always 0 for
-    /// capacity limits.
+    /// Past orders whose size is in another unit than the limits' and has no
+    /// fixed rate to it (a currency without a rate, or MW against a currency).
     pub unconverted: usize,
     /// Excluded past orders, by reason.
     pub exclusions: BTreeMap<String, usize>,
@@ -344,19 +343,12 @@ pub fn check(limits: &Limits, history: &History, settings: &CheckSettings) -> Ch
     let unit = limits.unit;
     let with_value: Vec<_> = history
         .included()
-        .filter(|row| match unit {
-            LimitUnit::Currency(_) => row.value.is_some(),
-            LimitUnit::Mw => row.capacity.is_some(),
-        })
+        .filter(|row| row.value.is_some())
         .collect();
     let mut unconverted = 0;
     let mut largest: Option<Decimal> = None;
     for row in &with_value {
-        let size = match &row.parsed {
-            Parsed::Order(order) => limits.size_of(order).ok(),
-            Parsed::NotAnOrder => None,
-        };
-        match size {
+        match row.value.and_then(|v| limits.convert(v)) {
             Some(value) => largest = Some(largest.map_or(value, |l| l.max(value))),
             None => unconverted += 1,
         }
@@ -477,7 +469,7 @@ mod tests {
     use super::super::decide::FxRate;
     use super::super::history::tests::{at, date, mw_order, order};
     use super::super::history::{assemble, PastAnnouncement, PostMove, PostMoves};
-    use super::super::money::Currency;
+    use super::super::money::{Currency, Quantity};
     use super::*;
 
     fn d(s: &str) -> Decimal {
@@ -761,17 +753,14 @@ mod tests {
     }
 
     #[test]
-    fn capacity_limits_are_checked_on_the_orders_with_a_capacity() {
+    fn limits_in_mw_are_checked_on_the_orders_in_mw() {
         let limits = Limits::capacity(d("250"), None, 120);
         let report = check(&limits, &mw_history(), &CheckSettings::default());
-        assert_eq!(report.unit, Some(LimitUnit::Mw));
-        assert_eq!(
-            report.orders_with_value, 6,
-            "the money-only order is left out"
-        );
+        assert_eq!(report.unit, Some(Unit::Mw));
+        assert_eq!(report.orders_with_value, 7);
         assert_eq!(report.orders_bought, 4);
         assert_eq!(report.largest_order, Some(d("600")));
-        assert_eq!(report.unconverted, 0);
+        assert_eq!(report.unconverted, 1, "the order in SEK has no rate to MW");
         assert_eq!(report.outcome, Outcome::Passed, "{:?}", report.failed());
         assert!(named(&report, "min_firm_value_positive").passed);
         assert!(named(&report, "min_firm_value_at_most_largest_order").passed);
@@ -781,7 +770,13 @@ mod tests {
             .into_iter()
             .find(|r| r.news_id == "m5")
             .expect("row");
-        assert_eq!(row.capacity.map(|c| c.mw), Some(d("293")));
+        assert_eq!(
+            row.value,
+            Some(Quantity {
+                amount: d("293"),
+                unit: Unit::Mw
+            })
+        );
     }
 
     #[test]

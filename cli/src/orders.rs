@@ -557,43 +557,11 @@ fn unit_of(limits: &Value) -> String {
         .to_owned()
 }
 
-fn in_mw(limits: &Value) -> bool {
-    unit_of(limits) == "MW"
-}
-
 fn money(limits: &Value, key: &str) -> String {
     match opt_str(limits, key) {
         Some(value) => format!("{} {}", grouped(value), unit_of(limits)),
         None => "never".to_owned(),
     }
-}
-
-/// Parses a capacity the owner typed for limits in MW: `300`, `300MW`,
-/// `300 MW` or `1.2GW`, into an exact decimal string of MW.
-pub fn parse_capacity(input: &str) -> Result<String> {
-    let cleaned: String = input
-        .trim()
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '_' | '\u{a0}'))
-        .collect::<String>()
-        .to_lowercase();
-    let (number, giga) = if let Some(n) = cleaned.strip_suffix("gw") {
-        (n, true)
-    } else if let Some(n) = cleaned.strip_suffix("mw") {
-        (n, false)
-    } else {
-        (cleaned.as_str(), false)
-    };
-    let plain = !number.is_empty()
-        && !number.starts_with('.')
-        && number.matches('.').count() <= 1
-        && number.chars().all(|c| c.is_ascii_digit() || c == '.');
-    if !plain {
-        bail!("'{input}' is not a capacity: write e.g. 300 (MW), 300MW or 1.2GW");
-    }
-    let amount = parse_amount(&format!("{number}{}", if giga { "k" } else { "" }))
-        .map_err(|_| anyhow::anyhow!("'{input}' is not a capacity above 0: write e.g. 300MW"))?;
-    Ok(amount.value)
 }
 
 /// The enabled companies (every company ever enabled with `all`) as a table.
@@ -818,12 +786,7 @@ fn render_limits(version: &Value, mic: &str, out: &mut String) {
         None => "never".to_owned(),
     };
     out.push_str(&format!(
-        "{}  firm orders from {}\n  framework agreements {framework}\n  hold {} trading minutes (closed at the session close at the latest)\n",
-        if in_mw(limits) {
-            "  unit MW: an order is compared by the capacity it states, never by its value\n"
-        } else {
-            ""
-        },
+        "  firm orders from {}\n  framework agreements {framework}\n  hold {} trading minutes (closed at the session close at the latest)\n",
         money(limits, "min_firm_value"),
         str_of(limits, "hold_minutes")
     ));
@@ -858,12 +821,11 @@ fn render_limits(version: &Value, mic: &str, out: &mut String) {
     }
 }
 
-fn render_check(check: &Value, mw: bool, out: &mut String) {
+fn render_check(check: &Value, out: &mut String) {
     out.push_str(&format!(
-        "  outcome {}; {} past orders with a {}, {} bought, mean move {}, median {}, worst {}\n",
+        "  outcome {}; {} past orders with a value, {} bought, mean move {}, median {}, worst {}\n",
         str_of(check, "outcome"),
         str_of(check, "orders_with_value"),
-        if mw { "capacity" } else { "value" },
         str_of(check, "orders_bought"),
         pct(&check["mean_move_pct"]),
         pct(&check["median_move_pct"]),
@@ -893,7 +855,7 @@ fn amount(value: &Value) -> String {
     format!(
         "{} {}",
         grouped(&str_of(value, "amount")),
-        str_of(value, "currency")
+        opt_str(value, "unit").unwrap_or(&str_of(value, "currency"))
     )
 }
 
@@ -932,9 +894,8 @@ pub fn render_show(shown: &Shown) -> String {
             "\nCHECKS of version {} (in-sample: the limits were chosen on this same history, so these numbers describe it and are no forecast)\n",
             str_of(latest, "version")
         ));
-        render_check(check, in_mw(&latest["limits"]), &mut out);
+        render_check(check, &mut out);
     }
-    let mw = in_mw(&active["limits"]) || (!active.is_object() && in_mw(&latest["limits"]));
     let history = &company["history"];
     if let Some(rows) = history["rows"].as_array() {
         out.push_str(&format!(
@@ -953,14 +914,7 @@ pub fn render_show(shown: &Shown) -> String {
                     .next()
                     .unwrap_or(""),
                 str_of(row, "kind"),
-                if mw {
-                    opt_str(&row["capacity"], "mw").map_or_else(
-                        || "no capacity".to_owned(),
-                        |c| format!("{} MW", grouped(c)),
-                    )
-                } else {
-                    amount(&row["value"])
-                },
+                amount(&row["value"]),
                 pct(&row["move_pct"]),
                 str_of(row, "title"),
                 opt_str(row, "excluded")
@@ -996,18 +950,13 @@ pub fn render_show(shown: &Shown) -> String {
         out.push_str("  none yet\n");
     }
     for d in &shown.decisions {
-        let value = if opt_str(d, "limit_unit") == Some("MW") {
-            opt_str(d, "capacity_mw").map_or_else(
-                || "no capacity".to_owned(),
-                |c| format!("{} MW", grouped(c)),
-            )
-        } else if d["value_amount"].is_null() {
+        let value = if d["value_amount"].is_null() {
             "no value".to_owned()
         } else {
             format!(
                 "{} {}",
                 grouped(&str_of(d, "value_amount")),
-                str_of(d, "value_currency")
+                opt_str(d, "value_unit").unwrap_or(&str_of(d, "value_currency"))
             )
         };
         out.push_str(&format!(
@@ -1173,38 +1122,14 @@ pub fn limits_from(args: &SetArgs) -> Result<(Value, Vec<String>)> {
         Some(hold) => parse_hold(hold)?,
         None => DEFAULT_HOLD_MINUTES,
     };
-    if unit == "MW" {
-        let firm = parse_capacity(&args.min_value)?;
-        let framework = args
-            .min_framework_value
-            .as_deref()
-            .map(parse_capacity)
-            .transpose()?;
-        let lines = vec![
-            "unit MW: orders are compared by the capacity they state".to_owned(),
-            format!("firm orders from {} MW", grouped(&firm)),
-            match &framework {
-                Some(f) => format!("framework agreements from {} MW", grouped(f)),
-                None => "framework agreements never".to_owned(),
-            },
-            format!("hold {hold} trading minutes"),
-        ];
-        let limits = json!({
-            "unit": "MW",
-            "min_firm_value": firm,
-            "min_framework_value": framework,
-            "hold_minutes": hold,
-            "fx_rates": [],
-        });
-        return Ok((limits, lines));
-    }
-    let currency = unit;
-    if currency.len() != 3 || !currency.chars().all(|c| c.is_ascii_uppercase()) {
+    let is_currency = unit.len() == 3 && unit.chars().all(|c| c.is_ascii_uppercase());
+    if unit != "MW" && !is_currency {
         bail!(
             "'{}' is not a unit: an ISO currency code like SEK, or MW",
             args.unit
         );
     }
+    let currency = unit;
     let firm = parse_amount(&args.min_value)?;
     let framework = args
         .min_framework_value
@@ -1219,7 +1144,10 @@ pub fn limits_from(args: &SetArgs) -> Result<(Value, Vec<String>)> {
         },
         format!("hold {hold} trading minutes"),
     ];
-    for amount in std::iter::once(&firm).chain(framework.as_ref()) {
+    for amount in std::iter::once(&firm)
+        .chain(framework.as_ref())
+        .filter(|_| is_currency)
+    {
         if let Some(warning) = small_amount_warning(amount, &currency) {
             lines.push(warning);
         }
@@ -1413,24 +1341,10 @@ mod tests {
     }
 
     #[test]
-    fn capacities_are_megawatts() {
-        assert_eq!(parse_capacity("300MW").unwrap(), "300");
-        assert_eq!(parse_capacity("300 mw").unwrap(), "300");
-        assert_eq!(parse_capacity("1.2GW").unwrap(), "1200");
-        assert_eq!(parse_capacity("250").unwrap(), "250");
-        assert_eq!(parse_capacity("4.5MW").unwrap(), "4.5");
-        for bad in [
-            "", "MW", "0MW", "-5MW", "300 MWh", "1,2GW", "300kW", "1.2.3MW",
-        ] {
-            assert!(parse_capacity(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn set_takes_mw_as_the_unit() {
         let (limits, lines) = limits_from(&SetArgs {
             min_value: "300".into(),
-            min_framework_value: Some("1GW".into()),
+            min_framework_value: Some("1000".into()),
             unit: "mw".into(),
             hold: Some("2h".into()),
             reason: None,
@@ -1441,8 +1355,8 @@ mod tests {
             json!({"unit": "MW", "min_firm_value": "300", "min_framework_value": "1000",
                    "hold_minutes": 120, "fx_rates": []})
         );
-        assert_eq!(lines[1], "firm orders from 300 MW");
-        assert_eq!(lines[2], "framework agreements from 1 000 MW");
+        assert_eq!(lines[0], "firm orders from 300 MW");
+        assert_eq!(lines[1], "framework agreements from 1 000 MW");
         assert!(
             lines.iter().all(|l| !l.starts_with("warning")),
             "no million warning for MW"
@@ -1469,7 +1383,7 @@ mod tests {
             "latest": {"id": 3, "version": 3, "status": "active", "limits": limits},
             "history": {"as_of": now.to_rfc3339(), "rows": [
                 {"published_at": now.to_rfc3339(), "kind": "firm", "title": "Vestas wins 293 MW order",
-                 "value": null, "capacity": {"mw": "293"}, "move_pct": "2", "excluded": null}
+                 "value": {"amount": "293", "unit": "MW"}, "move_pct": "2", "excluded": null}
             ]}
         });
         let list = render_list(std::slice::from_ref(&company), false, now);
@@ -1477,10 +1391,9 @@ mod tests {
         let mut shown = shown(company);
         shown.decisions = vec![json!({
             "published_at": now.to_rfc3339(), "decision": "buy", "limit_unit": "MW",
-            "capacity_mw": "293.0000", "value_amount": null, "title": "Vestas wins 293 MW order",
+            "value_amount": "293.0000", "value_unit": "MW", "title": "Vestas wins 293 MW order",
             "reason": "at_or_above_limit"})];
         let text = render_show(&shown);
-        assert!(text.contains("unit MW"), "{text}");
         assert!(text.contains("firm orders from 250 MW"), "{text}");
         assert!(text.contains("293 MW"), "{text}");
         assert!(!text.contains("no value"), "{text}");

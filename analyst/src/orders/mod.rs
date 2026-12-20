@@ -32,8 +32,7 @@ pub mod upload;
 pub mod watch;
 
 pub use capacity::Capacity;
-pub use money::{Currency, Money};
+pub use money::{Currency, Money, Quantity, Unit};
 pub use parse::{
-    parse_order, NoCapacity, NoValue, Order, OrderInput, OrderKind, Parsed, MAX_TEXT_BYTES,
-    MAX_TITLE_BYTES,
+    parse_order, NoValue, Order, OrderInput, OrderKind, Parsed, MAX_TEXT_BYTES, MAX_TITLE_BYTES,
 };

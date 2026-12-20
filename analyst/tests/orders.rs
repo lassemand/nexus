@@ -3,16 +3,14 @@
 //!
 //! Each fixture is `<company>-<id>.release.json` (title, text, MFN language
 //! tag, listing currency, taken from MFN's public feed) and
-//! `<company>-<id>.expected.json` (kind, the accepted values, whether the
-//! release states the order's value, and whether it is in the holdout third,
+//! `<company>-<id>.expected.json` (kind, the accepted values, each a number
+//! and a unit, a currency or `MW` (NEX-364), whether the release states the
+//! order's value, and whether it is in the holdout third,
 //! chosen by SHA-256 of the news id before the rules were tuned).
 //!
 //! Asserted: no value is wrong (a value the parser returns is one of the
 //! accepted ones), and at least 80% of the firm orders with a stated value
-//! are read. The same for capacity (NEX-364): `capacities` lists the accepted
-//! MW figures (none for a fixture without the field, so any capacity read
-//! there is wrong), `stated_capacity` whether the release states the order's
-//! capacity. The report is printed for the whole set and for the holdout
+//! are read. The report is printed for the whole set and for the holdout
 //! third alone (`cargo test -p analyst --test orders -- --nocapture`).
 
 use std::collections::BTreeMap;
@@ -21,7 +19,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use analyst::orders::{parse_order, Currency, Money, OrderInput, OrderKind, Parsed};
+use analyst::orders::{parse_order, Currency, OrderInput, OrderKind, Parsed, Quantity, Unit};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rust_decimal::Decimal;
@@ -40,7 +38,8 @@ struct Release {
 #[derive(Deserialize)]
 struct ExpectedValue {
     amount: String,
-    currency: String,
+    #[serde(alias = "currency")]
+    unit: String,
 }
 
 #[derive(Deserialize)]
@@ -48,10 +47,6 @@ struct Expected {
     kind: String,
     values: Vec<ExpectedValue>,
     stated_value: bool,
-    #[serde(default)]
-    capacities: Vec<String>,
-    #[serde(default)]
-    stated_capacity: bool,
     holdout: bool,
     note: String,
 }
@@ -101,13 +96,13 @@ fn parse(release: &Release) -> Parsed {
     })
 }
 
-fn accepted(expected: &Expected) -> Vec<Money> {
+fn accepted(expected: &Expected) -> Vec<Quantity> {
     expected
         .values
         .iter()
-        .map(|v| Money {
+        .map(|v| Quantity {
             amount: Decimal::from_str(&v.amount).expect("expected amount"),
-            currency: Currency::new(&v.currency).expect("expected currency"),
+            unit: Unit::parse(&v.unit).expect("expected unit"),
         })
         .collect()
 }
@@ -122,10 +117,6 @@ struct Tally {
     firm_stated: usize,
     firm_read: usize,
     values_read: usize,
-    wrong_capacities: Vec<String>,
-    capacity_stated: usize,
-    capacity_read: usize,
-    capacities_read: usize,
 }
 
 impl Tally {
@@ -136,19 +127,10 @@ impl Tally {
         self.firm_read as f64 / self.firm_stated as f64
     }
 
-    fn capacity_recall(&self) -> f64 {
-        if self.capacity_stated == 0 {
-            return 1.0;
-        }
-        self.capacity_read as f64 / self.capacity_stated as f64
-    }
-
     fn line(&self, label: &str) -> String {
         format!(
             "{label}: {} releases, kind right {}/{}, not-an-order right {}/{}, values read {}, \
-             wrong values {}, firm orders with a stated value read {}/{} ({:.0}%), \
-             capacities read {}, wrong capacities {}, firm orders with a stated capacity read \
-             {}/{}",
+             wrong values {}, firm orders with a stated value read {}/{} ({:.0}%)",
             self.total,
             self.kinds_right,
             self.total,
@@ -158,11 +140,7 @@ impl Tally {
             self.wrong_values.len(),
             self.firm_read,
             self.firm_stated,
-            self.recall() * 100.0,
-            self.capacities_read,
-            self.wrong_capacities.len(),
-            self.capacity_read,
-            self.capacity_stated
+            self.recall() * 100.0
         )
     }
 }
@@ -173,23 +151,14 @@ fn describe(parsed: &Parsed) -> String {
         Parsed::Order(order) => {
             let value = order
                 .value
-                .map(|m| format!("{} {}", m.amount.normalize(), m.currency))
+                .map(|m| format!("{} {}", m.amount.normalize(), m.unit))
                 .unwrap_or_else(|| {
                     format!(
                         "no value ({})",
                         order.reason.map(|r| r.as_str()).unwrap_or("?")
                     )
                 });
-            let capacity = order
-                .capacity
-                .map(|c| format!("{} MW", c.mw.normalize()))
-                .unwrap_or_else(|| {
-                    format!(
-                        "no capacity ({})",
-                        order.capacity_reason.map(|r| r.as_str()).unwrap_or("?")
-                    )
-                });
-            format!("{} {value}, {capacity}", order.kind.as_str())
+            format!("{} {value}", order.kind.as_str())
         }
     }
 }
@@ -198,19 +167,10 @@ fn evaluate(fixture: &Fixture, parsed: &Parsed, tally: &mut Tally) -> bool {
     let expected = &fixture.expected;
     tally.total += 1;
     let accepted = accepted(expected);
-    let (kind, value, capacity) = match parsed {
-        Parsed::NotAnOrder => ("not_an_order", None, None),
-        Parsed::Order(order) => (
-            order.kind.as_str(),
-            order.value,
-            order.capacity.map(|c| c.mw),
-        ),
+    let (kind, value) = match parsed {
+        Parsed::NotAnOrder => ("not_an_order", None),
+        Parsed::Order(order) => (order.kind.as_str(), order.value),
     };
-    let capacities: Vec<Decimal> = expected
-        .capacities
-        .iter()
-        .map(|c| Decimal::from_str(c).expect("expected capacity"))
-        .collect();
     if expected.kind == "not_an_order" {
         tally.not_orders += 1;
         if kind == "not_an_order" {
@@ -228,31 +188,13 @@ fn evaluate(fixture: &Fixture, parsed: &Parsed, tally: &mut Tally) -> bool {
                 "{}: read {} {}, accepted {:?}",
                 fixture.name,
                 value.amount.normalize(),
-                value.currency,
+                value.unit,
                 accepted
                     .iter()
-                    .map(|m| format!("{} {}", m.amount.normalize(), m.currency))
+                    .map(|m| format!("{} {}", m.amount.normalize(), m.unit))
                     .collect::<Vec<_>>()
             ));
             ok = false;
-        }
-    }
-    if let Some(mw) = capacity {
-        tally.capacities_read += 1;
-        if !capacities.contains(&mw) {
-            tally.wrong_capacities.push(format!(
-                "{}: read {} MW, accepted {:?}",
-                fixture.name,
-                mw.normalize(),
-                expected.capacities
-            ));
-            ok = false;
-        }
-    }
-    if expected.kind == OrderKind::Firm.as_str() && expected.stated_capacity {
-        tally.capacity_stated += 1;
-        if capacity.is_some_and(|c| capacities.contains(&c)) {
-            tally.capacity_read += 1;
         }
     }
     if expected.kind == OrderKind::Firm.as_str() && expected.stated_value {
@@ -317,17 +259,6 @@ fn accuracy_on_real_announcements() {
         whole.wrong_values.join("\n")
     );
     assert!(
-        whole.wrong_capacities.is_empty(),
-        "wrong capacities:\n{}",
-        whole.wrong_capacities.join("\n")
-    );
-    assert!(
-        whole.capacity_recall() >= 0.8,
-        "firm orders with a stated capacity read: {}/{}",
-        whole.capacity_read,
-        whole.capacity_stated
-    );
-    assert!(
         whole.recall() >= 0.8,
         "firm orders with a stated value read: {}/{}",
         whole.firm_read,
@@ -355,25 +286,25 @@ fn the_accuracy_set_covers_every_kind_and_language() {
     assert!(kinds.get("option").copied().unwrap_or(0) >= 1, "{kinds:?}");
 }
 
+/// A value read in the wrong unit, or of the wrong size, fails: the 113 MW
+/// order is accepted as 113 MW only.
 #[test]
-fn a_wrong_capacity_fails() {
+fn a_wrong_value_in_mw_fails() {
     let mut fixture = fixtures()
         .into_iter()
-        .find(|f| f.expected.capacities == ["113"])
+        .find(|f| f.name == "vestas-wind-systems-f792ca08")
         .expect("the 113 MW fixture");
     let parsed = parse(&fixture.release);
     assert!(evaluate(&fixture, &parsed, &mut Tally::default()));
-    fixture.expected.capacities = vec!["4.2".to_owned()];
-    let mut tally = Tally::default();
-    assert!(!evaluate(&fixture, &parsed, &mut tally));
-    assert_eq!(
-        tally.wrong_capacities.len(),
-        1,
-        "{:?}",
-        tally.wrong_capacities
-    );
-    fixture.expected.capacities.clear();
-    assert!(!evaluate(&fixture, &parsed, &mut Tally::default()));
+    for wrong in [("4.2", "MW"), ("113", "DKK")] {
+        fixture.expected.values = vec![ExpectedValue {
+            amount: wrong.0.to_owned(),
+            unit: wrong.1.to_owned(),
+        }];
+        let mut tally = Tally::default();
+        assert!(!evaluate(&fixture, &parsed, &mut tally), "{wrong:?}");
+        assert_eq!(tally.wrong_values.len(), 1);
+    }
 }
 
 fn twenty_kb_release() -> (String, String) {

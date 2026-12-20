@@ -1,11 +1,12 @@
 {
   "kind": "firm",
-  "values": [],
-  "stated_value": false,
-  "capacities": [
-    "113"
+  "values": [
+    {
+      "amount": "113",
+      "unit": "MW"
+    }
   ],
-  "stated_capacity": true,
+  "stated_value": true,
   "holdout": false,
   "note": "113 MW order with V150-4.2 MW turbines: the model is not the order"
 }

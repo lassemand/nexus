@@ -738,8 +738,8 @@ test upload is not counted in the live `analyst_kernel_*` metrics.
 ## Order announcements
 
 `analyst::orders::parse_order` reads a company announcement (title, text, language tag and
-the listing country's currency) and says whether it is an order, of what kind, its value and
-its capacity in MW (NEX-364, below). It is plain code, no AI: the same function reads past announcements when a company's
+the listing country's currency) and says whether it is an order, of what kind, and its size:
+one number with one unit, a currency or `MW` (NEX-364, "Capacity" below). It is plain code, no AI: the same function reads past announcements when a company's
 limits are prepared and live ones when deciding, so the two cannot differ. It is pure (no
 I/O, no clock, no database) and amounts are `rust_decimal::Decimal`, never floats. Of a
 `company_announcement` on `special.events`, the title is `description` and the body `text`;
@@ -753,9 +753,8 @@ buy), so anything unclear gives `value: None` with a `reason`.
 use analyst::orders::{parse_order, Currency, OrderInput, Parsed};
 
 let parsed = parse_order(&OrderInput { title, text, lang: Some("sv"), home_currency: Currency::SEK });
-// Parsed::NotAnOrder, or Parsed::Order(Order { kind, value: Option<Money>, evidence, reason,
-//                                              capacity: Option<Capacity>, capacity_evidence,
-//                                              capacity_reason })
+// Parsed::NotAnOrder, or Parsed::Order(Order { kind, value: Option<Quantity>, evidence, reason })
+// Quantity { amount: Decimal, unit: Unit::Currency(SEK) | Unit::Mw }
 ```
 
 | Kind | Meaning |
@@ -834,11 +833,13 @@ it names a company.
 ### Capacity
 
 Some companies never state an order's value but always its capacity: a wind turbine maker
-announces "a 1,089 MW order". The parser reads that capacity for every company, beside the
-value (`src/orders/capacity.rs` finds the figures, `parse.rs` chooses one); which of the two
-counts is the company's limits' unit ("Order limits"). As for values, a wrong capacity is worse
-than none, so anything unclear gives `capacity: None` with a `capacity_reason`:
-`no_capacity_figure`, `ambiguous_capacity`, `service` or `language_mismatch`.
+announces "a 1,089 MW order". An order has **one** size: the value when the release states an
+amount of money (read, or unclear), else the capacity it states, as a number in `MW`
+(`src/orders/capacity.rs` finds the figures, `parse.rs` chooses one). Never both: a release
+with "300 MW" and "EUR 200 million" has the value EUR 200 million. Nothing downstream treats
+`MW` differently from a currency; only the setup agent gives the unit a meaning when it chooses
+a company's limits ("Order limits"). As for values, a wrong capacity is worse than none, so
+anything unclear gives no value, with reason `no_amount`, `ambiguous_value` or `service`.
 
 * **Units.** `MW`, `GW` (x 1000), `megawatt(s)`, `gigawatt(s)` and their Nordic forms
   (`megawattia`), also joined to a word by a hyphen (`1 GW-ordre`). Numbers follow the
@@ -854,10 +855,9 @@ than none, so anything unclear gives `capacity: None` with a `capacity_reason`:
   next to `service`/`huolto` words, or any service figure in the title, gives no capacity with
   reason `service`. An order "with a service agreement" keeps its capacity.
 * **Which figure.** The distinct capacities in the title (`1 GW` and `1,000 MW` are one); one
-  is the capacity, more is `ambiguous_capacity`. With none in the title, the same rule on the
+  is the capacity, more is `ambiguous_value`. With none in the title, the same rule on the
   lead. A cancellation's capacity is read from its title only. When the languages read
-  differently (or a language version disagrees, below), there is no capacity
-  (`language_mismatch`); the value is then kept if the languages agree on it.
+  differently, there is no value (`languages_disagree`), as for money.
 
 **Latency.** Under 5 ms on a 20 KB release in a release build
 (`cargo test --release -p analyst --test orders a_20_kb -- --nocapture`): 0.4 ms (worst of 20 runs;
@@ -870,8 +870,8 @@ Reading capacities did not make it measurably slower: 0.33 to 0.39 ms before NEX
 `tests/orders/` holds 115 real announcements from 44 companies, taken from MFN's public feed
 (`mfn.se/all/a/<slug>.json`), each trimmed of its attachment list, with the hand-checked result
 beside it (`<company>-<id>.release.json`, `<company>-<id>.expected.json`: kind, the accepted
-values, whether the release states the order's value, the accepted capacities in MW
-(`capacities`, none when absent) and whether it states the order's capacity, holdout). By the
+values, each a number and a unit, a currency or `MW`, whether the release states the order's
+value, holdout). By the
 language of the text: 26 Swedish, 26 Danish, 21 Finnish and 42 English (three are tagged with
 the wrong language on MFN); 26 are not orders; kinds: 57 firm, 9 framework, 13 intent, 9
 negative, 1 option. A
@@ -879,9 +879,8 @@ negative, 1 option. A
 one release, or an amount in "dollars" without `USD`, are not.
 
 `tests/orders.rs` asserts that **no value is wrong** (every value read is one of the accepted
-ones) and that **at least 80% of the firm orders with a stated value are read**, and the same
-for capacities (a capacity read where the label has none is wrong too, and
-`a_wrong_capacity_fails` proves the assertion bites); it prints the
+ones, in the same unit; `a_wrong_value_in_mw_fails` proves the assertion bites) and that **at
+least 80% of the firm orders with a stated value are read**; it prints the
 report (`cargo test -p analyst --test orders -- --nocapture`).
 
 The fixtures were chosen and labelled before the rules were written (commit "order announcement
@@ -907,12 +906,12 @@ second figure "at standard metal prices".
 **Capacity** (NEX-364): 24 Vestas releases (19 English, 5 Danish), chosen from its MFN feed to
 cover every rule above: orders in MW and GW in both languages, turbine models, platforms, a
 running total, a disclosure threshold, service agreements and extensions, conditional
-agreements and intake round-ups. Unlike the value fixtures they were chosen and labelled while
-the capacity rules were written, so the holdout split below is reported but is no independent
-test. Of the 115 releases, 17 capacities are read and none is wrong; 13 of the 14 firm orders
-with a stated capacity are read (the one missed is the 184 MW order of a release titled with a
-running total, left without a capacity). Every kind and value of the 91 earlier fixtures is
-unchanged. Two Nel releases name the cancelled order's capacity (40 MW) and are labelled so.
+agreements and intake round-ups. Their accepted values are in `MW`. Unlike the value fixtures
+they were chosen and labelled while the capacity rules were written, so they are no independent
+test. With them, 62 values are read (15 in MW) and none is wrong, and 42 of the 45 firm orders
+with a stated value are read; the MW one missed is the 184 MW order of a release titled with a
+running total, left without a value. Every kind and value of the 91 earlier fixtures is
+unchanged.
 
 Known limits: real announcements of an option that is not yet exercised are rare (one in
 about 75,000 MFN releases searched), so the `option` kind rests on one real release and the unit
@@ -951,10 +950,9 @@ unit, and an upload or override that still names it `currency` is read the same.
 NoBuy {reason} | Undetermined {reason}`, used by the checks and the live path. A value exactly
 at the limit is a buy. `NoBuy` reasons: `not_an_order`, `kind_not_bought`,
 `framework_not_bought`, `below_limit`. `Undetermined`: `no_value` (the parser's reason) and
-`no_fx_rate` (the order is in a currency the version has no rate for), and, for limits in MW,
-`no_capacity` (the parser read no capacity: an order stating only a value is never bought by
-limits in MW, nor a capacity by limits in a currency). A capacity exactly at the limit is a buy.
-`Buy {value}` is the order's size in the limits' unit.
+`no_fx_rate` (the order's unit is not the version's and no fixed rate converts it: a currency
+without a rate, or `MW` against a currency, or the other way round). Sizes are compared only in
+the version's unit; every unit is handled alike. `Buy {value}` is the order's size in that unit.
 
 **History.** One row per past order announcement of the company (signal's `special_events`,
 `company_announcement`, language twins merged, English preferred), read through the
@@ -1190,15 +1188,15 @@ quote from the book at once (not for an entry at the next open or through the fa
 **Decisions** (`order_decisions`, one row per news id: the row alone explains the decision):
 `buy` (at or above the limit; a value exactly at the limit is a buy), `no_buy` (below, or a kind
 never bought: `option`, `intent`, `negative`, or a framework without `min_framework_value`),
-`undetermined` (no readable value, or no fixed rate for its currency; for limits in MW, no
-readable capacity: `no_capacity`), `no_limits` (an enabled
+`undetermined` (no readable value, or none in the limits' unit or convertible to it), `no_limits` (an enabled
 company without active limits), `stale` (published more than `MAX_RELEASE_AGE` before it was
 consumed; no trade) and `language_version` (below; no trade). Not an order: no row, only
 counted. Each row stores the announcement (news id, title, release URL, language, publish,
-receipt and decision times), what the parser read (kind, value, capacity in MW, parser reason,
-evidence sentence), the comparison (limit version, `limit_unit` (a currency or `MW`; it was
-`limit_currency`), the limit applied, the order's size in that unit (`converted_value`: its
-converted value, or its capacity), the fixed rate with its date and source, the hold), the reason code and the trace id. A redelivered announcement gives no
+receipt and decision times), what the parser read (kind, `value_amount` with `value_unit`, a
+currency or `MW`, parser reason, evidence sentence), the comparison (limit version,
+`limit_unit`, the limit applied, the value in that unit (`converted_value`), the fixed rate with
+its date and source, the hold; the two unit columns were `value_currency` and `limit_currency`
+before NEX-364), the reason code and the trace id. A redelivered announcement gives no
 second decision or trade: the news ids of the last 24 h are kept in memory (read back from the
 table at startup), and the table's unique news id stops the write (the trade, waiting for its
 row, is then never created).
@@ -1223,12 +1221,10 @@ trades' quotes.
 
 **Language versions.** Two announcements are language versions of one only when they are by the
 same company, in different languages, published within 120 s of each other, and have no
-conflicting values (the same currency with different amounts; values in different currencies are
-not compared) or capacities (two different MW figures). For limits in MW, `parse_reason` and the
-evidence sentence are the capacity's. The first version decides and trades; a later one is stored as
+conflicting values (the same unit with different amounts; values in different units are not
+compared). The first version decides and trades; a later one is stored as
 `language_version` (with `language_version_of`) and has no trade, with one exception: when the
-first version is `undetermined` and a later one has its size (a value, or a capacity for limits
-in MW), the first is upgraded once, its row
+first version is `undetermined` and a later one has a value, the first is upgraded once, its row
 and its trade row changed in one transaction (`upgraded_from`, `upgraded_at`, `upgraded_by`), so
 the trade keeps its entry (a second entry would be at a later price) and follows the new decision
 and `shadow`. A `buy` is never withdrawn. Two announcements in the same language within a minute

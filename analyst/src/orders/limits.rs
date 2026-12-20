@@ -20,9 +20,10 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use tracing::{info, warn};
 
 use super::checks::{check, check_ranges, CheckReport, CheckSettings, MoveBasis};
-use super::decide::{FxRate, LimitUnit, Limits};
+use super::decide::{FxRate, Limits};
 use super::history::{assemble, History, PostMove, PostMoves};
 use super::money::Currency;
+use super::money::Unit;
 use crate::calendar::SessionsCache;
 use crate::clock::Clock;
 use crate::config::Horizon;
@@ -306,7 +307,7 @@ fn version_of(row: &sqlx::postgres::PgRow) -> Result<Version, sqlx::Error> {
         serde_json::from_value(fx).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
     let hold: i32 = row.try_get("hold_minutes")?;
     let limits = Limits {
-        unit: LimitUnit::parse(&unit)
+        unit: Unit::parse(&unit)
             .ok_or_else(|| sqlx::Error::Decode(format!("bad limit unit {unit}").into()))?,
         min_firm_value: row.try_get("min_firm_value")?,
         min_framework_value: row.try_get("min_framework_value")?,
@@ -468,8 +469,7 @@ impl OrderLimits {
                         'value_amount', d.value_amount::text,
                         'limit_value', d.limit_value::text,
                         'converted_value', d.converted_value::text,
-                        'fx_rate', d.fx_rate::text,
-                        'capacity_mw', d.capacity_mw::text)
+                        'fx_rate', d.fx_rate::text)
              FROM order_decisions d
              WHERE d.ticker = $1 AND d.exchange_mic = $2
              ORDER BY d.published_at DESC, d.id DESC LIMIT $3",
@@ -1461,7 +1461,7 @@ mod tests {
             "rationale": "r", "sources": []
         }))
         .expect("an old proposal with currency");
-        assert_eq!(money.limits.unit, LimitUnit::Currency(Currency::SEK));
+        assert_eq!(money.limits.unit, Unit::Currency(Currency::SEK));
     }
 
     fn version(status: &str, origin: &str) -> Version {

@@ -29,8 +29,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use super::decide::{LimitUnit, Limits};
+use super::decide::Limits;
 use super::limits::{OrderError, OrderLimits, ProposedLimits};
+use super::money::Unit;
 use super::runs::{OrderRun, OrderRuns, RunEnd, MAX_UPLOADS};
 use crate::api::{bearer, clipped, constant_time_eq, MAX_UPLOAD_BYTES};
 use crate::clock::Clock;
@@ -150,7 +151,7 @@ pub fn shape_problems(body: &Value) -> Vec<String> {
                 None
             }
             (Some(unit), None) | (None, Some(unit)) => {
-                let parsed = unit.as_str().and_then(LimitUnit::parse);
+                let parsed = unit.as_str().and_then(Unit::parse);
                 if parsed.is_none() {
                     problems.push("limits.unit".to_owned());
                 }
@@ -170,7 +171,7 @@ pub fn shape_problems(body: &Value) -> Vec<String> {
             .get("fx_rates")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        if unit == Some(LimitUnit::Mw) && rates > 0 {
+        if unit == Some(Unit::Mw) && rates > 0 {
             problems.push("limits.fx_rates".to_owned());
         }
         if let Some(rates) = limits.get("fx_rates").and_then(Value::as_array) {

@@ -8,7 +8,7 @@ use super::da::DA;
 use super::en::EN;
 use super::fi::FI;
 use super::lexicon::{find, match_at, Lexicon, Phrase};
-use super::money::{scan, Cur, Currency, Mention, Money, MoneyContext, Num};
+use super::money::{scan, Cur, Currency, Mention, Money, MoneyContext, Num, Quantity, Unit};
 use super::sv::SV;
 use super::text::{clip, sentences, squeeze, words, Sentence, Word};
 
@@ -54,58 +54,27 @@ pub enum Parsed {
     Order(Order),
 }
 
-/// An order announcement. Its size may be stated in money, in capacity (MW),
-/// or both; both are read for every company, and `decide` uses the one the
-/// company's limits are in.
+/// An order announcement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Order {
     /// What kind of order.
     pub kind: OrderKind,
-    /// The order's own value, when it could be read with certainty.
-    pub value: Option<Money>,
+    /// The order's size, when it could be read with certainty: a number and
+    /// one unit, a currency or `MW`. The value when the release states an
+    /// amount of money, else the capacity it states (NEX-364); never both.
+    pub value: Option<Quantity>,
     /// The sentence the value was read from.
     pub evidence: Option<String>,
     /// Why there is no value.
     pub reason: Option<NoValue>,
-    /// The order's capacity (the rated power sold), when it could be read
-    /// with certainty.
-    #[serde(default)]
-    pub capacity: Option<Capacity>,
-    /// The sentence the capacity was read from.
-    #[serde(default)]
-    pub capacity_evidence: Option<String>,
-    /// Why there is no capacity.
-    #[serde(default)]
-    pub capacity_reason: Option<NoCapacity>,
 }
 
-/// Why an order has no capacity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NoCapacity {
-    /// No capacity of the order is stated.
-    NoCapacityFigure,
-    /// Two or more different figures could be the order's capacity, or one
-    /// cannot be read with certainty.
-    AmbiguousCapacity,
-    /// The figure is the capacity a service agreement covers, not turbines
-    /// sold.
+/// Why no capacity was read, inside the parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoCapacity {
+    NoFigure,
+    Ambiguous,
     Service,
-    /// The language versions (or the word lists of two languages) read
-    /// different capacities.
-    LanguageMismatch,
-}
-
-impl NoCapacity {
-    /// The reason as written in fixtures and logs (`ambiguous_capacity`, ...).
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            NoCapacity::NoCapacityFigure => "no_capacity_figure",
-            NoCapacity::AmbiguousCapacity => "ambiguous_capacity",
-            NoCapacity::Service => "service",
-            NoCapacity::LanguageMismatch => "language_mismatch",
-        }
-    }
 }
 
 /// The kind of an order.
@@ -158,6 +127,9 @@ pub enum NoValue {
     InvalidAmount,
     /// The language is unknown and the word lists of two languages disagree.
     LanguagesDisagree,
+    /// The only size is the capacity a service agreement covers, not
+    /// turbines sold (NEX-364).
+    Service,
 }
 
 impl NoValue {
@@ -171,6 +143,7 @@ impl NoValue {
             NoValue::OptionIncluded => "option_included",
             NoValue::InvalidAmount => "invalid_amount",
             NoValue::LanguagesDisagree => "languages_disagree",
+            NoValue::Service => "service",
         }
     }
 }
@@ -1005,11 +978,11 @@ fn capacity_of(
             match f.mw {
                 Some(mw) if !values.contains(&mw) => values.push(mw),
                 Some(_) => {}
-                None => return (None, None, Some(NoCapacity::AmbiguousCapacity)),
+                None => return (None, None, Some(NoCapacity::Ambiguous)),
             }
         }
         if values.len() > 1 {
-            return (None, None, Some(NoCapacity::AmbiguousCapacity));
+            return (None, None, Some(NoCapacity::Ambiguous));
         }
         let chosen = usable[0];
         let evidence =
@@ -1019,7 +992,7 @@ fn capacity_of(
     let reason = if found.iter().any(|f| f.service) {
         NoCapacity::Service
     } else {
-        NoCapacity::NoCapacityFigure
+        NoCapacity::NoFigure
     };
     (None, None, Some(reason))
 }
@@ -1032,15 +1005,27 @@ fn classify(doc: &Doc, lexs: &[&Lexicon], home: Currency) -> Parsed {
         || found(lexs, |l| l.exercised, doc.lead_words());
     let all = mentions(doc, lexs, home, exercised && kind != OrderKind::Option);
     let (kind, value, evidence, reason) = value_of(doc, kind, &all, home);
+    if value.is_some() || reason != Some(NoValue::NoAmount) {
+        return Parsed::Order(Order {
+            kind,
+            value: value.map(Quantity::from),
+            evidence,
+            reason,
+        });
+    }
     let (capacity, capacity_evidence, capacity_reason) = capacity_of(doc, lexs, kind);
     Parsed::Order(Order {
         kind,
-        value,
-        evidence,
-        reason,
-        capacity,
-        capacity_evidence,
-        capacity_reason,
+        value: capacity.map(|c| Quantity {
+            amount: c.mw,
+            unit: Unit::Mw,
+        }),
+        evidence: capacity_evidence,
+        reason: capacity_reason.map(|r| match r {
+            NoCapacity::NoFigure => NoValue::NoAmount,
+            NoCapacity::Ambiguous => NoValue::AmbiguousValue,
+            NoCapacity::Service => NoValue::Service,
+        }),
     })
 }
 
@@ -1102,52 +1087,18 @@ pub fn parse_order(input: &OrderInput<'_>) -> Parsed {
     if results.iter().all(|r| *r == first) {
         return first;
     }
-    let orders: Vec<&Order> = results
-        .iter()
-        .filter_map(|r| match r {
-            Parsed::Order(order) => Some(order),
-            Parsed::NotAnOrder => None,
-        })
-        .collect();
-    let Some(head) = orders.first() else {
-        return Parsed::NotAnOrder;
-    };
-    let all_orders = orders.len() == results.len();
-    let same_value = all_orders
-        && orders.iter().all(|o| {
-            (o.kind, o.value, &o.evidence, o.reason)
-                == (head.kind, head.value, &head.evidence, head.reason)
-        });
-    let same_capacity = all_orders
-        && orders.iter().all(|o| {
-            (o.kind, o.capacity, &o.capacity_evidence, o.capacity_reason)
-                == (
-                    head.kind,
-                    head.capacity,
-                    &head.capacity_evidence,
-                    head.capacity_reason,
-                )
-        });
-    let mut merged = Order {
-        kind: head.kind,
-        value: None,
-        evidence: None,
-        reason: Some(NoValue::LanguagesDisagree),
-        capacity: None,
-        capacity_evidence: None,
-        capacity_reason: Some(NoCapacity::LanguageMismatch),
-    };
-    if same_value {
-        merged.value = head.value;
-        merged.evidence = head.evidence.clone();
-        merged.reason = head.reason;
+    match results.iter().find_map(|r| match r {
+        Parsed::Order(order) => Some(order.kind),
+        Parsed::NotAnOrder => None,
+    }) {
+        Some(kind) => Parsed::Order(Order {
+            kind,
+            value: None,
+            evidence: None,
+            reason: Some(NoValue::LanguagesDisagree),
+        }),
+        None => Parsed::NotAnOrder,
     }
-    if same_capacity {
-        merged.capacity = head.capacity;
-        merged.capacity_evidence = head.capacity_evidence.clone();
-        merged.capacity_reason = head.capacity_reason;
-    }
-    Parsed::Order(merged)
 }
 
 #[cfg(test)]
@@ -1172,10 +1123,10 @@ mod tests {
         }
     }
 
-    fn money(amount: &str, currency: Currency) -> Option<Money> {
-        Some(Money {
+    fn money(amount: &str, currency: Currency) -> Option<Quantity> {
+        Some(Quantity {
             amount: Decimal::from_str(amount).expect("test amount"),
-            currency,
+            unit: Unit::Currency(currency),
         })
     }
 
@@ -1421,10 +1372,10 @@ mod tests {
         assert_eq!(json["result"], "order");
         assert_eq!(json["kind"], "firm");
         assert_eq!(json["value"]["amount"], "20000000");
-        assert_eq!(json["value"]["currency"], "SEK");
+        assert_eq!(json["value"]["unit"], "SEK");
     }
 
-    fn mw(title: &str, text: &str) -> (Option<String>, Option<NoCapacity>) {
+    fn mw(title: &str, text: &str) -> (Option<String>, Option<NoValue>) {
         let danish = ["får", "ordre", "modtaget"]
             .iter()
             .any(|w| title.contains(w) || text.contains(w));
@@ -1437,13 +1388,17 @@ mod tests {
         let Parsed::Order(order) = parsed else {
             panic!("{title}: not an order");
         };
-        (
-            order.capacity.map(|c| c.mw.normalize().to_string()),
-            order.capacity_reason,
-        )
+        match order.value {
+            Some(Quantity {
+                amount,
+                unit: Unit::Mw,
+            }) => (Some(amount.normalize().to_string()), None),
+            Some(other) => panic!("{title}: read {other:?}, not MW"),
+            None => (None, order.reason),
+        }
     }
 
-    fn some(mw: &str) -> (Option<String>, Option<NoCapacity>) {
+    fn some(mw: &str) -> (Option<String>, Option<NoValue>) {
         (Some(mw.to_owned()), None)
     }
 
@@ -1481,7 +1436,7 @@ mod tests {
 
     #[test]
     fn ratings_energy_totals_and_service_are_never_the_order_capacity() {
-        let none = (None, Some(NoCapacity::NoCapacityFigure));
+        let none = (None, Some(NoValue::NoAmount));
         assert_eq!(
             mw(
                 "Vestas secures order for 25 V163-4.5 MW turbines",
@@ -1515,7 +1470,7 @@ mod tests {
                 "Vestas receives a 15-year service contract extension for 570 MW in the USA",
                 "Vestas has received an extension to a service agreement."
             ),
-            (None, Some(NoCapacity::Service))
+            (None, Some(NoValue::Service))
         );
         assert_eq!(
             mw(
@@ -1527,13 +1482,23 @@ mod tests {
     }
 
     #[test]
+    fn an_order_has_one_size_the_value_before_the_capacity() {
+        let order = order(
+            "Vestas wins 300 MW order worth EUR 200 million",
+            "Vestas has received a firm order.",
+            Currency::DKK,
+        );
+        assert_eq!(order.value, money("200000000", Currency::EUR));
+    }
+
+    #[test]
     fn two_different_capacities_are_ambiguous() {
         assert_eq!(
             mw(
                 "Vestas wins orders of 150 MW and 200 MW in the USA",
                 "Vestas has received two orders."
             ),
-            (None, Some(NoCapacity::AmbiguousCapacity))
+            (None, Some(NoValue::AmbiguousValue))
         );
         assert_eq!(
             mw(

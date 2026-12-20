@@ -11,8 +11,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::capacity::Capacity;
-use super::money::{Currency, Money};
+use super::money::{Currency, Quantity};
 use super::parse::{parse_order, OrderInput, OrderKind, Parsed};
 
 /// A company announcement as signal stores it, with its daily reaction.
@@ -104,10 +103,9 @@ pub struct HistoryRow {
     pub title: String,
     /// The order's kind.
     pub kind: OrderKind,
-    /// The order's value, when the parser read one.
-    pub value: Option<Money>,
-    /// The order's capacity, when the parser read one.
-    pub capacity: Option<Capacity>,
+    /// The order's size (a value, or a capacity in MW), when the parser read
+    /// one.
+    pub value: Option<Quantity>,
     /// What the parser read.
     #[serde(skip)]
     pub parsed: Parsed,
@@ -218,7 +216,6 @@ pub fn assemble(
             title: announcement.title.clone(),
             kind: order.kind,
             value: order.value,
-            capacity: order.capacity,
             parsed: parsed.clone(),
             move_pct,
             release_session: announcement.release_session.clone(),

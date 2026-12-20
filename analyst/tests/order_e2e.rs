@@ -366,7 +366,7 @@ fn recorded(fixture: &str, news_id: &str, ticker: &str, at: DateTime<Utc>) -> Or
 
 async fn decision_row(pool: &PgPool, news_id: &str) -> sqlx::postgres::PgRow {
     sqlx::query(
-        "SELECT decision, reason, kind, value_amount, value_currency, limit_value, converted_value,
+        "SELECT decision, reason, kind, value_amount, value_unit, limit_value, converted_value,
                 fx_rate, limit_version_id, parse_reason, language_version_of, url, evidence
          FROM order_decisions WHERE news_id = $1",
     )
@@ -518,7 +518,7 @@ async fn recorded_announcements_are_decided_stored_and_traded_to_the_close(pool:
         Some(bbb_version)
     );
     let eur = decision_row(&pool, "eur").await;
-    assert_eq!(eur.get::<String, _>("value_currency"), "EUR");
+    assert_eq!(eur.get::<String, _>("value_unit"), "EUR");
     assert_eq!(eur.get::<Decimal, _>("value_amount"), dec("7700000"));
     assert_eq!(eur.get::<Decimal, _>("fx_rate"), dec("11.50"));
     assert_eq!(

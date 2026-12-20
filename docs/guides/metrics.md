@@ -465,8 +465,8 @@ it cannot dilute the p99.
 `analyst_sim_trades_total` or `analyst_entry_delay_seconds`. Quote metrics (`analyst_quotes_total`,
 quote age and lateness) describe the quote feed and include order trades.
 `analyst_order_values_total{read}` counts each order announcement once when it is decided (language
-versions not counted): `read="yes"` when the parser read a value (a capacity, for a company whose
-limits are in MW), `read="no"` when it could not, and
+versions not counted): `read="yes"` when the parser read a value (a number and its unit, a currency
+or MW), `read="no"` when it could not, and
 `read="upgraded"` once for each unread one that a later language version with a value upgraded (so
 `no - upgraded` stays unread, as the dashboard's "Value not read" shows).
 

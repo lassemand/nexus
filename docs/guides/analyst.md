@@ -246,12 +246,13 @@ trading announces an order at or above its limit (NEX-351; limits in `analyst/RE
 (`orders::parse_order`) reads the announcement and `orders::decide::decide` compares it with
 the company's active limits in memory. Nothing is traded for real.
 
-Limits are in money, or, for a company whose orders state a capacity rather than a value (a wind
-turbine maker's "1,089 MW order"), in MW (NEX-364): the parser reads both for every company, and
-the limits' `unit` says which one is compared. The setup agent may choose MW and says why in its
-rationale; the owner sets it with `nexus orders set --unit MW`. What counts as an order's
-capacity (never a turbine's rating, MWh, a running total or a service agreement):
-`analyst/README.md`, "Capacity".
+An order's size is one number with one unit: a currency, or `MW` for a company whose orders
+state a capacity rather than a value (a wind turbine maker's "1,089 MW order"; NEX-364). A
+company's limits are in one unit too, and an order is compared only in that unit (or converted
+between currencies with the limits' fixed rates). The code treats every unit alike; the setup
+agent chooses the unit and says why in its rationale, and the owner sets it with `nexus orders
+set --unit`. What counts as an order's capacity (never a turbine's rating, MWh, a running total
+or a service agreement): `analyst/README.md`, "Capacity".
 
 ```
 special.events (company_announcement, own group analyst-orders)
@@ -264,7 +265,7 @@ special.events (company_announcement, own group analyst-orders)
 |---|---|---|
 | Value (or capacity, for limits in MW) at or above the limit | `buy` | yes |
 | Below the limit, or a kind never bought (`option`, `intent`, `negative`, a framework without its limit) | `no_buy` | shadow |
-| No readable or convertible value; for limits in MW, no readable capacity (`no_capacity`) | `undetermined` | shadow |
+| No readable value, or none in the limits' unit or convertible to it (`no_fx_rate`) | `undetermined` | shadow |
 | An enabled company without active limits | `no_limits` | shadow, held for `HOLD` |
 | Published more than `MAX_RELEASE_AGE` before it was consumed | `stale` | none |
 | Another language version of an announcement already decided | `language_version` | none |
@@ -295,7 +296,7 @@ JSON document on stdout, progress on stderr). Everything is simulated: no comman
 | `nexus orders show <TICKER> [--mic <MIC>]` | In plain words why it is (not) trading, then the active limits (in their unit, a currency or MW) with the agent's reasons and sources, the newest version's checks (labelled in-sample), the past orders with their value, or their capacity for limits in MW, and moves (20 newest; `--json` has all), the latest setup run and the latest decisions. |
 | `nexus orders refresh <TICKER> [--mic <MIC>] [--no-follow]` | Queues a setup run (or follows the one already queued or running), prints its id and follows it every 5 s until it ends. Ctrl-C stops following, not the run; `--no-follow` returns at once. Exit 1 for a rejected, failed, timed-out or cancelled run. |
 | `nexus orders set <TICKER> --min-value 50m --unit <CUR> [--min-framework-value <AMOUNT>] [--hold 90m] [--reason <TEXT>]` (`--currency` is the same as `--unit`) | The owner's limits, which win over the agent's. The amounts are shown back in full first, then what the limits would have bought on the company's past orders (in-sample: the same history, no forecast), then they are set. |
-| `nexus orders set <TICKER> --unit MW --min-value 300MW [--min-framework-value 1GW] [--hold 2h] [--reason <TEXT>]` | The same in MW (NEX-364), for a company whose orders state a capacity rather than a value (a wind turbine maker): an order is bought when the capacity it states is at least the limit, and an order that states only a value is not bought (`undetermined`, `no_capacity`). `300`, `300MW`, `300 MW` or `1.2GW`. |
+| `nexus orders set <TICKER> --unit MW --min-value 300 [--min-framework-value 1000] [--hold 2h] [--reason <TEXT>]` | The same in MW (NEX-364), for a company whose orders state a capacity rather than a value. Every unit is handled alike: an order is compared in the limits' unit only, so an order stated in another unit is not bought (`undetermined`, `no_fx_rate`). |
 | `nexus orders unset <TICKER> [--mic <MIC>]` | Removes the owner's limits. The newest agent version that passed its checks while they were set applies again, else the one active before them, never one from before the agent's last "no limits". |
 
 A ticker listed on two exchanges needs `--mic`; the error names both. Amounts are whole units

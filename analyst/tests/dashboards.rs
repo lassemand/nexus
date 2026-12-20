@@ -494,7 +494,7 @@ async fn seed_orders(pool: &PgPool) {
     {
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO order_decisions (news_id, ticker, exchange_mic, title, url, published_at,
-                 received_at, decided_at, decision, reason, kind, value_amount, value_currency,
+                 received_at, decided_at, decision, reason, kind, value_amount, value_unit,
                  limit_value, limit_unit, converted_value, evidence)
              VALUES ($1, 'AAA', 'XSTO', 'AAA wins an order', 'https://mfn.se/a/aaa/' || $1,
                      now() - interval '1 hour', now() - interval '1 hour', now() - interval '1 hour',
@@ -654,11 +654,11 @@ async fn the_orders_dashboard_shows_capacity_limits_in_mw(pool: PgPool) {
     .expect("capacity version");
     sqlx::query(
         "INSERT INTO order_decisions (news_id, ticker, exchange_mic, title, published_at,
-             received_at, decided_at, decision, reason, kind, capacity_mw, limit_unit,
-             limit_value, converted_value, evidence)
+             received_at, decided_at, decision, reason, kind, value_amount, value_unit,
+             limit_value, limit_unit, converted_value, evidence)
          VALUES ('mw1', 'VVV', 'XCSE', 'VVV wins 293 MW order', now() - interval '1 hour',
                  now() - interval '1 hour', now() - interval '1 hour', 'buy', 'at_or_above_limit',
-                 'firm', 293, 'MW', 250, 293, 'VVV wins 293 MW order')",
+                 'firm', 293, 'MW', 250, 'MW', 293, 'VVV wins 293 MW order')",
     )
     .execute(&pool)
     .await
@@ -675,13 +675,9 @@ async fn the_orders_dashboard_shows_capacity_limits_in_mw(pool: PgPool) {
         .iter()
         .find(|r| r.get::<String, _>("title") == "VVV wins 293 MW order")
         .expect("the decision");
-    assert_eq!(
-        decision.get::<Option<String>, _>("capacity").as_deref(),
-        Some("293.0000 MW")
-    );
+    assert_eq!(decision.get::<String, _>("value"), "293.0000 MW");
     assert_eq!(
         decision.get::<Option<String>, _>("limit").as_deref(),
         Some("250.0000 MW")
     );
-    assert_eq!(decision.get::<String, _>("value"), "not read");
 }
