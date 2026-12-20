@@ -16,6 +16,7 @@ tasks:
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-prep.yaml'
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-tests.yaml'
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-orders.yaml'
+      - '/infra/charts/nexus/grafana/templates/dashboard-analyst-results.yaml'
   # nextest's count partitions (every third test of each binary): together
   # exactly the tests of `test`.
   test-part-1:
@@ -41,10 +42,13 @@ tasks:
       runInCI: true
   lint:
     inputs:
-      # tests/dashboards.rs includes the dashboards (include_str!).
+      # tests/dashboards.rs includes the dashboards (include_str!) and embeds
+      # signal's migrations (#[sqlx::test(migrations = ...)]).
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-prep.yaml'
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-tests.yaml'
       - '/infra/charts/nexus/grafana/templates/dashboard-analyst-orders.yaml'
+      - '/infra/charts/nexus/grafana/templates/dashboard-analyst-results.yaml'
+      - '/signal/migrations/**/*'
   # profile/schema.json is compiled into the binary (include_str!).
   code:
     inputs:
