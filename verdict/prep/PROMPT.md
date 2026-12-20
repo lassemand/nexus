@@ -133,7 +133,7 @@ This is a **test run**. The report below has in fact already been published; pre
    makes up a value. **Missing guidance never makes the kernel abstain**, the one exception to "a
    metric the rule needs that is missing means abstain": the rest of the rule decides exactly as
    without it. Assert the guidance metric on the previous reports that contain guidance, in the
-   fixtures like any other metric. The template's example kernel shows all of this.
+   fixtures like any other metric.
 5. **Write the decision rule** as plain text first. Then implement the lookups and the number
    reading in `find`, and the rule in `decide`, in `src/lib.rs`. `find` returns only verified
    metrics: read numbers exactly (`Decimal` only, in this company's format, parentheses and minus

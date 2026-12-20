@@ -12,11 +12,9 @@ report, compiled to WASM, run once by the `analyst` service inside `wasmtime`
 when the release arrives, then kept for audit. The decision feeds a
 **simulated** trade.
 
-You edit `verdict/template` (crate `verdict-kernel`). It holds a worked
-example to replace: a guidance metric read from an English outlook sentence and
-an EBITDA figure, with the decision rule, decision cases and tests that go with
-them (see "Guidance: a primary metric when it is meaningful"). `verdict/kernels/sample`
-(crate `verdict-sample`) is a bare skeleton that reads nothing. The SDK
+You edit `verdict/template` (crate `verdict-kernel`), a skeleton that reads
+nothing; `verdict/kernels/sample` (crate `verdict-sample`) is the same
+skeleton. The SDK
 (`verdict/sdk`) holds only the ABI, the types and a test and timing harness.
 
 ## The principle
@@ -270,8 +268,12 @@ metric.
   quarter (`no_buy`, `Veto` from the guidance), a withdrawn guidance (`Veto`),
   and missing guidance (the same decision as without the metric, never
   `abstain` because of it).
-* The template's `guidance_wording` and `a_guidance_cut_vetoes_a_buy` tests
-  show the pattern; replace them with the company's own wording.
+* Test the reading on the wording itself too, one case per phrase the company
+  uses: the previous guidance's own sentence gives its point (540–640 gives
+  590), the new wording gives the right point and change ("the lower part of
+  our SEK 540–600 million range" gives 555, −5.93%, a `Veto`), and a sentence
+  with an unrelated "maintain" or "unchanged" ("we maintain our cost focus")
+  gives no value, so an "unchanged" phrase must name the guidance.
 
 ## The company profile
 
