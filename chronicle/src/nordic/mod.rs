@@ -18,12 +18,14 @@ pub mod db;
 pub mod esma_release;
 pub mod events;
 pub mod feed;
+pub mod inderes;
 pub mod ingest;
 pub mod insiders;
 pub use model::nordic::lang;
 pub mod live;
 pub mod live_catchup;
 pub mod live_emit;
+pub mod live_inderes;
 pub mod live_insiders;
 #[cfg(test)]
 mod live_insiders_tests;

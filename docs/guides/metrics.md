@@ -158,6 +158,23 @@ on nordic-live's `/metrics` and the `Nordic Live` dashboard:
 | `nordic_live_insider_latency_seconds` | Receive time to Kafka acknowledgement per published message (buckets 5 ms to 30 s) |
 | `nordic_live_insider_queue_depth` | Releases waiting in the insider queue (capacity 1 000) |
 
+### nordic-live: Inderes newsrooms
+
+The poller of Inderes newsrooms (NEX-362, `chronicle_lib::nordic::live_inderes`), on nordic-live's
+`/metrics` and the `Nordic Live` dashboard:
+
+| Metric | Meaning |
+|---|---|
+| `nordic_live_inderes_polls_total{outcome}` | One per poll of one company: `ok`, `first` (the company's first poll: watermark set to now, nothing published), `unauthorized` (the token was refused again after reading it anew), `rate_limited` (a 429: every company pauses for its `Retry-After`, 60 s without one, at most 5 minutes), `error` (a request failed, timed out or answered 5xx), `invalid` (the list is not of the expected shape, logged once per company). After any outcome but `ok`/`first` the company backs off: its interval doubled per failure in a row, at most 5 minutes |
+| `nordic_live_inderes_items_total{outcome}` | Per listed entry or language version: `published` (handed to the announcement path), `regulatory_skipped` (`STOCK_EXCHANGE_RELEASE`, which MFN carries), `cision_skipped` (the id is not a UUID: a release distributed by Cision, which MFN carries from Cision under its own news id), `future` (dated after now, never published early; counted once), `duplicate` (an id the socket, the catch-up or another language version already had), `invalid` (an entry or text of an unexpected shape, or a release or translation answering a permanent 4xx such as 404; skipped, never holding the watermark back) |
+| `nordic_live_inderes_publish_to_emit_seconds` | Inderes's `publishedAt` to the Kafka acknowledgement of the `company_announcement` (buckets 1 s to 15 min): the poll interval, Inderes's own delay before it lists the item, and the two requests |
+| `nordic_live_inderes_last_success_timestamp_seconds{ticker,exchange_mic}` | Unix time of the company's last successful poll (`ok` or `first`) |
+| `nordic_live_inderes_polling_hours{ticker,exchange_mic}` | 1 from 06:00 to 23:00 in the company's exchange's time zone on its trading days (polled every 5 s), 0 otherwise (every 60 s) |
+| `nordic_live_inderes_companies` | Companies with an `inderes_widget_id` being polled |
+
+Alert `NordicLiveInderesStale` (group `nexus.nordic-live`): a company's last
+successful poll is more than 10 minutes old while its `nordic_live_inderes_polling_hours` is 1, for 2 minutes.
+
 ## Conventions
 
 **Names:** `<service>_<subject>_<unit>`. Counters end in `_total`, durations are histograms

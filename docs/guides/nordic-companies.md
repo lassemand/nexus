@@ -62,6 +62,8 @@ ISIN MFN lists. When `nexus register` sends no ISIN for a share-class ticker
 (`<TICKER>-<class>`) because MFN lists several, it prints a warning naming
 them and the `--isin` command to run. A mapping the table rejects (a slug or
 issuer another company already has) is logged by the sync and skipped.
+`--inderes-widget <id>` (one ticker per command) sets the company's Inderes
+newsroom widget, see "Inderes newsrooms" below; it is never looked up.
 
 ## Choosing the symbol and MIC
 
@@ -814,6 +816,75 @@ kubectl --context orbstack -n chronicle logs deploy/nordic-live -f
   15 minutes without a message or ping drops the connection and reconnects.
 - Env: `MFN_WS_URL`, `DATABASE_URL`, `SIGNAL_DATABASE_URL` (optional), `SLACK_BOT_TOKEN`, `SLACK_CHANNEL` and `SLACK_ANNOUNCEMENTS_CHANNEL` (optional, see
   below), `SLACK_API_URL`, `METRICS_PORT` (9464), `RUST_LOG`, `LOG_FORMAT` (`json` default or `text`).
+
+### Inderes newsrooms (non-regulatory press releases)
+
+Small orders are often published as **non-regulatory press releases**. A company whose newsroom runs on Inderes publishes
+those "internally", and MFN's feed and WebSocket leave them out, so without this the order path never sees them (NEX-362).
+Inderes and MFN are one platform: an Inderes publication id **is** the MFN `news_id`, with the same title and publish
+instant. nordic-live therefore polls the company's newsroom widget and publishes each new non-regulatory release as an
+ordinary MFN **company announcement**: `event_type = company_announcement`, `source = mfn`, `source_id` = the Inderes id,
+keyed `ticker:exchange_mic`, `occurred_at` = `publishedAt` in whole seconds, the title, `lang` and the text, no tags and no
+URL (what MFN gives a non-regulatory Inderes release, MFN `source` `ind`). It is always an announcement, never a report,
+correction or calendar release, whatever its title says. signal (storage, language twins, price reactions) and the analyst
+(order trading, one decision per news id) handle it unchanged; if MFN ever carries the same release, it is the same row and
+the same decision. The items arrive through the announcement path of the socket (emit queue, producer, Slack's
+announcement channel, one trace per item starting at `publishedAt`, `nordic_live.path = inderes`).
+
+**Finding the widget id** (an owner step per company, after checking its media or news page):
+
+1. Open the company's media / news page (the one listing press releases, not only company announcements) and view the
+   page source.
+2. Find `<script class="InderesWidget" data-widget-id="<org>-<uuid>" ...>`. A company can have several: take the
+   `PublicationArchive` widget whose list includes press releases. An investor-page widget often shows company
+   announcements only and is the wrong one.
+3. Register it: `nexus register <TICKER> --mic <MIC> --inderes-widget <org>-<uuid>`. The summary line shows
+   `Inderes widget <id>`. It goes on `company.tickers` (`TickerRegistration.inderes_widget_id`) to signal's and chronicle's
+   `companies.inderes_widget_id`; nordic-live syncs chronicle's table from the topic at startup and every 10 minutes and
+   picks the company up at its next reload. A later registration with another id replaces it; one without keeps it.
+
+Companies without a widget id are untouched.
+
+**How it polls** (`chronicle_lib::nordic::live_inderes`, a task of its own, never on the socket reader):
+
+- The global widget token is read from `https://widgets.inderes.fi/widget` (`window.inderesWidgetsToken`) at startup,
+  every hour and at once after a 401/403, after which the request is retried once. It is never logged and is not ours,
+  so it is not in Vault. An expired token never stops the MFN path.
+- Each company is listed with `GET <base>/widgetProps/PublicationArchive?widgetId=<id>&lang=en&startDate=<watermark - 10 min>`,
+  every 5 s from 06:00 to 23:00 in its exchange's time zone on its trading days (signal's `exchanges` and
+  `trading_holidays`; without them, weekdays) and every 60 s otherwise (`INDERES_POLL_INTERVAL_SECONDS`,
+  `INDERES_IDLE_POLL_INTERVAL_SECONDS`). The endpoint answers for one widget per request, so each company has a task of its
+  own: companies run concurrently, with at most one request in flight per company, and their first polls are spread evenly
+  across the interval so they do not all fire at once.
+- Skipped: entries tagged `STOCK_EXCHANGE_RELEASE` (MFN carries them), entries whose id is not a UUID (`cision-<org>-<n>`:
+  distributed by Cision, which MFN carries under its own news id), entries dated in the future (never published early,
+  they may be under embargo) and ids already handled.
+- The text comes from `GET <base>/widgetData?type=Publication&publicationId=<id>`: the HTML `content` turned into plain
+  text the way MFN makes the text of the same release (paragraphs, line breaks, 80 columns). Each other language version
+  in `translations` is published as its own event, like MFN's language versions; signal merges them into one row.
+- **Watermark:** the newest `publishedAt` handled, per company, in chronicle's `inderes_live_state`. A restart lists from
+  it minus 10 minutes (ids within the overlap may be sent again, which signal and the analyst dedupe). **A company's first
+  poll sets it to now and publishes nothing**: history is only published by the backfill.
+- **Backoff:** a failed poll (`error`, `unauthorized`, `invalid`, `rate_limited`) is counted
+  (`nordic_live_inderes_polls_total`) and the company's next poll waits its interval doubled per failure in a row, at most
+  5 minutes (the stale alert fires at 10). A 429 pauses **every** company for its `Retry-After` (60 s without one, at most
+  5 minutes), since the limit is per client. A token read again after a refusal that is refused too is not read again for a
+  minute, and a failing loader is asked again after 5 s, doubling. A release or translation that answers a permanent 4xx
+  (deleted, a draft) is counted `invalid` and skipped, so it never holds the watermark back; transport errors, 5xx and 429
+  are retried. An unexpected response shape is counted as `invalid` and logged once per company. One honest `User-Agent`.
+
+**Latency:** at most the 5 s interval, plus about 0.7 s for the two requests, plus however long Inderes takes to list an item
+after `publishedAt` (unknown; measured by `nordic_live_inderes_publish_to_emit_seconds`). Outside the polling hours, at most
+60 s plus the same.
+
+**Backfill** of a company's whole history (one list request without `startDate`, then the text of each non-regulatory
+release at most 2 requests per second, sent straight to `special.events`; old releases start no analyst work, NEX-358):
+
+```bash
+kubectl --context orbstack -n chronicle exec deploy/nordic-live -- nordic-live --inderes-backfill <TICKER>:<MIC>
+```
+
+Metrics in `docs/guides/metrics.md` ("nordic-live: Inderes newsrooms"); alert `NordicLiveInderesStale`.
 
 ### Slack notifications
 

@@ -260,4 +260,35 @@ mod tests {
         assert_eq!(mappings(&pool, "DEF").await, (None, None, None));
         Ok(())
     }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn an_inderes_widget_id_is_stored_and_never_cleared(pool: PgPool) -> sqlx::Result<()> {
+        upsert_company(&pool, "ABC", "XSTO", "SEK", None).await?;
+        let widget = |id: &str| TickerRegistration {
+            inderes_widget_id: id.into(),
+            ..reg("abc", "", "", "")
+        };
+        let stored = |pool: PgPool| async move {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT inderes_widget_id FROM companies WHERE ticker = 'ABC'",
+            )
+            .fetch_one(&pool)
+            .await
+        };
+        let given = Mappings::from_registration(&widget("abc-0a1b2c3d"));
+        assert_eq!(
+            store(&pool, "ABC", "XSTO", &given).await?,
+            MappingOutcome::Updated
+        );
+        assert_eq!(stored(pool.clone()).await?.as_deref(), Some("abc-0a1b2c3d"));
+        let blank = Mappings::from_registration(&reg("abc", "ABC", "", ""));
+        store(&pool, "ABC", "XSTO", &blank).await?;
+        assert_eq!(stored(pool.clone()).await?.as_deref(), Some("abc-0a1b2c3d"));
+        let malformed = Mappings::from_registration(&widget("a b"));
+        assert_eq!(
+            store(&pool, "ABC", "XSTO", &malformed).await?,
+            MappingOutcome::Rejected
+        );
+        Ok(())
+    }
 }

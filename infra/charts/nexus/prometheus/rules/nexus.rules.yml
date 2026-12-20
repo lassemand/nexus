@@ -789,6 +789,26 @@ groups:
             published nothing. The catch-up after each reconnect and the 22:00
             poll are the fallback. See the Nordic Live dashboard.
 
+      # nordic-live sets nordic_live_inderes_polling_hours to 1 for a company
+      # from 06:00 to 23:00 in its exchange's time zone on trading days (its
+      # own calendar, which PromQL cannot follow), so the alert joins on it.
+      - alert: NordicLiveInderesStale
+        expr: >
+          (time() - nordic_live_inderes_last_success_timestamp_seconds{job="nordic-live"} > 600)
+          and on(ticker, exchange_mic) (nordic_live_inderes_polling_hours{job="nordic-live"} == 1)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "nordic-live has not polled the Inderes newsroom of {{ $labels.ticker }} ({{ $labels.exchange_mic }}) for 10 minutes"
+          description: >-
+            The last successful poll of the company's Inderes newsroom is
+            {{ $value | humanizeDuration }} old during its polling hours, so its
+            non-regulatory press releases (orders) are not reaching
+            special.events. See nordic_live_inderes_polls_total by outcome and
+            the nordic-live pod logs; a changed widget id or response shape
+            shows as invalid, a refused token as unauthorized.
+
       - alert: NordicLiveSlowReleases
         expr: >
           histogram_quantile(0.95, sum by (le) (rate(nordic_live_release_latency_seconds_bucket{job="nordic-live"}[30m]))) > 60

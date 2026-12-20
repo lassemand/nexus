@@ -21,6 +21,8 @@ pub struct Mappings {
     pub mfn_slug: Option<String>,
     pub fi_issuer: Option<String>,
     pub isin: Option<String>,
+    /// Widget id of the company's Inderes newsroom, from `--inderes-widget`.
+    pub inderes_widget_id: Option<String>,
     /// The valid ISINs the MFN company lists when none was taken because it
     /// lists several (one per share class); empty otherwise.
     pub isin_candidates: Vec<String>,
@@ -33,6 +35,25 @@ pub struct Overrides {
     pub fi_issuer: Option<String>,
     /// ISIN of the listing; replaces whatever MFN lists.
     pub isin: Option<String>,
+    /// Widget id of the company's Inderes newsroom; never looked up.
+    pub inderes_widget_id: Option<String>,
+}
+
+/// Parses `--inderes-widget`: the `data-widget-id` of the company's
+/// `<script class="InderesWidget">`, letters, digits, `-` and `_` only.
+pub fn parse_inderes_widget(s: &str) -> Result<String, String> {
+    let id = s.trim();
+    let mut chars = id.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if first_ok && rest_ok && id.len() <= 128 {
+        Ok(id.to_string())
+    } else {
+        Err(format!(
+            "{s:?} is not an Inderes widget id (the data-widget-id of the newsroom's \
+             <script class=\"InderesWidget\">, letters, digits, '-' and '_')"
+        ))
+    }
 }
 
 /// Whether `ticker` names one share class of an issuer: a `-<class>` suffix
@@ -239,6 +260,7 @@ impl Lookup {
     ) -> Mappings {
         let mut out = Mappings {
             isin: overrides.isin.clone(),
+            inderes_widget_id: overrides.inderes_widget_id.clone(),
             ..Mappings::default()
         };
         if !is_nordic(exchange_mic) {

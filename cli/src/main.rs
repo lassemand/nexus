@@ -84,6 +84,14 @@ enum Commands {
         #[arg(long, value_parser = lookup::parse_isin)]
         isin: Option<String>,
 
+        /// Widget id of the company's Inderes newsroom: the `data-widget-id`
+        /// of the `<script class="InderesWidget">` on its media or news page,
+        /// of the `PublicationArchive` widget that includes press releases.
+        /// nordic-live then polls it for non-regulatory releases MFN leaves
+        /// out. One ticker only.
+        #[arg(long = "inderes-widget", value_parser = lookup::parse_inderes_widget)]
+        inderes_widget: Option<String>,
+
         /// Kafka broker addresses.
         #[arg(long, env = "KAFKA_BROKERS", default_value = "localhost:9092")]
         brokers: String,
@@ -755,6 +763,7 @@ async fn main() -> Result<()> {
             mfn_slug,
             fi_issuer,
             isin,
+            inderes_widget,
             brokers,
             topic,
         } => {
@@ -762,6 +771,7 @@ async fn main() -> Result<()> {
                 mfn_slug,
                 fi_issuer,
                 isin,
+                inderes_widget_id: inderes_widget,
             };
             cmd_register(tickers, mic, overrides, brokers, topic).await
         }
@@ -1132,6 +1142,7 @@ async fn cmd_register(
             mfn_slug: m.mfn_slug.unwrap_or_default(),
             fi_issuer: m.fi_issuer.unwrap_or_default(),
             isin: m.isin.unwrap_or_default(),
+            inderes_widget_id: m.inderes_widget_id.unwrap_or_default(),
         });
     }
     let delivered = publish(&brokers, &topic, messages).await?;
@@ -1143,12 +1154,17 @@ async fn cmd_register(
     Ok(())
 }
 
-/// `--mfn-slug`, `--fi-issuer` and `--isin` name one listing's own mapping.
+/// `--mfn-slug`, `--fi-issuer`, `--isin` and `--inderes-widget` name one
+/// listing's own mapping.
 fn check_single_ticker_overrides(tickers: usize, overrides: &lookup::Overrides) -> Result<()> {
-    let any =
-        overrides.mfn_slug.is_some() || overrides.fi_issuer.is_some() || overrides.isin.is_some();
+    let any = overrides.mfn_slug.is_some()
+        || overrides.fi_issuer.is_some()
+        || overrides.isin.is_some()
+        || overrides.inderes_widget_id.is_some();
     if tickers > 1 && any {
-        anyhow::bail!("--mfn-slug, --fi-issuer and --isin apply to one ticker at a time");
+        anyhow::bail!(
+            "--mfn-slug, --fi-issuer, --isin and --inderes-widget apply to one ticker at a time"
+        );
     }
     Ok(())
 }
@@ -1632,6 +1648,9 @@ fn mapping_summary(msg: &TickerRegistration) -> String {
     if !msg.fi_issuer.is_empty() {
         parts.push(format!("FI issuer {}", msg.fi_issuer));
     }
+    if !msg.inderes_widget_id.is_empty() {
+        parts.push(format!("Inderes widget {}", msg.inderes_widget_id));
+    }
     if parts.is_empty() {
         String::new()
     } else {
@@ -2044,6 +2063,35 @@ mod tests {
         assert!(s.contains("MFN metso-2 (Metso)"), "{s}");
         assert!(s.contains("ISIN FI0009014575"), "{s}");
         assert!(!s.contains("FI issuer"), "{s}");
+        assert!(!s.contains("Inderes"), "{s}");
+    }
+
+    #[test]
+    fn register_takes_an_inderes_widget_and_shows_it() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied())).unwrap()
+        };
+        let Commands::Register { inderes_widget, .. } =
+            parse(&["register", "ACME", "--inderes-widget", "acme-0a1b2c3d"]).command
+        else {
+            panic!("not register");
+        };
+        assert_eq!(inderes_widget.as_deref(), Some("acme-0a1b2c3d"));
+        assert!(
+            Cli::try_parse_from(["nexus", "register", "ACME", "--inderes-widget", "a b"]).is_err()
+        );
+        let both = lookup::Overrides {
+            inderes_widget_id: Some("acme-0a1b2c3d".into()),
+            ..Default::default()
+        };
+        assert!(check_single_ticker_overrides(2, &both).is_err());
+        let msg = TickerRegistration {
+            ticker: "ACME".into(),
+            inderes_widget_id: "acme-0a1b2c3d".into(),
+            ..Default::default()
+        };
+        assert!(super::mapping_summary(&msg).contains("Inderes widget acme-0a1b2c3d"));
     }
 
     #[test]

@@ -824,6 +824,44 @@ tests:
         alertname: NordicLiveEmitLosingEvents
         exp_alerts: []
 
+  # ── NordicLiveInderesStale: last success > 10m during polling hours ──────
+  - name: NordicLiveInderesStale fires when polls stop during polling hours
+    input_series:
+      - series: 'nordic_live_inderes_last_success_timestamp_seconds{job="nordic-live",ticker="ACME",exchange_mic="XCSE"}'
+        values: '0+60x10 600+0x30'
+      - series: 'nordic_live_inderes_polling_hours{job="nordic-live",ticker="ACME",exchange_mic="XCSE"}'
+        values: '1+0x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: NordicLiveInderesStale
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: NordicLiveInderesStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: nordic-live
+              ticker: ACME
+              exchange_mic: XCSE
+            exp_annotations:
+              summary: "nordic-live has not polled the Inderes newsroom of ACME (XCSE) for 10 minutes"
+              description: "The last successful poll of the company's Inderes newsroom is 15m 0s old during its polling hours, so its non-regulatory press releases (orders) are not reaching special.events. See nordic_live_inderes_polls_total by outcome and the nordic-live pod logs; a changed widget id or response shape shows as invalid, a refused token as unauthorized."
+
+  - name: NordicLiveInderesStale is silent outside polling hours and while polls succeed
+    input_series:
+      - series: 'nordic_live_inderes_last_success_timestamp_seconds{job="nordic-live",ticker="ACME",exchange_mic="XCSE"}'
+        values: '0+60x10 600+0x30'
+      - series: 'nordic_live_inderes_polling_hours{job="nordic-live",ticker="ACME",exchange_mic="XCSE"}'
+        values: '0+0x40'
+      - series: 'nordic_live_inderes_last_success_timestamp_seconds{job="nordic-live",ticker="BETA",exchange_mic="XHEL"}'
+        values: '0+60x40'
+      - series: 'nordic_live_inderes_polling_hours{job="nordic-live",ticker="BETA",exchange_mic="XHEL"}'
+        values: '1+0x40'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: NordicLiveInderesStale
+        exp_alerts: []
+
   # ── NordicLiveSlowReleases: p95 latency > 60s over 30m with traffic ───────
   - name: NordicLiveSlowReleases fires when releases arrive late
     input_series:

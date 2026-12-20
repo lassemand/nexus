@@ -5,7 +5,8 @@
 //! a reader keeps what it already has, and a later registration with a value
 //! replaces an earlier one. [`replay`] applies those rules to a whole topic,
 //! and (feature `postgres`) [`store_mappings`] writes one listing's mappings
-//! to a `companies` table that has the `name`, `mfn_slug` and `isin` columns.
+//! to a `companies` table that has the `name`, `mfn_slug`, `isin` and
+//! `inderes_widget_id` columns.
 
 pub mod topic;
 
@@ -21,6 +22,8 @@ pub struct Mappings {
     pub mfn_slug: Option<String>,
     /// ISIN of the listing.
     pub isin: Option<String>,
+    /// Widget id of the company's Inderes newsroom (press releases).
+    pub inderes_widget_id: Option<String>,
 }
 
 pub(crate) fn given(s: &str) -> Option<String> {
@@ -35,12 +38,16 @@ impl Mappings {
             name: given(&r.name),
             mfn_slug: given(&r.mfn_slug),
             isin: given(&r.isin),
+            inderes_widget_id: given(&r.inderes_widget_id),
         }
     }
 
     /// Whether no mapping is given.
     pub fn is_empty(&self) -> bool {
-        self.name.is_none() && self.mfn_slug.is_none() && self.isin.is_none()
+        self.name.is_none()
+            && self.mfn_slug.is_none()
+            && self.isin.is_none()
+            && self.inderes_widget_id.is_none()
     }
 
     /// Takes every mapping `newer` gives and keeps the others.
@@ -53,6 +60,9 @@ impl Mappings {
         }
         if newer.isin.is_some() {
             self.isin = newer.isin;
+        }
+        if newer.inderes_widget_id.is_some() {
+            self.inderes_widget_id = newer.inderes_widget_id;
         }
     }
 }
@@ -159,17 +169,20 @@ where
     let set = sqlx::query(
         "UPDATE companies SET name = COALESCE($3, name), \
                               mfn_slug = COALESCE($4, mfn_slug), \
-                              isin = COALESCE($5, isin) \
+                              isin = COALESCE($5, isin), \
+                              inderes_widget_id = COALESCE($6, inderes_widget_id) \
          WHERE ticker = $1 AND exchange_mic = $2 \
            AND (name IS DISTINCT FROM COALESCE($3, name) \
              OR mfn_slug IS DISTINCT FROM COALESCE($4, mfn_slug) \
-             OR isin IS DISTINCT FROM COALESCE($5, isin))",
+             OR isin IS DISTINCT FROM COALESCE($5, isin) \
+             OR inderes_widget_id IS DISTINCT FROM COALESCE($6, inderes_widget_id))",
     )
     .bind(ticker)
     .bind(exchange_mic)
     .bind(&mappings.name)
     .bind(&mappings.mfn_slug)
     .bind(&mappings.isin)
+    .bind(&mappings.inderes_widget_id)
     .execute(executor)
     .await;
     match set {
@@ -182,6 +195,7 @@ where
                 name = ?mappings.name,
                 mfn_slug = ?mappings.mfn_slug,
                 isin = ?mappings.isin,
+                inderes_widget_id = ?mappings.inderes_widget_id,
                 error = %e,
                 "registration's mappings rejected, keeping the row's current ones"
             );
@@ -229,8 +243,32 @@ mod tests {
                 name: Some("ABC Group".into()),
                 mfn_slug: Some("abc-new".into()),
                 isin: Some("SE0000000001".into()),
+                inderes_widget_id: None,
             }
         );
+    }
+
+    #[test]
+    fn an_inderes_widget_id_is_carried_and_replaced_by_a_later_one() {
+        let with_widget = |id: &str| TickerRegistration {
+            inderes_widget_id: id.into(),
+            ..reg("abc", "", "", "")
+        };
+        let active = replay([
+            with_widget("acme-1"),
+            with_widget(" "),
+            reg("abc", "", "", ""),
+        ]);
+        assert_eq!(
+            active[0].mappings.inderes_widget_id.as_deref(),
+            Some("acme-1")
+        );
+        let active = replay([with_widget("acme-1"), with_widget("acme-2")]);
+        assert_eq!(
+            active[0].mappings.inderes_widget_id.as_deref(),
+            Some("acme-2")
+        );
+        assert!(!Mappings::from_registration(&with_widget("acme-1")).is_empty());
     }
 
     #[test]

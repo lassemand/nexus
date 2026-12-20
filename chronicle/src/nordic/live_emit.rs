@@ -41,6 +41,9 @@ pub struct EmitJob {
     pub span: ItemSpan,
     /// When the job was created, for the `nordic_live.emit_queue` span.
     pub queued_at: SystemTime,
+    /// Inderes's `publishedAt`, for a release read from an Inderes newsroom:
+    /// recorded as `nordic_live_inderes_publish_to_emit_seconds` once sent.
+    pub inderes_published_at: Option<DateTime<Utc>>,
 }
 
 impl EmitJob {
@@ -57,6 +60,7 @@ impl EmitJob {
             received_at,
             span,
             queued_at: SystemTime::now(),
+            inderes_published_at: None,
         }
     }
 }
@@ -154,6 +158,9 @@ pub async fn run_producer(
                 let latency =
                     (Utc::now() - job.received_at).num_milliseconds().max(0) as f64 / 1000.0;
                 histogram!("nordic_live_emit_latency_seconds").record(latency);
+                if let Some(published_at) = job.inderes_published_at {
+                    super::live_inderes::record_publish_to_emit(published_at, Utc::now());
+                }
                 counter!("nordic_live_events_total", "result" => "sent").increment(1);
             }
             Err(e) => {
@@ -183,6 +190,7 @@ mod tests {
             received_at: Utc::now(),
             span: ItemSpan::default(),
             queued_at: SystemTime::now(),
+            inderes_published_at: None,
         }
     }
 

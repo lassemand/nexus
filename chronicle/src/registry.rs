@@ -107,7 +107,8 @@ pub async fn upsert_listings(pool: &PgPool, listings: &[Listing]) -> sqlx::Resul
             "UPDATE companies SET name = COALESCE($3, name), \
                                   mfn_slug = COALESCE($4, mfn_slug), \
                                   fi_issuer = COALESCE($5, fi_issuer), \
-                                  isin = COALESCE($6, isin) \
+                                  isin = COALESCE($6, isin), \
+                                  inderes_widget_id = COALESCE($7, inderes_widget_id) \
              WHERE ticker = $1 AND exchange_mic = $2",
         )
         .bind(&l.ticker)
@@ -116,6 +117,7 @@ pub async fn upsert_listings(pool: &PgPool, listings: &[Listing]) -> sqlx::Resul
         .bind(&l.mappings.mfn_slug)
         .bind(&l.mappings.fi_issuer)
         .bind(&l.mappings.isin)
+        .bind(&l.mappings.inderes_widget_id)
         .execute(pool)
         .await;
         match set {
@@ -127,6 +129,7 @@ pub async fn upsert_listings(pool: &PgPool, listings: &[Listing]) -> sqlx::Resul
                     mfn_slug = ?l.mappings.mfn_slug,
                     fi_issuer = ?l.mappings.fi_issuer,
                     isin = ?l.mappings.isin,
+                    inderes_widget_id = ?l.mappings.inderes_widget_id,
                     error = %e,
                     "registration's mappings rejected, keeping the row's current ones"
                 );
@@ -138,7 +141,8 @@ pub async fn upsert_listings(pool: &PgPool, listings: &[Listing]) -> sqlx::Resul
 }
 
 /// Deletes withdrawn listings from `companies`, with the per-company state
-/// that references them (`mfn_ingest_state`, `saxo_daily_bars_state`), in one
+/// that references them (`mfn_ingest_state`, `saxo_daily_bars_state`,
+/// `inderes_live_state`), in one
 /// transaction. Hand-set mappings go with the row. Returns the number of
 /// companies deleted.
 pub async fn delete_listings(pool: &PgPool, withdrawn: &[(String, String)]) -> sqlx::Result<u64> {
@@ -148,6 +152,7 @@ pub async fn delete_listings(pool: &PgPool, withdrawn: &[(String, String)]) -> s
         for state in [
             "DELETE FROM mfn_ingest_state WHERE ticker = $1 AND exchange_mic = $2",
             "DELETE FROM saxo_daily_bars_state WHERE ticker = $1 AND exchange_mic = $2",
+            "DELETE FROM inderes_live_state WHERE ticker = $1 AND exchange_mic = $2",
         ] {
             sqlx::query(state)
                 .bind(ticker)
@@ -297,6 +302,7 @@ mod tests {
                 mfn_slug: Some("torm-plc".into()),
                 fi_issuer: None,
                 isin: None,
+                inderes_widget_id: None,
             }
         );
     }
@@ -341,6 +347,7 @@ mod tests {
 
         let mapped = replay([TickerRegistration {
             isin: "SE0008348304".into(),
+            inderes_widget_id: "gomspace-0001".into(),
             ..reg_mapped("GOMX", "FNSE", "GomSpace Group", "gomspace-group")
         }])
         .active;
@@ -366,6 +373,11 @@ mod tests {
                 Some("SE0008348304".into())
             )
         );
+        let widget: Option<String> =
+            sqlx::query_scalar("SELECT inderes_widget_id FROM companies WHERE ticker = 'GOMX'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(widget.as_deref(), Some("gomspace-0001"));
         Ok(())
     }
 

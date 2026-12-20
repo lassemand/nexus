@@ -17,6 +17,7 @@ use serde::Serialize;
 
 /// One message read from the topic, or the offset of one that cannot be decoded.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Read {
     /// A decoded registration with its Kafka timestamp in milliseconds, if it has one.
     Message(Option<i64>, TickerRegistration),
@@ -52,6 +53,8 @@ pub struct Row {
     pub isin: Option<String>,
     /// Issuer name in FI's insider register.
     pub fi_issuer: Option<String>,
+    /// Widget id of the company's Inderes newsroom.
+    pub inderes_widget_id: Option<String>,
 }
 
 /// What `companies list` shows.
@@ -74,6 +77,7 @@ fn row(l: &Listing) -> Row {
         mfn_slug: l.mappings.mfn_slug.clone(),
         isin: l.mappings.isin.clone(),
         fi_issuer: l.mappings.fi_issuer.clone(),
+        inderes_widget_id: l.mappings.inderes_widget_id.clone(),
     }
 }
 
