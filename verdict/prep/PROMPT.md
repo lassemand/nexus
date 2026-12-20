@@ -89,51 +89,6 @@ This is a **test run**. The report below has in fact already been published; pre
    * **how it is located**, decided from the previous reports: a position (the title, a fixed line),
      a phrase in each language the company uses, a value pattern, or something else. Check your
      choice on every previous report in every language, not just one.
-
-   **Decide whether the company has meaningful guidance** (the guide's "Guidance: a primary
-   metric when it is meaningful"), from your research before the cutoff: guidance in force at the
-   cutoff that is a **number or a range**, for a **financial figure** (revenue or sales, organic
-   growth, EBIT/EBITDA or their margin, earnings per share, order intake, or a comparable key
-   figure reported every period), for the **current or next fiscal year, or a quarter**, issued or
-   confirmed in the **last 12 months**. Not meaningful: no guidance or only words, long-term
-   targets ("an EBIT margin above 15% over time", "SEK 1.6 billion by 2030"), non-financial or
-   pre-revenue guidance (milestones, trial readouts, launch dates, cash runway), or guidance on a
-   figure the release does not report.
-   * **Meaningful:** one of your metrics is the new guidance: at least one metric with
-     `"guidance": true` and role `primary`, for the figure the company guides on.
-   * **Not meaningful:** no guidance metric; write `no_guidance_reason` in `kernel.json`, one
-     sentence naming the case (`"pre-revenue; only guides on clinical milestones"`, `"no numeric
-     guidance in the last four reports"`).
-
-   For a guidance metric, `find` reads the new guidance's figures and wording in the
-   release's language and turns them into one point: "lower part / lower end of" a range is 25%
-   into it, "around the middle / mid" 50%, "upper part / higher end / top end of" 75%, a range
-   with no such wording its midpoint, a single figure, "approximately X", "at least / above /
-   more than X" and "at most / below X" are X, and "unchanged / reiterated / maintained" is the
-   old point (a change of 0); a range written high to low is read the same way, all in `Decimal`.
-   `expected` is the point of the guidance in force before the cutoff for the **same period**
-   (with its source and date); for guidance for a **new period** (next year's, in a year-end
-   report) `found` is the growth in `%` from this year's actual figure in the same release to the
-   new point, and `expected` the growth that counts as neutral (without a better source, the last
-   completed year's growth from the previous annual report). Only fiscal-year or quarterly
-   guidance counts, never a long-term target. Compare with `Driver::compare`, band `1` for an
-   amount (relative %) and `0.5` for a margin or growth (pp, unit `%`):
-
-   | What was found | Effect |
-   | -- | -- |
-   | Guidance lowered by more than the band | `veto`: `no_buy`, however good the quarter |
-   | Guidance withdrawn ("we withdraw our outlook", "no longer expect to reach") | `veto` |
-   | Guidance raised by more than the band | `supports_buy` |
-   | Within the band, or explicitly unchanged | `none` |
-   | No guidance statement found in the release | `missing`, effect `none` |
-
-   A withdrawn guidance is the guidance metric with no `current` and `unit` `"withdrawn"`, which
-   `decide` turns into `Driver::missing(key, expected, Effect::Veto)`. **Missing is missing, not
-   unchanged**: when the guidance is not found or not verified, `find` leaves it out and never
-   makes up a value. **Missing guidance never makes the kernel abstain**, the one exception to "a
-   metric the rule needs that is missing means abstain": the rest of the rule decides exactly as
-   without it. Assert the guidance metric on the previous reports that contain guidance, in the
-   fixtures like any other metric.
 5. **Write the decision rule** as plain text first. Then implement the lookups and the number
    reading in `find`, and the rule in `decide`, in `src/lib.rs`. `find` returns only verified
    metrics: read numbers exactly (`Decimal` only, in this company's format, parentheses and minus
