@@ -26,9 +26,9 @@ pub struct FxRate {
 /// The limits of one company, as one version stores them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limits {
-    /// The unit of the limits: normally the company's reporting currency, or
-    /// `MW` for a company whose orders state a capacity. `currency` is read
-    /// as the same field, for proposals written before NEX-364.
+    /// The unit of the limits, chosen by the setup agent or the owner.
+    /// `currency` is read as the same field, for proposals written before
+    /// NEX-364.
     #[serde(alias = "currency")]
     pub unit: Unit,
     /// Buy when a `firm` order is at least this big, in `unit`.
@@ -39,22 +39,22 @@ pub struct Limits {
     pub min_framework_value: Option<Decimal>,
     /// How long to hold, in trading minutes (capped at the session close).
     pub hold_minutes: u32,
-    /// Fixed rates from other order currencies to `unit`; none for `MW`.
+    /// Fixed rates from other currencies to `unit`, when `unit` is one.
     #[serde(default)]
     pub fx_rates: Vec<FxRate>,
 }
 
 impl Limits {
-    /// Limits on an order's value in `currency`.
-    pub fn money(
-        currency: Currency,
+    /// Limits in `unit`.
+    pub fn new(
+        unit: Unit,
         min_firm_value: Decimal,
         min_framework_value: Option<Decimal>,
         hold_minutes: u32,
         fx_rates: Vec<FxRate>,
     ) -> Limits {
         Limits {
-            unit: Unit::Currency(currency),
+            unit,
             min_firm_value,
             min_framework_value,
             hold_minutes,
@@ -62,22 +62,7 @@ impl Limits {
         }
     }
 
-    /// Limits on an order's capacity, in MW.
-    pub fn capacity(
-        min_firm_value: Decimal,
-        min_framework_value: Option<Decimal>,
-        hold_minutes: u32,
-    ) -> Limits {
-        Limits {
-            unit: Unit::Mw,
-            min_firm_value,
-            min_framework_value,
-            hold_minutes,
-            fx_rates: Vec::new(),
-        }
-    }
-
-    /// The limits' currency; `None` for limits in MW.
+    /// The limits' unit, when it is a currency.
     pub fn currency(&self) -> Option<Currency> {
         self.unit.currency()
     }
@@ -243,8 +228,8 @@ mod tests {
     }
 
     fn limits() -> Limits {
-        Limits::money(
-            Currency::SEK,
+        Limits::new(
+            Unit::Currency(Currency::SEK),
             d("20000000"),
             None,
             120,
@@ -257,11 +242,11 @@ mod tests {
         )
     }
 
-    fn mw_limits(framework: Option<&str>) -> Limits {
-        Limits::capacity(d("250"), framework.map(d), 120)
+    fn limits_in_mw(framework: Option<&str>) -> Limits {
+        Limits::new(Unit::Mw, d("250"), framework.map(d), 120, Vec::new())
     }
 
-    fn mw_order(kind: OrderKind, mw: Option<&str>) -> Parsed {
+    fn order_in_mw(kind: OrderKind, mw: Option<&str>) -> Parsed {
         Parsed::Order(Order {
             kind,
             value: mw.map(|mw| Quantity {
@@ -387,35 +372,35 @@ mod tests {
 
     #[test]
     fn capacity_limits_decide_on_megawatts() {
-        let limits = mw_limits(None);
+        let limits = limits_in_mw(None);
         assert_eq!(
-            decide(&limits, &mw_order(OrderKind::Firm, Some("293"))),
+            decide(&limits, &order_in_mw(OrderKind::Firm, Some("293"))),
             Decision::Buy { value: d("293") }
         );
         assert_eq!(
-            decide(&limits, &mw_order(OrderKind::Firm, Some("250"))),
+            decide(&limits, &order_in_mw(OrderKind::Firm, Some("250"))),
             Decision::Buy { value: d("250") },
             "a capacity exactly at the limit is a buy"
         );
         assert_eq!(
-            decide(&limits, &mw_order(OrderKind::Firm, Some("68"))),
+            decide(&limits, &order_in_mw(OrderKind::Firm, Some("68"))),
             Decision::NoBuy {
                 reason: NoBuy::BelowLimit
             }
         );
         assert_eq!(
-            decide(&limits, &mw_order(OrderKind::Framework, Some("900"))),
+            decide(&limits, &order_in_mw(OrderKind::Framework, Some("900"))),
             Decision::NoBuy {
                 reason: NoBuy::FrameworkNotBought
             }
         );
         assert!(decide(
-            &mw_limits(Some("500")),
-            &mw_order(OrderKind::Framework, Some("900"))
+            &limits_in_mw(Some("500")),
+            &order_in_mw(OrderKind::Framework, Some("900"))
         )
         .is_buy());
         assert_eq!(
-            decide(&limits, &mw_order(OrderKind::Intent, Some("1200"))),
+            decide(&limits, &order_in_mw(OrderKind::Intent, Some("1200"))),
             Decision::NoBuy {
                 reason: NoBuy::KindNotBought
             }
@@ -425,7 +410,7 @@ mod tests {
     #[test]
     fn a_size_in_another_unit_is_undetermined() {
         let decision = decide(
-            &mw_limits(None),
+            &limits_in_mw(None),
             &order(OrderKind::Firm, Some(("900000000", Currency::SEK))),
         );
         assert_eq!(
@@ -436,14 +421,14 @@ mod tests {
         );
         assert_eq!(decision_reason(&decision), "no_fx_rate");
         assert_eq!(
-            decide(&limits(), &mw_order(OrderKind::Firm, Some("900"))),
+            decide(&limits(), &order_in_mw(OrderKind::Firm, Some("900"))),
             Decision::Undetermined {
                 reason: Undetermined::NoFxRate
             },
             "a fixed rate never converts MW"
         );
         assert_eq!(
-            decide(&mw_limits(None), &mw_order(OrderKind::Firm, None)),
+            decide(&limits_in_mw(None), &order_in_mw(OrderKind::Firm, None)),
             Decision::Undetermined {
                 reason: Undetermined::NoValue(NoValue::AmbiguousValue)
             }
@@ -459,12 +444,12 @@ mod tests {
 
     #[test]
     fn the_unit_is_a_currency_or_mw() {
-        let json = serde_json::to_value(mw_limits(Some("500"))).expect("json");
+        let json = serde_json::to_value(limits_in_mw(Some("500"))).expect("json");
         assert_eq!(json["unit"], "MW");
         assert_eq!(json["min_firm_value"], "250");
         assert_eq!(json["min_framework_value"], "500");
         let back: Limits = serde_json::from_value(json).expect("back");
-        assert_eq!(back, mw_limits(Some("500")));
+        assert_eq!(back, limits_in_mw(Some("500")));
         assert_eq!(serde_json::to_value(limits()).expect("json")["unit"], "SEK");
         let old = serde_json::json!({"currency": "SEK", "min_firm_value": "1", "hold_minutes": 60});
         assert_eq!(

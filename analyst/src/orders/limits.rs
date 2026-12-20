@@ -1450,7 +1450,7 @@ mod tests {
         .expect("limits in MW");
         assert_eq!(
             proposed.limits,
-            Limits::capacity(Decimal::from(300), None, 120)
+            Limits::new(Unit::Mw, Decimal::from(300), None, 120, Vec::new())
         );
         let json = serde_json::to_value(&proposed).expect("json");
         assert_eq!(json["unit"], "MW");
@@ -1469,7 +1469,13 @@ mod tests {
             id: 1,
             version: 1,
             origin: origin.into(),
-            limits: Limits::money(Currency::SEK, Decimal::ONE, None, 120, Vec::new()),
+            limits: Limits::new(
+                Unit::Currency(Currency::SEK),
+                Decimal::ONE,
+                None,
+                120,
+                Vec::new(),
+            ),
             rationale: String::new(),
             sources: Value::Null,
             proposed_by: None,

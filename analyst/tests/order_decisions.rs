@@ -101,7 +101,13 @@ async fn the_stored_row_explains_the_decision_and_a_redelivery_is_a_duplicate(po
         version_id: version,
         version: 2,
         origin: "override".into(),
-        limits: Limits::money(Currency::SEK, dec("20000000"), None, 15, Vec::new()),
+        limits: Limits::new(
+            Unit::Currency(Currency::SEK),
+            dec("20000000"),
+            None,
+            15,
+            Vec::new(),
+        ),
     });
     let id = inserted(&store, &d).await;
     assert_eq!(
@@ -301,7 +307,7 @@ async fn a_decision_in_mw_stores_its_size_and_the_limit_with_their_unit(pool: Pg
         version_id: version,
         version: 1,
         origin: "override".into(),
-        limits: Limits::capacity(dec("250"), None, 15),
+        limits: Limits::new(Unit::Mw, dec("250"), None, 15, Vec::new()),
     });
     let id = inserted(&store, &d).await;
     let row: (Decimal, String, Decimal, String) = sqlx::query_as(

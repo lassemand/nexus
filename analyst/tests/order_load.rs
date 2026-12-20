@@ -22,6 +22,7 @@ use analyst::orders::live::{
     NewOrderDecision, OrderInput, OrderProcessor, OrderStore, RecentDecision, Stored, Upgraded,
 };
 use analyst::orders::Currency;
+use analyst::orders::Unit;
 use analyst::quote_book::key;
 use analyst::release::Receipt;
 use analyst::{Clock, TradeHandOff, TradeRunner, TradeSignal};
@@ -118,7 +119,13 @@ async fn fifty_announcements_in_a_second_over_thirty_companies_meet_the_entry_bu
         Duration::from_secs(15 * 60),
         Duration::from_secs(30 * 60),
     ));
-    let limits = Limits::money(Currency::SEK, dec("20000000"), None, 15, Vec::new());
+    let limits = Limits::new(
+        Unit::Currency(Currency::SEK),
+        dec("20000000"),
+        None,
+        15,
+        Vec::new(),
+    );
     processor.book().set(
         names
             .iter()

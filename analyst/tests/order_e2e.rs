@@ -25,7 +25,7 @@ use analyst::orders::live::{
 use analyst::orders::runs::{OrderRun, OrderRuns};
 use analyst::orders::setup::OrderLimitScheduler;
 use analyst::orders::upload::UploadState;
-use analyst::orders::Currency;
+use analyst::orders::{Currency, Unit};
 use analyst::release::Receipt;
 use analyst::scheduler::{LaunchError, LaunchInfo};
 use analyst::{
@@ -792,8 +792,8 @@ async fn later_announcements_prices_and_limit_versions_change_nothing_earlier(po
             "AAA",
             "XSTO",
             analyst::orders::limits::ProposedLimits {
-                limits: analyst::orders::decide::Limits::money(
-                    Currency::SEK,
+                limits: analyst::orders::decide::Limits::new(
+                    Unit::Currency(Currency::SEK),
                     dec("50000000"),
                     None,
                     60,

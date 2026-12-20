@@ -16,6 +16,7 @@ use analyst::orders::live::{
     RecentDecision, Stored, Upgraded,
 };
 use analyst::orders::Currency;
+use analyst::orders::Unit;
 use analyst::quote_book::key;
 use analyst::release::Receipt;
 use analyst::{
@@ -126,8 +127,8 @@ fn limits() -> ActiveLimits {
         version_id: 7,
         version: 2,
         origin: "agent".into(),
-        limits: Limits::money(
-            Currency::SEK,
+        limits: Limits::new(
+            Unit::Currency(Currency::SEK),
             dec("20000000"),
             None,
             HOLD_MINUTES,
@@ -605,7 +606,7 @@ async fn limits_in_mw_decide_on_the_megawatts_read() {
     let at = sto(11, 10, 11, 0, 0);
     let w = world(at, true, &["XSTO"], flat("99.50", "100.00"));
     let mut active = limits();
-    active.limits = Limits::capacity(dec("250"), None, HOLD_MINUTES);
+    active.limits = Limits::new(Unit::Mw, dec("250"), None, HOLD_MINUTES, Vec::new());
     w.processor.book().set(
         [(("AAA".to_owned(), "XSTO".to_owned()), active)]
             .into_iter()

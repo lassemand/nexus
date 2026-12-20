@@ -14,6 +14,7 @@ use analyst::orders::limits::{
     CompanyState, OrderError, OrderLimits, OrderSettings, ProposedLimits,
 };
 use analyst::orders::Currency;
+use analyst::orders::Unit;
 use analyst::testrun::bars::{Bar, BarSource, Bars, BarsError, PriceKind};
 use analyst::SessionsCache;
 use async_trait::async_trait;
@@ -167,8 +168,8 @@ async fn six_orders(w: &World) {
 
 fn limits(min_msek: &str) -> ProposedLimits {
     ProposedLimits {
-        limits: Limits::money(
-            Currency::SEK,
+        limits: Limits::new(
+            Unit::Currency(Currency::SEK),
             dec(min_msek) * Decimal::from(1_000_000),
             None,
             120,
@@ -909,7 +910,7 @@ async fn nothing_from_before_a_no_limits_answer_is_restored(pool: PgPool) {
 }
 
 /// A turbine order of `mw` MW on 2026-03-`day`, moving `pct` that day.
-async fn mw_order(w: &World, id: &str, day: u32, mw: u32, pct: &str) {
+async fn order_in_mw(w: &World, id: &str, day: u32, mw: u32, pct: &str) {
     announcement(
         w,
         id,
@@ -931,13 +932,13 @@ async fn mw_orders(w: &World) {
         (16, 400, "2"),
         (17, 600, "5"),
     ] {
-        mw_order(w, &format!("m{day}"), day, mw, pct).await;
+        order_in_mw(w, &format!("m{day}"), day, mw, pct).await;
     }
 }
 
-fn mw_limits(min_mw: &str) -> ProposedLimits {
+fn limits_in_mw(min_mw: &str) -> ProposedLimits {
     ProposedLimits {
-        limits: Limits::capacity(dec(min_mw), None, 120),
+        limits: Limits::new(Unit::Mw, dec(min_mw), None, 120, Vec::new()),
         rationale: "orders are stated in MW, not in money".into(),
         sources: vec!["https://example.com/annual-report".into()],
         proposed_by: Some("test".into()),
@@ -950,7 +951,7 @@ async fn capacity_limits_are_stored_checked_and_read_back(pool: PgPool) {
     six_orders(&w).await;
     mw_orders(&w).await;
     let stored = orders
-        .propose("AAA", "XSTO", mw_limits("250"))
+        .propose("AAA", "XSTO", limits_in_mw("250"))
         .await
         .expect("propose");
     assert_eq!(
@@ -973,7 +974,7 @@ async fn capacity_limits_are_stored_checked_and_read_back(pool: PgPool) {
         .any(|c| c.name == "min_firm_value_at_most_largest_order" && c.passed));
     assert_eq!(
         stored.version.limits,
-        Limits::capacity(dec("250"), None, 120)
+        Limits::new(Unit::Mw, dec("250"), None, 120, Vec::new())
     );
     let row: (String, Decimal) =
         sqlx::query_as("SELECT unit, min_firm_value FROM order_limit_versions WHERE id = $1")
@@ -983,7 +984,10 @@ async fn capacity_limits_are_stored_checked_and_read_back(pool: PgPool) {
             .expect("version row");
     assert_eq!(row, ("MW".into(), dec("250")));
     let active = orders.book().get("AAA", "XSTO").expect("active");
-    assert_eq!(active.limits, Limits::capacity(dec("250"), None, 120));
+    assert_eq!(
+        active.limits,
+        Limits::new(Unit::Mw, dec("250"), None, 120, Vec::new())
+    );
 
     let history = orders
         .history("AAA", "XSTO", now(), true)
@@ -1003,7 +1007,7 @@ async fn capacity_limits_are_stored_checked_and_read_back(pool: PgPool) {
     );
 
     let too_high = orders
-        .propose("AAA", "XSTO", mw_limits("700"))
+        .propose("AAA", "XSTO", limits_in_mw("700"))
         .await
         .expect("propose");
     assert_eq!(too_high.version.status, "rejected");
@@ -1018,7 +1022,7 @@ async fn capacity_limits_are_stored_checked_and_read_back(pool: PgPool) {
 async fn the_unit_is_a_currency_or_mw_without_rates(pool: PgPool) {
     let (w, orders) = enabled_world(pool).await;
     let set = orders
-        .set_override("AAA", "XSTO", mw_limits("300"))
+        .set_override("AAA", "XSTO", limits_in_mw("300"))
         .await
         .expect("capacity override");
     assert_eq!(set.version.status, "active");
@@ -1044,6 +1048,6 @@ async fn the_unit_is_a_currency_or_mw_without_rates(pool: PgPool) {
         .await;
         assert!(inserted.is_err(), "{unit} with {rates} was stored");
     }
-    let zero = orders.set_override("AAA", "XSTO", mw_limits("0")).await;
+    let zero = orders.set_override("AAA", "XSTO", limits_in_mw("0")).await;
     assert!(matches!(zero, Err(OrderError::OutOfRange(_))));
 }

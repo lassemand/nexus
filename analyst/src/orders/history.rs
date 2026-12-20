@@ -294,7 +294,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn mw_order(id: &str, day: u32, mw: u32, move_pct: &str) -> PastAnnouncement {
+    pub(crate) fn order_in_mw(id: &str, day: u32, mw: u32, move_pct: &str) -> PastAnnouncement {
         PastAnnouncement {
             news_id: id.to_owned(),
             lang: "en".to_owned(),

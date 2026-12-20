@@ -1164,14 +1164,9 @@ pub fn limits_from(args: &SetArgs) -> Result<(Value, Vec<String>)> {
 
 fn render_preview(report: &Value) -> String {
     let mut out = format!(
-        "in-sample, on the same history the limits are judged on (no forecast): they would have bought {} of {} past orders with a readable {}",
+        "in-sample, on the same history the limits are judged on (no forecast): they would have bought {} of {} past orders with a readable value",
         str_of(report, "orders_bought"),
-        str_of(report, "orders_with_value"),
-        if opt_str(report, "unit") == Some("MW") {
-            "capacity"
-        } else {
-            "value"
-        }
+        str_of(report, "orders_with_value")
     );
     if !report["mean_move"].is_null() {
         out.push_str(&format!(

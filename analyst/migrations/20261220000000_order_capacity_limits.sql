@@ -8,8 +8,8 @@ ALTER TABLE order_limit_versions DROP CONSTRAINT order_limit_versions_currency_c
 ALTER TABLE order_limit_versions ADD CONSTRAINT order_limit_versions_unit_check
     CHECK (unit ~ '^[A-Z]{3}$' OR unit = 'MW');
 -- Fixed rates convert between currencies only.
-ALTER TABLE order_limit_versions ADD CONSTRAINT order_limit_versions_mw_without_rates
-    CHECK (unit <> 'MW' OR fx_rates = '[]'::jsonb);
+ALTER TABLE order_limit_versions ADD CONSTRAINT order_limit_versions_rates_for_currencies
+    CHECK (unit ~ '^[A-Z]{3}$' OR fx_rates = '[]'::jsonb);
 
 ALTER TABLE order_decisions RENAME COLUMN value_currency TO value_unit;
 ALTER TABLE order_decisions RENAME COLUMN limit_currency TO limit_unit;

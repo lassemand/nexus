@@ -129,7 +129,7 @@ simulated trades only, after the release of NEX-348 to NEX-354.
    orders are a meaningful share of revenue (a 20 MSEK order matters to a company with 200 MSEK
    revenue, not to one with 20 BSEK), listed on an exchange with minute bars and a quote stream
    (XSTO, XCSE, XHEL). A company whose orders state a capacity rather than a value (a wind
-   turbine maker) can take part with limits in MW (NEX-364): its past orders show their capacity
+   turbine maker) can take part with limits in `MW` (NEX-364): its past orders show their value in MW
    in `nexus orders show`, and the setup agent or `nexus orders set --unit MW` chooses them.
 2. **Enable them:** `nexus orders enable <TICKER> <TICKER> ...`. Each gets a setup run.
 3. **Confirm each company's state** after the runs end (within about an hour if no other Job is

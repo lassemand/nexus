@@ -975,7 +975,7 @@ are settings:
 
 | Check (`checks[].name`) | Passes when | Setting (default) |
 |---|---|---|
-| `past_orders` | included past orders with a readable value (a capacity, for limits in MW) are at least ... | `ORDER_MIN_PAST_ORDERS` (5) |
+| `past_orders` | included past orders with a readable value are at least ... | `ORDER_MIN_PAST_ORDERS` (5) |
 | `orders_bought` | of those, the ones the version would have bought are at least ... | `ORDER_MIN_BOUGHT` (3) |
 | `mean_move` | their mean move is above ... (percent) | `ORDER_MIN_MEAN_MOVE_PCT` (0) |
 | `median_move` | their median move is above ... | `ORDER_MIN_MEDIAN_MOVE_PCT` (0) |
@@ -992,7 +992,7 @@ daily `move_pct`, which runs from the previous close to the reaction day's close
 includes whatever happened before an intraday release; `move_basis` and `move_horizon` say
 which was used. Each check run is stored in `order_limit_checks` (counts, mean, median, worst
 move, largest order in the limits' unit, exclusions, every check with what was found and
-required; `unconverted` is always 0 for limits in MW) and labelled
+required; `unconverted` counts past orders in another unit with no fixed rate to it) and labelled
 **in-sample** (`in_sample = true`): the limits were chosen on the same history, so the numbers
 describe it and are no forecast.
 

@@ -171,7 +171,7 @@ pub fn shape_problems(body: &Value) -> Vec<String> {
             .get("fx_rates")
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
-        if unit == Some(Unit::Mw) && rates > 0 {
+        if unit.is_some_and(|u| u.currency().is_none()) && rates > 0 {
             problems.push("limits.fx_rates".to_owned());
         }
         if let Some(rates) = limits.get("fx_rates").and_then(Value::as_array) {
