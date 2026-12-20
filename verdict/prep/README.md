@@ -150,7 +150,8 @@ The agent records the profile facts it relied on in `kernel.json` as `profile_fa
     "wall_seconds": 1500.2, "fetch_seconds": 12.5, "claude_seconds": 1300.0, "build_seconds": 40.7,
     "turns": 61, "input_tokens": 12345, "output_tokens": 6789
   },
-  "transcript": {"gzip_base64": "...", "truncated": false}
+  "transcript": {"gzip_base64": "...", "truncated": false},
+  "agent_version": "2026-12-20.a1b2c3d"
 }
 ```
 
@@ -164,6 +165,17 @@ and the turns and the `usage` input and output tokens of Claude Code's final `re
 cost). The model and version come from the stream's `init` line. `CGROUP_DIR` (default `/sys/fs/cgroup`)
 points the entrypoint at another directory in tests. A Job that dies without uploading sends nothing, so
 those columns stay empty.
+
+`agent_version` (NEX-365) is the agent definition the kernel was written from: the commit date and short
+hash of the newest commit that touched `infra/agents/analyst.md`, `verdict/prep/PROMPT.md`,
+`verdict/template` or `verdict/sdk` (`scripts/release/analyst-agent-version.sh`). The release workflow
+computes it from the full history (`fetch-depth: 0`), passes it as the build arg `AGENT_VERSION`, and the
+image carries it as `ANALYST_AGENT_VERSION`; the smoke check compares the two. A release for anything else
+(the profile or order-limit scripts, the toolchain) keeps the same value. The entrypoint leaves the field out
+when the variable is empty (a local build without the arg sends `unknown`), and the analyst stores an upload
+without one, or with a value that is not a version, as `unknown`, never rejecting it. With the analyst's
+`KERNEL_INPUT_VERSION` it makes the model version `<agent_version>/i<input_version>` every kernel, test run
+and decision records (`docs/guides/analyst.md`, "Model versions").
 
 `transcript` is the whole `stream-json` output, gzip-compressed and base64 encoded. It is capped at
 8 MiB of gzip (`PREP_TRANSCRIPT_MAX_BYTES`): a longer stream is cut after the last whole line that

@@ -223,6 +223,7 @@ impl KernelRuntime {
         let mut kernel = LoadedKernel {
             timings: LoadTimings::default(),
             id,
+            agent_version: crate::kernel_input::UNKNOWN_AGENT_VERSION.to_owned(),
             sha256: sha256_hex(wasm),
             size: wasm.len(),
             engine: self.engine.clone(),
@@ -352,6 +353,7 @@ impl RunOutcome {
 pub struct LoadedKernel {
     timings: LoadTimings,
     id: KernelId,
+    agent_version: String,
     sha256: String,
     size: usize,
     engine: Engine,
@@ -379,6 +381,18 @@ impl LoadedKernel {
     pub fn with_id(mut self, id: KernelId) -> LoadedKernel {
         self.id = id;
         self
+    }
+
+    /// The same kernel with the agent definition it was written from, which
+    /// the release path records on each decision. `unknown` until set.
+    pub fn with_agent_version(mut self, agent_version: impl Into<String>) -> LoadedKernel {
+        self.agent_version = agent_version.into();
+        self
+    }
+
+    /// The agent definition the kernel was written from (`kernels.agent_version`).
+    pub fn agent_version(&self) -> &str {
+        &self.agent_version
     }
 
     /// The SHA-256 of the module's bytes, in lowercase hex.

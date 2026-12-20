@@ -175,6 +175,9 @@ pub struct NewKernel {
     pub rejection_reason: Option<String>,
     /// When it was stored.
     pub created_at: DateTime<Utc>,
+    /// The agent definition it was written from, as the upload said
+    /// (`unknown` when it did not).
+    pub agent_version: String,
 }
 
 /// A stored kernel's id and version.
@@ -677,11 +680,12 @@ impl Store {
                 }
                 let row: KernelRow = sqlx::query_as(
                     "INSERT INTO kernels (target_id, version, source, wasm, sha256, metadata, status,
-                                          rejection_reason, created_at, accepted_at, closed_at)
+                                          rejection_reason, created_at, accepted_at, closed_at,
+                                          agent_version)
                      VALUES ($1,
                              (SELECT COALESCE(MAX(version), 0) + 1 FROM kernels WHERE target_id = $1),
                              $2, $3, $4, $5, $6, $7, $8, CASE WHEN $9 THEN $8 END,
-                             CASE WHEN $9 THEN NULL ELSE $8 END)
+                             CASE WHEN $9 THEN NULL ELSE $8 END, $10)
                      RETURNING id, version",
                 )
                 .bind(target_id)
@@ -693,6 +697,7 @@ impl Store {
                 .bind(&kernel.rejection_reason)
                 .bind(kernel.created_at)
                 .bind(kernel.accepted)
+                .bind(&kernel.agent_version)
                 .fetch_one(&mut *tx)
                 .await?;
                 Some(row)

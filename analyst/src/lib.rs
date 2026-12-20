@@ -25,6 +25,7 @@ pub mod decision;
 mod error;
 pub mod gunzip;
 pub mod handoff;
+pub mod kernel_input;
 pub mod launcher;
 pub mod matching;
 pub mod metrics;

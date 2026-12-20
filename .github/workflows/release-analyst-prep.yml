@@ -33,10 +33,12 @@ jobs:
     timeout-minutes: 90
 
     steps:
+      # Full history: the agent version below is read from git log.
       - name: Checkout
         uses: actions/checkout@v6
         with:
           ref: ${{ inputs.sha || github.sha }}
+          fetch-depth: 0
 
       # The version comes from the call, else from the tag; never `latest`.
       - name: Derive version
@@ -75,6 +77,17 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "Pinning Claude Code ${version}"
 
+      # The agent definition the image's kernels are written from (NEX-365):
+      # the newest commit that touched infra/agents/analyst.md,
+      # verdict/prep/PROMPT.md, verdict/template or verdict/sdk, so a release
+      # for the profile or order-limit scripts keeps the same agent_version.
+      - name: Compute agent version
+        id: agent
+        run: |
+          version="$(bash scripts/release/analyst-agent-version.sh)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Agent version ${version}"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
         with:
@@ -108,6 +121,7 @@ jobs:
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
             CLAUDE_CODE_VERSION=${{ steps.claude.outputs.version }}
+            AGENT_VERSION=${{ steps.agent.outputs.version }}
           load: true
           push: false
           tags: nexus-analyst-prep:candidate
@@ -124,11 +138,13 @@ jobs:
         if: steps.exists.outputs.exists != 'true'
         env:
           EXPECTED_CLAUDE: ${{ steps.claude.outputs.version }}
+          EXPECTED_AGENT_VERSION: ${{ steps.agent.outputs.version }}
         run: |
           docker run --rm --read-only --user 1000:1000 \
             --tmpfs /work:rw,exec,uid=1000,gid=1000,size=4g \
             --tmpfs /tmp:rw,exec,uid=1000,gid=1000,size=1g \
             -e EXPECTED_CLAUDE="$EXPECTED_CLAUDE" \
+            -e EXPECTED_AGENT_VERSION="$EXPECTED_AGENT_VERSION" \
             --entrypoint /verdict/prep/smoke.sh \
             nexus-analyst-prep:candidate
 
@@ -142,6 +158,7 @@ jobs:
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
             CLAUDE_CODE_VERSION=${{ steps.claude.outputs.version }}
+            AGENT_VERSION=${{ steps.agent.outputs.version }}
           push: true
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/nexus-analyst-prep:${{ steps.version.outputs.version }}

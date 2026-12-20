@@ -80,6 +80,12 @@ fn decision(
         kernel_micros: Some(17),
         error: None,
         trace_id: Some("0af7651916cd43dd8448eb211c80319c".into()),
+        agent_version: if kernel_id.is_some() {
+            "2026-12-20.a1b2c3d".into()
+        } else {
+            String::new()
+        },
+        input_version: if kernel_id.is_some() { 1 } else { 0 },
     }
 }
 
@@ -128,6 +134,7 @@ async fn a_kernel_decision_settles_the_target_and_spends_the_kernel(pool: PgPool
         stored.trace_id.as_deref(),
         Some("0af7651916cd43dd8448eb211c80319c")
     );
+    assert_eq!(stored.model_version(), "2026-12-20.a1b2c3d/i1");
 }
 
 #[sqlx::test]
@@ -254,6 +261,16 @@ async fn stale_and_no_kernel_skip_the_target_and_a_twin_changes_nothing(pool: Pg
         .await
         .expect("no kernel");
     assert_eq!(status_of(&pool, "report_targets", waiting).await, "skipped");
+    let skipped = store
+        .decision_by_news_id("nokernel")
+        .await
+        .expect("query")
+        .expect("stored");
+    assert_eq!(
+        (skipped.agent_version.as_deref(), skipped.input_version),
+        (Some(""), Some(0))
+    );
+    assert_eq!(skipped.model_version(), "no kernel");
 
     let ready = target(&pool, "CCC", Some("2026-Q3"), "2026-11-05", "ready").await;
     store

@@ -115,6 +115,12 @@ pub struct ParsedDecision {
     pub metrics: Vec<ParsedMetric>,
     /// The release's trace id.
     pub trace_id: Option<String>,
+    /// The kernel's agent definition: `""` when no kernel ran, `None` when a
+    /// kernel ran but the analyst sent no version (one older than NEX-365).
+    pub agent_version: Option<String>,
+    /// The analyst's kernel input version: 0 when no kernel ran, `None` when a
+    /// kernel ran but the analyst sent no version.
+    pub input_version: Option<i32>,
 }
 
 /// One validated observation of a trade.
@@ -306,7 +312,22 @@ pub fn parse_decision(message: &AnalystDecision) -> Result<ParsedDecision, Inval
         error: optional(&message.error),
         metrics,
         trace_id: trace_id(&message.trace_id)?,
+        agent_version: model_part(message.kernel_id, message.agent_version.clone(), |v| {
+            v.is_empty()
+        }),
+        input_version: model_part(message.kernel_id, message.input_version, |v| *v == 0),
     })
+}
+
+/// A part of the model version as stored: the value when it is set, the empty
+/// value when no kernel ran, and `None` (shown as `unknown`) when a kernel ran
+/// but the field is unset, which is how an analyst older than these fields
+/// sends every decision.
+fn model_part<T>(kernel_id: i64, value: T, unset: impl Fn(&T) -> bool) -> Option<T> {
+    match (unset(&value), kernel_id != 0) {
+        (true, true) => None,
+        _ => Some(value),
+    }
 }
 
 /// Validates a trade message.
@@ -394,14 +415,15 @@ pub async fn store_decision(pool: &PgPool, d: &ParsedDecision) -> sqlx::Result<(
         r#"
         INSERT INTO analyst_decisions
             (news_id, ticker, exchange_mic, fiscal_period, lang, published_at, received_at,
-             decided_at, decision, reason, kernel_id, kernel_micros, error, metrics, trace_id)
+             decided_at, decision, reason, kernel_id, kernel_micros, error, metrics, trace_id,
+             agent_version, input_version)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
             (SELECT COALESCE(jsonb_agg(jsonb_build_object(
                     'key', m.key, 'current', m.current, 'prior', m.prior,
                     'expected', m.expected, 'unit', m.unit) ORDER BY m.ord), '[]'::jsonb)
              FROM unnest($14::text[], $15::text[], $16::text[], $17::text[], $18::text[])
                   WITH ORDINALITY AS m(key, current, prior, expected, unit, ord)),
-            $19)
+            $19, $20, $21)
         ON CONFLICT (news_id) DO UPDATE SET
             ticker        = EXCLUDED.ticker,
             exchange_mic  = EXCLUDED.exchange_mic,
@@ -417,6 +439,8 @@ pub async fn store_decision(pool: &PgPool, d: &ParsedDecision) -> sqlx::Result<(
             error         = EXCLUDED.error,
             metrics       = EXCLUDED.metrics,
             trace_id      = EXCLUDED.trace_id,
+            agent_version = EXCLUDED.agent_version,
+            input_version = EXCLUDED.input_version,
             updated_at    = now()
         "#,
     )
@@ -439,6 +463,8 @@ pub async fn store_decision(pool: &PgPool, d: &ParsedDecision) -> sqlx::Result<(
     .bind(expected)
     .bind(units)
     .bind(&d.trace_id)
+    .bind(&d.agent_version)
+    .bind(d.input_version)
     .execute(pool)
     .await?;
     Ok(())
@@ -1027,6 +1053,47 @@ mod tests {
         assert_eq!(count(&pool, "simulated_trades").await, 0);
         assert_eq!(count(&pool, "simulated_trade_observations").await, 0);
         assert_eq!(count(&pool, "analyst_decisions").await, 0);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn the_model_version_is_stored_and_an_older_analyst_gives_unknown(pool: PgPool) {
+        install_default_subscriber();
+        let mut current = decision("current");
+        current.agent_version = "2026-12-20.a1b2c3d".into();
+        current.input_version = 1;
+        let older = decision("older");
+        let mut no_kernel = decision("no-kernel");
+        no_kernel.decision = "skipped_no_kernel".into();
+        no_kernel.kernel_id = 0;
+        no_kernel.metrics.clear();
+        for d in [&current, &older, &no_kernel] {
+            assert_eq!(
+                handle_decision(
+                    &pool,
+                    &message("analyst.decisions", d.encode_to_vec(), None)
+                )
+                .await,
+                "stored"
+            );
+        }
+        let rows: Vec<(String, Option<String>, Option<i32>)> = sqlx::query_as(
+            "SELECT news_id, agent_version, input_version FROM analyst_decisions ORDER BY news_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "current".to_owned(),
+                    Some("2026-12-20.a1b2c3d".to_owned()),
+                    Some(1)
+                ),
+                ("no-kernel".to_owned(), Some(String::new()), Some(0)),
+                ("older".to_owned(), None, None),
+            ]
+        );
     }
 
     #[sqlx::test(migrations = "./migrations")]

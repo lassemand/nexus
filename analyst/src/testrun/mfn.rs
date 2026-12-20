@@ -82,11 +82,7 @@ impl Item {
             text: None,
             publish_date: None,
         });
-        format!(
-            "{}\n\n{}",
-            content.title.unwrap_or_default(),
-            content.text.unwrap_or_default()
-        )
+        crate::kernel_input::release_text(content.title.as_deref(), content.text.as_deref())
     }
 }
 

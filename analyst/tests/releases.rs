@@ -3,12 +3,13 @@
 
 mod common;
 
-use common::rig::{at, trapping_kernel, Rig};
+use common::rig::{at, trapping_kernel, Rig, AGENT_VERSION};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use analyst::kernel_input::KERNEL_INPUT_VERSION;
 use analyst::{
     classify, preload, with_retry, Classified, Clock, DecisionKind, KernelRegistry, KernelRuntime,
     Processed, ReportKind, RetryPolicy, RuntimeConfig,
@@ -67,6 +68,10 @@ async fn a_release_with_a_kernel_gives_one_decision_one_event_and_settles_the_re
     assert_eq!(drivers[1].verdict, verdict_sdk::DriverVerdict::Miss);
     assert!(stored.kernel_micros.is_some());
     assert_eq!(stored.published_at, at(7, 0, 0));
+    assert_eq!(
+        stored.model_version(),
+        format!("{AGENT_VERSION}/i{KERNEL_INPUT_VERSION}")
+    );
 
     let emitted = rig.sink.emitted();
     assert_eq!(emitted.len(), 1);
@@ -76,6 +81,8 @@ async fn a_release_with_a_kernel_gives_one_decision_one_event_and_settles_the_re
     assert_eq!(emitted[0].1.target_id, target);
     assert_eq!(emitted[0].1.metrics.len(), 3);
     assert_eq!(emitted[0].1.metrics[0].current, "459");
+    assert_eq!(emitted[0].1.agent_version, AGENT_VERSION);
+    assert_eq!(emitted[0].1.input_version, KERNEL_INPUT_VERSION);
     assert_eq!(
         emitted[0].1.published_at_unix_millis,
         at(7, 0, 0).timestamp_millis()
@@ -153,6 +160,18 @@ async fn a_release_with_no_target_is_skipped_and_handed_on_as_a_baseline(pool: P
         .expect("query")
         .expect("stored");
     assert_eq!((stored.target_id, stored.kernel_id), (None, None));
+    assert_eq!(
+        (stored.agent_version.as_deref(), stored.input_version),
+        (Some(""), Some(0))
+    );
+    let emitted = rig.sink.emitted();
+    assert_eq!(
+        (
+            emitted[0].1.agent_version.as_str(),
+            emitted[0].1.input_version
+        ),
+        ("", 0)
+    );
     let signals = rig.hand_off.signals();
     assert_eq!(signals.len(), 1);
     assert!(signals[0].baseline, "simulated, but marked as a baseline");
@@ -423,8 +442,9 @@ async fn accepted_kernels_of_open_reports_are_loaded_at_startup(pool: PgPool) {
     let wasm = rig.kernel.clone();
     for target in [open, decided] {
         sqlx::query(
-            "INSERT INTO kernels (target_id, version, source, wasm, sha256, status, created_at) \
-             VALUES ($1, 1, 'src', $2, 'abc', 'accepted', now())",
+            "INSERT INTO kernels (target_id, version, source, wasm, sha256, status, created_at, \
+                                  agent_version) \
+             VALUES ($1, 1, 'src', $2, 'abc', 'accepted', now(), 'v-open')",
         )
         .bind(target)
         .bind(&wasm)
@@ -449,7 +469,11 @@ async fn accepted_kernels_of_open_reports_are_loaded_at_startup(pool: PgPool) {
         .await
         .expect("preload");
     assert_eq!((report.loaded, report.failed), (1, 1));
-    assert!(fresh.get(open).is_some());
+    assert_eq!(
+        fresh.get(open).map(|k| k.agent_version().to_owned()),
+        Some("v-open".to_owned()),
+        "the registry keeps the stored agent version"
+    );
     assert!(
         fresh.get(decided).is_none(),
         "a decided report's kernel is not needed"

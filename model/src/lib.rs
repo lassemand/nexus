@@ -446,11 +446,57 @@ mod analyst_decision_tests {
             trace_id: "0af7651916cd43dd8448eb211c80319c".into(),
             target_id: 42,
             kernel_id: 7,
+            agent_version: "2026-12-20.a1b2c3d".into(),
+            input_version: 1,
         };
         let decoded =
             AnalystDecision::decode(decision.encode_to_vec().as_slice()).expect("decodes");
         assert_eq!(decoded, decision);
         assert_eq!(decoded.metrics[0].current, "459");
+    }
+
+    #[test]
+    fn the_model_version_fields_are_backwards_compatible() {
+        let older = AnalystDecision {
+            news_id: "n".into(),
+            decision: "buy".into(),
+            kernel_id: 7,
+            ..Default::default()
+        };
+        let decoded = AnalystDecision::decode(older.encode_to_vec().as_slice()).expect("decodes");
+        assert_eq!(
+            (decoded.agent_version.as_str(), decoded.input_version),
+            ("", 0),
+            "an older analyst's event reads as unset"
+        );
+
+        let newer = AnalystDecision {
+            agent_version: "2026-12-20.a1b2c3d".into(),
+            input_version: 1,
+            ..older
+        };
+        let read_by_older = OlderAnalystDecision::decode(newer.encode_to_vec().as_slice())
+            .expect("an older signal decodes a newer analyst's event");
+        assert_eq!(
+            read_by_older,
+            OlderAnalystDecision {
+                news_id: "n".into(),
+                decision: "buy".into(),
+                kernel_id: 7,
+            }
+        );
+    }
+
+    /// `AnalystDecision` as a reader from before fields 17 and 18 knew it (a
+    /// subset of its fields is enough: prost skips every unknown field alike).
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct OlderAnalystDecision {
+        #[prost(string, tag = "3")]
+        news_id: String,
+        #[prost(string, tag = "6")]
+        decision: String,
+        #[prost(int64, tag = "16")]
+        kernel_id: i64,
     }
 }
 

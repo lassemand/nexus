@@ -1,0 +1,13 @@
+{
+  "input": {
+    "release_path": {
+      "lang_code": 2,
+      "text": "Delårsrapport januari–september 2026\n\nRörelseresultatet ökade till 459 MSEK (15)."
+    },
+    "test_run": {
+      "lang_code": 1,
+      "text": "Interim report January–September 2026\n\nOperating profit rose to SEK 459 million (15)."
+    }
+  },
+  "input_version": 1
+}

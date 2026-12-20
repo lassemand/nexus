@@ -83,6 +83,10 @@ pub struct NewTestRun {
     pub cutoff: DateTime<Utc>,
     /// When the run was requested.
     pub created_at: DateTime<Utc>,
+    /// The analyst's [`KERNEL_INPUT_VERSION`] when the run was requested.
+    ///
+    /// [`KERNEL_INPUT_VERSION`]: crate::kernel_input::KERNEL_INPUT_VERSION
+    pub input_version: i32,
 }
 
 /// What asking for a test run did.
@@ -139,9 +143,20 @@ pub struct TestRun {
     pub simulating_at: Option<DateTime<Utc>>,
     /// When it ended.
     pub finished_at: Option<DateTime<Utc>>,
+    /// Its kernel's agent definition, once a kernel was uploaded; `None`
+    /// before, and for runs from before NEX-365.
+    pub agent_version: Option<String>,
+    /// The kernel input version it runs under (its decision's, once decided);
+    /// `None` for runs from before NEX-365.
+    pub input_version: Option<i32>,
 }
 
 impl TestRun {
+    /// The model version, as the dashboards show it.
+    pub fn model_version(&self) -> String {
+        crate::kernel_input::model_version(self.agent_version.as_deref(), self.input_version)
+    }
+
     /// The status, parsed; `None` for a value the code does not know.
     pub fn status(&self) -> Option<TestStatus> {
         [
@@ -160,7 +175,8 @@ impl TestRun {
 
 const TEST_RUN_COLUMNS: &str = "id, ticker, exchange_mic, status, news_id, lang, report_kind, \
      fiscal_period, title, published_at, cutoff, web_allowed, web_urls, lookahead_flags, error, \
-     kernel_id, created_at, preparing_at, deciding_at, simulating_at, finished_at";
+     kernel_id, created_at, preparing_at, deciding_at, simulating_at, finished_at, agent_version, \
+     input_version";
 
 /// A test decision to store.
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +199,8 @@ pub struct NewTestDecision {
     pub error: Option<String>,
     /// When it was decided.
     pub decided_at: DateTime<Utc>,
+    /// The kernel input version the kernel ran on.
+    pub input_version: i32,
 }
 
 /// A stored test decision.
@@ -206,6 +224,8 @@ pub struct TestDecision {
     pub error: Option<String>,
     /// When it was decided.
     pub decided_at: DateTime<Utc>,
+    /// The kernel input version the kernel ran on; `None` before NEX-365.
+    pub input_version: Option<i32>,
 }
 
 /// A stored test trade.
@@ -286,8 +306,8 @@ impl Store {
         }
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO test_runs (ticker, exchange_mic, news_id, lang, report_kind, fiscal_period,
-                                    published_at, cutoff, created_at, title)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                                    published_at, cutoff, created_at, title, input_version)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              RETURNING id",
         )
         .bind(&new.ticker)
@@ -300,6 +320,7 @@ impl Store {
         .bind(new.cutoff)
         .bind(new.created_at)
         .bind(&new.title)
+        .bind(new.input_version)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -316,12 +337,21 @@ impl Store {
         .await
     }
 
-    /// The `limit` latest test runs, newest first.
-    pub async fn recent_test_runs(&self, limit: i64) -> Result<Vec<TestRun>, sqlx::Error> {
+    /// The `limit` latest test runs, newest first; only those of
+    /// `model_version` (as [`TestRun::model_version`] shows it) when given.
+    pub async fn recent_test_runs(
+        &self,
+        limit: i64,
+        model_version: Option<&str>,
+    ) -> Result<Vec<TestRun>, sqlx::Error> {
+        let version = crate::kernel_input::model_version_sql("test_runs");
         sqlx::query_as(&format!(
-            "SELECT {TEST_RUN_COLUMNS} FROM test_runs ORDER BY id DESC LIMIT $1"
+            "SELECT {TEST_RUN_COLUMNS} FROM test_runs
+             WHERE $2::text IS NULL OR {version} = $2
+             ORDER BY id DESC LIMIT $1"
         ))
         .bind(limit)
+        .bind(model_version)
         .fetch_all(&self.pool)
         .await
     }
@@ -436,8 +466,8 @@ impl Store {
             Some(kernel) => {
                 let row: KernelRow = sqlx::query_as(
                     "INSERT INTO kernels (test_run_id, version, source, wasm, sha256, metadata, status,
-                                          rejection_reason, created_at)
-                     VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8)
+                                          rejection_reason, created_at, agent_version)
+                     VALUES ($1, 1, $2, $3, $4, $5, $6, $7, $8, $9)
                      RETURNING id, version",
                 )
                 .bind(test_run_id)
@@ -448,8 +478,14 @@ impl Store {
                 .bind(if kernel.accepted { "spent" } else { "rejected" })
                 .bind(&kernel.rejection_reason)
                 .bind(kernel.created_at)
+                .bind(&kernel.agent_version)
                 .fetch_one(&mut *tx)
                 .await?;
+                sqlx::query("UPDATE test_runs SET agent_version = $2 WHERE id = $1")
+                    .bind(test_run_id)
+                    .bind(&kernel.agent_version)
+                    .execute(&mut *tx)
+                    .await?;
                 Some(row)
             }
             None => None,
@@ -538,8 +574,8 @@ impl Store {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO test_decisions (test_run_id, kernel_id, decision, reason, metrics, drivers,
-                                         kernel_micros, error, decided_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                         kernel_micros, error, decided_at, input_version)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (test_run_id) DO NOTHING",
         )
         .bind(new.test_run_id)
@@ -551,14 +587,16 @@ impl Store {
         .bind(new.kernel_micros)
         .bind(&new.error)
         .bind(new.decided_at)
+        .bind(new.input_version)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "UPDATE test_runs SET status = 'simulating', simulating_at = $2
+            "UPDATE test_runs SET status = 'simulating', simulating_at = $2, input_version = $3
              WHERE id = $1 AND status = 'deciding'",
         )
         .bind(new.test_run_id)
         .bind(now)
+        .bind(new.input_version)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -572,7 +610,7 @@ impl Store {
     ) -> Result<Option<TestDecision>, sqlx::Error> {
         sqlx::query_as(
             "SELECT test_run_id, kernel_id, decision, reason, metrics, drivers, kernel_micros, error,
-                    decided_at
+                    decided_at, input_version
              FROM test_decisions WHERE test_run_id = $1",
         )
         .bind(test_run_id)

@@ -4,7 +4,7 @@
 #
 #   docker run --rm --read-only --user 1000:1000 \
 #     --tmpfs /work:rw,exec,uid=1000,gid=1000,size=4g --tmpfs /tmp:rw,exec \
-#     -e EXPECTED_CLAUDE=<pinned version> --entrypoint /verdict/prep/smoke.sh <image>
+#     -e EXPECTED_CLAUDE=<pinned version> [-e EXPECTED_AGENT_VERSION=<version>] --entrypoint /verdict/prep/smoke.sh <image>
 #
 # Needs no Claude API key and spends nothing.
 set -euo pipefail
@@ -21,6 +21,14 @@ echo "--- claude is the pinned version"
 out="$(claude --version)"
 grep -qF "$EXPECTED_CLAUDE" <<<"$out" || fail "expected Claude Code $EXPECTED_CLAUDE, got: $out"
 ok "$out"
+
+echo "--- the agent version is baked in"
+if [[ -n "${EXPECTED_AGENT_VERSION:-}" ]]; then
+  [[ "${ANALYST_AGENT_VERSION:-}" == "$EXPECTED_AGENT_VERSION" ]] \
+    || fail "expected ANALYST_AGENT_VERSION $EXPECTED_AGENT_VERSION, got '${ANALYST_AGENT_VERSION:-}'"
+fi
+[[ -n "${ANALYST_AGENT_VERSION:-}" ]] || fail "ANALYST_AGENT_VERSION is not set"
+ok "agent version $ANALYST_AGENT_VERSION"
 
 echo "--- the agent guide is installed as agent analyst"
 grep -q '^name: analyst$' "$AGENT_SRC" || fail "$AGENT_SRC has no 'name: analyst' frontmatter"

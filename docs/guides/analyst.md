@@ -153,7 +153,7 @@ fetched and flags the pages visibly dated after the cutoff. The kernel needs min
 ```bash
 nexus analyst test <TICKER> [--mic <MIC>]     # start a run, follow it, print the report
 nexus analyst test status <id> [--no-follow]  # follow an active run, or show a finished one
-nexus analyst test list [--limit 20]          # recent runs: company, report, decision, pnl_pct, status
+nexus analyst test list [--limit 20] [--model-version <v>]  # recent runs: company, report, model version, decision, pnl_pct, status
 ```
 
 All three take `--json` (one JSON document on stdout, progress on stderr, for scripts) and `--context`
@@ -170,8 +170,8 @@ the exchange's zone: preparing, accepted or rejected (every failed check listed)
 
 The report, at the end and from `status` for a finished run:
 
-1. the banner `TEST RUN: emulated past report, not live results`, the company, the report and the cutoff, and
-   `web allowed: may contain look-ahead` with the number of flagged URLs;
+1. the banner `TEST RUN: emulated past report, not live results`, the company, its model version, the report
+   and the cutoff, and `web allowed: may contain look-ahead` with the number of flagged URLs;
 2. the **decision rule**, in the agent's words (`decision_rule` of `kernel.json`);
 3. **what mattered and why**: one row per metric, primary first, with role, expected (source and date), found,
    surprise and effect, and the metric's `why` under it; a missing value reads `missing`;
@@ -184,6 +184,32 @@ The report, at the end and from `status` for a finished run:
 The report title comes from `special_events` and is shown as `(title not recorded)` when it is missing, as for
 a run queued before the analyst stored it. The kernel's declared metrics, rule and failed checks come from the
 admin API's `kernel` block.
+
+## Model versions
+
+Every kernel, test run and live decision records the **model version** that produced it (NEX-365):
+`<agent_version>/i<input_version>`, e.g. `2026-12-20.a1b2c3d/i1`. It lets you tell whether hit rate or
+gain moved because the analyst changed.
+
+- **`agent_version`**: the agent definition the kernel was written from, i.e. the date and short hash
+  of the newest commit that touched `infra/agents/analyst.md`, `verdict/prep/PROMPT.md`,
+  `verdict/template` or `verdict/sdk`. It is computed when the prep image is built and baked into it, so a
+  prep image released only for the profile or order-limit scripts keeps the same value. A kernel from an
+  older prep image is `unknown/i<n>`.
+- **`input_version`**: what the analyst hands the kernel on a release (the bytes behind
+  `verdict_input`: today the release text and its language code). It is the constant
+  `KERNEL_INPUT_VERSION` in `analyst/src/kernel_input.rs`.
+
+**When to bump `KERNEL_INPUT_VERSION`**: whenever a kernel gets something different on a release: a new
+field, a changed text layout (title, blank line, text), another language code, precomputed flags (as
+planned in NEX-356). Not for a change to the agent definition (that is `agent_version`), the Claude model
+(`prep_runs.model`) or anything a kernel does not receive. The golden test `analyst/tests/kernel_input.rs`
+fails when the input changes without a bump; bump the constant, then run
+`REFRESH_KERNEL_INPUT_SNAPSHOT=1 cargo test -p analyst --test kernel_input` and commit the snapshot.
+
+Where it shows: `nexus analyst test list` (a `MODEL` column, `--model-version <v>` filters) and
+`nexus analyst test status <id>`. A decision without a kernel reads `no kernel`, and a row from before
+NEX-365 reads `unknown` (never backfilled). Order trading has no kernel and no model version.
 
 ## Dashboards
 

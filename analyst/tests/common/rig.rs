@@ -18,6 +18,9 @@ pub fn at(h: u32, m: u32, s: u32) -> DateTime<Utc> {
         .expect("valid instant")
 }
 
+/// The agent version of the kernels the rig accepts.
+pub const AGENT_VERSION: &str = "2026-12-20.a1b2c3d";
+
 #[derive(Default)]
 pub struct FakeSink {
     pub emitted: Mutex<Vec<(String, AnalystDecision)>>,
@@ -150,18 +153,21 @@ impl Rig {
 
     pub async fn accept_kernel(&self, target_id: i64, wasm: &[u8]) -> i64 {
         let row: (i64,) = sqlx::query_as(
-            "INSERT INTO kernels (target_id, version, source, wasm, sha256, status, created_at, accepted_at) \
-             VALUES ($1, 1, 'src', $2, 'abc', 'accepted', now(), now()) RETURNING id",
+            "INSERT INTO kernels (target_id, version, source, wasm, sha256, status, created_at, accepted_at, \
+                                  agent_version) \
+             VALUES ($1, 1, 'src', $2, 'abc', 'accepted', now(), now(), $3) RETURNING id",
         )
         .bind(target_id)
         .bind(wasm)
+        .bind(AGENT_VERSION)
         .fetch_one(&self.pool)
         .await
         .expect("kernel");
         let kernel = self
             .runtime
             .load(u64::try_from(row.0).expect("id"), wasm)
-            .expect("the kernel loads");
+            .expect("the kernel loads")
+            .with_agent_version(AGENT_VERSION);
         self.registry.insert(target_id, Arc::new(kernel));
         row.0
     }

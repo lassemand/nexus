@@ -7,12 +7,12 @@ use model::generated::SpecialEvent;
 use telemetry::trace::OpenTelemetrySpanExt;
 use tracing::field::Empty;
 use tracing::{error, info, info_span, warn, Instrument, Span};
-use verdict_sdk::Lang;
 
 use crate::claims::Claims;
 use crate::clock::Clock;
 use crate::decision::{DecisionKind, NewDecision, Recorded};
 use crate::handoff::{decision_channel, DecisionSlot, Persisted, TradeHandOff, TradeSignal};
+use crate::kernel_input::{KernelInput, KERNEL_INPUT_VERSION};
 use crate::matching::Release;
 use crate::metrics;
 use crate::registry::{KernelRegistry, KERNEL_RETENTION};
@@ -393,8 +393,8 @@ impl ReleaseProcessor {
                 Err(why) => (DecisionKind::SkippedNoKernel, why),
                 Ok(kernel) => {
                     kernel_id = i64::try_from(kernel.id()).ok();
-                    let lang = Lang::from_tag(&input.lang);
-                    let text = std::mem::take(&mut input.text).into_bytes();
+                    let kernel_input =
+                        KernelInput::new(std::mem::take(&mut input.text), &input.lang);
                     used_kernel = Some(Arc::clone(&kernel));
                     let run_span = info_span!(
                         "analyst.kernel_run",
@@ -404,7 +404,7 @@ impl ReleaseProcessor {
                         otel.status_code = Empty,
                         otel.status_description = Empty
                     );
-                    let outcome = run_blocking(kernel, text, lang)
+                    let outcome = run_blocking(kernel, kernel_input.text, kernel_input.lang)
                         .instrument(run_span.clone())
                         .await;
                     match outcome {
@@ -428,6 +428,10 @@ impl ReleaseProcessor {
         };
 
         let decided_at = self.clock.now();
+        let (agent_version, input_version) = match &used_kernel {
+            Some(kernel) => (kernel.agent_version().to_owned(), KERNEL_INPUT_VERSION),
+            None => (String::new(), 0),
+        };
         let new = NewDecision {
             target_id: target.as_ref().map(|t| t.id),
             kernel_id,
@@ -446,6 +450,8 @@ impl ReleaseProcessor {
             kernel_micros,
             error: error_kind,
             trace_id,
+            agent_version,
+            input_version,
         };
         let mut decision_slot: Option<DecisionSlot> = None;
         if matches!(
