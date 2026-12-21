@@ -14,6 +14,8 @@ const TESTS: &str =
     include_str!("../../infra/charts/nexus/grafana/templates/dashboard-analyst-tests.yaml");
 const ORDERS: &str =
     include_str!("../../infra/charts/nexus/grafana/templates/dashboard-analyst-orders.yaml");
+const RESULTS: &str =
+    include_str!("../../infra/charts/nexus/grafana/templates/dashboard-analyst-results.yaml");
 
 fn dashboard(template: &str) -> Value {
     let (_, body) = template
@@ -58,8 +60,14 @@ fn replace_macro(sql: &str, name: &str, with: impl Fn(&str) -> String) -> String
 }
 
 /// A query with Grafana's macros and variables replaced; `test_id` is the run
-/// the "Run detail" panels show.
+/// the "Run detail" panels show. Every multi-select is "All".
 fn plain(sql: &str, test_id: i64) -> String {
+    plain_for(sql, test_id, "'__all__'")
+}
+
+/// [`plain`] with `$model_version` set to `model_versions` (SQL literals, or
+/// `'__all__'`).
+fn plain_for(sql: &str, test_id: i64, model_versions: &str) -> String {
     let sql = replace_macro(sql, "$__timeFilter(", |_| "true".to_owned());
     let sql = replace_macro(&sql, "$__timeGroupAlias(", |args| {
         let (column, interval) = args.split_once(',').expect("column and interval");
@@ -74,6 +82,10 @@ fn plain(sql: &str, test_id: i64) -> String {
         .replace("$image", "'(none)'")
         .replace("$company", "'__all__'")
         .replace("$decision", "'__all__'")
+        .replace("$model_version", model_versions)
+        .replace("$ticker", "'__all__'")
+        .replace("$exchange_mic", "'__all__'")
+        .replace("$include_shadow", "false")
         .replace("${limits_company:sqlstring}", "'AAA:XSTO'")
 }
 
@@ -83,6 +95,9 @@ fn queries(dashboard: &Value) -> Vec<(String, String)> {
         .as_array()
         .expect("variables")
     {
+        if variable["type"] != "query" {
+            continue;
+        }
         if let Some(sql) = variable["query"].as_str() {
             found.push((format!("variable {}", variable["name"]), sql.to_owned()));
         }
@@ -679,5 +694,305 @@ async fn the_orders_dashboard_shows_capacity_limits_in_mw(pool: PgPool) {
     assert_eq!(
         decision.get::<Option<String>, _>("limit").as_deref(),
         Some("250.0000 MW")
+    );
+}
+
+/// Two test runs of two model versions and one from before versions were
+/// recorded (NEX-365).
+async fn seed_versioned_test_runs(pool: &PgPool) {
+    let first = seed_test_run(pool).await;
+    sqlx::query("UPDATE test_runs SET agent_version = 'v1', input_version = 1, created_at = now() - interval '3 hours' WHERE id = $1")
+        .bind(first)
+        .execute(pool)
+        .await
+        .expect("version of the first run");
+    let second = seed_test_run(pool).await;
+    sqlx::query("UPDATE test_runs SET agent_version = 'v2', input_version = 1, created_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(second)
+        .execute(pool)
+        .await
+        .expect("version of the second run");
+    sqlx::query("UPDATE test_trades SET pnl_pct = -1.0 WHERE test_run_id = $1")
+        .bind(second)
+        .execute(pool)
+        .await
+        .expect("a losing trade");
+    seed_test_run(pool).await;
+    let failed = seed_test_run(pool).await;
+    sqlx::query("UPDATE test_runs SET input_version = 1, created_at = now() - interval '4 hours' WHERE id = $1")
+        .bind(failed)
+        .execute(pool)
+        .await
+        .expect("a run whose Job uploaded no kernel");
+}
+
+#[sqlx::test]
+async fn the_tests_dashboard_splits_and_filters_by_model_version(pool: PgPool) {
+    seed_versioned_test_runs(&pool).await;
+    let dash = dashboard(TESTS);
+    let all = queries(&dash);
+    let (_, variable) = all
+        .iter()
+        .find(|(title, _)| title == "variable \"model_version\"")
+        .expect("a model_version variable");
+    let versions: Vec<String> = sqlx::query_scalar(&plain(variable, 0))
+        .fetch_all(&pool)
+        .await
+        .expect("versions");
+    assert_eq!(
+        versions,
+        ["unknown", "v2", "v1", "no upload"],
+        "newest first; a current run without an uploaded kernel is not unknown"
+    );
+
+    let (_, split) = all
+        .iter()
+        .find(|(title, _)| title == "Results by model version")
+        .expect("the split panel");
+    let rows = sqlx::query(&plain(split, 0))
+        .fetch_all(&pool)
+        .await
+        .expect("split");
+    let by_version: Vec<(String, i64, i64, Option<rust_decimal::Decimal>)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.get("model_version"),
+                r.get("runs"),
+                r.get("trades"),
+                r.get("mean_pct"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by_version,
+        [
+            ("unknown".to_owned(), 1, 1, Some("2.000".parse().unwrap())),
+            ("v2".to_owned(), 1, 1, Some("-1.000".parse().unwrap())),
+            ("v1".to_owned(), 1, 1, Some("2.000".parse().unwrap())),
+            ("no upload".to_owned(), 1, 1, Some("2.000".parse().unwrap())),
+        ]
+    );
+
+    for (title, sql) in &all {
+        sqlx::query(&plain_for(sql, 0, "'v1'"))
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{title}: {e}\n{sql}"));
+        if title.starts_with("variable") {
+            continue;
+        }
+        let filtered = sqlx::query(&plain_for(sql, 0, "'v1'"))
+            .fetch_all(&pool)
+            .await
+            .expect("filtered");
+        let unfiltered = sqlx::query(&plain(sql, 0))
+            .fetch_all(&pool)
+            .await
+            .expect("unfiltered");
+        if sql.contains("$model_version") {
+            assert!(
+                filtered.len() <= unfiltered.len(),
+                "{title} shows more rows for one version than for all"
+            );
+        }
+    }
+    let (_, runs) = all
+        .iter()
+        .find(|(title, _)| title == "Test runs")
+        .expect("the runs table");
+    let one: Vec<String> = sqlx::query(&plain_for(runs, 0, "'v1'"))
+        .fetch_all(&pool)
+        .await
+        .expect("runs")
+        .iter()
+        .map(|r| r.get("model_version"))
+        .collect();
+    assert_eq!(one, ["v1"]);
+    let (_, test_ids) = all
+        .iter()
+        .find(|(title, _)| title == "variable \"test_id\"")
+        .expect("the test_id variable");
+    let ids: Vec<String> = sqlx::query_scalar(&plain_for(test_ids, 0, "'v2', 'unknown'"))
+        .fetch_all(&pool)
+        .await
+        .expect("ids");
+    assert_eq!(
+        ids.len(),
+        2,
+        "the run detail lists only the selected versions"
+    );
+}
+
+#[test]
+fn every_panel_of_the_two_result_dashboards_follows_the_model_version() {
+    for (name, template) in [("Analyst results", RESULTS), ("Analyst tests", TESTS)] {
+        let dash = dashboard(template);
+        let variables: Vec<&str> = dash["templating"]["list"]
+            .as_array()
+            .expect("variables")
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert!(variables.contains(&"model_version"), "{name}");
+        for (title, sql) in queries(&dash) {
+            if title.starts_with("variable") {
+                continue;
+            }
+            let detail = sql.contains("${test_id:sqlstring}");
+            assert!(
+                detail || sql.contains("IN ($model_version)"),
+                "{name}: {title} does not filter on the model version:\n{sql}"
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrations = "../signal/migrations")]
+async fn the_results_dashboard_splits_and_filters_by_model_version(pool: PgPool) {
+    for (news_id, agent, input, decided) in [
+        ("old", None, None, 4),
+        ("v1-a", Some("v1"), Some(1), 3),
+        ("none", Some(""), Some(0), 2),
+        ("v2-a", Some("v2"), Some(1), 1),
+        ("v2-b", Some("v2"), Some(2), 1),
+    ] {
+        sqlx::query(
+            "INSERT INTO analyst_decisions (news_id, ticker, exchange_mic, lang, published_at, received_at, \
+                                            decided_at, decision, reason, agent_version, input_version) \
+             VALUES ($1, 'AAA', 'XSTO', 'en', now() - make_interval(hours => $2), now() - make_interval(hours => $2), \
+                     now() - make_interval(hours => $2), CASE WHEN $1 = 'none' THEN 'skipped_no_kernel' ELSE 'buy' END, 'r', $3, $4)",
+        )
+        .bind(news_id)
+        .bind(decided)
+        .bind(agent)
+        .bind(input)
+        .execute(&pool)
+        .await
+        .expect("decision");
+    }
+    for (id, news_id, decision, pnl) in [
+        (1_i64, "old", "buy", "1.0"),
+        (2, "v1-a", "buy", "2.0"),
+        (3, "v2-a", "buy", "-1.0"),
+        (4, "v2-b", "buy", "3.0"),
+        (5, "none", "skipped_no_kernel", "0.5"),
+        (6, "no-decision-yet", "buy", "4.0"),
+    ] {
+        sqlx::query(
+            "INSERT INTO simulated_trades (trade_id, news_id, ticker, exchange_mic, decision, shadow, published_at, \
+                                           hold_minutes, entry_at, entry_ask, exit_at, exit_bid, pnl_pct, status, version) \
+             VALUES ($1, $2, 'AAA', 'XSTO', $3, $3 <> 'buy', now() - interval '1 hour', 30, now() - interval '50 minutes', \
+                     100, now() - interval '20 minutes', 101, $4::numeric, 'closed', 3)",
+        )
+        .bind(id)
+        .bind(news_id)
+        .bind(decision)
+        .bind(pnl)
+        .execute(&pool)
+        .await
+        .expect("trade");
+    }
+    let dash = dashboard(RESULTS);
+    let all = queries(&dash);
+    for (title, sql) in &all {
+        sqlx::query(&plain(sql, 0))
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{title}: {e}\n{sql}"));
+    }
+    let find = |name: &str| {
+        all.iter()
+            .find(|(title, _)| title == name)
+            .map(|(_, sql)| sql.clone())
+            .unwrap_or_else(|| panic!("no panel {name}"))
+    };
+    let versions: Vec<String> = sqlx::query_scalar(&plain(&find("variable \"model_version\""), 0))
+        .fetch_all(&pool)
+        .await
+        .expect("versions");
+    assert_eq!(
+        versions,
+        ["v2", "no kernel", "v1", "unknown"],
+        "newest first"
+    );
+
+    let split = sqlx::query(&plain(&find("Results by model version"), 0))
+        .fetch_all(&pool)
+        .await
+        .expect("split");
+    let mut by_version: Vec<(
+        String,
+        i64,
+        Option<rust_decimal::Decimal>,
+        Option<rust_decimal::Decimal>,
+    )> = split
+        .iter()
+        .map(|r| {
+            (
+                r.get("model_version"),
+                r.get("trades"),
+                r.get("hit_rate"),
+                r.get("mean_pnl_pct"),
+            )
+        })
+        .collect();
+    by_version.sort();
+    assert_eq!(
+        by_version,
+        [
+            (
+                "unknown".to_owned(),
+                2,
+                Some("100.0".parse().unwrap()),
+                Some("2.5000".parse().unwrap())
+            ),
+            (
+                "v1".to_owned(),
+                1,
+                Some("100.0".parse().unwrap()),
+                Some("2.0000".parse().unwrap())
+            ),
+            (
+                "v2".to_owned(),
+                2,
+                Some("50.0".parse().unwrap()),
+                Some("1.0000".parse().unwrap())
+            ),
+        ],
+        "old rows and a trade whose decision is not stored are unknown"
+    );
+
+    let trades = |versions: &'static str| {
+        let sql = plain_for(&find("Trades (closed, bought)"), 0, versions);
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(&sql)
+                .fetch_one(&pool)
+                .await
+                .expect("trades")
+        }
+    };
+    assert_eq!(
+        trades("'__all__'").await,
+        5,
+        "All includes the unknown rows"
+    );
+    assert_eq!(trades("'v2'").await, 2);
+    assert_eq!(trades("'v1', 'unknown'").await, 3);
+    let reports: i64 = sqlx::query(&plain_for(
+        &find("Reports per week by outcome"),
+        0,
+        "'no kernel'",
+    ))
+    .fetch_all(&pool)
+    .await
+    .expect("coverage")
+    .iter()
+    .map(|r| r.get::<i64, _>("reports"))
+    .sum();
+    assert_eq!(
+        reports, 1,
+        "the coverage follows the selection, shadow decisions too"
     );
 }

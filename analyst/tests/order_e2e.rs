@@ -622,6 +622,19 @@ async fn recorded_announcements_are_decided_stored_and_traded_to_the_close(pool:
         assert_eq!(of(news).pnl_pct, Some(dec("3.5062")), "{news}");
     }
 
+    wait_for("the report trade's exit", || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT status FROM sim_trades WHERE decision_id = $1")
+                .bind(report_decision)
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|status| status == "closed")
+        }
+    })
+    .await;
     let report_trade: (String, Option<Decimal>) =
         sqlx::query_as("SELECT status, pnl_pct FROM sim_trades WHERE decision_id = $1")
             .bind(report_decision)
