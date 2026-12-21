@@ -733,7 +733,7 @@ async fn the_tests_dashboard_splits_and_filters_by_model_version(pool: PgPool) {
         .fetch_all(&pool)
         .await
         .expect("versions");
-    assert_eq!(versions, ["unknown", "v2/i1", "v1/i1"], "newest first");
+    assert_eq!(versions, ["unknown", "v2", "v1"], "newest first");
 
     let (_, split) = all
         .iter()
@@ -758,20 +758,20 @@ async fn the_tests_dashboard_splits_and_filters_by_model_version(pool: PgPool) {
         by_version,
         [
             ("unknown".to_owned(), 1, 1, Some("2.000".parse().unwrap())),
-            ("v2/i1".to_owned(), 1, 1, Some("-1.000".parse().unwrap())),
-            ("v1/i1".to_owned(), 1, 1, Some("2.000".parse().unwrap())),
+            ("v2".to_owned(), 1, 1, Some("-1.000".parse().unwrap())),
+            ("v1".to_owned(), 1, 1, Some("2.000".parse().unwrap())),
         ]
     );
 
     for (title, sql) in &all {
-        sqlx::query(&plain_for(sql, 0, "'v1/i1'"))
+        sqlx::query(&plain_for(sql, 0, "'v1'"))
             .fetch_all(&pool)
             .await
             .unwrap_or_else(|e| panic!("{title}: {e}\n{sql}"));
         if title.starts_with("variable") {
             continue;
         }
-        let filtered = sqlx::query(&plain_for(sql, 0, "'v1/i1'"))
+        let filtered = sqlx::query(&plain_for(sql, 0, "'v1'"))
             .fetch_all(&pool)
             .await
             .expect("filtered");
@@ -790,19 +790,19 @@ async fn the_tests_dashboard_splits_and_filters_by_model_version(pool: PgPool) {
         .iter()
         .find(|(title, _)| title == "Test runs")
         .expect("the runs table");
-    let one: Vec<String> = sqlx::query(&plain_for(runs, 0, "'v1/i1'"))
+    let one: Vec<String> = sqlx::query(&plain_for(runs, 0, "'v1'"))
         .fetch_all(&pool)
         .await
         .expect("runs")
         .iter()
         .map(|r| r.get("model_version"))
         .collect();
-    assert_eq!(one, ["v1/i1"]);
+    assert_eq!(one, ["v1"]);
     let (_, test_ids) = all
         .iter()
         .find(|(title, _)| title == "variable \"test_id\"")
         .expect("the test_id variable");
-    let ids: Vec<String> = sqlx::query_scalar(&plain_for(test_ids, 0, "'v2/i1', 'unknown'"))
+    let ids: Vec<String> = sqlx::query_scalar(&plain_for(test_ids, 0, "'v2', 'unknown'"))
         .fetch_all(&pool)
         .await
         .expect("ids");
@@ -844,7 +844,7 @@ async fn the_results_dashboard_splits_and_filters_by_model_version(pool: PgPool)
         ("v1-a", Some("v1"), Some(1), 3),
         ("none", Some(""), Some(0), 2),
         ("v2-a", Some("v2"), Some(1), 1),
-        ("v2-b", Some("v2"), Some(1), 1),
+        ("v2-b", Some("v2"), Some(2), 1),
     ] {
         sqlx::query(
             "INSERT INTO analyst_decisions (news_id, ticker, exchange_mic, lang, published_at, received_at, \
@@ -902,7 +902,7 @@ async fn the_results_dashboard_splits_and_filters_by_model_version(pool: PgPool)
         .expect("versions");
     assert_eq!(
         versions,
-        ["v2/i1", "no kernel", "v1/i1", "unknown"],
+        ["v2", "no kernel", "v1", "unknown"],
         "newest first"
     );
 
@@ -937,13 +937,13 @@ async fn the_results_dashboard_splits_and_filters_by_model_version(pool: PgPool)
                 Some("2.5000".parse().unwrap())
             ),
             (
-                "v1/i1".to_owned(),
+                "v1".to_owned(),
                 1,
                 Some("100.0".parse().unwrap()),
                 Some("2.0000".parse().unwrap())
             ),
             (
-                "v2/i1".to_owned(),
+                "v2".to_owned(),
                 2,
                 Some("50.0".parse().unwrap()),
                 Some("1.0000".parse().unwrap())
@@ -967,8 +967,8 @@ async fn the_results_dashboard_splits_and_filters_by_model_version(pool: PgPool)
         5,
         "All includes the unknown rows"
     );
-    assert_eq!(trades("'v2/i1'").await, 2);
-    assert_eq!(trades("'v1/i1', 'unknown'").await, 3);
+    assert_eq!(trades("'v2'").await, 2);
+    assert_eq!(trades("'v1', 'unknown'").await, 3);
     let reports: i64 = sqlx::query(&plain_for(
         &find("Reports per week by outcome"),
         0,

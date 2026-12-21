@@ -209,7 +209,9 @@ fails when the input changes without a bump; bump the constant, then run
 
 Where it shows: `nexus analyst test list` (a `MODEL` column, `--model-version <v>` filters) and
 `nexus analyst test status <id>`; the `model_version` variable of "Analyst tests" (test runs only) and
-"Analyst results" (live decisions and trades only, from signal's `analyst_decisions`); a decision without a
+"Analyst results" (live decisions and trades only, from signal's `analyst_decisions`). The dashboards show
+only the `agent_version` part for now: the kernel input version rarely changes, so it would only split the
+same agent into several rows (add it back to their `CASE` expressions once it does). A decision without a
 kernel reads `no kernel`, and a row from before NEX-365 reads `unknown` (never backfilled; included under
 "All"). Order trading has no kernel and no model version.
 
