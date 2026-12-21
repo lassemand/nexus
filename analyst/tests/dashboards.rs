@@ -718,6 +718,12 @@ async fn seed_versioned_test_runs(pool: &PgPool) {
         .await
         .expect("a losing trade");
     seed_test_run(pool).await;
+    let failed = seed_test_run(pool).await;
+    sqlx::query("UPDATE test_runs SET input_version = 1, created_at = now() - interval '4 hours' WHERE id = $1")
+        .bind(failed)
+        .execute(pool)
+        .await
+        .expect("a run whose Job uploaded no kernel");
 }
 
 #[sqlx::test]
@@ -733,7 +739,11 @@ async fn the_tests_dashboard_splits_and_filters_by_model_version(pool: PgPool) {
         .fetch_all(&pool)
         .await
         .expect("versions");
-    assert_eq!(versions, ["unknown", "v2", "v1"], "newest first");
+    assert_eq!(
+        versions,
+        ["unknown", "v2", "v1", "no upload"],
+        "newest first; a current run without an uploaded kernel is not unknown"
+    );
 
     let (_, split) = all
         .iter()
@@ -760,6 +770,7 @@ async fn the_tests_dashboard_splits_and_filters_by_model_version(pool: PgPool) {
             ("unknown".to_owned(), 1, 1, Some("2.000".parse().unwrap())),
             ("v2".to_owned(), 1, 1, Some("-1.000".parse().unwrap())),
             ("v1".to_owned(), 1, 1, Some("2.000".parse().unwrap())),
+            ("no upload".to_owned(), 1, 1, Some("2.000".parse().unwrap())),
         ]
     );
 

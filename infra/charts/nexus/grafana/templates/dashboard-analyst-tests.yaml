@@ -81,8 +81,8 @@ data:
               "type": "grafana-postgresql-datasource",
               "uid": "analyst-postgres"
             },
-            "description": "The agent definition that wrote the test kernel, its agent_version (NEX-365; the kernel input version is left out while it rarely changes). unknown: a run from before model versions were recorded.",
-            "query": "SELECT model_version FROM (SELECT CASE WHEN test_runs.agent_version IS NULL THEN 'unknown' WHEN test_runs.agent_version = '' THEN 'no kernel' ELSE test_runs.agent_version END AS model_version, max(created_at) AS newest FROM test_runs GROUP BY 1) v ORDER BY newest DESC",
+            "description": "The agent definition that wrote the test kernel, its agent_version (NEX-365; the kernel input version is left out while it rarely changes). unknown: a run from before model versions were recorded; no upload: a run whose Job uploaded no kernel (still preparing, failed, aborted or rate limited).",
+            "query": "SELECT model_version FROM (SELECT CASE WHEN test_runs.agent_version IS NOT NULL THEN test_runs.agent_version WHEN test_runs.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END AS model_version, max(created_at) AS newest FROM test_runs GROUP BY 1) v ORDER BY newest DESC",
             "refresh": 2,
             "sort": 0,
             "multi": true,
@@ -98,7 +98,7 @@ data:
               ]
             },
             "allValue": "'__all__'",
-            "definition": "SELECT model_version FROM (SELECT CASE WHEN test_runs.agent_version IS NULL THEN 'unknown' WHEN test_runs.agent_version = '' THEN 'no kernel' ELSE test_runs.agent_version END AS model_version, max(created_at) AS newest FROM test_runs GROUP BY 1) v ORDER BY newest DESC"
+            "definition": "SELECT model_version FROM (SELECT CASE WHEN test_runs.agent_version IS NOT NULL THEN test_runs.agent_version WHEN test_runs.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END AS model_version, max(created_at) AS newest FROM test_runs GROUP BY 1) v ORDER BY newest DESC"
           },
           {
             "name": "test_id",
@@ -108,8 +108,8 @@ data:
               "type": "grafana-postgresql-datasource",
               "uid": "analyst-postgres"
             },
-            "query": "SELECT id::text FROM test_runs WHERE (CASE WHEN test_runs.agent_version IS NULL THEN 'unknown' WHEN test_runs.agent_version = '' THEN 'no kernel' ELSE test_runs.agent_version END IN ($model_version) OR '__all__' IN ($model_version)) ORDER BY id DESC LIMIT 200",
-            "definition": "SELECT id::text FROM test_runs WHERE (CASE WHEN test_runs.agent_version IS NULL THEN 'unknown' WHEN test_runs.agent_version = '' THEN 'no kernel' ELSE test_runs.agent_version END IN ($model_version) OR '__all__' IN ($model_version)) ORDER BY id DESC LIMIT 200",
+            "query": "SELECT id::text FROM test_runs WHERE (CASE WHEN test_runs.agent_version IS NOT NULL THEN test_runs.agent_version WHEN test_runs.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END IN ($model_version) OR '__all__' IN ($model_version)) ORDER BY id DESC LIMIT 200",
+            "definition": "SELECT id::text FROM test_runs WHERE (CASE WHEN test_runs.agent_version IS NOT NULL THEN test_runs.agent_version WHEN test_runs.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END IN ($model_version) OR '__all__' IN ($model_version)) ORDER BY id DESC LIMIT 200",
             "refresh": 2,
             "sort": 4,
             "multi": false,
@@ -173,7 +173,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT r.id AS test_id, r.created_at AS started, r.ticker || ':' || r.exchange_mic AS company, coalesce(r.title, r.report_kind || ' report') || coalesce(' (' || r.fiscal_period || ')', '') AS report, r.cutoff, CASE WHEN r.agent_version IS NULL THEN 'unknown' WHEN r.agent_version = '' THEN 'no kernel' ELSE r.agent_version END AS model_version, r.status, d.decision, CASE WHEN d.decision IS NULL THEN NULL WHEN d.decision = 'buy' THEN 'no' ELSE 'shadow' END AS kind, t.pnl_pct, jsonb_array_length(r.lookahead_flags) AS flagged_urls, extract(epoch FROM (coalesce(r.finished_at, now()) - r.created_at)) AS duration, left(r.error, 200) AS error FROM test_runs r LEFT JOIN test_decisions d ON d.test_run_id = r.id LEFT JOIN test_trades t ON t.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (CASE WHEN r.agent_version IS NULL THEN 'unknown' WHEN r.agent_version = '' THEN 'no kernel' ELSE r.agent_version END IN ($model_version) OR '__all__' IN ($model_version)) ORDER BY r.created_at DESC LIMIT 200"
+              "rawSql": "SELECT r.id AS test_id, r.created_at AS started, r.ticker || ':' || r.exchange_mic AS company, coalesce(r.title, r.report_kind || ' report') || coalesce(' (' || r.fiscal_period || ')', '') AS report, r.cutoff, CASE WHEN r.agent_version IS NOT NULL THEN r.agent_version WHEN r.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END AS model_version, r.status, d.decision, CASE WHEN d.decision IS NULL THEN NULL WHEN d.decision = 'buy' THEN 'no' ELSE 'shadow' END AS kind, t.pnl_pct, jsonb_array_length(r.lookahead_flags) AS flagged_urls, extract(epoch FROM (coalesce(r.finished_at, now()) - r.created_at)) AS duration, left(r.error, 200) AS error FROM test_runs r LEFT JOIN test_decisions d ON d.test_run_id = r.id LEFT JOIN test_trades t ON t.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (CASE WHEN r.agent_version IS NOT NULL THEN r.agent_version WHEN r.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END IN ($model_version) OR '__all__' IN ($model_version)) ORDER BY r.created_at DESC LIMIT 200"
             }
           ],
           "id": 3,
@@ -722,7 +722,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT x.model_version, count(*) AS runs, count(*) FILTER (WHERE x.status = 'rejected') AS rejected, count(x.decision) AS decided, count(*) FILTER (WHERE x.decision = 'buy' AND x.trade_status = 'closed' AND x.pnl_pct IS NOT NULL) AS trades, round(coalesce(avg((x.pnl_pct > 0)::int) FILTER (WHERE x.decision = 'buy' AND x.trade_status = 'closed' AND x.pnl_pct IS NOT NULL), 0) * 100, 1) AS hit_pct, round(avg(x.pnl_pct) FILTER (WHERE x.decision = 'buy' AND x.trade_status = 'closed' AND x.pnl_pct IS NOT NULL), 3) AS mean_pct, round((percentile_cont(0.5) WITHIN GROUP (ORDER BY x.pnl_pct) FILTER (WHERE x.decision = 'buy' AND x.trade_status = 'closed' AND x.pnl_pct IS NOT NULL))::numeric, 3) AS median_pct, max(x.created_at) AS last_run FROM (SELECT r.status, r.created_at, d.decision, t.status AS trade_status, t.pnl_pct, CASE WHEN r.agent_version IS NULL THEN 'unknown' WHEN r.agent_version = '' THEN 'no kernel' ELSE r.agent_version END AS model_version FROM test_runs r LEFT JOIN test_decisions d ON d.test_run_id = r.id LEFT JOIN test_trades t ON t.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company))) x WHERE (x.model_version IN ($model_version) OR '__all__' IN ($model_version)) GROUP BY x.model_version ORDER BY max(x.created_at) DESC, x.model_version"
+              "rawSql": "SELECT x.model_version, count(*) AS runs, count(*) FILTER (WHERE x.status = 'rejected') AS rejected, count(x.decision) AS decided, count(*) FILTER (WHERE x.decision = 'buy' AND x.trade_status = 'closed' AND x.pnl_pct IS NOT NULL) AS trades, round(coalesce(avg((x.pnl_pct > 0)::int) FILTER (WHERE x.decision = 'buy' AND x.trade_status = 'closed' AND x.pnl_pct IS NOT NULL), 0) * 100, 1) AS hit_pct, round(avg(x.pnl_pct) FILTER (WHERE x.decision = 'buy' AND x.trade_status = 'closed' AND x.pnl_pct IS NOT NULL), 3) AS mean_pct, round((percentile_cont(0.5) WITHIN GROUP (ORDER BY x.pnl_pct) FILTER (WHERE x.decision = 'buy' AND x.trade_status = 'closed' AND x.pnl_pct IS NOT NULL))::numeric, 3) AS median_pct, max(x.created_at) AS last_run FROM (SELECT r.status, r.created_at, d.decision, t.status AS trade_status, t.pnl_pct, CASE WHEN r.agent_version IS NOT NULL THEN r.agent_version WHEN r.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END AS model_version FROM test_runs r LEFT JOIN test_decisions d ON d.test_run_id = r.id LEFT JOIN test_trades t ON t.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company))) x WHERE (x.model_version IN ($model_version) OR '__all__' IN ($model_version)) GROUP BY x.model_version ORDER BY max(x.created_at) DESC, x.model_version"
             }
           ],
           "id": 17,
@@ -750,7 +750,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT d.decision, count(*) AS runs FROM test_runs r JOIN test_decisions d ON d.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (CASE WHEN r.agent_version IS NULL THEN 'unknown' WHEN r.agent_version = '' THEN 'no kernel' ELSE r.agent_version END IN ($model_version) OR '__all__' IN ($model_version)) GROUP BY 1 ORDER BY 2 DESC"
+              "rawSql": "SELECT d.decision, count(*) AS runs FROM test_runs r JOIN test_decisions d ON d.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (CASE WHEN r.agent_version IS NOT NULL THEN r.agent_version WHEN r.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END IN ($model_version) OR '__all__' IN ($model_version)) GROUP BY 1 ORDER BY 2 DESC"
             }
           ],
           "id": 13,
@@ -791,7 +791,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT t.decision, count(*) AS runs, round(avg(t.pnl_pct), 3) AS mean_pct, round(percentile_cont(0.5) WITHIN GROUP (ORDER BY t.pnl_pct)::numeric, 3) AS median_pct, round(100.0 * avg((t.pnl_pct > 0)::int), 1) AS hit_pct FROM test_runs r JOIN test_trades t ON t.test_run_id = r.id WHERE t.status = 'closed' AND t.pnl_pct IS NOT NULL AND $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (CASE WHEN r.agent_version IS NULL THEN 'unknown' WHEN r.agent_version = '' THEN 'no kernel' ELSE r.agent_version END IN ($model_version) OR '__all__' IN ($model_version)) GROUP BY 1 ORDER BY 1"
+              "rawSql": "SELECT t.decision, count(*) AS runs, round(avg(t.pnl_pct), 3) AS mean_pct, round(percentile_cont(0.5) WITHIN GROUP (ORDER BY t.pnl_pct)::numeric, 3) AS median_pct, round(100.0 * avg((t.pnl_pct > 0)::int), 1) AS hit_pct FROM test_runs r JOIN test_trades t ON t.test_run_id = r.id WHERE t.status = 'closed' AND t.pnl_pct IS NOT NULL AND $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (CASE WHEN r.agent_version IS NOT NULL THEN r.agent_version WHEN r.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END IN ($model_version) OR '__all__' IN ($model_version)) GROUP BY 1 ORDER BY 1"
             }
           ],
           "id": 14,
@@ -861,7 +861,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT x->>'key' AS metric, count(*) AS runs_as_primary, count(*) FILTER (WHERE x->>'effect' = 'supports_buy') AS supports_buy, round(avg(t.pnl_pct) FILTER (WHERE x->>'effect' = 'supports_buy' AND t.status = 'closed'), 3) AS mean_pnl_when_supports_buy FROM test_runs r JOIN test_decisions d ON d.test_run_id = r.id JOIN kernels k ON k.test_run_id = r.id CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(d.drivers) = 'array' THEN d.drivers ELSE '[]'::jsonb END) x LEFT JOIN test_trades t ON t.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(k.metadata->'kernel'->'metrics') = 'array' THEN k.metadata->'kernel'->'metrics' ELSE '[]'::jsonb END) m WHERE m->>'key' = x->>'key' AND m->>'role' = 'primary') AND (CASE WHEN r.agent_version IS NULL THEN 'unknown' WHEN r.agent_version = '' THEN 'no kernel' ELSE r.agent_version END IN ($model_version) OR '__all__' IN ($model_version)) GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 25"
+              "rawSql": "SELECT x->>'key' AS metric, count(*) AS runs_as_primary, count(*) FILTER (WHERE x->>'effect' = 'supports_buy') AS supports_buy, round(avg(t.pnl_pct) FILTER (WHERE x->>'effect' = 'supports_buy' AND t.status = 'closed'), 3) AS mean_pnl_when_supports_buy FROM test_runs r JOIN test_decisions d ON d.test_run_id = r.id JOIN kernels k ON k.test_run_id = r.id CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(d.drivers) = 'array' THEN d.drivers ELSE '[]'::jsonb END) x LEFT JOIN test_trades t ON t.test_run_id = r.id WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(k.metadata->'kernel'->'metrics') = 'array' THEN k.metadata->'kernel'->'metrics' ELSE '[]'::jsonb END) m WHERE m->>'key' = x->>'key' AND m->>'role' = 'primary') AND (CASE WHEN r.agent_version IS NOT NULL THEN r.agent_version WHEN r.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END IN ($model_version) OR '__all__' IN ($model_version)) GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 25"
             }
           ],
           "id": 15,
@@ -907,7 +907,7 @@ data:
               "format": "table",
               "rawQuery": true,
               "editorMode": "code",
-              "rawSql": "SELECT c AS failed_check, count(*) AS runs FROM (SELECT DISTINCT pr.id, f->>'check' AS c FROM prep_runs pr JOIN test_runs r ON r.id = pr.test_run_id, jsonb_array_elements(CASE WHEN jsonb_typeof(pr.checks->'failures') = 'array' THEN pr.checks->'failures' ELSE '[]'::jsonb END) f WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (CASE WHEN r.agent_version IS NULL THEN 'unknown' WHEN r.agent_version = '' THEN 'no kernel' ELSE r.agent_version END IN ($model_version) OR '__all__' IN ($model_version))) x WHERE c IS NOT NULL GROUP BY c ORDER BY runs DESC"
+              "rawSql": "SELECT c AS failed_check, count(*) AS runs FROM (SELECT DISTINCT pr.id, f->>'check' AS c FROM prep_runs pr JOIN test_runs r ON r.id = pr.test_run_id, jsonb_array_elements(CASE WHEN jsonb_typeof(pr.checks->'failures') = 'array' THEN pr.checks->'failures' ELSE '[]'::jsonb END) f WHERE $__timeFilter(r.created_at) AND (r.ticker || ':' || r.exchange_mic IN ($company) OR '__all__' IN ($company)) AND (CASE WHEN r.agent_version IS NOT NULL THEN r.agent_version WHEN r.input_version IS NOT NULL THEN 'no upload' ELSE 'unknown' END IN ($model_version) OR '__all__' IN ($model_version))) x WHERE c IS NOT NULL GROUP BY c ORDER BY runs DESC"
             }
           ],
           "id": 16,
