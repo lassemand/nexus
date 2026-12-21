@@ -137,6 +137,8 @@ struct Upload {
     kernel: Value,
     #[serde(default)]
     fixtures: Vec<UploadedFixture>,
+    #[serde(default)]
+    agent_version: Option<Value>,
 }
 
 async fn post_kernel(State(state): State<ApiState>, headers: HeaderMap, body: Body) -> Response {
@@ -274,6 +276,9 @@ async fn accept_or_reject(
     };
     let accepted = validation.accepted() && kernel.is_some();
     let summary = validation.summary();
+    let agent_version = crate::kernel_input::agent_version_of(
+        upload.agent_version.as_ref().and_then(Value::as_str),
+    );
     let record = crate::run_record::with_output(
         record,
         wasm.len(),
@@ -301,6 +306,7 @@ async fn accept_or_reject(
         accepted,
         rejection_reason: (!accepted).then(|| summary.clone()),
         created_at: state.clock.now(),
+        agent_version: agent_version.clone(),
     };
     let (result, detail) = if accepted {
         (RunResult::Succeeded, None)
@@ -316,6 +322,7 @@ async fn accept_or_reject(
             if target_id.is_some() {
                 metrics::prep_run_stats(closed.image.as_deref(), result.outcome(), &record.stats);
             }
+            let kernel = kernel.map(|kernel| kernel.with_agent_version(agent_version));
             respond_stored(
                 state,
                 run_id,

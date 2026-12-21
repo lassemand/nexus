@@ -527,11 +527,17 @@ enum AnalystTestAction {
         no_follow: bool,
     },
 
-    /// List recent runs: company, report, decision, pnl_pct and status.
+    /// List recent runs: company, report, model version, decision, pnl_pct
+    /// and status.
     List {
         /// How many runs (newest first, at most 100).
         #[arg(long, default_value_t = 20)]
         limit: i64,
+
+        /// Only runs of this model version, as the list shows it
+        /// (`<agent_version>/i<input_version>`, or `unknown`).
+        #[arg(long)]
+        model_version: Option<String>,
     },
 }
 
@@ -1234,9 +1240,13 @@ async fn cmd_analyst_test(test: AnalystTest) -> Result<()> {
         (Some(AnalystTestAction::Status { id, no_follow }), _) => {
             analyst_test::status(&api, id, !no_follow, POLL_INTERVAL, &mut out, stop).await
         }
-        (Some(AnalystTestAction::List { limit }), _) => {
-            analyst_test::list(&api, limit, &mut out).await
-        }
+        (
+            Some(AnalystTestAction::List {
+                limit,
+                model_version,
+            }),
+            _,
+        ) => analyst_test::list(&api, limit, model_version.as_deref(), &mut out).await,
         (None, Some((ticker, mic))) => {
             analyst_test::start(
                 &api,
@@ -1928,7 +1938,28 @@ mod tests {
         };
         assert!(matches!(
             t.action,
-            Some(AnalystTestAction::List { limit: 5 })
+            Some(AnalystTestAction::List {
+                limit: 5,
+                model_version: None
+            })
+        ));
+        let Commands::Analyst {
+            action: AnalystAction::Test(t),
+        } = parse(&[
+            "analyst",
+            "test",
+            "list",
+            "--model-version",
+            "2026-12-20.a1b2c3d/i1",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not an analyst test")
+        };
+        assert!(matches!(
+            t.action,
+            Some(AnalystTestAction::List { model_version: Some(ref v), .. }) if v == "2026-12-20.a1b2c3d/i1"
         ));
         assert!(parse(&["analyst", "test"]).is_err());
     }

@@ -172,6 +172,13 @@ RUN set -eux; \
 ENV DISABLE_AUTOUPDATER=1
 ENV CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}
 
+# The agent definition this image's kernels are written from (NEX-365), from
+# scripts/release/analyst-agent-version.sh; the entrypoint sends it with every
+# upload. Declared last, so a new value rebuilds no earlier layer. A build
+# without it sends `unknown`.
+ARG AGENT_VERSION=unknown
+ENV ANALYST_AGENT_VERSION=${AGENT_VERSION}
+
 RUN mkdir -p /work && chown 1000:1000 /work
 USER prep
 WORKDIR /work

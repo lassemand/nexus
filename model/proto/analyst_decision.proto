@@ -34,6 +34,12 @@ message AnalystDecision {
   // The analyst's report target and kernel; 0 when there is none.
   int64 target_id      = 15;
   int64 kernel_id      = 16;
+  // The model version of the kernel that ran (NEX-365): the prep image's agent
+  // definition, "unknown" for a kernel from an older image, and the analyst's
+  // KERNEL_INPUT_VERSION. "" and 0 when no kernel ran, and on events from an
+  // analyst older than these fields.
+  string agent_version = 17;
+  int32 input_version  = 18;
 }
 
 // One metric a kernel found. Values are exact decimal strings; "" means absent.

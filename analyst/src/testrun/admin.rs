@@ -10,7 +10,8 @@
 //!   company is unknown or has no released report; 409 with the running test
 //!   id when `TEST_MAX_CONCURRENT` runs are active.
 //! * `GET /tests/<id>`: the run's status and result.
-//! * `GET /tests?limit=`: the latest runs.
+//! * `GET /tests?limit=&model_version=`: the latest runs, only those of one
+//!   model version when given.
 
 use std::sync::Arc;
 
@@ -47,6 +48,7 @@ struct StartBody {
 #[derive(Deserialize)]
 struct ListParams {
     limit: Option<i64>,
+    model_version: Option<String>,
 }
 
 fn failure(status: StatusCode, body: Value) -> Response {
@@ -103,7 +105,12 @@ async fn show(State(tests): State<Arc<TestRuns>>, Path(id): Path<i64>) -> Respon
 
 async fn list(State(tests): State<Arc<TestRuns>>, Query(params): Query<ListParams>) -> Response {
     let limit = params.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    match tests.list(limit).await {
+    let model_version = params
+        .model_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    match tests.list(limit, model_version).await {
         Ok(runs) => (StatusCode::OK, Json(json!({"tests": runs}))).into_response(),
         Err(error) => database_error(&error),
     }

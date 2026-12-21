@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use analyst::api::ApiState;
+use analyst::kernel_input::KERNEL_INPUT_VERSION;
 use analyst::launcher::{JOB_TTL, PREP_SECRET};
 use analyst::testrun::bars::Bar;
 use analyst::{
@@ -932,6 +933,70 @@ async fn a_run_goes_from_a_request_to_a_stored_trade_and_nothing_is_live(pool: P
         ),
         (1, 1, 6)
     );
+}
+
+#[sqlx::test]
+async fn a_test_run_records_its_model_version_and_the_list_filters_by_it(pool: PgPool) {
+    let lab = Lab::start(pool, Ok(good_bars()), 1).await;
+    lab.history().await;
+    lab.reports
+        .texts
+        .lock()
+        .expect("lock")
+        .insert("target".into(), OWN_TEXT.to_owned());
+    let id = lab.start_run().await;
+    let (_, queued) = lab.get_admin(&format!("/tests/{id}")).await;
+    assert_eq!(queued["input_version"], KERNEL_INPUT_VERSION);
+    lab.tests.tick().await;
+    let mut body = upload(kernel_json("2026-11-01"));
+    body["agent_version"] = json!("2026-12-20.a1b2c3d");
+    let (status, answer) = lab.post_upload(&lab.token(), &body).await;
+    assert_eq!(status, 201, "{answer}");
+    lab.tests.tick().await;
+
+    let version = format!("2026-12-20.a1b2c3d/i{KERNEL_INPUT_VERSION}");
+    let (_, run) = lab.get_admin(&format!("/tests/{id}")).await;
+    assert_eq!(run["status"], "done", "{run}");
+    assert_eq!(run["model_version"], version.as_str());
+    assert_eq!(run["agent_version"], "2026-12-20.a1b2c3d");
+    let stored: Option<i32> =
+        sqlx::query_scalar("SELECT input_version FROM test_decisions WHERE test_run_id = $1")
+            .bind(id)
+            .fetch_one(&lab.w.analyst)
+            .await
+            .expect("decision");
+    assert_eq!(stored, Some(KERNEL_INPUT_VERSION));
+
+    sqlx::query(
+        "INSERT INTO test_runs (ticker, exchange_mic, news_id, lang, report_kind, published_at, \
+                                cutoff, created_at, status) \
+         VALUES ('BBB', 'XSTO', 'old', 'en', 'interim', now(), now(), now(), 'done')",
+    )
+    .execute(&lab.w.analyst)
+    .await
+    .expect("a run from before model versions");
+
+    let (_, all) = lab.get_admin("/tests").await;
+    let versions: Vec<&str> = all["tests"]
+        .as_array()
+        .expect("tests")
+        .iter()
+        .map(|t| t["model_version"].as_str().expect("a model version"))
+        .collect();
+    assert_eq!(versions, ["unknown", version.as_str()]);
+
+    let path = format!("/tests?model_version={}", version.replace('/', "%2F"));
+    let (_, only) = lab.get_admin(&path).await;
+    let ids: Vec<i64> = only["tests"]
+        .as_array()
+        .expect("tests")
+        .iter()
+        .map(|t| t["test_id"].as_i64().expect("id"))
+        .collect();
+    assert_eq!(ids, [id]);
+    let (_, unknown) = lab.get_admin("/tests?model_version=unknown").await;
+    assert_eq!(unknown["tests"].as_array().map(Vec::len), Some(1));
+    assert_eq!(unknown["tests"][0]["ticker"], "BBB");
 }
 
 #[sqlx::test]

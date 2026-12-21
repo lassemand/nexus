@@ -105,13 +105,20 @@ pub async fn preload(
     for stored in store.accepted_kernels_to_load().await? {
         let runtime = Arc::clone(runtime);
         let (kernel_id, target_id) = (stored.kernel_id, stored.target_id);
+        let agent_version = stored
+            .agent_version
+            .clone()
+            .unwrap_or_else(|| crate::kernel_input::UNKNOWN_AGENT_VERSION.to_owned());
         let loaded = tokio::task::spawn_blocking(move || {
             runtime.load(u64::try_from(stored.kernel_id).unwrap_or(0), &stored.wasm)
         })
         .await;
         match loaded {
             Ok(Ok(kernel)) => {
-                registry.insert(target_id, Arc::new(kernel));
+                registry.insert(
+                    target_id,
+                    Arc::new(kernel.with_agent_version(agent_version)),
+                );
                 report.loaded += 1;
             }
             Ok(Err(error)) => {
@@ -141,6 +148,9 @@ pub struct StoredKernel {
     pub target_id: i64,
     /// The WASM module.
     pub wasm: Vec<u8>,
+    /// The agent definition it was written from; `None` for a kernel stored
+    /// before NEX-365.
+    pub agent_version: Option<String>,
 }
 
 impl Store {
@@ -148,7 +158,7 @@ impl Store {
     /// skipped or cancelled.
     pub async fn accepted_kernels_to_load(&self) -> Result<Vec<StoredKernel>, sqlx::Error> {
         sqlx::query_as(
-            "SELECT k.id AS kernel_id, k.target_id, k.wasm
+            "SELECT k.id AS kernel_id, k.target_id, k.wasm, k.agent_version
              FROM kernels k JOIN report_targets t ON t.id = k.target_id
              WHERE k.status = 'accepted' AND t.status IN ('waiting', 'preparing', 'ready', 'failed')
              ORDER BY k.id",

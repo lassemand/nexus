@@ -131,6 +131,15 @@ pub struct NewDecision {
     pub error: Option<String>,
     /// The trace the decision was made in (32 lowercase hex).
     pub trace_id: Option<String>,
+    /// The agent definition of the kernel ([`LoadedKernel::agent_version`]);
+    /// empty when no kernel was used.
+    ///
+    /// [`LoadedKernel::agent_version`]: crate::LoadedKernel::agent_version
+    pub agent_version: String,
+    /// [`KERNEL_INPUT_VERSION`] when a kernel was used, else 0.
+    ///
+    /// [`KERNEL_INPUT_VERSION`]: crate::kernel_input::KERNEL_INPUT_VERSION
+    pub input_version: i32,
 }
 
 impl NewDecision {
@@ -166,6 +175,8 @@ impl NewDecision {
             trace_id: self.trace_id.clone().unwrap_or_default(),
             target_id: self.target_id.unwrap_or(0),
             kernel_id: self.kernel_id.unwrap_or(0),
+            agent_version: self.agent_version.clone(),
+            input_version: self.input_version,
         }
     }
 }
@@ -209,9 +220,18 @@ pub struct StoredDecision {
     pub error: Option<String>,
     /// The trace the decision was made in.
     pub trace_id: Option<String>,
+    /// The kernel's agent definition; empty without a kernel, `None` before NEX-365.
+    pub agent_version: Option<String>,
+    /// The kernel input version; 0 without a kernel, `None` before NEX-365.
+    pub input_version: Option<i32>,
 }
 
 impl StoredDecision {
+    /// The model version, as the dashboards show it.
+    pub fn model_version(&self) -> String {
+        crate::kernel_input::model_version(self.agent_version.as_deref(), self.input_version)
+    }
+
     /// The decision, parsed.
     pub fn kind(&self) -> Result<DecisionKind, String> {
         self.decision.parse()
@@ -235,7 +255,7 @@ pub enum Recorded {
 
 const DECISION_COLUMNS: &str = "id, target_id, kernel_id, news_id, ticker, exchange_mic, lang, \
      fiscal_period, published_at, received_at, decided_at, decision, reason, metrics, drivers, \
-     kernel_micros, error, trace_id";
+     kernel_micros, error, trace_id, agent_version, input_version";
 
 /// Releases of one company this close in time are language versions of the same
 /// report, for a report that has no target to tell them apart by.
@@ -274,8 +294,8 @@ impl Store {
         let inserted: Option<(i64,)> = sqlx::query_as(
             "INSERT INTO decisions (target_id, kernel_id, news_id, ticker, exchange_mic, lang, fiscal_period,
                  published_at, received_at, decided_at, decision, reason, metrics, kernel_micros, error, trace_id,
-                 drivers)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+                 drivers, agent_version, input_version)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
              ON CONFLICT (news_id) DO NOTHING
              RETURNING id",
         )
@@ -296,6 +316,8 @@ impl Store {
         .bind(&new.error)
         .bind(&new.trace_id)
         .bind(Json(&new.drivers))
+        .bind(&new.agent_version)
+        .bind(new.input_version)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((id,)) = inserted else {

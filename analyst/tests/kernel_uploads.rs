@@ -360,6 +360,60 @@ async fn an_accepted_kernel_is_stored_loaded_and_supersedes_the_previous_one(poo
     assert_eq!(api.kernels().await.len(), 2);
 }
 
+async fn agent_version_of(api: &Api, kernel_id: i64) -> Option<String> {
+    sqlx::query_scalar("SELECT agent_version FROM kernels WHERE id = $1")
+        .bind(kernel_id)
+        .fetch_one(&api.world.analyst)
+        .await
+        .expect("kernel row")
+}
+
+#[sqlx::test]
+async fn an_upload_stores_its_agent_version_and_the_registry_keeps_it(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let mut body = upload(kernel_json("12.5"));
+    body["agent_version"] = json!("2026-12-20.a1b2c3d");
+    let (status, response) = api.post_json(&body).await;
+    assert_eq!(status, 201, "{response}");
+    let id = response["kernel_id"].as_i64().expect("kernel id");
+    assert_eq!(
+        agent_version_of(&api, id).await.as_deref(),
+        Some("2026-12-20.a1b2c3d")
+    );
+    let loaded = api.registry.get(api.target_id).expect("in the registry");
+    assert_eq!(loaded.agent_version(), "2026-12-20.a1b2c3d");
+}
+
+#[sqlx::test]
+async fn an_upload_without_an_agent_version_is_accepted_as_unknown(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let mut body = upload(kernel_json("12.5"));
+    body["agent_version"] = json!(42);
+    let (status, response) = api.post_json(&body).await;
+    assert_eq!(
+        status, 201,
+        "a value that is not a version never rejects: {response}"
+    );
+    let id = response["kernel_id"].as_i64().expect("kernel id");
+    assert_eq!(agent_version_of(&api, id).await.as_deref(), Some("unknown"));
+}
+
+#[sqlx::test]
+async fn an_older_prep_images_upload_has_no_agent_version_and_is_unknown(pool: PgPool) {
+    let api = Api::start(pool).await;
+    let (status, response) = api.post_json(&upload(kernel_json("12.5"))).await;
+    assert_eq!(status, 201, "{response}");
+    let id = response["kernel_id"].as_i64().expect("kernel id");
+    assert_eq!(agent_version_of(&api, id).await.as_deref(), Some("unknown"));
+    assert_eq!(
+        api.registry
+            .get(api.target_id)
+            .expect("in the registry")
+            .agent_version(),
+        "unknown"
+    );
+}
+
 #[sqlx::test]
 async fn a_rejected_kernel_is_kept_with_its_failures_and_the_target_retries(pool: PgPool) {
     let api = Api::start(pool).await;

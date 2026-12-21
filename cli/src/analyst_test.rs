@@ -46,8 +46,12 @@ pub trait Api {
     fn start(&self, ticker: &str, mic: &str) -> impl Future<Output = Result<i64, StartError>>;
     /// One run, or `None` when the id is unknown.
     fn show(&self, id: i64) -> impl Future<Output = Result<Option<Value>>>;
-    /// The latest runs, newest first.
-    fn list(&self, limit: i64) -> impl Future<Output = Result<Vec<Value>>>;
+    /// The latest runs, newest first; only those of `model_version` when given.
+    fn list(
+        &self,
+        limit: i64,
+        model_version: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<Value>>>;
 }
 
 /// The admin API over HTTP.
@@ -117,11 +121,15 @@ impl Api for HttpApi {
         }
     }
 
-    async fn list(&self, limit: i64) -> Result<Vec<Value>> {
+    async fn list(&self, limit: i64, model_version: Option<&str>) -> Result<Vec<Value>> {
+        let mut query = vec![("limit", limit.to_string())];
+        if let Some(version) = model_version {
+            query.push(("model_version", version.to_owned()));
+        }
         let response = self
             .client
             .get(format!("{}/tests", self.base))
-            .query(&[("limit", limit)])
+            .query(&query)
             .send()
             .await
             .map_err(|e| anyhow!(unreachable_error(&e)))?;
@@ -492,13 +500,18 @@ pub async fn status<A: Api>(
     follow_and_report(api, id, interval, out, stop).await
 }
 
-/// `nexus analyst test list`.
+/// `nexus analyst test list [--model-version <v>]`.
 ///
 /// # Errors
 ///
 /// An unreachable analyst.
-pub async fn list<A: Api>(api: &A, limit: i64, out: &mut Output<'_>) -> Result<Outcome> {
-    let runs = api.list(limit).await?;
+pub async fn list<A: Api>(
+    api: &A,
+    limit: i64,
+    model_version: Option<&str>,
+    out: &mut Output<'_>,
+) -> Result<Outcome> {
+    let runs = api.list(limit, model_version).await?;
     if out.json {
         writeln!(
             out.result,
@@ -516,7 +529,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn run(status: &str, times: Value) -> Value {
@@ -560,7 +573,7 @@ mod tests {
                 shows.front().cloned()
             })
         }
-        async fn list(&self, _: i64) -> Result<Vec<Value>> {
+        async fn list(&self, _: i64, _: Option<&str>) -> Result<Vec<Value>> {
             Ok(vec![run("done", json!({}))])
         }
     }
@@ -667,7 +680,7 @@ mod tests {
         async fn show(&self, _: i64) -> Result<Option<Value>> {
             Err(anyhow!("the analyst is unreachable (connection lost)"))
         }
-        async fn list(&self, _: i64) -> Result<Vec<Value>> {
+        async fn list(&self, _: i64, _: Option<&str>) -> Result<Vec<Value>> {
             Ok(vec![])
         }
     }
@@ -784,7 +797,7 @@ mod tests {
             progress: &mut progress,
             result: &mut result,
         };
-        list(&api, 5, &mut out).await.unwrap();
+        list(&api, 5, None, &mut out).await.unwrap();
         let parsed: Value = serde_json::from_slice(&result).unwrap();
         assert_eq!(parsed["tests"].as_array().unwrap().len(), 1);
 
@@ -873,6 +886,12 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/tests"))
+            .and(query_param("model_version", "2026-12-20.a1b2c3d/i1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tests": []})))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/tests"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!({"tests": [{"test_id": 1}]})),
             )
@@ -884,7 +903,12 @@ mod tests {
             Err(StartError::Busy(4))
         ));
         assert!(api.show(99).await.unwrap().is_none());
-        assert_eq!(api.list(5).await.unwrap().len(), 1);
+        assert_eq!(api.list(5, None).await.unwrap().len(), 1);
+        assert!(api
+            .list(5, Some("2026-12-20.a1b2c3d/i1"))
+            .await
+            .unwrap()
+            .is_empty());
 
         server.reset().await;
         Mock::given(method("POST"))

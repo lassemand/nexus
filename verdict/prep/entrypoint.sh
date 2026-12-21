@@ -11,6 +11,8 @@
 #   PREP_UPLOAD_URL     where to POST the result
 #   PREP_UPLOAD_TOKEN   bearer token for that POST
 #   PREP_INPUT          the JSON document described in verdict/prep/README.md
+# Set by the image: ANALYST_AGENT_VERSION, the agent definition the kernel is
+# written from (NEX-365), sent as the upload's agent_version.
 # Optional: PREP_MAX_TURNS (80), PREP_MAX_BUDGET_USD (15), PREP_MODEL (opus),
 # MFN_BASE (https://mfn.se), CLAUDE_BIN (claude), CGROUP_DIR (/sys/fs/cgroup),
 # PREP_TRANSCRIPT_MAX_BYTES (8388608).
@@ -327,7 +329,9 @@ jq -n -c \
   --slurpfile summary "$WORK/claude-result.json" \
   --slurpfile stats "$WORK/stats.json" \
   --slurpfile transcript "$WORK/transcript.json" \
+  --arg agent_version "${ANALYST_AGENT_VERSION:-}" \
   '{source: $source, tests: $tests[0], wasm: $wasm, kernel: $kernel[0], fixtures: $fixtures[0], transcript_summary: $summary[0], stats: $stats[0]}
+   + (if $agent_version != "" then {agent_version: $agent_version} else {} end)
    + (if $transcript[0] then {transcript: $transcript[0]} else {} end)' \
   > "$WORK/upload.json"
 

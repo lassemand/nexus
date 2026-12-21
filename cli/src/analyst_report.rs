@@ -383,6 +383,10 @@ pub fn render_report(run: &Value, show_failures: bool) -> String {
         "Test run {} of {ticker}:{mic}   status: {status}\n",
         run.get("test_id").and_then(Value::as_i64).unwrap_or(0)
     ));
+    out.push_str(&format!(
+        "model version: {}\n",
+        text(run, "model_version").unwrap_or("unknown")
+    ));
     out.push_str(&report_lines(mic, &report, run));
 
     if let Some(error) = text(run, "error") {
@@ -485,8 +489,10 @@ pub fn render_list(runs: &[Value]) -> String {
     if runs.is_empty() {
         return "no test runs yet\n".to_owned();
     }
-    let header = ["ID", "COMPANY", "REPORT", "DECISION", "PNL %", "STATUS"];
-    let rows: Vec<[String; 6]> = runs
+    let header = [
+        "ID", "COMPANY", "REPORT", "MODEL", "DECISION", "PNL %", "STATUS",
+    ];
+    let rows: Vec<[String; 7]> = runs
         .iter()
         .map(|run| {
             let mic = text(run, "exchange_mic").unwrap_or("?");
@@ -516,6 +522,7 @@ pub fn render_list(runs: &[Value]) -> String {
                 } else {
                     report
                 },
+                text(run, "model_version").unwrap_or("unknown").to_owned(),
                 text(run, "decision").unwrap_or("-").to_owned(),
                 text(run, "pnl_pct").map_or_else(|| "-".to_owned(), |p| signed(p, 2)),
                 text(run, "status").unwrap_or("?").to_owned(),
@@ -749,6 +756,7 @@ mod tests {
             "company": {"ticker": "ABC", "exchange_mic": "XSTO"}});
         let out = render_report(&run, true);
         assert!(out.contains("ERROR\n  preparation Job ended without an upload"));
+        assert!(out.contains("model version: unknown"));
     }
 
     #[test]
@@ -756,15 +764,20 @@ mod tests {
         let runs = vec![
             json!({"test_id": 7, "status": "done", "ticker": "ABC", "exchange_mic": "XSTO",
                    "fiscal_period": "2026-Q3", "published_at": "2026-10-20T05:30:00Z",
-                   "decision": "buy", "pnl_pct": "1.5764"}),
+                   "decision": "buy", "pnl_pct": "1.5764", "model_version": "2026-12-20.a1b2c3d/i1"}),
             json!({"test_id": 6, "status": "preparing", "ticker": "DEF", "exchange_mic": "XCSE"}),
         ];
         let out = render_list(&runs);
         let first = out.lines().nth(1).unwrap();
         assert!(first.contains("ABC:XSTO") && first.contains("2026-Q3 2026-10-20"));
         assert!(first.contains("buy") && first.contains("+1.58") && first.contains("done"));
+        assert!(first.contains("2026-12-20.a1b2c3d/i1"));
         let second = out.lines().nth(2).unwrap();
         assert!(second.contains("DEF:XCSE") && second.contains("preparing"));
+        assert!(
+            second.contains("unknown"),
+            "a run without a version is unknown"
+        );
         assert_eq!(render_list(&[]), "no test runs yet\n");
     }
 }

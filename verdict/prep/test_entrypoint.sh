@@ -225,6 +225,7 @@ run_entrypoint() {
     CARGO_CONFIG_SRC="$tmp/none" PREBUILT_TARGET="$tmp/none" \
     MFN_BASE="http://127.0.0.1:$port" CLAUDE_BIN="$tmp/fake-claude" FAKE_MODE="$mode" \
     CGROUP_DIR="${CGROUP_FOR_TEST:-$tmp/cg-full}" \
+    ANALYST_AGENT_VERSION="${AGENT_VERSION_FOR_TEST-2026-12-20.a1b2c3d}" \
     ${TRANSCRIPT_CAP:+PREP_TRANSCRIPT_MAX_BYTES="$TRANSCRIPT_CAP"} \
     ${TEST_CUTOFF_FOR_TEST:+PREP_TEST_CUTOFF="$TEST_CUTOFF_FOR_TEST"} \
     CLAUDE_CODE_OAUTH_TOKEN="${TOKEN_FOR_TEST-sk-ant-oat01-test}" PREP_UPLOAD_URL="http://127.0.0.1:$port/upload" PREP_UPLOAD_TOKEN="secret-token" \
@@ -247,6 +248,7 @@ jq -e '.stats | .turns == 7 and .input_tokens == 1000 and .output_tokens == 250'
 jq -e '.stats | (.wall_seconds, .fetch_seconds, .claude_seconds, .build_seconds) | type == "number" and . >= 0' "$up" >/dev/null || fail "phases are not numbers: $(jq -c .stats "$up")"
 jq -e '.stats.wall_seconds >= .stats.fetch_seconds and .stats.wall_seconds >= .stats.build_seconds' "$up" >/dev/null || fail "the wall time is shorter than a phase"
 jq -e '.transcript.truncated == false' "$up" >/dev/null || fail "the transcript is marked truncated"
+jq -e '.agent_version == "2026-12-20.a1b2c3d"' "$up" >/dev/null || fail "the image's agent version is not in the upload: $(jq -c .agent_version "$up")"
 jq -r '.transcript.gzip_base64' "$up" | base64 -d | gunzip > "$tmp/transcript.txt" || fail "the transcript is not gzip"
 [[ "$(wc -l < "$tmp/transcript.txt")" -eq 4 ]] || fail "the transcript is not the whole stream: $(wc -l < "$tmp/transcript.txt") lines"
 grep -q '^not json' "$tmp/transcript.txt" || fail "the transcript dropped a line"
@@ -271,6 +273,11 @@ jq -e 'has("profile") | not' "$tmp/work-ok/input.json" >/dev/null || fail "a pro
 jq -e '.kernel.lookup == "skeleton"' "$tmp/uploads/0.json" >/dev/null || fail "no kernel was uploaded without a profile"
 input="$input_with_profile"
 run_entrypoint ok || { cat "$tmp/out-ok.log" >&2; fail "entrypoint failed after restoring the profile"; }
+
+echo "== an image without an agent version uploads none (the analyst stores unknown)"
+AGENT_VERSION_FOR_TEST="" run_entrypoint ok || { cat "$tmp/out-ok.log" >&2; fail "entrypoint failed without an agent version"; }
+jq -e 'has("agent_version") | not' "$tmp/uploads/0.json" >/dev/null || fail "an empty agent version was uploaded"
+run_entrypoint ok || { cat "$tmp/out-ok.log" >&2; fail "entrypoint failed after restoring the agent version"; }
 
 echo "== a live run's prompt has no test section"
 prompt="$tmp/work-ok/prompt-seen.txt"

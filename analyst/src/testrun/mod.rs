@@ -31,12 +31,12 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tracing::{info, info_span, warn, Instrument};
-use verdict_sdk::Lang;
 
 use crate::calendar::SessionsCache;
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::decision::DecisionKind;
+use crate::kernel_input::{KernelInput, KERNEL_INPUT_VERSION};
 use crate::metrics;
 use crate::pause::{Admission, ClaudePause, JobKind};
 use crate::runtime::{run_blocking, KernelRuntime, RunOutcome};
@@ -244,6 +244,7 @@ impl TestRuns {
             published_at: report.published_at,
             cutoff: cutoff_of(report.published_at, self.config.prep_lead),
             created_at: now,
+            input_version: KERNEL_INPUT_VERSION,
         };
         match self
             .store
@@ -641,7 +642,8 @@ impl TestRuns {
                 return Ok(());
             }
         };
-        let outcome = run_blocking(kernel, text.into_bytes(), Lang::from_tag(&run.lang)).await;
+        let input = KernelInput::new(text, &run.lang);
+        let outcome = run_blocking(kernel, input.text, input.lang).await;
         let now = self.clock.now();
         let decision = match outcome {
             RunOutcome::Ok { verdict, micros } => NewTestDecision {
@@ -654,6 +656,7 @@ impl TestRuns {
                 kernel_micros: i64::try_from(micros).ok(),
                 error: None,
                 decided_at: now,
+                input_version: KERNEL_INPUT_VERSION,
             },
             RunOutcome::Err(failure) => NewTestDecision {
                 test_run_id: run.id,
@@ -665,6 +668,7 @@ impl TestRuns {
                 kernel_micros: None,
                 error: Some(failure.kind().to_owned()),
                 decided_at: now,
+                input_version: KERNEL_INPUT_VERSION,
             },
         };
         info!(test_run_id = run.id, decision = %decision.decision, "the test kernel decided");
@@ -738,6 +742,9 @@ impl TestRuns {
         Ok(Some(json!({
             "test_id": run.id,
             "status": run.status,
+            "model_version": run.model_version(),
+            "agent_version": run.agent_version,
+            "input_version": run.input_version,
             "company": {"ticker": run.ticker, "exchange_mic": run.exchange_mic},
             "report": {
                 "news_id": run.news_id,
@@ -796,11 +803,16 @@ impl TestRuns {
         })))
     }
 
-    /// The `limit` latest test runs, newest first, each with its decision and
-    /// `pnl_pct` once there are any, but not the rest of its result.
-    pub async fn list(&self, limit: i64) -> Result<Vec<Value>, sqlx::Error> {
+    /// The `limit` latest test runs, newest first, each with its model version,
+    /// its decision and `pnl_pct` once there are any, but not the rest of its
+    /// result. Only runs of `model_version` when given.
+    pub async fn list(
+        &self,
+        limit: i64,
+        model_version: Option<&str>,
+    ) -> Result<Vec<Value>, sqlx::Error> {
         let mut runs = Vec::new();
-        for run in self.store.recent_test_runs(limit).await? {
+        for run in self.store.recent_test_runs(limit, model_version).await? {
             let decision = self.store.test_decision(run.id).await?.map(|d| d.decision);
             let pnl_pct = self
                 .store
@@ -811,6 +823,7 @@ impl TestRuns {
             runs.push(json!({
                 "test_id": run.id,
                 "status": run.status,
+                "model_version": run.model_version(),
                 "ticker": run.ticker,
                 "exchange_mic": run.exchange_mic,
                 "news_id": run.news_id,

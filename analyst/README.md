@@ -274,6 +274,9 @@ closes a running run with no Job as `job_missing` once it is 2 minutes old.
     `{kernel: kernel.json, tests, fixtures: [{news_id, lang, foreign}]}`, in the same
     transaction that closes the run (nothing is stored when the run is no longer
     running, 409).
+    * The upload's `agent_version` (NEX-365) is stored in `kernels.agent_version`, `unknown` when it is
+      missing or not a version (an older prep image); it never rejects an upload. A test run's kernel
+      also sets `test_runs.agent_version`. See "Model versions".
     * **Accepted**: status `accepted`, the target's previous accepted kernel becomes
       `superseded` in the same transaction, the run succeeds (target `ready`), and after
       the commit the kernel goes into the `KernelRegistry` (loaded and warmed) under its
@@ -681,8 +684,8 @@ this one, and the chart exposes it nowhere; reach it with `kubectl exec` or a po
 | Request | Answer |
 |---|---|
 | `POST /tests {"ticker", "exchange_mic"}` | `201 {"test_id"}`; `422` (`reason`) for an unregistered company, one with no MFN slug or no released report; `409 {"test_id"}` of an active run when `TEST_MAX_CONCURRENT` are active. |
-| `GET /tests/<id>` | The status, the report (`news_id`, `lang`, `kind`, `fiscal_period`, `published_at`), the `cutoff`, `web_allowed`, `web_urls`, `lookahead_flags`, the `times` of every step, and the `decision` (metrics, drivers, reason, kernel time) and `trade` (prices, result, observations) once there are any, the report's `title` (NULL for a run queued before it was stored) and a `kernel` block (`decision_rule`, the declared `metrics` with role, why and expected, `rejection_reason` and the acceptance `failures`) for the CLI. |
-| `GET /tests?limit=` | The latest runs (20, at most 100), each with its `decision` and `pnl_pct` once there are any, without the rest of the result. |
+| `GET /tests/<id>` | The status, its `model_version` (with `agent_version` and `input_version`; "Model versions"), the report (`news_id`, `lang`, `kind`, `fiscal_period`, `published_at`), the `cutoff`, `web_allowed`, `web_urls`, `lookahead_flags`, the `times` of every step, and the `decision` (metrics, drivers, reason, kernel time) and `trade` (prices, result, observations) once there are any, the report's `title` (NULL for a run queued before it was stored) and a `kernel` block (`decision_rule`, the declared `metrics` with role, why and expected, `rejection_reason` and the acceptance `failures`) for the CLI. |
+| `GET /tests?limit=&model_version=` | The latest runs (20, at most 100), each with its `model_version`, its `decision` and `pnl_pct` once there are any, without the rest of the result; only the runs of one model version (as `model_version` reads, e.g. `unknown`) when given. |
 
 **The report** is the company's latest `occurred` quarterly or annual report in signal's `special_events`
 (MFN, not a correction, not superseded); its `news_id`, publish instant, kind and fiscal period are stored.
@@ -1312,6 +1315,32 @@ ones; decided and skipped targets are still candidates, so that a twin finds the
 report with no target, for the same company published within 10 minutes.
 
 `AnalystDecision` (`model/proto/analyst_decision.proto`) mirrors the row on `analyst.decisions`.
+
+### Model versions
+
+Every kernel, test run and decision records the **model version** that produced it (NEX-365),
+`<agent_version>/i<input_version>`, e.g. `2026-12-20.a1b2c3d/i1`:
+
+| Part | Where it comes from | Stored in |
+|---|---|---|
+| `agent_version` | the prep image's agent definition (`verdict/prep/README.md`, "The upload"), sent with the upload; `unknown` for an older image | `kernels.agent_version`, kept on the loaded kernel in the `KernelRegistry` (read back at startup by `preload`); `decisions.agent_version`; `test_runs.agent_version` |
+| `input_version` | `KERNEL_INPUT_VERSION` in `src/kernel_input.rs`: the format and content of what a kernel is run on | `decisions.input_version`; `test_decisions.input_version` and `test_runs.input_version` (set when the run is queued and again at its decision) |
+
+A decision copies its kernel's `agent_version` and the analyst's `KERNEL_INPUT_VERSION` whenever a
+kernel was used (`buy`, `no_buy`, `abstain`, `kernel_error`, and `stale`, which records the kernel it
+skipped); one without a kernel (`skipped_no_kernel`, `twin_ignored`) stores `''` and `0`, shown as
+`no kernel`. Both go on `AnalystDecision` (fields 17 and 18) and into signal's `analyst_decisions`.
+Rows from before NEX-365 have `NULL` in both, shown as `unknown`, and are never backfilled. The release
+path only copies two values it already holds (the kernel's version is read once, when it is loaded),
+so it adds no latency. `kernel_input::model_version` and `model_version_sql` say how a pair reads; the
+dashboards and `GET /tests?model_version=` use the same rule.
+
+Every path that runs a kernel on a release builds its input with `kernel_input::KernelInput` (the
+release path from the event's text, a test run from MFN's title and text). `tests/kernel_input.rs`
+compares that input for a fixed release with `tests/kernel_input/snapshot.json`, which records the
+version it was taken under: change what a kernel gets and the test fails until `KERNEL_INPUT_VERSION`
+is bumped and the snapshot refreshed (`REFRESH_KERNEL_INPUT_SNAPSHOT=1 cargo test -p analyst --test
+kernel_input`; the refresh refuses a changed input under an unchanged version).
 
 ## The release path
 
