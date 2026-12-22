@@ -258,6 +258,7 @@ impl OrderLimitScheduler {
             },
             None => None,
         };
+        let since = view.latest.as_ref().map(|version| version.created_at);
         let current = json!({
             "state": view.summary.state,
             "active": view.summary.active,
@@ -272,6 +273,7 @@ impl OrderLimitScheduler {
             &self.limits.settings().checks,
             profile,
             &reports,
+            since,
             now,
         );
         let trimmed = fit(&mut input, MAX_ORDER_LIMITS_INPUT_BYTES);

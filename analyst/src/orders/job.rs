@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tracing::{debug, info};
 
 use super::checks::CheckSettings;
-use super::history::History;
+use super::history::{History, HistoryRow};
 use super::runs::{OrderRun, MAX_UPLOADS};
 use crate::launcher::{
     assemble_job, create_job, delete_job, env, job_name_with, JobPlan, JobSettings, UploadToken,
@@ -112,7 +112,9 @@ pub fn thresholds(checks: &CheckSettings) -> Value {
     })
 }
 
-/// Builds the input of a run.
+/// Builds the input of a run. With `since` (when the newest limit version was
+/// made) the history holds only the announcements published after it: the
+/// ones the earlier run has not seen.
 #[allow(clippy::too_many_arguments)]
 pub fn order_limits_input(
     run: &OrderRun,
@@ -122,10 +124,15 @@ pub fn order_limits_input(
     checks: &CheckSettings,
     profile: Option<Value>,
     reports: &[LatestReport],
+    since: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> OrderLimitsInput {
-    let rows: Vec<Value> = history
+    let unseen: Vec<&HistoryRow> = history
         .rows
+        .iter()
+        .filter(|row| since.is_none_or(|since| row.published_at > since))
+        .collect();
+    let rows: Vec<Value> = unseen
         .iter()
         .take(MAX_HISTORY_ROWS)
         .filter_map(|row| serde_json::to_value(row).ok())
@@ -146,7 +153,9 @@ pub fn order_limits_input(
         history: json!({
             "as_of": rfc3339(history.as_of),
             "rows": rows,
-            "rows_left_out": history.rows.len().saturating_sub(MAX_HISTORY_ROWS),
+            "since": since.map(rfc3339),
+            "rows_left_out": unseen.len().saturating_sub(MAX_HISTORY_ROWS),
+            "rows_seen_before": history.rows.len() - unseen.len(),
             "exclusions": history.exclusions,
             "not_orders": history.not_orders,
         }),
@@ -634,6 +643,69 @@ mod tests {
         assert_eq!(input.company["ticker"], "AAA");
         assert_eq!(input.reports.len(), 1);
         assert!(input_size(&input) > 4_000, "nothing is left to drop");
+    }
+
+    #[test]
+    fn only_announcements_after_the_newest_version_are_served() {
+        use crate::orders::parse::{OrderKind, Parsed};
+        let row = |id: &str, day: u32| HistoryRow {
+            news_id: id.to_owned(),
+            published_at: Utc
+                .with_ymd_and_hms(2026, 12, day, 9, 0, 0)
+                .single()
+                .expect("instant"),
+            title: "t".to_owned(),
+            kind: OrderKind::Firm,
+            value: None,
+            parsed: Parsed::NotAnOrder,
+            move_pct: None,
+            release_session: None,
+            reaction_date: None,
+            moves: Vec::new(),
+            excluded: None,
+        };
+        let history = History {
+            as_of: at(),
+            rows: vec![row("new", 6), row("edge", 3), row("old", 1)],
+            exclusions: BTreeMap::new(),
+            not_orders: 0,
+        };
+        let company = Company {
+            ticker: "AAA".into(),
+            exchange_mic: "XSTO".into(),
+            name: None,
+            mfn_slug: None,
+            isin: None,
+            currency: "SEK".into(),
+        };
+        let since = Utc.with_ymd_and_hms(2026, 12, 3, 9, 0, 0).single();
+        let input = order_limits_input(
+            &run(),
+            &company,
+            &history,
+            json!({}),
+            &CheckSettings::default(),
+            None,
+            &[],
+            since,
+            at(),
+        );
+        assert_eq!(rows_of(&input), ["new"]);
+        assert_eq!(input.history["rows_seen_before"], 2);
+        assert_eq!(input.history["since"], "2026-12-03T09:00:00Z");
+        let all = order_limits_input(
+            &run(),
+            &company,
+            &history,
+            json!({}),
+            &CheckSettings::default(),
+            None,
+            &[],
+            None,
+            at(),
+        );
+        assert_eq!(rows_of(&all).len(), 3);
+        assert!(all.history["since"].is_null());
     }
 
     #[test]

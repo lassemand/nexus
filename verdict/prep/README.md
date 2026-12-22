@@ -315,7 +315,9 @@ with less than 0.05 USD or one turn left the Job fails instead of running again.
 }
 ```
 
-`history.rows` holds at most 300 rows, newest first (`rows_left_out` counts the rest); fewer when the input
+`history.rows` holds only the announcements published after `history.since` (when the newest limit
+version was made; `rows_seen_before` counts the earlier ones, null `since` means a first run with all of them),
+at most 300 rows, newest first (`rows_left_out` counts the rest); fewer when the input
 would be over 120,000 bytes, where the analyst drops the oldest rows (after the profile's
 `announcements_summary` and insider transactions, before the whole profile) to fit one environment variable. `checks` are the
 analyst's fixed thresholds; the agent cannot change them. `profile` is the company profile as of `now`, or
