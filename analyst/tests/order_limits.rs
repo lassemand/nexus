@@ -79,6 +79,15 @@ fn now() -> DateTime<Utc> {
 }
 
 fn service(w: &World, bars: Option<Arc<dyn BarSource>>) -> OrderLimits {
+    service_with_window(w, bars, Duration::from_secs(36 * 2_630_016))
+}
+
+/// The service with `ORDER_BARS_MAX_AGE` set to `bars_max_age`.
+fn service_with_window(
+    w: &World,
+    bars: Option<Arc<dyn BarSource>>,
+    bars_max_age: Duration,
+) -> OrderLimits {
     OrderLimits::new(
         w.analyst.clone(),
         w.signal.clone(),
@@ -89,7 +98,7 @@ fn service(w: &World, bars: Option<Arc<dyn BarSource>>) -> OrderLimits {
             checks: CheckSettings::default(),
             refresh: Duration::from_secs(1),
             close_buffer: Duration::from_secs(5 * 60),
-            bars_max_age: Duration::from_secs(36 * 2_630_016),
+            bars_max_age,
         },
     )
 }
@@ -539,39 +548,44 @@ async fn orders_older_than_saxos_minute_bars_are_not_requested(pool: PgPool) {
     let bars = Arc::new(CountingBars {
         asked: Mutex::new(0),
     });
-    let orders = service(&w, Some(bars.clone() as Arc<dyn BarSource>));
-    six_orders(&w).await;
-    announcement(
+    let orders = service_with_window(
         &w,
-        "old",
-        utc(2022, 3, 8, 7, 0),
-        "AAA erhåller order värd 90 MSEK",
-        "AAA har erhållit en order från en kund. Ordervärdet uppgår till 90 MSEK.",
-        Some("2"),
-    )
-    .await;
+        Some(bars.clone() as Arc<dyn BarSource>),
+        Duration::from_secs(14 * 86_400),
+    );
+    six_orders(&w).await;
     let history = orders
         .history("AAA", "XSTO", now(), true)
         .await
         .expect("history");
-    assert_eq!(bars.asked(), 6, "only the recent orders are requested");
+    assert_eq!(
+        bars.asked(),
+        1,
+        "only the order of 9 March is inside the 14 days before 20 March"
+    );
     let old = history
         .rows
         .iter()
-        .find(|r| r.news_id == "old")
-        .expect("the old order is in the history");
+        .find(|r| r.news_id == "n2")
+        .expect("the order of 2 March is in the history");
     assert!(old.moves.is_empty());
-    let (outcome,): (String,) =
-        sqlx::query_as("SELECT outcome FROM order_announcement_moves WHERE news_id = 'old'")
-            .fetch_one(&w.analyst)
-            .await
-            .expect("cached");
-    assert_eq!(outcome, "no_history");
+    for news_id in ["n2", "n3", "n4", "n5", "n6"] {
+        assert_eq!(
+            cached_outcome(&w, news_id).await.as_deref(),
+            Some("no_history"),
+            "{news_id}"
+        );
+    }
+    let recent = cached_outcome(&w, "n9").await;
+    assert!(
+        recent.is_some() && recent.as_deref() != Some("no_history"),
+        "the order inside the window was asked for: {recent:?}"
+    );
     orders
         .history("AAA", "XSTO", now(), true)
         .await
         .expect("again");
-    assert_eq!(bars.asked(), 6, "nothing is requested again");
+    assert_eq!(bars.asked(), 1, "nothing is requested again");
 }
 
 /// A bar source that always fails with the error `fail` makes.
