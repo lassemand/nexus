@@ -13,7 +13,7 @@ ARG VERSION=0.0.0
 ARG CARGO_CHEF_VERSION=0.1.78
 # Pinned, never floating: the image is the version record, and DISABLE_AUTOUPDATER
 # below stops the CLI changing underneath it at runtime.
-ARG CLAUDE_CODE_VERSION=2.1.285
+ARG CLAUDE_CODE_VERSION=2.1.355
 # Matches the version running on the developer's Mac, so the pod and the laptop
 # expose the same GitHub tools rather than drifting apart silently.
 ARG GITHUB_MCP_VERSION=1.12.2

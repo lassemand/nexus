@@ -282,7 +282,7 @@ fn limits_body(min_msek: u32) -> Value {
             "rationale": "an order of 5 % of revenue; the check numbers are in-sample",
             "sources": ["https://example.com/annual-report-2025"]
         },
-        "stats": {"turns": 4, "model": "claude-opus-5-5"},
+        "stats": {"turns": 4, "model": "claude-opus-5-6"},
         "transcript": {"gzip_base64": EMPTY_GZIP, "truncated": false}
     })
 }

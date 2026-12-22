@@ -208,9 +208,10 @@ Metrics: `analyst_claude_paused`, `analyst_claude_pause_until_timestamp_seconds`
 
 **Budgets** (`--max-budget-usd`: `PREP_MAX_BUDGET_USD` in the image, `PROFILE_STATIC_BUDGET_USD`,
 `PROFILE_DYNAMIC_BUDGET_USD`) keep their settings and defaults. Nothing is billed on a
-subscription; they cap the size of one run in Claude Code's cost estimate. Claude Code 2.1.285,
+subscription; they cap the size of one run in Claude Code's cost estimate. Claude Code 2.1.355,
 which the image pins, checks the budget against that estimate whatever the credential; this was
-read from the client and is still to be confirmed by a live run on the token. Should it not hold,
+read from the 2.1.285 client (the changelog up to 2.1.355 changes only the prices) and is still
+to be confirmed by a live run on the token. Should it not hold,
 the turn limit and the Job's deadline are the cap.
 
 ## The launcher and the Job watcher

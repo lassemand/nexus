@@ -40,7 +40,7 @@ order_run_claude() {
     --max-turns "$turns" \
     --max-budget-usd "$budget" \
     --permission-mode dontAsk \
-    --allowedTools Read Write Edit Glob Grep WebSearch WebFetch \
+    --allowedTools 'Read,Write,Edit,Glob,Grep,WebSearch,WebFetch' \
     --add-dir "$WORK" \
     --no-session-persistence \
     > "$WORK/claude-stream-$n.jsonl" 2>> "$WORK/claude-stderr.log")

@@ -81,7 +81,7 @@ cat > "$tmp/fake-claude" <<'SH'
 #!/usr/bin/env bash
 # A stand-in for `claude -p`: checks the flags it was started with, and either
 # writes a kernel.json, aborts, or fails, as FAKE_MODE says.
-if [[ "${1:-}" == "--version" ]]; then echo "2.1.285 (Claude Code)"; exit 0; fi
+if [[ "${1:-}" == "--version" ]]; then echo "2.1.355 (Claude Code)"; exit 0; fi
 if [[ "${1:-}" == "-p" ]]; then printf '%s' "$2" > "$WORK/prompt-seen.txt"; fi
 [[ "$CLAUDE_CODE_OAUTH_TOKEN" == sk-ant-oat01-test ]] || { echo "fake claude: no subscription token" >&2; exit 64; }
 [[ -z "${ANTHROPIC_API_KEY+set}" ]] || { echo "fake claude: an API key reached the Job" >&2; exit 64; }
@@ -89,7 +89,7 @@ if [[ "${1:-}" == "-p" ]]; then printf '%s' "$2" > "$WORK/prompt-seen.txt"; fi
 # the assistant message and on the result. A run whose model merely writes
 # about limits (text_only) is an ordinary failure.
 limited() {
-  echo '{"type":"system","subtype":"init","model":"claude-opus-5-5-fake","claude_code_version":"2.1.285","session_id":"s1"}'
+  echo '{"type":"system","subtype":"init","model":"claude-opus-5-6-fake","claude_code_version":"2.1.355","session_id":"s1"}'
   case "$1" in
     rate_limit) echo '{"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"x"}]}}'
       echo '{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"num_turns":3,"result":"x","usage":{"input_tokens":10,"output_tokens":5}}' ;;
@@ -130,7 +130,7 @@ if [[ "$args" == *" --agent order-limits "* ]]; then
       fi ;;
     *) echo "$good" > limits.json ;;
   esac
-  echo '{"type":"system","subtype":"init","model":"claude-opus-5-5-fake","claude_code_version":"2.1.285","session_id":"s1"}'
+  echo '{"type":"system","subtype":"init","model":"claude-opus-5-6-fake","claude_code_version":"2.1.355","session_id":"s1"}'
   echo '{"type":"result","is_error":false,"total_cost_usd":0.2,"num_turns":5,"duration_ms":1000,"result":"done","usage":{"input_tokens":800,"output_tokens":100}}'
   exit 0
 fi
@@ -162,19 +162,18 @@ if [[ "$args" == *" --agent profiler "* ]]; then
       fi ;;
     *) echo "$good" > facts.json ;;
   esac
-  echo '{"type":"system","subtype":"init","model":"claude-opus-5-5-fake","claude_code_version":"2.1.285","session_id":"s1"}'
+  echo '{"type":"system","subtype":"init","model":"claude-opus-5-6-fake","claude_code_version":"2.1.355","session_id":"s1"}'
   echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
   echo 'not json, a line the parser must skip'
   echo '{"type":"result","is_error":false,"total_cost_usd":0.42,"num_turns":7,"duration_ms":1234,"result":"done","usage":{"input_tokens":1000,"output_tokens":250}}'
   exit 0
 fi
-for must in "--agent analyst" "--model opus" "--output-format stream-json" "--verbose" "--max-turns 80" "--permission-mode dontAsk" "--no-session-persistence" "'Bash(cargo *)'"; do
-  want="${must//\'/}"
-  [[ "$args" == *"$want"* ]] || { echo "fake claude: missing $must in: $*" >&2; exit 64; }
+for must in "--agent analyst" "--model opus" "--output-format stream-json" "--verbose" "--max-turns 80" "--permission-mode dontAsk" "--no-session-persistence"; do
+  [[ "$args" == *"$must"* ]] || { echo "fake claude: missing $must in: $*" >&2; exit 64; }
 done
-for tool in Read Write Edit Glob Grep WebSearch WebFetch; do
-  [[ "$args" == *" $tool "* ]] || { echo "fake claude: tool $tool not allowed" >&2; exit 64; }
-done
+allowed=""; prev=""
+for a in "$@"; do [[ "$prev" == --allowedTools ]] && allowed="$a"; prev="$a"; done
+[[ "$allowed" == 'Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash(cargo *)' ]] || { echo "fake claude: --allowedTools is not the one-value list: $allowed" >&2; exit 64; }
 [[ "$PWD" == */kernel ]] || { echo "fake claude: started in $PWD, not the kernel crate" >&2; exit 64; }
 [[ -f "$HOME/.claude/agents/analyst.md" ]] || { echo "fake claude: the analyst agent is not installed under HOME" >&2; exit 64; }
 [[ -f /work-test-input-check ]] || true
@@ -189,7 +188,7 @@ case "${FAKE_MODE:-ok}" in
 JSON
   ;;
 esac
-echo '{"type":"system","subtype":"init","model":"claude-opus-5-5-fake","claude_code_version":"2.1.285","session_id":"s1"}'
+echo '{"type":"system","subtype":"init","model":"claude-opus-5-6-fake","claude_code_version":"2.1.355","session_id":"s1"}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
 echo 'not json, a line the parser must skip'
 if [[ "${FAKE_MODE:-ok}" == big ]]; then
@@ -242,7 +241,7 @@ jq -e '.wasm | length > 1000' "$up" >/dev/null || fail "no wasm"
 [[ "$(jq -r .wasm "$up" | base64 -d | head -c4 | od -An -c | tr -d ' ')" == '\0asm' ]] || fail "wasm does not start with the magic number"
 jq -e '.kernel.lookup == "skeleton"' "$up" >/dev/null || fail "kernel.json missing"
 jq -e '.transcript_summary.total_cost_usd == 0.42 and .transcript_summary.num_turns == 7' "$up" >/dev/null || fail "no transcript summary"
-jq -e '.stats | .claude_code_version == "2.1.285" and .model == "claude-opus-5-5-fake"' "$up" >/dev/null || fail "identity missing from the stats: $(jq -c .stats "$up")"
+jq -e '.stats | .claude_code_version == "2.1.355" and .model == "claude-opus-5-6-fake"' "$up" >/dev/null || fail "identity missing from the stats: $(jq -c .stats "$up")"
 jq -e '.stats | .cpu_seconds == 812.5 and .memory_peak_bytes == 2147483648' "$up" >/dev/null || fail "the fake cgroup gave wrong resources: $(jq -c .stats "$up")"
 jq -e '.stats | .turns == 7 and .input_tokens == 1000 and .output_tokens == 250' "$up" >/dev/null || fail "turns or tokens wrong: $(jq -c .stats "$up")"
 jq -e '.stats | (.wall_seconds, .fetch_seconds, .claude_seconds, .build_seconds) | type == "number" and . >= 0' "$up" >/dev/null || fail "phases are not numbers: $(jq -c .stats "$up")"
@@ -310,7 +309,7 @@ echo "== an abort is uploaded as it is"
 run_entrypoint abort || { cat "$tmp/out-abort.log" >&2; fail "entrypoint failed on abort"; }
 up="$tmp/uploads/0.json"
 jq -e '.abort == "already_released"' "$up" >/dev/null || fail "abort body wrong: $(jq -c 'del(.transcript)' "$up")"
-jq -e '.stats | .cpu_seconds == 812.5 and .memory_peak_bytes == 2147483648 and .turns == 7 and .model == "claude-opus-5-5-fake"' "$up" >/dev/null || fail "the abort has no stats: $(jq -c .stats "$up")"
+jq -e '.stats | .cpu_seconds == 812.5 and .memory_peak_bytes == 2147483648 and .turns == 7 and .model == "claude-opus-5-6-fake"' "$up" >/dev/null || fail "the abort has no stats: $(jq -c .stats "$up")"
 jq -e '.stats.build_seconds == null and (.stats.fetch_seconds | type == "number")' "$up" >/dev/null || fail "an abort built nothing, so it has no build time: $(jq -c .stats "$up")"
 jq -e '.transcript.truncated == false and (.transcript.gzip_base64 | length > 10)' "$up" >/dev/null || fail "the abort has no transcript"
 jq -e 'keys | sort == ["abort", "stats", "transcript"]' "$up" >/dev/null || fail "unexpected abort keys: $(jq -c keys "$up")"
@@ -399,13 +398,13 @@ up="$tmp/uploads/0.json"
 [[ "$(cat "$tmp/uploads/0.auth")" == "Bearer secret-token" ]] || fail "wrong Authorization header on the profile upload"
 jq -e 'keys | sort == ["facts", "stats", "transcript"]' "$up" >/dev/null || fail "unexpected profile upload keys: $(jq -c keys "$up")"
 jq -e '.facts | length == 2 and .[0].section == "identity" and .[1].as_of == "2026-05-01"' "$up" >/dev/null || fail "facts not uploaded as written"
-jq -e '.stats | .claude_code_version == "2.1.285" and .model == "claude-opus-5-5-fake" and .turns == 7 and .input_tokens == 1000 and .output_tokens == 250' "$up" >/dev/null || fail "profile stats wrong: $(jq -c .stats "$up")"
+jq -e '.stats | .claude_code_version == "2.1.355" and .model == "claude-opus-5-6-fake" and .turns == 7 and .input_tokens == 1000 and .output_tokens == 250' "$up" >/dev/null || fail "profile stats wrong: $(jq -c .stats "$up")"
 jq -e '.stats | .cpu_seconds == 812.5 and .memory_peak_bytes == 2147483648 and .build_seconds == null' "$up" >/dev/null || fail "profile resources wrong: $(jq -c .stats "$up")"
 jq -e '.stats | (.wall_seconds, .fetch_seconds, .claude_seconds) | type == "number" and . >= 0' "$up" >/dev/null || fail "profile phases are not numbers: $(jq -c .stats "$up")"
 jq -r '.transcript.gzip_base64' "$up" | base64 -d | gunzip > "$tmp/ptranscript.txt" || fail "the profile transcript is not gzip"
 [[ "$(wc -l < "$tmp/ptranscript.txt")" -eq 4 ]] || fail "the profile transcript is not the whole stream"
 args="$(cat "$tmp/fake-args/args-0.txt")"
-for want in "--agent" "profiler" "--model" "opus" "--max-turns" "80" "--max-budget-usd" "10" "--permission-mode" "dontAsk" "--no-session-persistence" "stream-json" "WebSearch" "WebFetch"; do
+for want in "--agent" "profiler" "--model" "opus" "--max-turns" "80" "--max-budget-usd" "10" "--permission-mode" "dontAsk" "--no-session-persistence" "stream-json" "Read,Write,Edit,Glob,Grep,WebSearch,WebFetch"; do
   grep -qxF -- "$want" <<<"$args" || fail "claude was not started with $want: $args"
 done
 grep -q "Bash" <<<"$args" && fail "a profile run was given a shell"
@@ -429,7 +428,7 @@ echo "== the profile settings reach Claude Code"
 PROFILE_ENV="PROFILE_MODEL=sonnet PROFILE_MAX_TURNS=30 PROFILE_MAX_BUDGET_USD=3.5" run_profile profile_ok || { cat "$tmp/out-p-profile_ok.log" >&2; fail "entrypoint failed with profile overrides"; }
 args="$(cat "$tmp/fake-args/args-0.txt")"
 for want in "sonnet" "30" "3.5"; do grep -qxF -- "$want" <<<"$args" || fail "override $want missing: $args"; done
-jq -e '.stats.model == "claude-opus-5-5-fake"' "$tmp/uploads/0.json" >/dev/null || fail "the model of the init line is the model used"
+jq -e '.stats.model == "claude-opus-5-6-fake"' "$tmp/uploads/0.json" >/dev/null || fail "the model of the init line is the model used"
 
 echo "== a company without an MFN slug is profiled from the web alone"
 PROFILE_INPUT_FOR_TEST="$(jq '.company.mfn_slug = null | .reports = []' <<<"$profile_input")" run_profile profile_ok || { cat "$tmp/out-p-profile_ok.log" >&2; fail "entrypoint failed without a slug"; }
@@ -571,11 +570,12 @@ up="$tmp/uploads/0.json"
 [[ "$(cat "$tmp/uploads/0.auth")" == "Bearer secret-token" ]] || fail "wrong Authorization header on the order-limit upload"
 jq -e 'keys | sort == ["limits", "stats", "transcript"]' "$up" >/dev/null || fail "unexpected order-limit upload keys: $(jq -c keys "$up")"
 jq -e '.limits.min_firm_value == "40000000" and .limits.sources == ["reports/annual__en__id-1.txt"]' "$up" >/dev/null || fail "limits not uploaded as written: $(jq -c .limits "$up")"
-jq -e '.stats | .model == "claude-opus-5-5-fake" and .turns == 5 and .build_seconds == null' "$up" >/dev/null || fail "order-limit stats wrong: $(jq -c .stats "$up")"
+jq -e '.stats | .model == "claude-opus-5-6-fake" and .turns == 5 and .build_seconds == null' "$up" >/dev/null || fail "order-limit stats wrong: $(jq -c .stats "$up")"
 args="$(cat "$tmp/fake-args/args-0.txt")"
-for want in "--agent" "order-limits" "--model" "opus" "--max-turns" "60" "--max-budget-usd" "5" "--permission-mode" "dontAsk" "--no-session-persistence" "WebSearch" "WebFetch"; do
+for want in "--agent" "order-limits" "--model" "opus" "--max-turns" "60" "--max-budget-usd" "5" "--permission-mode" "dontAsk" "--no-session-persistence"; do
   grep -qxF -- "$want" <<<"$args" || grep -qF -- "$want" <<<"$args" || fail "order-limit run is missing $want"
 done
+grep -qxF -- "Read,Write,Edit,Glob,Grep,WebSearch,WebFetch" <<<"$args" || fail "order-limit run's --allowedTools is not the one-value list: $args"
 grep -q "Bash" <<<"$args" && fail "an order-limit run was given a shell"
 grep -q "fitting a limit tightly\|Do not fit a limit tightly" <<<"$args" || fail "the order-limit prompt was not given"
 [[ "$(ls "$tmp/work-o-orders_ok/orders/reports")" == "annual__en__id-1.txt" ]] || fail "reports not downloaded: $(ls "$tmp/work-o-orders_ok/orders/reports")"

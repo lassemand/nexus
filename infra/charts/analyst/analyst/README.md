@@ -102,9 +102,10 @@ the count of the last 24 hours.
 
 **Budgets.** `PREP_MAX_BUDGET_USD` (15, in the image), `PROFILE_STATIC_BUDGET_USD` (10) and
 `PROFILE_DYNAMIC_BUDGET_USD` (3) keep their settings and defaults. On a subscription nothing is billed: they cap how
-much work one run may do, measured in Claude Code's own cost estimate. Claude Code 2.1.285 (the version the prep
+much work one run may do, measured in Claude Code's own cost estimate. Claude Code 2.1.355 (the version the prep
 image pins) checks `--max-budget-usd` against that estimate the same way whatever the credential (it ends the run
-with `error_max_budget_usd`); this was read from the client, not yet seen in a live run on the token. If a run on
+with `error_max_budget_usd`); this was read from the 2.1.285 client (the changelog up to 2.1.355 changes only the
+prices), not yet seen in a live run on the token. If a run on
 the token shows otherwise (`total_cost_usd` 0 and no `error_max_budget_usd` past the budget), the turn limit
 (`--max-turns`) and the Job's deadline (`PREP_TIMEOUT`, `PROFILE_*_TIMEOUT`) are the cap.
 

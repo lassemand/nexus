@@ -104,7 +104,7 @@ const GZIP: &[u8] = b"\x1f\x8b\x08\x00 a gzip stream of Claude Code's stream-jso
 
 fn job_stats() -> Value {
     json!({
-        "claude_code_version": "2.1.285", "model": "claude-opus-5-5",
+        "claude_code_version": "2.1.355", "model": "claude-opus-5-6",
         "cpu_seconds": 812.5, "memory_peak_bytes": 2147483648u64,
         "wall_seconds": 1500.25, "fetch_seconds": 12.5, "claude_seconds": 1300.0, "build_seconds": 40.75,
         "turns": 61, "input_tokens": 12345, "output_tokens": 6789
@@ -623,8 +623,8 @@ async fn an_accepted_upload_stores_the_runs_stats_and_transcript(pool: PgPool) {
 
     let stats = api.run_stats().await;
     assert_eq!(stats.image.as_deref(), Some(IMAGE));
-    assert_eq!(stats.claude_code_version.as_deref(), Some("2.1.285"));
-    assert_eq!(stats.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(stats.claude_code_version.as_deref(), Some("2.1.355"));
+    assert_eq!(stats.model.as_deref(), Some("claude-opus-5-6"));
     assert_eq!(stats.cpu_seconds, Some(812.5));
     assert_eq!(stats.memory_peak_bytes, Some(2_147_483_648));
     assert_eq!(stats.wall_seconds, Some(1500.25));
@@ -677,7 +677,7 @@ async fn an_abort_stores_the_resources_and_the_transcript_but_no_output(pool: Pg
     assert_eq!(stats.cpu_seconds, Some(812.5));
     assert_eq!(stats.memory_peak_bytes, Some(2_147_483_648));
     assert_eq!(stats.turns, Some(61));
-    assert_eq!(stats.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(stats.model.as_deref(), Some("claude-opus-5-6"));
     assert_eq!(
         (stats.kernel_id, stats.wasm_bytes, stats.checks),
         (None, None, None)

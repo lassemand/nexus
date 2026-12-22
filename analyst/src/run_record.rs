@@ -192,13 +192,13 @@ mod tests {
     #[test]
     fn the_jobs_numbers_are_read() {
         let stats = job_stats(Some(&json!({
-            "claude_code_version": "2.1.285", "model": "claude-opus-5-5",
+            "claude_code_version": "2.1.355", "model": "claude-opus-5-6",
             "cpu_seconds": 812.5, "memory_peak_bytes": 2147483648u64,
             "wall_seconds": 1500.25, "fetch_seconds": 12.0, "claude_seconds": 1300.0,
             "build_seconds": 40.5, "turns": 61, "input_tokens": 12345, "output_tokens": 6789.0
         })));
-        assert_eq!(stats.claude_code_version.as_deref(), Some("2.1.285"));
-        assert_eq!(stats.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(stats.claude_code_version.as_deref(), Some("2.1.355"));
+        assert_eq!(stats.model.as_deref(), Some("claude-opus-5-6"));
         assert_eq!(stats.cpu_seconds, Some(812.5));
         assert_eq!(stats.memory_peak_bytes, Some(2_147_483_648));
         assert_eq!(stats.wall_seconds, Some(1500.25));
