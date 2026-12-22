@@ -269,6 +269,7 @@ async fn main() -> Result<()> {
             checks: config.order_checks.clone(),
             refresh: config.order_limits_refresh,
             close_buffer: config.close_buffer,
+            bars_max_age: config.order_bars_max_age,
         },
     )
     .with_quote_book(book.clone());

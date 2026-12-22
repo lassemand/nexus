@@ -58,6 +58,7 @@ crate: `12h`, `1h30m`, `50ms`.
 | `HOLD` | `2h` | How long a simulated trade is held, in trading minutes (above zero, at most 24h). |
 | `ORDER_MIN_PAST_ORDERS`, `ORDER_MIN_BOUGHT`, `ORDER_MIN_MEAN_MOVE_PCT`, `ORDER_MIN_MEDIAN_MOVE_PCT`, `ORDER_HOLD_MIN_MINUTES`, `ORDER_HOLD_MAX_MINUTES`, `ORDER_MIN_BAR_ORDERS`, `ORDER_FX_MAX_AGE`, `ORDER_MIN_POST_ENTRY_MOVES` | `5`, `3`, `0`, `0`, `5`, `480`, `5`, `7d`, `5` | The thresholds of the order limit checks; see "Order limits". |
 | `ORDER_LIMITS_REFRESH` | `1s` | How often the active order limits are read into memory (also right after every change). |
+| `ORDER_BARS_MAX_AGE` | `36months` | How far back Saxo serves minute bars ("Minute based data is only available for the last 36 months"): the order history asks no bars for an older announcement and caches it as `no_history`, judged on its daily reaction (NEX-368). Must be above 0. |
 | `OBS_HORIZONS` | `1m,5m,15m,30m,60m,close` | When after entry the bid is observed; ascending durations, `close` (the session cutoff) only last. |
 | `CLOSE_BUFFER` | `5m` | Continuous trading ends this long before the close (the closing auction). |
 | `ENTRY_MAX_WAIT` | `5m` | How long the entry waits for a tradable quote (on the stream: for the next update; on the fallback: retried). |
@@ -966,7 +967,13 @@ minutes and at the close, where minute bars exist. The minute moves use the test
 convention (`testrun/sim.rs`, saxo-stream's `GET /bars`): entry at the high of the release
 minute, or of the next open; each horizon at the low of its minute. They are computed once
 per announcement and cached in `order_announcement_moves`; a horizon without a bar is absent,
-never 0, and a transient bars error is not cached, so it is tried again. Excluded, and counted
+never 0, and a transient bars error is not cached, so it is tried again. Saxo serves minute bars
+for the last 36 months only (`ORDER_BARS_MAX_AGE`, measured back from the analyst's clock, not
+from "as of"): an older announcement is never requested and is cached as `no_history` with no
+moves, like a range saxo-stream answers with 422 `before_available_history` (which it also
+answers for Saxo's own refusal of an older range, so an announcement at the edge is cached too).
+Such announcements are judged on their daily reaction, as the checks already do when too few
+minute moves exist (NEX-368). Excluded, and counted
 by reason: announcements on the reaction day of a quarterly or annual report (`report_day`),
 days with several announcements of the company (`several_announcements`), reactions that are
 not `ok` (`reaction_not_ok`) or need review (`needs_review`), and reactions whose day had not

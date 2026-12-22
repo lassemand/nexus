@@ -79,7 +79,9 @@ the difference of the two histograms; the target is p99 under 300 ms in all, und
 
 The 1-minute bars endpoint (`GET /bars` on `QUOTE_PORT`, NEX-313, test runs only) adds
 `saxo_bars_requests_total{outcome}` (`ok`, `not_found`, `no_token`, `rate_limited`, `saxo_error`,
-`bad_request`, `before_available_history`, `unreadable`, `timeout`) and the histogram `saxo_bars_request_seconds`
+`bad_request`, `before_available_history`, `unreadable`, `timeout`; `before_available_history` also when Saxo
+refuses a range older than its 36 months of minute bars, `400 RequestNotAllowed`, which is not a failure and
+not in `saxo_bars_failures_total`, NEX-368) and the histogram `saxo_bars_request_seconds`
 (our total time, every Saxo page included; buckets 50 ms to 10 s; a request over its 5 s deadline answers 503 `timeout`). Its Saxo calls also count in
 `saxo_api_requests_total{endpoint="chart"}`. `saxo_bars_failures_total{status}` (NEX-336) counts the failed
 Saxo calls behind it (chart pages and the decimals' info price) by Saxo's HTTP status (`404`, `502`, ...,

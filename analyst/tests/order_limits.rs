@@ -79,6 +79,15 @@ fn now() -> DateTime<Utc> {
 }
 
 fn service(w: &World, bars: Option<Arc<dyn BarSource>>) -> OrderLimits {
+    service_with_window(w, bars, Duration::from_secs(36 * 2_630_016))
+}
+
+/// The service with `ORDER_BARS_MAX_AGE` set to `bars_max_age`.
+fn service_with_window(
+    w: &World,
+    bars: Option<Arc<dyn BarSource>>,
+    bars_max_age: Duration,
+) -> OrderLimits {
     OrderLimits::new(
         w.analyst.clone(),
         w.signal.clone(),
@@ -89,6 +98,7 @@ fn service(w: &World, bars: Option<Arc<dyn BarSource>>) -> OrderLimits {
             checks: CheckSettings::default(),
             refresh: Duration::from_secs(1),
             close_buffer: Duration::from_secs(5 * 60),
+            bars_max_age,
         },
     )
 }
@@ -463,6 +473,7 @@ async fn a_failed_read_keeps_the_last_known_limits(pool: PgPool) {
             checks: CheckSettings::default(),
             refresh: Duration::from_secs(1),
             close_buffer: Duration::from_secs(300),
+            bars_max_age: Duration::from_secs(36 * 2_630_016),
         },
     );
     assert_eq!(reader.reload().await.expect("first read"), 1);
@@ -525,6 +536,145 @@ async fn minute_bar_moves_are_cached(pool: PgPool) {
     assert_eq!(bars.asked(), asked, "not requested again");
     let row = &history.rows[0];
     assert_eq!(row.move_at("5m"), Some(dec("1")));
+}
+
+/// An order older than `ORDER_BARS_MAX_AGE` (Saxo's 36 months of minute
+/// bars) is never asked for and is cached as `no_history`, so a later history
+/// does not ask either, while the orders inside the window are asked for
+/// (NEX-368).
+#[sqlx::test]
+async fn orders_older_than_saxos_minute_bars_are_not_requested(pool: PgPool) {
+    let (w, _) = enabled_world(pool).await;
+    let bars = Arc::new(CountingBars {
+        asked: Mutex::new(0),
+    });
+    let orders = service_with_window(
+        &w,
+        Some(bars.clone() as Arc<dyn BarSource>),
+        Duration::from_secs(14 * 86_400),
+    );
+    six_orders(&w).await;
+    let history = orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("history");
+    assert_eq!(
+        bars.asked(),
+        1,
+        "only the order of 9 March is inside the 14 days before 20 March"
+    );
+    let old = history
+        .rows
+        .iter()
+        .find(|r| r.news_id == "n2")
+        .expect("the order of 2 March is in the history");
+    assert!(old.moves.is_empty());
+    for news_id in ["n2", "n3", "n4", "n5", "n6"] {
+        assert_eq!(
+            cached_outcome(&w, news_id).await.as_deref(),
+            Some("no_history"),
+            "{news_id}"
+        );
+    }
+    let recent = cached_outcome(&w, "n9").await;
+    assert!(
+        recent.is_some() && recent.as_deref() != Some("no_history"),
+        "the order inside the window was asked for: {recent:?}"
+    );
+    orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("again");
+    assert_eq!(bars.asked(), 1, "nothing is requested again");
+}
+
+/// A bar source that always fails with the error `fail` makes.
+struct FailingBars {
+    asked: Mutex<usize>,
+    fail: fn() -> BarsError,
+}
+
+#[async_trait]
+impl BarSource for FailingBars {
+    async fn bars(
+        &self,
+        _ticker: &str,
+        _mic: &str,
+        _from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> Result<Bars, BarsError> {
+        *self.asked.lock().expect("lock") += 1;
+        Err((self.fail)())
+    }
+}
+
+impl FailingBars {
+    fn asked(&self) -> usize {
+        *self.asked.lock().expect("lock")
+    }
+}
+
+async fn cached_outcome(w: &World, news_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT outcome FROM order_announcement_moves WHERE news_id = $1")
+        .bind(news_id)
+        .fetch_optional(&w.analyst)
+        .await
+        .expect("read the cache")
+}
+
+/// saxo-stream's 422 `before_available_history` (Saxo's minute-data window
+/// among others) is cached as `no_history`, so it is never asked again
+/// (NEX-368).
+#[sqlx::test]
+async fn a_range_before_the_history_is_cached_and_not_asked_again(pool: PgPool) {
+    let (w, _) = enabled_world(pool).await;
+    let bars = Arc::new(FailingBars {
+        asked: Mutex::new(0),
+        fail: || BarsError::BeforeHistory {
+            earliest_available: None,
+        },
+    });
+    let orders = service(&w, Some(bars.clone() as Arc<dyn BarSource>));
+    order(&w, "n9", 9, 60, "6").await;
+    orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("history");
+    let asked = bars.asked();
+    assert!(asked >= 1, "the order inside the window is asked for");
+    assert_eq!(
+        cached_outcome(&w, "n9").await.as_deref(),
+        Some("no_history")
+    );
+    orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("again");
+    assert_eq!(bars.asked(), asked, "not asked again");
+}
+
+/// A bars failure caches nothing, so the next history tries again.
+#[sqlx::test]
+async fn a_bars_failure_is_not_cached_and_is_tried_again(pool: PgPool) {
+    let (w, _) = enabled_world(pool).await;
+    let bars = Arc::new(FailingBars {
+        asked: Mutex::new(0),
+        fail: || BarsError::Unavailable("saxo-stream answered 502".into()),
+    });
+    let orders = service(&w, Some(bars.clone() as Arc<dyn BarSource>));
+    order(&w, "n9", 9, 60, "6").await;
+    orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("history");
+    let asked = bars.asked();
+    assert!(asked >= 1);
+    assert_eq!(cached_outcome(&w, "n9").await, None, "nothing cached");
+    orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("again");
+    assert!(bars.asked() > asked, "tried again");
 }
 
 #[sqlx::test]

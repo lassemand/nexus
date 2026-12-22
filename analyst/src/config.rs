@@ -228,6 +228,9 @@ pub struct Config {
     pub order_checks: crate::orders::checks::CheckSettings,
     /// How often the active order limits are read again (`ORDER_LIMITS_REFRESH`).
     pub order_limits_refresh: Duration,
+    /// How far back Saxo serves minute bars (`ORDER_BARS_MAX_AGE`, 36 months):
+    /// an older order's moves are not asked for.
+    pub order_bars_max_age: Duration,
     /// The most order-limit Jobs at once, apart from the other Jobs
     /// (`ORDER_LIMITS_MAX_CONCURRENT`).
     pub order_limits_max_concurrent: u32,
@@ -583,6 +586,10 @@ impl Config {
                 "ORDER_LIMITS_REFRESH",
                 duration("ORDER_LIMITS_REFRESH", "1s")?,
             )?,
+            order_bars_max_age: positive(
+                "ORDER_BARS_MAX_AGE",
+                duration("ORDER_BARS_MAX_AGE", "36months")?,
+            )?,
             order_limits_max_concurrent: number("ORDER_LIMITS_MAX_CONCURRENT", 1)?,
             order_limits_model: text("ORDER_LIMITS_MODEL")
                 .or_else(|| text("PROFILE_STATIC_MODEL"))
@@ -652,6 +659,7 @@ mod order_settings_tests {
             ("ORDER_FX_MAX_AGE", "14d"),
             ("ORDER_MIN_POST_ENTRY_MOVES", "7"),
             ("ORDER_LIMITS_REFRESH", "2s"),
+            ("ORDER_BARS_MAX_AGE", "24months"),
             ("HOLD", "90m"),
         ])
         .expect("valid");
@@ -663,6 +671,10 @@ mod order_settings_tests {
         assert_eq!((c.min_bar_orders, c.fx_max_age_days), (6, 14));
         assert_eq!((c.min_post_entry_moves, c.default_hold_minutes), (7, 90));
         assert_eq!(config.order_limits_refresh, Duration::from_secs(2));
+        assert_eq!(
+            config.order_bars_max_age,
+            humantime::parse_duration("24months").expect("duration")
+        );
     }
 
     #[test]
@@ -674,6 +686,8 @@ mod order_settings_tests {
         ])
         .is_err());
         assert!(with(&[("ORDER_LIMITS_REFRESH", "0s")]).is_err());
+        assert!(with(&[("ORDER_BARS_MAX_AGE", "0s")]).is_err());
+        assert!(with(&[("ORDER_BARS_MAX_AGE", "soon")]).is_err());
         assert!(with(&[("ORDER_MIN_BOUGHT", "0")]).is_err());
     }
 }
@@ -754,6 +768,11 @@ mod tests {
             crate::orders::checks::CheckSettings::default()
         );
         assert_eq!(config.order_limits_refresh, Duration::from_secs(1));
+        assert_eq!(
+            config.order_bars_max_age,
+            Duration::from_secs(36 * 2_630_016),
+            "36 months"
+        );
         assert_eq!(config.order_limits_max_concurrent, 1);
         assert_eq!(config.order_limits_model, "opus");
         assert_eq!(config.order_limits_budget_usd, "5");

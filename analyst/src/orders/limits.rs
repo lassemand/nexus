@@ -40,6 +40,9 @@ pub struct OrderSettings {
     pub refresh: Duration,
     /// Continuous trading ends this long before the close (`CLOSE_BUFFER`).
     pub close_buffer: Duration,
+    /// How far back Saxo serves minute bars (`ORDER_BARS_MAX_AGE`, its
+    /// 36 months): no bars are asked for an older order (NEX-368).
+    pub bars_max_age: Duration,
 }
 
 /// A company's state.
@@ -388,6 +391,21 @@ pub fn restore_candidate(
         })
     })
     .cloned()
+}
+
+/// Whether an order published at `published_at` is older than Saxo's minute
+/// bars as of `now`, which reach `max_age` back (`ORDER_BARS_MAX_AGE`), so
+/// its post-order moves cannot be read. An order at the edge is still asked
+/// for: Saxo's refusal comes back as `no_history` and is cached too.
+pub fn before_minute_bars(
+    published_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    max_age: Duration,
+) -> bool {
+    chrono::Duration::from_std(max_age)
+        .ok()
+        .and_then(|age| now.checked_sub_signed(age))
+        .is_some_and(|edge| published_at < edge)
 }
 
 fn move_horizons() -> Vec<Horizon> {
@@ -909,7 +927,19 @@ impl OrderLimits {
             close_buffer: self.settings.close_buffer,
             retry_pause: Duration::from_secs(1),
         };
+        let now = self.clock.now();
         for (news_id, published_at) in missing {
+            if before_minute_bars(published_at, now, self.settings.bars_max_age) {
+                let post = PostMoves {
+                    outcome: TradeOutcome::NoHistory.as_str().to_owned(),
+                    entry_at: None,
+                    moves: Vec::new(),
+                };
+                self.cache_moves(ticker, exchange_mic, &news_id, published_at, &post)
+                    .await?;
+                moves.insert(news_id, post);
+                continue;
+            }
             let trade = simulate(
                 bars.as_ref(),
                 &sessions,
@@ -1434,9 +1464,21 @@ impl OrderLimits {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
     use rust_decimal::Decimal;
 
     use super::*;
+
+    #[test]
+    fn an_order_older_than_the_minute_bars_is_not_asked_for() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 22, 14, 0, 0).unwrap();
+        let at = |y, m, d| Utc.with_ymd_and_hms(y, m, d, 9, 0, 0).unwrap();
+        let window = Duration::from_secs(1_096 * 86_400);
+        assert!(before_minute_bars(at(2022, 9, 30), now, window));
+        assert!(before_minute_bars(at(2023, 12, 21), now, window));
+        assert!(!before_minute_bars(at(2023, 12, 23), now, window));
+        assert!(!before_minute_bars(at(2026, 12, 18), now, window));
+    }
 
     #[test]
     fn proposed_limits_take_a_currency_or_mw_as_unit() {
