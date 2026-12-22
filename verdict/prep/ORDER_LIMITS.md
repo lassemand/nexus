@@ -52,9 +52,18 @@ the web how the share moved after an order; that is hindsight, not a reason. A
 good limit follows from the company's size (for example a share of annual
 revenue) and is then checked against the history, not the other way round.
 
-If the past orders show **no usable link** with the share price (moves of both
-signs at every size, too few orders, or orders that are routine for this
-company), say so: that is a good answer, not a failure.
+**Routine orders are a reason to set the limit higher, not to decline.** Many
+companies announce orders that are small for them, often several a week. Those
+say nothing about an order that is large for the company. Put the limit at the
+size that is material for the company (from its revenue, backlog or yearly
+intake), above the routine orders, then compare the counted orders at or above
+the limit with those below it: count, mean and median move, and how many rose.
+Give both groups in the `rationale`.
+
+Write `no_limits.json` only when **the material orders** show no usable link:
+the orders at or above a material size show no positive reaction, there are
+fewer of them than `checks.min_bought`, or the company never announces an order
+of a material size. That is a good answer, not a failure.
 
 ## Money or capacity
 
@@ -109,7 +118,8 @@ Write exactly one of these files in this directory.
   read it. An order in a currency without a rate is never bought. Leave it
   empty for `MW`: the service refuses rates there.
 - `rationale`: why these values, in a few sentences: the unit and why, revenue,
-  backlog, normal order size, what the history shows. Say that the check
+  backlog, normal order size, what the history shows (the orders at or above
+  the limit against those below it). Say that the check
   numbers are in-sample.
 - `sources`: a source for every figure you relied on (URL, or the report file
   and page).
