@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// `retry_after_ms` answered while saxo-stream has no valid access token.
 pub const NO_TOKEN_RETRY_AFTER: Duration = Duration::from_millis(1000);
@@ -413,18 +413,7 @@ async fn answer_bars_inner(state: &QuoteState, params: BarsParams) -> (&'static 
     {
         Ok(r) => {
             if r.exhausted && r.earliest_available.is_none_or(|e| e > from) {
-                return (
-                    "before_available_history",
-                    error(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        serde_json::json!({
-                            "reason": "before_available_history",
-                            "earliest_available": r
-                                .earliest_available
-                                .map(|e| e.to_rfc3339_opts(SecondsFormat::Secs, true)),
-                        }),
-                    ),
-                );
+                return before_history(r.earliest_available);
             }
             let kind = match r.kind {
                 PriceKind::Trade => "trade",
@@ -478,17 +467,8 @@ async fn answer_bars_inner(state: &QuoteState, params: BarsParams) -> (&'static 
             )
         }
         Err(e) if outside_minute_history(&e) => {
-            debug!(ticker, mic, error = %e, "the range is older than Saxo's minute bars");
-            (
-                "before_available_history",
-                error(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    serde_json::json!({
-                        "reason": "before_available_history",
-                        "earliest_available": null,
-                    }),
-                ),
-            )
+            info!(ticker, mic, %from, "the range is older than Saxo's minute bars");
+            before_history(None)
         }
         Err(e) => {
             let status = match &e {
@@ -500,21 +480,46 @@ async fn answer_bars_inner(state: &QuoteState, params: BarsParams) -> (&'static 
     }
 }
 
+/// The 422 for a range before the instrument's history, with the earliest
+/// bar Saxo has when it is known. Not a failure: it is a fact about the range.
+fn before_history(earliest: Option<DateTime<Utc>>) -> (&'static str, Response) {
+    (
+        "before_available_history",
+        error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({
+                "reason": "before_available_history",
+                "earliest_available": earliest
+                    .map(|e| e.to_rfc3339_opts(SecondsFormat::Secs, true)),
+            }),
+        ),
+    )
+}
+
+/// Saxo's error body: `{"ErrorCode": "...", "Message": "..."}`.
+#[derive(Deserialize)]
+struct SaxoErrorBody {
+    #[serde(rename = "ErrorCode")]
+    error_code: String,
+    #[serde(rename = "Message")]
+    message: String,
+}
+
 /// Whether Saxo refused the range because its minute bars do not reach that
-/// far back: a 400 `RequestNotAllowed` saying "Minute based data is only
-/// available for the last 36 months" (NEX-368). That is a fact about the
-/// range, not a failure, so it is answered like any range before the history.
+/// far back: a 400 whose JSON body has `ErrorCode` `RequestNotAllowed` and a
+/// `Message` saying minute data is "only available for the last" N months
+/// (NEX-368). Any other 400, or a body that is not that JSON, is not.
 fn outside_minute_history(e: &BarsError) -> bool {
-    match e {
-        BarsError::Status { status, body } => {
-            *status == reqwest::StatusCode::BAD_REQUEST
-                && body.contains("RequestNotAllowed")
-                && body
-                    .to_ascii_lowercase()
+    let BarsError::Status { status, body } = e else {
+        return false;
+    };
+    *status == reqwest::StatusCode::BAD_REQUEST
+        && serde_json::from_str::<SaxoErrorBody>(body).is_ok_and(|b| {
+            b.error_code == "RequestNotAllowed"
+                && b.message
+                    .to_lowercase()
                     .contains("only available for the last")
-        }
-        _ => false,
-    }
+        })
 }
 
 /// A 503 with `retry_after_ms`, like [`retry`], that also names the cause.
@@ -867,31 +872,86 @@ mod tests {
         assert_eq!(body["earliest_available"], "2026-11-10T09:05:00Z");
     }
 
+    const MINUTE_WINDOW_REFUSAL: &str = r#"{"ErrorCode":"RequestNotAllowed","Message":"Requested time range is not supported. Minute based data is only available for the last 36 months."}"#;
+
+    /// Runs one bars request through the handler on this thread, under a
+    /// local recorder: the outcome label, the HTTP status, and the rendered
+    /// failure counter.
+    async fn bars_outcome(chart: ResponseTemplate) -> (&'static str, u16, String) {
+        let saxo = saxo_with_chart(chart).await;
+        let slot: TokenSlot = Arc::new(OnceLock::new());
+        let _ = slot.set(valid_token());
+        let uics: UicMap = Arc::default();
+        uics.write()
+            .unwrap()
+            .insert(key("ABC", "XSTO"), QuoteInstrument { uic: 4711 });
+        let (tx, _rx) = mpsc::channel(16);
+        let state = QuoteState {
+            client: QuoteClient::new(reqwest::Client::new(), saxo.uri()),
+            bars: BarsClient::new(reqwest::Client::new(), saxo.uri()),
+            token: slot,
+            uics,
+            unknown: tx,
+        };
+        let params = BarsParams {
+            ticker: Some("abc".into()),
+            mic: Some("XSTO".into()),
+            from: Some("2026-11-10T09:00:00Z".into()),
+            to: Some("2026-11-10T09:10:00Z".into()),
+        };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let (outcome, response) = {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            describe_bars();
+            answer_bars_inner(&state, params).await
+        };
+        (outcome, response.status().as_u16(), handle.render())
+    }
+
+    fn failures(rendered: &str) -> u64 {
+        rendered
+            .lines()
+            .filter(|l| l.starts_with("saxo_bars_failures_total{"))
+            .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum()
+    }
+
     /// Saxo's answer for a range older than its minute bars (recorded on
     /// live, 22 Dec 2026): a 422 like any range before the history, and no
     /// failure for `SaxoBarsFailing` (NEX-368).
     #[tokio::test]
     async fn a_range_older_than_saxos_minute_window_is_422_not_a_failure() {
-        let saxo = saxo_with_chart(ResponseTemplate::new(400).set_body_string(
-            r#"{"ErrorCode":"RequestNotAllowed","Message":"Requested time range is not supported. Minute based data is only available for the last 36 months."}"#,
-        ))
-        .await;
+        let saxo =
+            saxo_with_chart(ResponseTemplate::new(400).set_body_string(MINUTE_WINDOW_REFUSAL))
+                .await;
         let h = start(&saxo, Some(valid_token())).await;
         let (status, body) = h.bars(RANGE).await;
         assert_eq!(status, 422, "{body}");
         assert_eq!(body["reason"], "before_available_history");
         assert!(body["earliest_available"].is_null());
+
+        let (outcome, status, rendered) =
+            bars_outcome(ResponseTemplate::new(400).set_body_string(MINUTE_WINDOW_REFUSAL)).await;
+        assert_eq!((outcome, status), ("before_available_history", 422));
+        assert_eq!(failures(&rendered), 0, "{rendered}");
     }
 
     #[tokio::test]
-    async fn another_refused_request_is_still_a_saxo_error() {
-        let saxo = saxo_with_chart(ResponseTemplate::new(400).set_body_string(
-            r#"{"ErrorCode":"InvalidRequest","Message":"Horizon is not valid."}"#,
-        ))
-        .await;
-        let h = start(&saxo, Some(valid_token())).await;
-        let (status, body) = h.bars(RANGE).await;
-        assert_eq!(status, 502, "{body}");
+    async fn any_other_refusal_is_still_a_saxo_error() {
+        for body in [
+            r#"{"ErrorCode":"RequestNotAllowed","Message":"The instrument is not available for this client."}"#,
+            r#"{"ErrorCode":"InvalidRequest","Message":"Minute based data is only available for the last 36 months."}"#,
+            "Minute based data is only available for the last 36 months.",
+        ] {
+            let (outcome, status, rendered) =
+                bars_outcome(ResponseTemplate::new(400).set_body_string(body)).await;
+            assert_eq!((outcome, status), ("saxo_error", 502), "{body}");
+            assert!(
+                rendered.contains(r#"saxo_bars_failures_total{status="400"} 1"#),
+                "{body}: {rendered}"
+            );
+        }
     }
 
     #[tokio::test]

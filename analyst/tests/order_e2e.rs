@@ -185,6 +185,7 @@ impl Rig {
                 checks: CheckSettings::default(),
                 refresh: Duration::from_secs(1),
                 close_buffer: Duration::from_secs(5 * 60),
+                bars_max_age: Duration::from_secs(36 * 2_630_016),
             },
         )
         .with_runs(RunHooks {

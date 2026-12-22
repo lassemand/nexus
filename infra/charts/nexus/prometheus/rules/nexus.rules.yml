@@ -1222,8 +1222,10 @@ groups:
             last hour, so analyst test runs end with bars_error ("no bars: <cause>").
             saxo_bars_failures_total{status} says which status Saxo answered; 404 is a
             chart API version the gateway does not serve (SAXO_CHART_VERSION, chart
-            value saxo.chartVersion, NEX-336). See the "1-minute bars" row on the Saxo
-            dashboard and the saxo-stream log "Saxo bars request failed".
+            value saxo.chartVersion, NEX-336). Saxo's refusal of a range older than its
+            36 months of minute bars is before_available_history, not a failure (NEX-368).
+            See the "1-minute bars" row on the Saxo dashboard and the saxo-stream log
+            "Saxo bars request failed".
 
       # NEX-337: a registered company Saxo cannot resolve to an instrument (Uic)
       # gets no daily bars, no live quotes and no minute bars. saxo-stream sets

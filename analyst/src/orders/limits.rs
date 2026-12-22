@@ -40,6 +40,9 @@ pub struct OrderSettings {
     pub refresh: Duration,
     /// Continuous trading ends this long before the close (`CLOSE_BUFFER`).
     pub close_buffer: Duration,
+    /// How far back Saxo serves minute bars (`ORDER_BARS_MAX_AGE`, its
+    /// 36 months): no bars are asked for an older order (NEX-368).
+    pub bars_max_age: Duration,
 }
 
 /// A company's state.
@@ -390,16 +393,19 @@ pub fn restore_candidate(
     .cloned()
 }
 
-/// How far back Saxo serves minute bars: "Minute based data is only
-/// available for the last 36 months" (its answer to an older range, NEX-368).
-pub const MINUTE_BARS_MONTHS: u32 = 36;
-
 /// Whether an order published at `published_at` is older than Saxo's minute
-/// bars as of `now`, so its post-order moves cannot be read. A day of margin
-/// keeps an order at the edge from being asked for a range Saxo just dropped.
-pub fn before_minute_bars(published_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    now.checked_sub_months(chrono::Months::new(MINUTE_BARS_MONTHS))
-        .is_some_and(|edge| published_at < edge + chrono::Duration::days(1))
+/// bars as of `now`, which reach `max_age` back (`ORDER_BARS_MAX_AGE`), so
+/// its post-order moves cannot be read. An order at the edge is still asked
+/// for: Saxo's refusal comes back as `no_history` and is cached too.
+pub fn before_minute_bars(
+    published_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    max_age: Duration,
+) -> bool {
+    chrono::Duration::from_std(max_age)
+        .ok()
+        .and_then(|age| now.checked_sub_signed(age))
+        .is_some_and(|edge| published_at < edge)
 }
 
 fn move_horizons() -> Vec<Horizon> {
@@ -923,8 +929,7 @@ impl OrderLimits {
         };
         let now = self.clock.now();
         for (news_id, published_at) in missing {
-            if before_minute_bars(published_at, now) {
-                // Saxo refuses the range, so ask nothing and keep the answer.
+            if before_minute_bars(published_at, now, self.settings.bars_max_age) {
                 let post = PostMoves {
                     outcome: TradeOutcome::NoHistory.as_str().to_owned(),
                     entry_at: None,
@@ -1465,13 +1470,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saxos_minute_bars_reach_back_36_months_with_a_day_of_margin() {
+    fn an_order_older_than_the_minute_bars_is_not_asked_for() {
         let now = Utc.with_ymd_and_hms(2026, 12, 22, 14, 0, 0).unwrap();
         let at = |y, m, d| Utc.with_ymd_and_hms(y, m, d, 9, 0, 0).unwrap();
-        assert!(before_minute_bars(at(2022, 9, 30), now));
-        assert!(before_minute_bars(at(2023, 12, 22), now), "at the edge");
-        assert!(!before_minute_bars(at(2023, 12, 24), now));
-        assert!(!before_minute_bars(at(2026, 12, 18), now));
+        let window = Duration::from_secs(1_096 * 86_400);
+        assert!(before_minute_bars(at(2022, 9, 30), now, window));
+        assert!(before_minute_bars(at(2023, 12, 21), now, window));
+        assert!(!before_minute_bars(at(2023, 12, 23), now, window));
+        assert!(!before_minute_bars(at(2026, 12, 18), now, window));
     }
 
     #[test]
