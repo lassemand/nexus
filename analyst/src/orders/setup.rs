@@ -3,7 +3,6 @@
 //! preparation, test and profile slots, and only when the shared Claude pause
 //! admits it (after due preparations and queued test runs, before profiles).
 
-use chrono::{DateTime, Utc};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use super::job::{fit, order_limits_input, OrderJobLauncher, MAX_ORDER_LIMITS_INPUT_BYTES};
+use super::job::{order_limits_input, OrderJobLauncher, MAX_ORDER_LIMITS_INPUT_BYTES};
 use super::limits::OrderLimits;
 use super::runs::{OrderRun, OrderRuns, RunEnd};
 use crate::clock::Clock;
@@ -36,7 +35,7 @@ pub struct OrderPass {
 }
 
 enum Prepared {
-    Input(String, DateTime<Utc>),
+    Input(String),
     Deferred,
     Cancelled,
     Failed,
@@ -124,8 +123,8 @@ impl OrderLimitScheduler {
                     break;
                 }
             }
-            let (json, through) = match self.prepare(&run).await? {
-                Prepared::Input(json, through) => (json, through),
+            let json = match self.prepare(&run).await? {
+                Prepared::Input(json) => json,
                 Prepared::Deferred => {
                     self.release_pause().await;
                     skipped.push(run.id);
@@ -149,16 +148,7 @@ impl OrderLimitScheduler {
                 continue;
             };
             match self.launch(&claimed, &json).await? {
-                Started::Launched => {
-                    report.started += 1;
-                    if let Err(error) = self
-                        .limits
-                        .advance_input_watermark(&run.ticker, &run.exchange_mic, through)
-                        .await
-                    {
-                        warn!(run_id = run.id, %error, "cannot move the order-limit input watermark");
-                    }
-                }
+                Started::Launched => report.started += 1,
                 Started::Cancelled => {
                     self.release_pause().await;
                     report.cancelled += 1;
@@ -233,20 +223,9 @@ impl OrderLimitScheduler {
                 return Ok(self.defer(run, "signal unavailable"));
             }
         };
-        let since = match self
-            .limits
-            .input_watermark(&run.ticker, &run.exchange_mic, now)
-            .await
-        {
-            Ok(since) => since,
-            Err(error) => {
-                warn!(run_id = run.id, %error, "cannot read the order-limit input watermark");
-                return Ok(self.defer(run, "database unavailable"));
-            }
-        };
         let history = match self
             .limits
-            .history(&run.ticker, &run.exchange_mic, Some(since), now, true)
+            .history(&run.ticker, &run.exchange_mic, now, true)
             .await
         {
             Ok(history) => history,
@@ -285,7 +264,7 @@ impl OrderLimitScheduler {
             "latest_version": view.latest,
             "latest_check": view.latest_check.unwrap_or(Value::Null),
         });
-        let mut input = order_limits_input(
+        let input = order_limits_input(
             run,
             &company,
             &history,
@@ -293,28 +272,15 @@ impl OrderLimitScheduler {
             &self.limits.settings().checks,
             profile,
             &reports,
-            since,
             now,
         );
-        let trimmed = fit(&mut input, MAX_ORDER_LIMITS_INPUT_BYTES);
-        if !trimmed.is_empty() {
-            warn!(
-                run_id = run.id,
-                ticker = %run.ticker,
-                exchange_mic = %run.exchange_mic,
-                dropped = ?trimmed.dropped,
-                rows_dropped = trimmed.rows,
-                limit = MAX_ORDER_LIMITS_INPUT_BYTES,
-                "ORDER_LIMITS_INPUT is too large for an environment variable: trimmed it"
-            );
-        }
         match serde_json::to_string(&input) {
             Ok(json) if json.len() > MAX_ORDER_LIMITS_INPUT_BYTES => {
                 if let Some(claimed) = self.runs.claim(run.id, now).await? {
                     self.fail(
                         &claimed,
                         &format!(
-                            "ORDER_LIMITS_INPUT is {} bytes after trimming, over the limit of {MAX_ORDER_LIMITS_INPUT_BYTES}",
+                            "ORDER_LIMITS_INPUT is {} bytes, over the {MAX_ORDER_LIMITS_INPUT_BYTES} one environment variable can hold",
                             json.len()
                         ),
                     )
@@ -322,7 +288,7 @@ impl OrderLimitScheduler {
                 }
                 Ok(Prepared::Failed)
             }
-            Ok(json) => Ok(Prepared::Input(json, now)),
+            Ok(json) => Ok(Prepared::Input(json)),
             Err(error) => {
                 if let Some(claimed) = self.runs.claim(run.id, now).await? {
                     self.fail(

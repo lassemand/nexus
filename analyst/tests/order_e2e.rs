@@ -746,7 +746,7 @@ async fn later_announcements_prices_and_limit_versions_change_nothing_earlier(po
     let as_of = rig.clock.now();
     let before = rig
         .orders
-        .history("AAA", "XSTO", None, as_of, false)
+        .history("AAA", "XSTO", as_of, false)
         .await
         .expect("history");
     assert_eq!(before.rows.len(), 6);
@@ -824,7 +824,7 @@ async fn later_announcements_prices_and_limit_versions_change_nothing_earlier(po
 
     let again = rig
         .orders
-        .history("AAA", "XSTO", None, as_of, false)
+        .history("AAA", "XSTO", as_of, false)
         .await
         .expect("history");
     assert_eq!(
@@ -839,7 +839,7 @@ async fn later_announcements_prices_and_limit_versions_change_nothing_earlier(po
     );
     let now_history = rig
         .orders
-        .history("AAA", "XSTO", None, later + ChronoDuration::days(2), false)
+        .history("AAA", "XSTO", later + ChronoDuration::days(2), false)
         .await
         .expect("history");
     assert!(

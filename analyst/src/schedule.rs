@@ -329,13 +329,11 @@ impl SignalSchedule {
 
     /// The company's announcements published at or before `as_of`, oldest
     /// first, with their text and stored daily reaction, for the order history
-    /// (language twins are one row, English preferred). With `since`, only those
-    /// published after it are read.
+    /// (language twins are one row, English preferred).
     pub async fn order_announcements(
         &self,
         ticker: &str,
         exchange_mic: &str,
-        since: Option<DateTime<Utc>>,
         as_of: DateTime<Utc>,
     ) -> Result<Vec<crate::orders::history::PastAnnouncement>, sqlx::Error> {
         sqlx::query_as(
@@ -350,13 +348,11 @@ impl SignalSchedule {
                AND source = 'mfn'
                AND source_id IS NOT NULL
                AND occurred_at <= $3
-               AND ($4::timestamptz IS NULL OR occurred_at > $4)
              ORDER BY occurred_at, id",
         )
         .bind(ticker)
         .bind(exchange_mic)
         .bind(as_of)
-        .bind(since)
         .fetch_all(&self.pool)
         .await
     }

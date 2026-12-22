@@ -449,7 +449,7 @@ impl OrderLimits {
             return Err(OrderError::Unregistered(ticker.into(), exchange_mic.into()));
         }
         let history = self
-            .history(ticker, exchange_mic, None, self.clock.now(), true)
+            .history(ticker, exchange_mic, self.clock.now(), true)
             .await?;
         Ok(check(limits, &history, &self.settings.checks))
     }
@@ -862,50 +862,6 @@ impl OrderLimits {
         .unwrap_or(false))
     }
 
-    /// The instant through which the announcements have been served to an
-    /// order-limit run. It is set to `now` the first time it is asked for, so
-    /// a company's first run starts from now.
-    pub async fn input_watermark(
-        &self,
-        ticker: &str,
-        exchange_mic: &str,
-        now: DateTime<Utc>,
-    ) -> Result<DateTime<Utc>, OrderError> {
-        let through: Option<DateTime<Utc>> = sqlx::query_scalar(
-            "UPDATE order_companies
-             SET limits_input_through = COALESCE(limits_input_through, $3)
-             WHERE ticker = $1 AND exchange_mic = $2
-             RETURNING limits_input_through",
-        )
-        .bind(ticker)
-        .bind(exchange_mic)
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await?
-        .flatten();
-        Ok(through.unwrap_or(now))
-    }
-
-    /// Moves the watermark forward to `through`, never back.
-    pub async fn advance_input_watermark(
-        &self,
-        ticker: &str,
-        exchange_mic: &str,
-        through: DateTime<Utc>,
-    ) -> Result<(), OrderError> {
-        sqlx::query(
-            "UPDATE order_companies
-             SET limits_input_through = GREATEST(limits_input_through, $3)
-             WHERE ticker = $1 AND exchange_mic = $2",
-        )
-        .bind(ticker)
-        .bind(exchange_mic)
-        .bind(through)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
     /// The company's order history as of `as_of`. With `fetch_moves`, the
     /// minute-bar moves of included orders that are not cached yet are read
     /// from the bar source and cached (a transient failure is not cached).
@@ -913,7 +869,6 @@ impl OrderLimits {
         &self,
         ticker: &str,
         exchange_mic: &str,
-        since: Option<DateTime<Utc>>,
         as_of: DateTime<Utc>,
         fetch_moves: bool,
     ) -> Result<History, OrderError> {
@@ -924,7 +879,7 @@ impl OrderLimits {
             .unwrap_or(Currency::SEK);
         let announcements = self
             .signal
-            .order_announcements(ticker, exchange_mic, since, as_of)
+            .order_announcements(ticker, exchange_mic, as_of)
             .await?;
         let report_days = self
             .signal
@@ -1070,7 +1025,7 @@ impl OrderLimits {
             return Err(OrderError::NotEnabled(ticker.into(), exchange_mic.into()));
         }
         let now = self.clock.now();
-        let history = self.history(ticker, exchange_mic, None, now, true).await?;
+        let history = self.history(ticker, exchange_mic, now, true).await?;
         let report = check(&proposed.limits, &history, &self.settings.checks);
         self.store(ticker, exchange_mic, Origin::Agent, proposed, report)
             .await
@@ -1464,7 +1419,7 @@ impl OrderLimits {
             .await?;
         let declined_reason = declined_reason.filter(|_| summary.state == CompanyState::Declined);
         let history = self
-            .history(ticker, exchange_mic, None, self.clock.now(), false)
+            .history(ticker, exchange_mic, self.clock.now(), false)
             .await?;
         Ok(Some(CompanyView {
             summary,

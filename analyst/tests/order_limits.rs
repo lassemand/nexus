@@ -485,7 +485,7 @@ async fn the_history_uses_nothing_after_as_of(pool: PgPool) {
     order(&w, "late", 18, 90, "9").await;
     let as_of = utc(2026, 3, 9, 9, 0);
     let history = orders
-        .history("AAA", "XSTO", None, as_of, true)
+        .history("AAA", "XSTO", as_of, true)
         .await
         .expect("history");
     assert!(history.rows.iter().all(|r| r.published_at <= as_of));
@@ -513,13 +513,13 @@ async fn minute_bar_moves_are_cached(pool: PgPool) {
     let orders = service(&w, Some(bars.clone() as Arc<dyn BarSource>));
     six_orders(&w).await;
     orders
-        .history("AAA", "XSTO", None, now(), true)
+        .history("AAA", "XSTO", now(), true)
         .await
         .expect("history");
     let asked = bars.asked();
     assert_eq!(asked, 6, "one request per included order");
     let history = orders
-        .history("AAA", "XSTO", None, now(), true)
+        .history("AAA", "XSTO", now(), true)
         .await
         .expect("again");
     assert_eq!(bars.asked(), asked, "not requested again");
@@ -551,7 +551,7 @@ async fn report_days_and_busy_days_are_excluded(pool: PgPool) {
     )
     .await;
     let history = orders
-        .history("AAA", "XSTO", None, now(), false)
+        .history("AAA", "XSTO", now(), false)
         .await
         .expect("history");
     assert_eq!(history.exclusions.get("report_day"), Some(&1));
@@ -990,7 +990,7 @@ async fn capacity_limits_are_stored_checked_and_read_back(pool: PgPool) {
     );
 
     let history = orders
-        .history("AAA", "XSTO", None, now(), true)
+        .history("AAA", "XSTO", now(), true)
         .await
         .expect("history");
     let row = history
