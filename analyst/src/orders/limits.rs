@@ -390,6 +390,18 @@ pub fn restore_candidate(
     .cloned()
 }
 
+/// How far back Saxo serves minute bars: "Minute based data is only
+/// available for the last 36 months" (its answer to an older range, NEX-368).
+pub const MINUTE_BARS_MONTHS: u32 = 36;
+
+/// Whether an order published at `published_at` is older than Saxo's minute
+/// bars as of `now`, so its post-order moves cannot be read. A day of margin
+/// keeps an order at the edge from being asked for a range Saxo just dropped.
+pub fn before_minute_bars(published_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now.checked_sub_months(chrono::Months::new(MINUTE_BARS_MONTHS))
+        .is_some_and(|edge| published_at < edge + chrono::Duration::days(1))
+}
+
 fn move_horizons() -> Vec<Horizon> {
     super::checks::HORIZONS
         .iter()
@@ -909,7 +921,20 @@ impl OrderLimits {
             close_buffer: self.settings.close_buffer,
             retry_pause: Duration::from_secs(1),
         };
+        let now = self.clock.now();
         for (news_id, published_at) in missing {
+            if before_minute_bars(published_at, now) {
+                // Saxo refuses the range, so ask nothing and keep the answer.
+                let post = PostMoves {
+                    outcome: TradeOutcome::NoHistory.as_str().to_owned(),
+                    entry_at: None,
+                    moves: Vec::new(),
+                };
+                self.cache_moves(ticker, exchange_mic, &news_id, published_at, &post)
+                    .await?;
+                moves.insert(news_id, post);
+                continue;
+            }
             let trade = simulate(
                 bars.as_ref(),
                 &sessions,
@@ -1434,9 +1459,20 @@ impl OrderLimits {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
     use rust_decimal::Decimal;
 
     use super::*;
+
+    #[test]
+    fn saxos_minute_bars_reach_back_36_months_with_a_day_of_margin() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 22, 14, 0, 0).unwrap();
+        let at = |y, m, d| Utc.with_ymd_and_hms(y, m, d, 9, 0, 0).unwrap();
+        assert!(before_minute_bars(at(2022, 9, 30), now));
+        assert!(before_minute_bars(at(2023, 12, 22), now), "at the edge");
+        assert!(!before_minute_bars(at(2023, 12, 24), now));
+        assert!(!before_minute_bars(at(2026, 12, 18), now));
+    }
 
     #[test]
     fn proposed_limits_take_a_currency_or_mw_as_unit() {

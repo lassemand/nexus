@@ -527,6 +527,50 @@ async fn minute_bar_moves_are_cached(pool: PgPool) {
     assert_eq!(row.move_at("5m"), Some(dec("1")));
 }
 
+/// An order older than Saxo's 36 months of minute bars is never asked for
+/// (Saxo refuses the range) and is cached as `no_history`, so a later history
+/// does not ask either (NEX-368).
+#[sqlx::test]
+async fn orders_older_than_saxos_minute_bars_are_not_requested(pool: PgPool) {
+    let (w, _) = enabled_world(pool).await;
+    let bars = Arc::new(CountingBars {
+        asked: Mutex::new(0),
+    });
+    let orders = service(&w, Some(bars.clone() as Arc<dyn BarSource>));
+    six_orders(&w).await;
+    announcement(
+        &w,
+        "old",
+        utc(2022, 3, 8, 7, 0),
+        "AAA erhåller order värd 90 MSEK",
+        "AAA har erhållit en order från en kund. Ordervärdet uppgår till 90 MSEK.",
+        Some("2"),
+    )
+    .await;
+    let history = orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("history");
+    assert_eq!(bars.asked(), 6, "only the recent orders are requested");
+    let old = history
+        .rows
+        .iter()
+        .find(|r| r.news_id == "old")
+        .expect("the old order is in the history");
+    assert!(old.moves.is_empty());
+    let (outcome,): (String,) =
+        sqlx::query_as("SELECT outcome FROM order_announcement_moves WHERE news_id = 'old'")
+            .fetch_one(&w.analyst)
+            .await
+            .expect("cached");
+    assert_eq!(outcome, "no_history");
+    orders
+        .history("AAA", "XSTO", now(), true)
+        .await
+        .expect("again");
+    assert_eq!(bars.asked(), 6, "nothing is requested again");
+}
+
 #[sqlx::test]
 async fn report_days_and_busy_days_are_excluded(pool: PgPool) {
     let (w, orders) = enabled_world(pool).await;

@@ -965,7 +965,9 @@ minutes and at the close, where minute bars exist. The minute moves use the test
 convention (`testrun/sim.rs`, saxo-stream's `GET /bars`): entry at the high of the release
 minute, or of the next open; each horizon at the low of its minute. They are computed once
 per announcement and cached in `order_announcement_moves`; a horizon without a bar is absent,
-never 0, and a transient bars error is not cached, so it is tried again. Excluded, and counted
+never 0, and a transient bars error is not cached, so it is tried again. Saxo serves minute bars
+for the last 36 months only (`MINUTE_BARS_MONTHS`): an older announcement is never requested and
+is cached as `no_history` with no moves, like a range saxo-stream answers with 422 (NEX-368). Excluded, and counted
 by reason: announcements on the reaction day of a quarterly or annual report (`report_day`),
 days with several announcements of the company (`several_announcements`), reactions that are
 not `ok` (`reaction_not_ok`) or need review (`needs_review`), and reactions whose day had not

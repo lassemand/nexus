@@ -477,6 +477,19 @@ async fn answer_bars_inner(state: &QuoteState, params: BarsParams) -> (&'static 
                 ),
             )
         }
+        Err(e) if outside_minute_history(&e) => {
+            debug!(ticker, mic, error = %e, "the range is older than Saxo's minute bars");
+            (
+                "before_available_history",
+                error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    serde_json::json!({
+                        "reason": "before_available_history",
+                        "earliest_available": null,
+                    }),
+                ),
+            )
+        }
         Err(e) => {
             let status = match &e {
                 BarsError::Status { status, .. } => Some(*status),
@@ -484,6 +497,23 @@ async fn answer_bars_inner(state: &QuoteState, params: BarsParams) -> (&'static 
             };
             bars_saxo_error(&ticker, &mic, "chart", status, e.is_transient(), &e)
         }
+    }
+}
+
+/// Whether Saxo refused the range because its minute bars do not reach that
+/// far back: a 400 `RequestNotAllowed` saying "Minute based data is only
+/// available for the last 36 months" (NEX-368). That is a fact about the
+/// range, not a failure, so it is answered like any range before the history.
+fn outside_minute_history(e: &BarsError) -> bool {
+    match e {
+        BarsError::Status { status, body } => {
+            *status == reqwest::StatusCode::BAD_REQUEST
+                && body.contains("RequestNotAllowed")
+                && body
+                    .to_ascii_lowercase()
+                    .contains("only available for the last")
+        }
+        _ => false,
     }
 }
 
@@ -835,6 +865,33 @@ mod tests {
         assert_eq!(status, 422);
         assert_eq!(body["reason"], "before_available_history");
         assert_eq!(body["earliest_available"], "2026-11-10T09:05:00Z");
+    }
+
+    /// Saxo's answer for a range older than its minute bars (recorded on
+    /// live, 22 Dec 2026): a 422 like any range before the history, and no
+    /// failure for `SaxoBarsFailing` (NEX-368).
+    #[tokio::test]
+    async fn a_range_older_than_saxos_minute_window_is_422_not_a_failure() {
+        let saxo = saxo_with_chart(ResponseTemplate::new(400).set_body_string(
+            r#"{"ErrorCode":"RequestNotAllowed","Message":"Requested time range is not supported. Minute based data is only available for the last 36 months."}"#,
+        ))
+        .await;
+        let h = start(&saxo, Some(valid_token())).await;
+        let (status, body) = h.bars(RANGE).await;
+        assert_eq!(status, 422, "{body}");
+        assert_eq!(body["reason"], "before_available_history");
+        assert!(body["earliest_available"].is_null());
+    }
+
+    #[tokio::test]
+    async fn another_refused_request_is_still_a_saxo_error() {
+        let saxo = saxo_with_chart(ResponseTemplate::new(400).set_body_string(
+            r#"{"ErrorCode":"InvalidRequest","Message":"Horizon is not valid."}"#,
+        ))
+        .await;
+        let h = start(&saxo, Some(valid_token())).await;
+        let (status, body) = h.bars(RANGE).await;
+        assert_eq!(status, 502, "{body}");
     }
 
     #[tokio::test]
