@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tracing::{debug, info};
 
 use super::checks::CheckSettings;
-use super::history::{History, HistoryRow};
+use super::history::History;
 use super::runs::{OrderRun, MAX_UPLOADS};
 use crate::launcher::{
     assemble_job, create_job, delete_job, env, job_name_with, JobPlan, JobSettings, UploadToken,
@@ -112,9 +112,9 @@ pub fn thresholds(checks: &CheckSettings) -> Value {
     })
 }
 
-/// Builds the input of a run. With `since` (when the newest limit version was
-/// made) the history holds only the announcements published after it: the
-/// ones the earlier run has not seen.
+/// Builds the input of a run. `history` holds only the announcements published
+/// after `since`, the watermark of what an earlier run was served; the caller
+/// reads no others.
 #[allow(clippy::too_many_arguments)]
 pub fn order_limits_input(
     run: &OrderRun,
@@ -124,15 +124,11 @@ pub fn order_limits_input(
     checks: &CheckSettings,
     profile: Option<Value>,
     reports: &[LatestReport],
-    since: Option<DateTime<Utc>>,
+    since: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> OrderLimitsInput {
-    let unseen: Vec<&HistoryRow> = history
+    let rows: Vec<Value> = history
         .rows
-        .iter()
-        .filter(|row| since.is_none_or(|since| row.published_at > since))
-        .collect();
-    let rows: Vec<Value> = unseen
         .iter()
         .take(MAX_HISTORY_ROWS)
         .filter_map(|row| serde_json::to_value(row).ok())
@@ -153,9 +149,8 @@ pub fn order_limits_input(
         history: json!({
             "as_of": rfc3339(history.as_of),
             "rows": rows,
-            "since": since.map(rfc3339),
-            "rows_left_out": unseen.len().saturating_sub(MAX_HISTORY_ROWS),
-            "rows_seen_before": history.rows.len() - unseen.len(),
+            "since": rfc3339(since),
+            "rows_left_out": history.rows.len().saturating_sub(MAX_HISTORY_ROWS),
             "exclusions": history.exclusions,
             "not_orders": history.not_orders,
         }),
@@ -646,27 +641,10 @@ mod tests {
     }
 
     #[test]
-    fn only_announcements_after_the_newest_version_are_served() {
-        use crate::orders::parse::{OrderKind, Parsed};
-        let row = |id: &str, day: u32| HistoryRow {
-            news_id: id.to_owned(),
-            published_at: Utc
-                .with_ymd_and_hms(2026, 12, day, 9, 0, 0)
-                .single()
-                .expect("instant"),
-            title: "t".to_owned(),
-            kind: OrderKind::Firm,
-            value: None,
-            parsed: Parsed::NotAnOrder,
-            move_pct: None,
-            release_session: None,
-            reaction_date: None,
-            moves: Vec::new(),
-            excluded: None,
-        };
+    fn the_input_names_the_watermark_it_was_read_from() {
         let history = History {
             as_of: at(),
-            rows: vec![row("new", 6), row("edge", 3), row("old", 1)],
+            rows: Vec::new(),
             exclusions: BTreeMap::new(),
             not_orders: 0,
         };
@@ -678,7 +656,10 @@ mod tests {
             isin: None,
             currency: "SEK".into(),
         };
-        let since = Utc.with_ymd_and_hms(2026, 12, 3, 9, 0, 0).single();
+        let since = Utc
+            .with_ymd_and_hms(2026, 12, 3, 9, 0, 0)
+            .single()
+            .expect("instant");
         let input = order_limits_input(
             &run(),
             &company,
@@ -690,22 +671,7 @@ mod tests {
             since,
             at(),
         );
-        assert_eq!(rows_of(&input), ["new"]);
-        assert_eq!(input.history["rows_seen_before"], 2);
         assert_eq!(input.history["since"], "2026-12-03T09:00:00Z");
-        let all = order_limits_input(
-            &run(),
-            &company,
-            &history,
-            json!({}),
-            &CheckSettings::default(),
-            None,
-            &[],
-            None,
-            at(),
-        );
-        assert_eq!(rows_of(&all).len(), 3);
-        assert!(all.history["since"].is_null());
     }
 
     #[test]

@@ -1104,8 +1104,9 @@ starts no follow-up run (the column `follow_up_key` is no longer read or set).
 time, apart from the preparation, test and profile slots, every `ORDER_LIMITS_TICK` (10 s) and
 when a run is queued. Under the shared pause (above) it is the third in line: a waiting
 preparation and a queued test run go first, a profile after it. The input is built when the run
-starts: the company, its order history as of now, only the announcements published after the newest limit version
-was made (all of them for a first run; at most 300 rows, newest first, with the
+starts: the company, its order history as of now, only the announcements published after the company's watermark
+(`order_companies.limits_input_through`: set to now at its first run, moved to each launched run's input time; the query reads no
+older row; at most 300 rows, newest first, with the
 minute-bar moves), the active limits with the newest version's latest check, the check
 thresholds (fixed; the agent cannot change them), the company profile as of now, and its newest
 annual and interim reports (`ORDER_LIMITS_INPUT`, `verdict/prep/README.md`). It must fit one

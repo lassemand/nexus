@@ -3,6 +3,7 @@
 //! preparation, test and profile slots, and only when the shared Claude pause
 //! admits it (after due preparations and queued test runs, before profiles).
 
+use chrono::{DateTime, Utc};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +36,7 @@ pub struct OrderPass {
 }
 
 enum Prepared {
-    Input(String),
+    Input(String, DateTime<Utc>),
     Deferred,
     Cancelled,
     Failed,
@@ -123,8 +124,8 @@ impl OrderLimitScheduler {
                     break;
                 }
             }
-            let json = match self.prepare(&run).await? {
-                Prepared::Input(json) => json,
+            let (json, through) = match self.prepare(&run).await? {
+                Prepared::Input(json, through) => (json, through),
                 Prepared::Deferred => {
                     self.release_pause().await;
                     skipped.push(run.id);
@@ -148,7 +149,16 @@ impl OrderLimitScheduler {
                 continue;
             };
             match self.launch(&claimed, &json).await? {
-                Started::Launched => report.started += 1,
+                Started::Launched => {
+                    report.started += 1;
+                    if let Err(error) = self
+                        .limits
+                        .advance_input_watermark(&run.ticker, &run.exchange_mic, through)
+                        .await
+                    {
+                        warn!(run_id = run.id, %error, "cannot move the order-limit input watermark");
+                    }
+                }
                 Started::Cancelled => {
                     self.release_pause().await;
                     report.cancelled += 1;
@@ -223,9 +233,20 @@ impl OrderLimitScheduler {
                 return Ok(self.defer(run, "signal unavailable"));
             }
         };
+        let since = match self
+            .limits
+            .input_watermark(&run.ticker, &run.exchange_mic, now)
+            .await
+        {
+            Ok(since) => since,
+            Err(error) => {
+                warn!(run_id = run.id, %error, "cannot read the order-limit input watermark");
+                return Ok(self.defer(run, "database unavailable"));
+            }
+        };
         let history = match self
             .limits
-            .history(&run.ticker, &run.exchange_mic, now, true)
+            .history(&run.ticker, &run.exchange_mic, Some(since), now, true)
             .await
         {
             Ok(history) => history,
@@ -258,7 +279,6 @@ impl OrderLimitScheduler {
             },
             None => None,
         };
-        let since = view.latest.as_ref().map(|version| version.created_at);
         let current = json!({
             "state": view.summary.state,
             "active": view.summary.active,
@@ -302,7 +322,7 @@ impl OrderLimitScheduler {
                 }
                 Ok(Prepared::Failed)
             }
-            Ok(json) => Ok(Prepared::Input(json)),
+            Ok(json) => Ok(Prepared::Input(json, now)),
             Err(error) => {
                 if let Some(claimed) = self.runs.claim(run.id, now).await? {
                     self.fail(
