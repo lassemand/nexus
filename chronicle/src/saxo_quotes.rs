@@ -508,7 +508,10 @@ struct SaxoErrorBody {
 /// Whether Saxo refused the range because its minute bars do not reach that
 /// far back: a 400 whose JSON body has `ErrorCode` `RequestNotAllowed` and a
 /// `Message` saying minute data is "only available for the last" N months
-/// (NEX-368). Any other 400, or a body that is not that JSON, is not.
+/// (NEX-368). Any other 400, or a body that is not that JSON, is not. A
+/// range that straddles the edge answers 422 too: pages are read backwards
+/// from `to`, and the refusal of an older page drops the newer bars already
+/// read, so an order at the edge is cached as `no_history` a few days early.
 fn outside_minute_history(e: &BarsError) -> bool {
     let BarsError::Status { status, body } = e else {
         return false;
