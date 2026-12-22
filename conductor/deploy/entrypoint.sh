@@ -542,11 +542,17 @@ configure_mcp() {
     add_mcp github "https://api.githubcopilot.com/mcp/" "$GITHUB_TOKEN"
   fi
 
-  # Connectivity, not merely configuration. A wrong token, or an endpoint that
-  # rejects this kind of credential, shows up here instead of as every agent
-  # task quietly failing to reach Linear.
+  check_mcp
+}
+
+# Connectivity, not merely configuration. A wrong token, or an endpoint that
+# rejects this kind of credential, shows up here instead of as every agent
+# task quietly failing to reach Linear. Run from the repo, a folder
+# seed_claude_config trusts: Claude Code does not start a stdio server (the
+# App-mode github) in an untrusted folder, and `/` is not trusted (NEX-374).
+check_mcp() {
   local status name
-  status="$(claude mcp list 2>&1 || true)"
+  status="$(cd "$REPO_DIR" && claude mcp list 2>&1 || true)"
   for name in linear github; do
     if ! grep -qiE "^${name}\b.*(connected|✓)" <<<"$status"; then
       printf '[entrypoint] claude mcp list:\n%s\n' "$status" >&2
