@@ -919,6 +919,29 @@ not_ready_case() {
   rm -rf "$SANDBOX"
 )
 
+printf '== MCP connectivity check ==\n'
+
+(
+  new_sandbox; init_layout >/dev/null
+  mkdir -p "$REPO_DIR" "${SANDBOX}/bin"
+  # Like Claude Code 2.1.355: a stdio server is only started in a trusted folder.
+  cat > "${SANDBOX}/bin/claude" <<STUB
+#!/usr/bin/env bash
+[[ "\$*" == "mcp list" ]] || exit 0
+printf 'linear: https://mcp.linear.app/mcp (HTTP) - ✔ Connected\n'
+if [[ "\$PWD" == "${REPO_DIR}" ]]; then
+  printf 'github: github-mcp-server stdio - ✔ Connected\n'
+else
+  printf 'github: github-mcp-server stdio - - Not checked (folder not trusted; run claude here)\n'
+fi
+STUB
+  chmod +x "${SANDBOX}/bin/claude"
+  out="$(cd / && PATH="${SANDBOX}/bin:$PATH" check_mcp 2>&1)"; rc=$?
+  [[ $rc -eq 0 ]] && ok "the MCP check runs claude from the trusted repo, not the working directory" \
+    || bad "the MCP check runs claude from the trusted repo, not the working directory" "$out"
+  rm -rf "$SANDBOX"
+)
+
 printf '== author app login ==\n'
 
 (
