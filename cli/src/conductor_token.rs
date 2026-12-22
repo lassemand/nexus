@@ -16,8 +16,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-/// Prefix of a token printed by `claude setup-token`.
-pub const TOKEN_PREFIX: &str = "sk-ant-oat01-";
+/// Prefixes of a token printed by `claude setup-token`: `oat02-` as well as
+/// `oat01-` since Claude Code 2.1.332.
+pub const TOKEN_PREFIXES: &[&str] = &["sk-ant-oat01-", "sk-ant-oat02-"];
+
+/// The part every entry of [`TOKEN_PREFIXES`] starts with.
+const TOKEN_PREFIX_STEM: &str = "sk-ant-oat";
+
+/// The entry of [`TOKEN_PREFIXES`] that `text` starts with, if any.
+pub fn token_prefix(text: &str) -> Option<&'static str> {
+    TOKEN_PREFIXES.iter().copied().find(|p| text.starts_with(p))
+}
 
 /// Namespace and deployment conductor runs as.
 const NAMESPACE: &str = "conductor";
@@ -135,20 +144,22 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// Takes the last `sk-ant-oat01-…` token out of `output`, ignoring terminal
-/// escape sequences. `None` when there is none.
+/// Takes the last token with one of [`TOKEN_PREFIXES`] out of `output`,
+/// ignoring terminal escape sequences. `None` when there is none.
 pub fn extract_token(output: &str) -> Option<String> {
     let clean = strip_ansi(output);
     let mut found = None;
     let mut rest = clean.as_str();
-    while let Some(at) = rest.find(TOKEN_PREFIX) {
+    while let Some(at) = rest.find(TOKEN_PREFIX_STEM) {
         let tail = &rest[at..];
         let len = tail
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .count();
-        if len > TOKEN_PREFIX.len() {
-            found = Some(tail[..len].to_string());
+        if let Some(prefix) = token_prefix(tail) {
+            if len > prefix.len() {
+                found = Some(tail[..len].to_string());
+            }
         }
         rest = &tail[len.max(1)..];
     }
@@ -335,8 +346,11 @@ pub(crate) fn obtain_token(tools: &Tools) -> Result<Secret> {
             prompt_hidden("paste the token (input is hidden): ")?
         }
     };
-    if !token.0.starts_with(TOKEN_PREFIX) {
-        bail!("the token does not start with {TOKEN_PREFIX}. Nothing was changed");
+    if token_prefix(&token.0).is_none() {
+        bail!(
+            "the token does not start with {}. Nothing was changed",
+            TOKEN_PREFIXES.join(" or ")
+        );
     }
     Ok(token)
 }
@@ -669,15 +683,29 @@ mod tests {
 
     #[test]
     fn extraction_takes_last_token_and_ignores_bare_prefix() {
-        let out = format!("use {TOKEN_PREFIX} like so\nsk-ant-oat01-first111\n{TOKEN}\n");
+        let out = format!("use sk-ant-oat01- like so\nsk-ant-oat01-first111\n{TOKEN}\n");
         assert_eq!(extract_token(&out).as_deref(), Some(TOKEN));
+    }
+
+    #[test]
+    fn extraction_accepts_both_token_prefixes() {
+        let oat02 = "sk-ant-oat02-XyZ_abc-9876543210";
+        let out = format!("Your OAuth token (valid for 1 year):\n\n\u{1b}[1m{oat02}\u{1b}[0m\n");
+        assert_eq!(extract_token(&out).as_deref(), Some(oat02));
+        let out = format!("{oat02}\n{TOKEN}\n");
+        assert_eq!(extract_token(&out).as_deref(), Some(TOKEN));
+        assert_eq!(extract_token("sk-ant-oat03-NotAPrefixWeKnow\n"), None);
+        assert_eq!(token_prefix(oat02), Some("sk-ant-oat02-"));
+        assert_eq!(token_prefix("sk-ant-api03-key"), None);
     }
 
     #[test]
     fn extraction_finds_nothing() {
         assert_eq!(extract_token("Login complete. No token here.\n"), None);
         assert_eq!(extract_token(""), None);
-        assert_eq!(extract_token(TOKEN_PREFIX), None);
+        for prefix in TOKEN_PREFIXES {
+            assert_eq!(extract_token(prefix), None);
+        }
     }
 
     #[test]

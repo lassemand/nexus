@@ -610,7 +610,7 @@ async fn a_valid_upload_is_stored_and_closes_the_run(pool: PgPool) {
         "facts": [{"section": "guidance", "key": "in_force", "source_name": "Q1 report",
                    "source_url": "https://example.com/q1", "as_of": "2026-04-24T06:00:00Z",
                    "value": [{"metric": "margin", "guidance": "above 10%", "issued_at": "2026-04-24"}]}],
-        "stats": {"model": "claude-opus-5-5", "cpu_seconds": 12.5, "wall_seconds": 300.0, "turns": 14},
+        "stats": {"model": "claude-opus-5-6", "cpu_seconds": 12.5, "wall_seconds": 300.0, "turns": 14},
         "transcript": {"gzip_base64": "H4sIAAAAAAAA"}
     });
     let (status, response) = api.post(TOKEN, &body).await;
@@ -627,7 +627,7 @@ async fn a_valid_upload_is_stored_and_closes_the_run(pool: PgPool) {
         .expect("run")
         .expect("exists");
     assert_eq!(run.status, "succeeded");
-    assert_eq!(run.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(run.model.as_deref(), Some("claude-opus-5-6"));
     assert_eq!(run.turns, Some(14));
     assert_eq!(run.facts_stored, Some(1));
     let fact = &api
@@ -666,7 +666,7 @@ async fn an_upload_after_the_company_was_unregistered_is_refused(pool: PgPool) {
     let body = json!({
         "facts": [{"section": "identity", "key": "reporting_currency", "value": "SEK",
                    "source_name": "annual report"}],
-        "stats": {"model": "claude-opus-5-5"}
+        "stats": {"model": "claude-opus-5-6"}
     });
     let (status, _) = api.post(TOKEN, &body).await;
     assert_eq!(status, 409, "the run is no longer running");

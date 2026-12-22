@@ -149,7 +149,7 @@ fn kernel_json(source_date: &str) -> Value {
 
 fn upload(kernel: Value) -> Value {
     json!({
-        "stats": {"claude_code_version": "2.1.285", "model": "claude-opus-5-5", "cpu_seconds": 10.0},
+        "stats": {"claude_code_version": "2.1.355", "model": "claude-opus-5-6", "cpu_seconds": 10.0},
         "transcript": transcript(),
         "source": "pub fn find() {}",
         "tests": {"kernel.rs": "#[test] fn t() {}"},

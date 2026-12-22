@@ -42,8 +42,8 @@ the usual rules; there is no fallback credential.
 
 **Budgets.** `--max-budget-usd` stays (`PREP_MAX_BUDGET_USD`, 15; `PROFILE_MAX_BUDGET_USD`, 10, set per kind
 by the analyst): nothing is billed on a subscription, so it caps how much work one run may do, in Claude
-Code's own cost estimate. Claude Code 2.1.285 checks it against that estimate whatever the credential (read
-from the client; a live run on the token is still to confirm it). Should it not hold, `--max-turns` and the
+Code's own cost estimate. Claude Code checks it against that estimate whatever the credential (read
+from the 2.1.285 client, unchanged in the changelog up to the pinned 2.1.355; a live run on the token is still to confirm it). Should it not hold, `--max-turns` and the
 Job's deadline are the cap.
 
 ## What the entrypoint does
@@ -61,12 +61,12 @@ Job's deadline are the cap.
    when the agent wrote `/work/abort.json`, or the rate-limited abort ("Credential") when Claude Code ended on a usage limit. All carry `stats` and `transcript` (below). It exits non-zero when Claude Code failed (also after the rate-limited abort), wrote no
    `kernel.json`, the kernel does not build or the upload is not answered with 2xx.
 
-## Claude Code flags (pinned version 2.1.285)
+## Claude Code flags (pinned version 2.1.355)
 
 ```
 claude -p "$(cat PROMPT.md)" --agent analyst --model opus --output-format stream-json --verbose \
   --max-turns 80 --max-budget-usd 15 --permission-mode dontAsk \
-  --allowedTools Read Write Edit Glob Grep WebSearch WebFetch 'Bash(cargo *)' \
+  --allowedTools 'Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash(cargo *)' \
   --add-dir /work --no-session-persistence
 ```
 
@@ -75,13 +75,15 @@ claude -p "$(cat PROMPT.md)" --agent analyst --model opus --output-format stream
   fallback is needed. `HOME` is `/work/home` at runtime and the entrypoint installs the guide there.
 * `--output-format stream-json` prints one JSON object per line: a `system` `init` line (the model and
   `claude_code_version`), the conversation, and a final `result` line (`num_turns`, `usage`,
-  `total_cost_usd`). `-p` with `stream-json` is refused without `--verbose` (checked on 2.1.285). The
+  `total_cost_usd`). `-p` with `stream-json` is refused without `--verbose` (checked on 2.1.285 and 2.1.355). The
   entrypoint keeps the whole stream as the transcript and reads the summary fields from the `result` line.
 * `--max-turns` is not in `claude --help` for this version but is accepted (the run starts and the
   limit is not rejected). `--max-budget-usd` is documented; it caps the size of one run (see
   "Credential": on the subscription nothing is billed).
 * `--permission-mode dontAsk` denies every tool that is not in `--allowedTools` instead of waiting for
   an answer nobody can give. `Bash(cargo *)` is the only command allowed.
+* `--allowedTools` is one comma-separated value: since 2.1.333 a list given as several values can stop
+  the launch. `test_entrypoint.sh` checks the one-value form for every kind of Job.
 
 ## Test mode (`PREP_TEST_CUTOFF`)
 
@@ -145,7 +147,7 @@ The agent records the profile facts it relied on in `kernel.json` as `profile_fa
   "fixtures": [{"news_id": "", "lang": "", "foreign": false, "text": ""}],
   "transcript_summary": {"...": "Claude Code's final `result` line: cost, turns, duration"},
   "stats": {
-    "claude_code_version": "2.1.285", "model": "claude-opus-5-5",
+    "claude_code_version": "2.1.355", "model": "claude-opus-5-6",
     "cpu_seconds": 812.5, "memory_peak_bytes": 2147483648,
     "wall_seconds": 1500.2, "fetch_seconds": 12.5, "claude_seconds": 1300.0, "build_seconds": 40.7,
     "turns": 61, "input_tokens": 12345, "output_tokens": 6789
@@ -223,7 +225,7 @@ the pre-built target are not used: `/work/profile` is the working directory and 
 ```
 claude -p "$(cat PROFILE.md)" --agent profiler --model "$PROFILE_MODEL" --output-format stream-json --verbose \
   --max-turns "$PROFILE_MAX_TURNS" --max-budget-usd "$PROFILE_MAX_BUDGET_USD" --permission-mode dontAsk \
-  --allowedTools Read Write Edit Glob Grep WebSearch WebFetch --add-dir /work --no-session-persistence
+  --allowedTools 'Read,Write,Edit,Glob,Grep,WebSearch,WebFetch' --add-dir /work --no-session-persistence
 ```
 
    There is no shell and no `cargo`. The agent writes `facts.json` (`{"facts": [...]}`) or `abort.json`

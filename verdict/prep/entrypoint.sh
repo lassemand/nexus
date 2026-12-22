@@ -154,7 +154,7 @@ set +e
   --max-turns "$PREP_MAX_TURNS" \
   --max-budget-usd "$PREP_MAX_BUDGET_USD" \
   --permission-mode dontAsk \
-  --allowedTools Read Write Edit Glob Grep WebSearch WebFetch 'Bash(cargo *)' \
+  --allowedTools 'Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Bash(cargo *)' \
   --add-dir "$WORK" \
   --no-session-persistence \
   > "$stream" 2> "$WORK/claude-stderr.log"

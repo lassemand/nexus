@@ -2334,7 +2334,7 @@ pub fn session_argv(spec: &StartSpec, session_id: uuid::Uuid, resume: bool) -> V
     argv.push(session_id.to_string());
     argv.push(format!("--agent={}", spec.agent));
     // Precedence of `--model` against a `model:` in the agent's frontmatter
-    // (Claude Code 2.1.285, `--agent=backend`) is NOT verified: it could not
+    // (Claude Code 2.1.355, `--agent=backend`) is NOT verified: it could not
     // be probed without a logged-in Claude in the dev sandbox. `backend.md`
     // has no `model:`, so `--model` applies today either way. Before adding
     // one, run `claude --agent=<a> --model sonnet --print ...` and read
