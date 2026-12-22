@@ -211,8 +211,10 @@ What updates itself, and what does not (NEX-370):
   linux-arm64 and linux-x64, it opens `chore(claude-code): bump Claude Code to
   <version>` on `chore/claude-code-<version>`. It never lowers a version raised
   by hand to a `latest` release, never opens a second pull request for one
-  version (an existing branch or open pull request means it does nothing), and
-  closes an older open bump with a pointer to the new one. It fails, opening
+  version (an open pull request, or a branch that already had one, means it
+  does nothing; a branch left without one, when opening it failed after the
+  push, gets it on the next run), and closes an older open bump with a pointer
+  to the new one. It fails, opening
   nothing, when the Dockerfiles disagree or a checksum is missing. Dependabot
   has no ecosystem for a version downloaded with `curl`, hence the workflow.
 - **Not covered:** `verdict/template`, because its crates are vendored into

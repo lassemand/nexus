@@ -13,8 +13,10 @@ Steps:
 2. Reads the `stable` channel. If that version is not newer than the pinned one
    (compared as x.y.z numbers, never as strings), it does nothing: it never
    lowers a version that was raised by hand to a `latest` release.
-3. If the branch `chore/claude-code-<version>` already exists, or a pull
-   request from it is open, it does nothing: one pull request per version.
+3. If a pull request from the branch `chore/claude-code-<version>` is open,
+   or the branch exists and ever had one (closed or merged), it does nothing:
+   one pull request per version. A branch that never had one (the push
+   worked, opening the pull request did not) gets its pull request now.
 4. Checks that `<version>/manifest.json` has a checksum for linux-arm64 and
    linux-x64, the platforms both Dockerfiles download; otherwise it fails and
    opens nothing.
@@ -112,6 +114,9 @@ class OpenPull:
 
 class GitHub(Protocol):
     def open_pulls(self) -> list[OpenPull]: ...
+
+    def has_pull(self, branch: str) -> bool:
+        """Whether any pull request, open, closed or merged, came from `branch`."""
 
     def create_pull(self, branch: str, title: str, body: str) -> OpenPull: ...
 
@@ -243,24 +248,30 @@ def run(root: Path, http: Http, git: Git, github: GitHub, dry_run: bool = False)
 
     branch = branch_for(stable)
     pulls = github.open_pulls()
-    if git.remote_branch_exists(branch) or any(p.branch == branch for p in pulls):
-        return Outcome("exists", f"{branch} already exists; nothing to do")
+    if any(p.branch == branch for p in pulls):
+        return Outcome("exists", f"a pull request from {branch} is open; nothing to do")
+    orphan = git.remote_branch_exists(branch)
+    if orphan and github.has_pull(branch):
+        return Outcome("exists", f"{branch} already had a pull request; nothing to do")
 
     check_manifest(http, stable)
     if dry_run:
-        return Outcome("dry-run", f"would bump {pinned} -> {stable} on {branch}")
+        verb = "open the missing pull request for" if orphan else f"bump {pinned} -> {stable} on"
+        return Outcome("dry-run", f"would {verb} {branch}")
 
     between = versions_between(http, pinned, stable)
-    paths = write_version(root, stable)
     title = f"chore(claude-code): bump Claude Code to {stable}"
-    git.commit_and_push(branch, paths, title)
+    if not orphan:
+        paths = write_version(root, stable)
+        git.commit_and_push(branch, paths, title)
     pull = github.create_pull(branch, title, pull_body(pinned, stable, between))
 
     for old in pulls:
         v = version_of_branch(old.branch)
         if v is not None and v < stable:
             github.close_pull(old.number, f"Superseded by #{pull.number} (Claude Code {stable}).")
-    return Outcome("opened", f"opened {pull.url}", pull)
+    note = f" for the existing branch {branch}, which had none" if orphan else ""
+    return Outcome("opened", f"opened {pull.url}{note}", pull)
 
 
 class UrllibHttp:
@@ -324,6 +335,11 @@ class RestGitHub:
                 return pulls
             page += 1
 
+    def has_pull(self, branch: str) -> bool:
+        owner = self.repo.split("/")[0]
+        found = self._call("GET", f"/pulls?state=all&head={owner}:{branch}&per_page=1")
+        return bool(found)
+
     def create_pull(self, branch: str, title: str, body: str) -> OpenPull:
         p = self._call("POST", "/pulls", {"title": title, "head": branch, "base": self.base, "body": body})
         assert isinstance(p, dict)
@@ -337,6 +353,9 @@ class RestGitHub:
 class DryRunGitHub:
     def open_pulls(self) -> list[OpenPull]:
         return []
+
+    def has_pull(self, branch: str) -> bool:
+        return True
 
     def create_pull(self, branch: str, title: str, body: str) -> OpenPull:
         raise AssertionError("dry run")

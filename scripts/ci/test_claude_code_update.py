@@ -90,13 +90,17 @@ class FakeGit:
 
 
 class FakeGitHub:
-    def __init__(self, pulls=()):
+    def __init__(self, pulls=(), past=()):
         self.pulls = list(pulls)
+        self.past = set(past)
         self.created: list[tuple[str, str, str]] = []
         self.closed: list[tuple[int, str]] = []
 
     def open_pulls(self):
         return list(self.pulls)
+
+    def has_pull(self, branch):
+        return branch in self.past or any(p.branch == branch for p in self.pulls)
 
     def create_pull(self, branch, title, body):
         self.created.append((branch, title, body))
@@ -212,11 +216,29 @@ class Run(Base):
         self.assert_untouched()
 
     def test_existing_branch_is_a_no_op(self):
+        branch = "chore/claude-code-2.1.360"
         http = FakeHttp(release_pages("2.1.360"))
-        out = self.go(http, git=FakeGit({"chore/claude-code-2.1.360"}))
+        out = self.go(http, git=FakeGit({branch}), github=FakeGitHub(past={branch}))
         self.assertEqual(out.action, "exists")
         self.assert_untouched()
         self.assertNotIn(f"{u.RELEASES}/2.1.360/manifest.json", http.seen)
+
+    def test_branch_without_any_pull_gets_its_pull_and_no_new_push(self):
+        branch = "chore/claude-code-2.1.360"
+        pulls = [u.OpenPull(7, "chore/claude-code-2.1.356", "u7")]
+        out = self.go(FakeHttp(release_pages("2.1.360")), git=FakeGit({branch}), github=FakeGitHub(pulls))
+        self.assertEqual(out.action, "opened")
+        self.assertIn("had none", out.message)
+        self.assertEqual([b for b, _, _ in self.github.created], [branch])
+        self.assertEqual(self.git.pushed, [])
+        self.assertEqual(self.pins(), ("2.1.355", "2.1.355"))
+        self.assertEqual([n for n, _ in self.github.closed], [7])
+
+    def test_branch_without_any_pull_still_needs_the_checksums(self):
+        branch = "chore/claude-code-2.1.360"
+        with self.assertRaises(u.UpdateError):
+            self.go(FakeHttp(release_pages("2.1.360", body=manifest("linux-arm64"))), git=FakeGit({branch}))
+        self.assert_untouched()
 
     def test_open_pull_for_the_version_is_a_no_op(self):
         pull = u.OpenPull(7, "chore/claude-code-2.1.360", "u")
