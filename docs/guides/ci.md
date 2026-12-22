@@ -371,6 +371,7 @@ crate) still have to be declared by hand.
 | `scripts/ci/check-argocd-chart-coverage.py` (tests: `test_argocd_chart_coverage.py`; moon task `infra/argocd:coverage`) | a chart folder `infra/charts/<ns>/<chart>/` is deployed by no ArgoCD ApplicationSet (and is not on the script's `ALLOWLIST` with a reason) or by both, a generator `directories` entry matches no folder, a generated folder has no `Chart.yaml`, or two folders give the same Application name (`infra/argocd/README.md`) |
 | `scripts/ci/test_ci_range.py` | `ci-range.py` picks the wrong base for a push to main (not the nearest green ancestor; a failed, cancelled, pull request, fork or own run counted), or does not run everything when it should |
 | `scripts/release/test_release.py` | the release planner's version rules, base or ordering are wrong |
+| `scripts/ci/test_claude_code_update.py` | the daily Claude Code bump (`claude-code-update.yml`, `docs/guides/releases.md`, "Dependency updates") would bump wrongly, lower a version, open a second pull request or bump without a checksum |
 
 `test-affected.sh` works in the scratch copy of `stub-workspace.sh`, where the
 moon configuration, `Cargo.toml`s and `Cargo.lock` are real, every other file

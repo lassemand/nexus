@@ -34,6 +34,29 @@ class Classify(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 self.assertEqual(self.level(f"{prefix}(x): something"), r.PATCH)
 
+    def test_bot_titles_are_patches_without_a_warning(self):
+        for title in (
+            "chore(deps): bump the cargo-minor-patch group with 12 updates",
+            "chore(deps): bump the bench-minor-patch group in /verdict/bench with 3 updates",
+            "chore(deps): bump tokio from 1.48.0 to 2.0.0",
+            "chore(deps): bump the github-actions group with 4 updates",
+            "chore(claude-code): bump Claude Code to 2.1.360",
+        ):
+            with self.subTest(title=title):
+                c = r.classify(title, "")
+                self.assertEqual(c.level, r.PATCH)
+                self.assertIsNone(c.warning)
+
+    def test_quoted_release_notes_in_a_bot_body_are_not_our_breaking_section(self):
+        body = (
+            "Bumps [tokio](https://github.com/tokio-rs/tokio) from 1.48.0 to 2.0.0.\n"
+            "<details>\n<summary>Release notes</summary>\n"
+            "<p><em>Sourced from <a href=\"https://github.com/tokio-rs/tokio/releases\">tokio's releases</a>.</em></p>\n"
+            "<blockquote>\n<h2>Tokio v2.0.0</h2>\n<h3>Breaking changes</h3>\n<ul>\n<li>removed a thing</li>\n</ul>\n"
+            "</blockquote>\n</details>\n"
+        )
+        self.assertEqual(r.classify("chore(deps): bump tokio from 1.48.0 to 2.0.0", body).level, r.PATCH)
+
     def test_prefix_without_scope(self):
         self.assertEqual(self.level("feature: add a thing"), r.MINOR)
 
