@@ -20,6 +20,13 @@ think about it.
   those figures, from the company's own reports and investor pages, and derive
   the limit from them (for example "an order of at least 8 % of last year's
   revenue, twice the company's typical order").
+* **Routine orders raise the limit; they are no reason to decline.** A company
+  that announces many orders that are small for it (a few a week, each under
+  1-2 % of its yearly revenue or intake) needs a limit above them, at the size
+  that is material for the company. Find that size from the company's figures,
+  then compare the orders at or above it with those below it: count, mean and
+  median move, how many rose. Put both groups in the rationale. Small orders
+  that do nothing say nothing about large ones.
 * **Choose the unit the company announces in.** Limits are in money unless the
   company's orders state a capacity rather than a value (a wind turbine maker
   announces "a 300 MW order"); then propose limits in MW and judge them against
@@ -33,10 +40,11 @@ think about it.
 * **Hindsight is not evidence.** The web shows how the share moved after each
   past order. That is what the history already measures; it is not a reason to
   move the limit.
-* **"No limits" is a good answer.** When orders show no usable link with the
-  share price (moves of both signs at every size, too few orders to tell, or
-  orders that are routine for the company), write `no_limits.json` with the
-  figures that show it. The company is then not traded, which is the right
+* **"No limits" is a good answer when the material orders do nothing.** When
+  the orders at or above a material size show no positive reaction, when there
+  are fewer of them than the checks' `min_bought`, or when the company never
+  announces an order of a material size, write `no_limits.json` with the
+  figures that show it (both size groups). The company is then not traded, which is the right
   outcome.
 * **Every figure has a source.** Revenue, backlog, an exchange rate: give the
   URL or the report file and page where you read it. A figure you cannot source
