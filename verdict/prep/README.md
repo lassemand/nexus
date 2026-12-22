@@ -302,7 +302,7 @@ with less than 0.05 USD or one turn left the Job fails instead of running again.
   "now": "RFC 3339",
   "company": {"ticker": "", "exchange_mic": "", "name": "", "mfn_slug": null, "isin": null, "currency": ""},
   "history": {"as_of": "RFC 3339", "rows": [{"news_id": "", "published_at": "", "title": "", "kind": "firm|framework|option|intent|negative",
-              "value": {"amount": "decimal", "currency": ""}, "move_pct": "decimal", "release_session": "", "reaction_date": "",
+              "value": {"amount": "decimal", "unit": "ISO currency or MW"}, "move_pct": "decimal", "release_session": "", "reaction_date": "",
               "moves": [{"horizon": "5m|15m|30m|60m|120m|close", "at": "RFC 3339", "pct": "decimal"}], "excluded": null}],
               "rows_left_out": 0, "exclusions": {}, "not_orders": 0},
   "current": {"state": "", "active": null, "latest_version": null, "latest_check": null},
@@ -315,7 +315,9 @@ with less than 0.05 USD or one turn left the Job fails instead of running again.
 }
 ```
 
-`history.rows` holds at most 300 rows, newest first (`rows_left_out` counts the rest). `checks` are the
+`history.rows` holds at most 300 rows, newest first (`rows_left_out` counts the rest); fewer when the input
+would be over 120,000 bytes, where the analyst drops the oldest rows (after the profile's
+`announcements_summary` and insider transactions, before the whole profile) to fit one environment variable. `checks` are the
 analyst's fixed thresholds; the agent cannot change them. `profile` is the company profile as of `now`, or
 `null`. The checks replay the limits over the same history, so their numbers are in-sample; the prompt says
 so and forbids fitting the limits around a few past winners.

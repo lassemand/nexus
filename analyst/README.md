@@ -1107,7 +1107,12 @@ preparation and a queued test run go first, a profile after it. The input is bui
 starts: the company, its order history as of now (at most 300 rows, newest first, with the
 minute-bar moves), the active limits with the newest version's latest check, the check
 thresholds (fixed; the agent cannot change them), the company profile as of now, and its newest
-annual and interim reports (`ORDER_LIMITS_INPUT`, `verdict/prep/README.md`). The input is built
+annual and interim reports (`ORDER_LIMITS_INPUT`, `verdict/prep/README.md`). It must fit one
+environment variable (Linux refuses one over 128 KiB and the Job never starts), so above
+`MAX_ORDER_LIMITS_INPUT_BYTES` (120,000) it is trimmed, logged with what was dropped: the
+profile's `announcements_summary`, then its derived insider transactions, then the oldest history
+rows (added to `rows_left_out`), and last the whole profile; one still too large fails the run
+(NEX-366, `orders::job::fit`). The input is built
 while the run is still `queued` (the history may fetch minute bars from saxo-stream for each
 uncached order, which can take minutes), and the run is claimed (`running`, `started_at`) only
 right before its Job is created, so the watcher never closes a run whose input is still being

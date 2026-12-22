@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use super::job::{order_limits_input, OrderJobLauncher};
+use super::job::{fit, order_limits_input, OrderJobLauncher, MAX_ORDER_LIMITS_INPUT_BYTES};
 use super::limits::OrderLimits;
 use super::runs::{OrderRun, OrderRuns, RunEnd};
 use crate::clock::Clock;
@@ -264,7 +264,7 @@ impl OrderLimitScheduler {
             "latest_version": view.latest,
             "latest_check": view.latest_check.unwrap_or(Value::Null),
         });
-        let input = order_limits_input(
+        let mut input = order_limits_input(
             run,
             &company,
             &history,
@@ -274,7 +274,32 @@ impl OrderLimitScheduler {
             &reports,
             now,
         );
+        let trimmed = fit(&mut input, MAX_ORDER_LIMITS_INPUT_BYTES);
+        if !trimmed.is_empty() {
+            warn!(
+                run_id = run.id,
+                ticker = %run.ticker,
+                exchange_mic = %run.exchange_mic,
+                dropped = ?trimmed.dropped,
+                rows_dropped = trimmed.rows,
+                limit = MAX_ORDER_LIMITS_INPUT_BYTES,
+                "ORDER_LIMITS_INPUT is too large for an environment variable: trimmed it"
+            );
+        }
         match serde_json::to_string(&input) {
+            Ok(json) if json.len() > MAX_ORDER_LIMITS_INPUT_BYTES => {
+                if let Some(claimed) = self.runs.claim(run.id, now).await? {
+                    self.fail(
+                        &claimed,
+                        &format!(
+                            "ORDER_LIMITS_INPUT is {} bytes after trimming, over the limit of {MAX_ORDER_LIMITS_INPUT_BYTES}",
+                            json.len()
+                        ),
+                    )
+                    .await?;
+                }
+                Ok(Prepared::Failed)
+            }
             Ok(json) => Ok(Prepared::Input(json)),
             Err(error) => {
                 if let Some(claimed) = self.runs.claim(run.id, now).await? {
