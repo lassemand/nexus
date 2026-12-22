@@ -315,7 +315,7 @@ with less than 0.05 USD or one turn left the Job fails instead of running again.
 }
 ```
 
-`history.rows` holds at most 300 rows, newest first (`rows_left_out` counts the rest). `checks` are the
+`history.rows` holds at most 100 rows, newest first (`rows_left_out` counts the rest). `checks` are the
 analyst's fixed thresholds; the agent cannot change them. `profile` is the company profile as of `now`, or
 `null`. The checks replay the limits over the same history, so their numbers are in-sample; the prompt says
 so and forbids fitting the limits around a few past winners.

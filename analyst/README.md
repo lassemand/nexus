@@ -1104,10 +1104,10 @@ starts no follow-up run (the column `follow_up_key` is no longer read or set).
 time, apart from the preparation, test and profile slots, every `ORDER_LIMITS_TICK` (10 s) and
 when a run is queued. Under the shared pause (above) it is the third in line: a waiting
 preparation and a queued test run go first, a profile after it. The input is built when the run
-starts: the company, its order history as of now (at most 300 rows, newest first, with the
+starts: the company, its order history as of now (at most 100 rows, newest first, with the
 minute-bar moves), the active limits with the newest version's latest check, the check
 thresholds (fixed; the agent cannot change them), the company profile as of now, and its newest
-annual and interim reports (`ORDER_LIMITS_INPUT`, `verdict/prep/README.md`). The input is built
+annual and interim reports (`ORDER_LIMITS_INPUT`, `verdict/prep/README.md`). One environment variable cannot hold more than 128 KiB, so the history is capped at 100 rows (NEX-366, about 430 bytes each), and an input over `MAX_ORDER_LIMITS_INPUT_BYTES` (120,000) fails the run with its size. The input is built
 while the run is still `queued` (the history may fetch minute bars from saxo-stream for each
 uncached order, which can take minutes), and the run is claimed (`running`, `started_at`) only
 right before its Job is created, so the watcher never closes a run whose input is still being

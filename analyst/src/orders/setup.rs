@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
-use super::job::{order_limits_input, OrderJobLauncher};
+use super::job::{encode_input, order_limits_input, OrderJobLauncher};
 use super::limits::OrderLimits;
 use super::runs::{OrderRun, OrderRuns, RunEnd};
 use crate::clock::Clock;
@@ -274,15 +274,11 @@ impl OrderLimitScheduler {
             &reports,
             now,
         );
-        match serde_json::to_string(&input) {
+        match encode_input(&input) {
             Ok(json) => Ok(Prepared::Input(json)),
-            Err(error) => {
+            Err(detail) => {
                 if let Some(claimed) = self.runs.claim(run.id, now).await? {
-                    self.fail(
-                        &claimed,
-                        &format!("cannot encode ORDER_LIMITS_INPUT: {error}"),
-                    )
-                    .await?;
+                    self.fail(&claimed, &detail).await?;
                 }
                 Ok(Prepared::Failed)
             }

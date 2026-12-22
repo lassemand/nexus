@@ -38,8 +38,28 @@ pub const ORDER_JOB_SELECTOR: &str =
     "app.kubernetes.io/name=analyst-prep,analyst-prep/kind=order-limits";
 /// The prefix of an order-limit Job's name.
 pub const ORDER_JOB_PREFIX: &str = "analyst-order-limits";
-/// The most past order announcements the input carries, newest first.
-pub const MAX_HISTORY_ROWS: usize = 300;
+/// The most past order announcements the input carries, newest first. With
+/// their minute-bar moves a row is about 430 bytes, so this keeps the input
+/// far below the 128 KiB Linux allows one environment string (NEX-366).
+pub const MAX_HISTORY_ROWS: usize = 100;
+/// The most bytes `ORDER_LIMITS_INPUT` may have: Linux refuses one environment
+/// string over 128 KiB, so a larger input fails the run instead of a Job that
+/// cannot start.
+pub const MAX_ORDER_LIMITS_INPUT_BYTES: usize = 120_000;
+
+/// Encodes the input for `ORDER_LIMITS_INPUT`, or says why it cannot be used:
+/// it does not encode, or it is over [`MAX_ORDER_LIMITS_INPUT_BYTES`].
+pub fn encode_input(input: &OrderLimitsInput) -> Result<String, String> {
+    let json = serde_json::to_string(input)
+        .map_err(|error| format!("cannot encode ORDER_LIMITS_INPUT: {error}"))?;
+    if json.len() > MAX_ORDER_LIMITS_INPUT_BYTES {
+        return Err(format!(
+            "ORDER_LIMITS_INPUT is {} bytes, over the {MAX_ORDER_LIMITS_INPUT_BYTES} one environment variable can hold",
+            json.len()
+        ));
+    }
+    Ok(json)
+}
 
 /// What an order-limit Job is run with (`ORDER_LIMITS_*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,6 +387,104 @@ mod tests {
             "{}",
             &token,
         )
+    }
+
+    fn vestas_like_row(i: usize) -> crate::orders::history::HistoryRow {
+        use crate::orders::history::{HistoryRow, PostMove};
+        use crate::orders::parse::{OrderKind, Parsed};
+        let published_at = at() - chrono::Duration::days(i64::try_from(i).unwrap_or(0));
+        HistoryRow {
+            news_id: format!("news-{i:05}"),
+            published_at,
+            title: "Company announces a 100 MW order with a long title to give the row some weight"
+                .to_owned(),
+            kind: OrderKind::Firm,
+            value: None,
+            parsed: Parsed::NotAnOrder,
+            move_pct: Some("0.5".parse().expect("decimal")),
+            release_session: Some("intraday".to_owned()),
+            reaction_date: Some(published_at.date_naive()),
+            moves: ["5m", "15m", "30m", "60m", "120m", "close"]
+                .iter()
+                .map(|horizon| PostMove {
+                    horizon: (*horizon).to_owned(),
+                    at: published_at,
+                    pct: "0.1797".parse().expect("decimal"),
+                })
+                .collect(),
+            excluded: None,
+        }
+    }
+
+    fn company() -> Company {
+        Company {
+            ticker: "AAA".into(),
+            exchange_mic: "XSTO".into(),
+            name: None,
+            mfn_slug: None,
+            isin: None,
+            currency: "SEK".into(),
+        }
+    }
+
+    #[test]
+    fn a_full_history_with_a_large_profile_fits_one_environment_variable() {
+        let history = History {
+            as_of: at(),
+            rows: (0..MAX_HISTORY_ROWS + 200).map(vestas_like_row).collect(),
+            exclusions: BTreeMap::new(),
+            not_orders: 0,
+        };
+        let profile = json!({
+            "sections": {"announcements_summary": {"text": "y".repeat(20_000)}},
+            "derived": {"insider_transactions": [{"note": "z".repeat(20_000)}]},
+        });
+        let input = order_limits_input(
+            &run(),
+            &company(),
+            &history,
+            json!({}),
+            &CheckSettings::default(),
+            Some(profile),
+            &[],
+            at(),
+        );
+        assert_eq!(
+            input.history["rows"].as_array().map(Vec::len),
+            Some(MAX_HISTORY_ROWS)
+        );
+        assert_eq!(input.history["rows_left_out"], 200);
+        let json = encode_input(&input).expect("fits");
+        assert!(
+            json.len() <= MAX_ORDER_LIMITS_INPUT_BYTES,
+            "the rows and a 40 KB profile fit: {} bytes",
+            json.len()
+        );
+    }
+
+    #[test]
+    fn an_input_over_the_limit_is_refused_with_its_size() {
+        let empty = History {
+            as_of: at(),
+            rows: Vec::new(),
+            exclusions: BTreeMap::new(),
+            not_orders: 0,
+        };
+        let mut input = order_limits_input(
+            &run(),
+            &company(),
+            &empty,
+            json!({}),
+            &CheckSettings::default(),
+            None,
+            &[],
+            at(),
+        );
+        input.profile = Some(json!({"text": "x".repeat(MAX_ORDER_LIMITS_INPUT_BYTES)}));
+        let detail = encode_input(&input).expect_err("too large");
+        assert!(detail.contains("bytes, over the 120000"), "{detail}");
+        input.profile = None;
+        assert!(encode_input(&input).is_ok());
     }
 
     #[test]
