@@ -441,7 +441,7 @@ groups:
             missing from Thanos queries (partial response). Check B2 status and
             `kubectl -n nexus logs statefulset/thanos-store-gateway`.
 
-      # The store gateway serves only data older than 12 days. If the 9GB size
+      # The store gateway serves only data older than 12 days. If the size
       # cap cuts local data below that, the days between are in neither place.
       - alert: PrometheusLocalRetentionShort
         expr: >
