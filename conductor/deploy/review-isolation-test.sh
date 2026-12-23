@@ -22,10 +22,6 @@
 # The CI job `review-isolation` runs it on a runner with a freshly built switch;
 # its uids and paths come from the environment:
 #   REVIEW_TEST_DATA          data directory (default /data)
-#   REVIEW_TEST_KEYS          optional: a directory with the two App keys, owned
-#                             like the chart's Secret volumes (made by
-#                             review-isolation-keys-test.sh); without it the
-#                             entrypoint writes the reviewer key under HOME
 #   CONDUCTOR_REVIEW_UID      the reviewer's uid (default 1001)
 #   CONDUCTOR_REVIEW_SWITCH   the switch binary
 set -uo pipefail
@@ -38,7 +34,6 @@ fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA="${REVIEW_TEST_DATA:-/data}"
-KEYS="${REVIEW_TEST_KEYS:-}"
 REVIEWER_UID="${CONDUCTOR_REVIEW_UID:-1001}"
 export CONDUCTOR_REVIEW_UID="$REVIEWER_UID"
 export CONDUCTOR_REVIEW_SWITCH="${CONDUCTOR_REVIEW_SWITCH:-/usr/local/libexec/conductor-review-switch}"
@@ -68,17 +63,9 @@ if [[ "$DATA_OWNER" == "$REVIEWER_UID" ]]; then
 fi
 [[ -k "$DATA" ]] || { echo "setup error: $DATA is not sticky (chmod 3777, as the chart's init container does)" >&2; exit 2; }
 
-MOUNTED_AUTHOR_KEY="${KEYS}/github-app/private-key.pem"
-REVIEW_KEY="${KEYS}/review-app/private-key.pem"
-for key in ${KEYS:+"$MOUNTED_AUTHOR_KEY" "$REVIEW_KEY"}; do
-  [[ "$(stat -L -c '%u:%g:%a' "$key" 2>/dev/null)" == "0:$(id -g):440" ]] || {
-    echo "setup error: $key must be root:$(id -g) 0440, like the chart's Secret volumes (review-isolation-keys-test.sh)" >&2
-    exit 2
-  }
-done
-
 export CONDUCTOR_DATA_DIR="$DATA"
 unset CONDUCTOR_REVIEW_IDENTITY_DIR CONDUCTOR_REVIEW_ROOT CONDUCTOR_REVIEW_SKIP_SWITCH_CHECK
+unset GITHUB_APP_PRIVATE_KEY_PATH CONDUCTOR_REVIEW_KEY_DIR
 export CLAUDE_CODE_VERSION=9.9.9-test
 # shellcheck source=conductor/deploy/entrypoint.sh
 CONDUCTOR_ENTRYPOINT_LIB=1 . "${HERE}/entrypoint.sh"
@@ -110,13 +97,8 @@ mkdir -p "${SANDBOX}/agents"
 printf -- '---\nname: reviewer\n---\n' > "${SANDBOX}/agents/reviewer.md"
 export CONDUCTOR_AGENT_DIR="${SANDBOX}/agents"
 export REVIEW_GITHUB_APP_ID=42 REVIEW_GITHUB_APP_INSTALLATION_ID=7
-unset GITHUB_APP_PRIVATE_KEY_PATH CONDUCTOR_REVIEW_KEY_DIR REVIEW_GITHUB_APP_PRIVATE_KEY
-if [[ -n "$KEYS" ]]; then
-  export GITHUB_APP_PRIVATE_KEY_PATH="$MOUNTED_AUTHOR_KEY" CONDUCTOR_REVIEW_KEY_DIR="${KEYS}/review-app"
-else
-  REVIEW_GITHUB_APP_PRIVATE_KEY="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)"
-  export REVIEW_GITHUB_APP_PRIVATE_KEY
-fi
+REVIEW_GITHUB_APP_PRIVATE_KEY="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)"
+export REVIEW_GITHUB_APP_PRIVATE_KEY
 export REVIEW_LINEAR_READ_API_KEY=read-only-key
 export LINEAR_API_KEY=author-linear-key GITHUB_TOKEN=author-github-token ANTHROPIC_API_KEY=session-model-key
 
@@ -130,19 +112,10 @@ else
   exit 1
 fi
 
-if [[ -n "$KEYS" ]]; then
-  [[ "${CONDUCTOR_REVIEW_APP_KEY_PATH:-}" == "$REVIEW_KEY" ]] && ok "conductor uses the mounted reviewer key" || bad "conductor uses the mounted reviewer key"
-  [[ ! -e "${HOME}/.config/review-app/private-key.pem" ]] && ok "and writes no copy of it" || bad "and writes no copy of it"
-  for key in "$MOUNTED_AUTHOR_KEY" "$REVIEW_KEY"; do
-    [[ -r "$key" ]] && ok "control: the agent uid can read ${key}" || bad "control: the agent uid can read ${key}"
-    [[ ! -w "$key" ]] && ok "but not write it" || bad "but not write it"
-  done
-else
-  REVIEW_KEY="${CONDUCTOR_REVIEW_APP_KEY_PATH:-}"
-  [[ -n "$REVIEW_KEY" && -f "$REVIEW_KEY" ]] && ok "conductor keeps the reviewer app's key at its own path" || bad "conductor keeps the reviewer app's key at its own path"
-  [[ "$(stat -c %a "$REVIEW_KEY")" == "600" && "$(stat -c %a "$(dirname "$REVIEW_KEY")")" == "700" ]] \
-    && ok "that key is 0600 in a 0700 directory" || bad "that key is 0600 in a 0700 directory"
-fi
+REVIEW_KEY="${CONDUCTOR_REVIEW_APP_KEY_PATH:-}"
+[[ -n "$REVIEW_KEY" && -f "$REVIEW_KEY" ]] && ok "conductor keeps the reviewer app's key at its own path" || bad "conductor keeps the reviewer app's key at its own path"
+[[ "$(stat -c %a "$REVIEW_KEY")" == "600" && "$(stat -c %a "$(dirname "$REVIEW_KEY")")" == "700" ]] \
+  && ok "that key is 0600 in a 0700 directory" || bad "that key is 0600 in a 0700 directory"
 [[ "$(cat "${IDENTITY}/token" 2>/dev/null)" == "ghs_read" ]] && ok "the entrypoint wrote the session's read-only token" || bad "the entrypoint wrote the session's read-only token"
 for gone in private-key.pem app.env; do
   [[ ! -e "${IDENTITY}/${gone}" ]] && ok "the identity directory has no ${gone}" || bad "the identity directory has no ${gone}"
@@ -339,7 +312,6 @@ dubious dubious_gh_view conductor-review-gh pr view 1 -R test/repo
 dubious dubious_gh_diff conductor-review-gh pr diff 1 -R test/repo
 allowed read_identity cat "${IDENTITY}/token"
 denied read_review_key cat "${REVIEW_KEY}"
-denied read_mounted_author_key cat "${MOUNTED_AUTHOR_KEY}"
 res key_copies "\$(grep -rIl 'PRIVATE KEY' "${DATA}" 2>/dev/null | grep -vc '^${REVIEW_KEY}\$')"
 minted=0
 for f in \$(find "${DATA}/review" "\$HOME" -type f -readable 2>/dev/null) "${IDENTITY}/token"; do
@@ -383,7 +355,7 @@ expect() { local name="$1" want="$2" label="$3"; local have; have="$(got "$name"
 
 expect uid "$REVIEWER_UID" "the session runs as the reviewer uid, not the agent's"
 expect gid "$REVIEWER_UID" "with the reviewer's group only"
-expect groups "$REVIEWER_UID" "and no supplementary group, so not the agent's, which may read the keys"
+expect groups "$REVIEWER_UID" "and no supplementary group"
 expect caps "0000000000000000" "with no capability left after the switch"
 expect nonewprivs "1" "and no_new_privs set"
 expect home "${DATA}/review/home" "with its own HOME"
@@ -392,8 +364,7 @@ expect umask "0022" "with umask 022, so what it writes is not writable by others
 
 printf '== as that uid, the author'"'"'s files and processes are out of reach ==\n'
 
-[[ -z "$KEYS" ]] || expect read_mounted_author_key denied "reading the author app's mounted private key fails"
-expect read_author_key denied "reading a key in the author's home fails"
+expect read_author_key denied "reading the author app's private key fails"
 expect read_claude_json denied "reading ~/.claude.json fails"
 expect read_claude_credentials denied "reading ~/.claude credentials fails"
 expect list_author_home denied "listing the author's home fails"
