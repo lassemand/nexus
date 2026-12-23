@@ -1,6 +1,6 @@
 # Long-term metrics (Thanos on Backblaze B2)
 
-Prometheus keeps **14 days** of full-detail metrics locally (`retention: 14d`, `retentionSize: 9GB`, 20Gi `local-path` PVC). A Thanos sidecar uploads every finished 2-hour block to the B2 bucket `nexus-metrics`. History in B2:
+Prometheus keeps **14 days** of full-detail metrics locally (`retention: 14d`, `retentionSize: 11GB`, 20Gi `local-path` PVC). A Thanos sidecar uploads every finished 2-hour block to the B2 bucket `nexus-metrics`. History in B2:
 
 | Age | Resolution |
 |---|---|

@@ -68,6 +68,24 @@ kube-prometheus-stack:
     enabled: true
   kubelet:
     enabled: true
+    serviceMonitor:
+      # k3s runs the API server, etcd, the controllers and the kubelet in one
+      # process, so the kubelet's /metrics also returns the API server's,
+      # etcd's and the work queues' metrics. The apiserver ServiceMonitor
+      # already scrapes every one of them (job="apiserver"), which is what the
+      # kubernetes-mixin rules and dashboards read, so the kubelet copy was a
+      # second, unread copy of ~47k series that pushed local retention under
+      # 12 days (NEX-375). To keep a family again, delete its name from the
+      # alternation below. rest_client_* stays: the "Kubernetes / Kubelet"
+      # dashboard reads it from job="kubelet".
+      metricRelabelings:
+        # The chart's default, kept because this list replaces it.
+        - action: drop
+          sourceLabels: [__name__, le]
+          regex: (csi_operations|storage_operation_duration)_seconds_bucket;(0.25|2.5|15|25|120|600)(\.0)?
+        - action: drop
+          sourceLabels: [__name__]
+          regex: (apiserver|etcd|workqueue|authentication|authorization)_.*
 
   # ── Alertmanager ────────────────────────────────────────────────────────
   alertmanager:
@@ -165,8 +183,10 @@ kube-prometheus-stack:
       # local-path volumes are plain directories in the OrbStack VM and the PVC
       # size is NOT enforced, so cap the TSDB below the volume size. Prometheus
       # deletes the oldest blocks first when either limit is reached. The PVC
-      # stays 20Gi: local-path volumes cannot be shrunk.
-      retentionSize: 9GB
+      # stays 20Gi: local-path volumes cannot be shrunk. 14 days need about
+      # 7-8GB at the current ingest (NEX-375); the headroom keeps the size cap
+      # from cutting below the store gateway's 12-day boundary.
+      retentionSize: 11GB
 
       # Thanos sidecar: uploads each finished 2h block to B2. The operator then
       # also sets min/max block duration to 2h (local compaction off). The
