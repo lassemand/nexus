@@ -341,6 +341,10 @@ jobs:
           sudo install -m 0755 conductor/deploy/review-session.sh /usr/local/bin/conductor-review-session
           sudo install -m 0755 conductor/deploy/review-launch.sh /usr/local/bin/conductor-review-launch
           sudo install -m 0755 conductor/deploy/review-bin/* /usr/local/bin/
+          keys=/tmp/rkeys
+          mkdir -p "$keys"
+          sudo conductor/deploy/review-isolation-keys-test.sh "$keys" "$(id -g)"
+          echo "REVIEW_TEST_KEYS=$keys" >> "$GITHUB_ENV"
           echo "REVIEW_TEST_DATA=$data" >> "$GITHUB_ENV"
           echo "CONDUCTOR_REVIEW_UID=$reviewer_uid" >> "$GITHUB_ENV"
 
@@ -352,6 +356,7 @@ jobs:
       - name: Review session isolation
         env:
           MOON_CI_IGNORE_CI_CHECKS: '1'
+          REVIEW_ISOLATION_SANDBOX: '1'
         run: |
           grep -E 'Cap(Bnd|Eff)|NoNewPrivs' /proc/self/status
           /usr/local/libexec/conductor-review-switch --probe || true

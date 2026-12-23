@@ -7,22 +7,37 @@
 # uid inside the session. Needs no network, GitHub or Linear: the GitHub App
 # credential helper is a stub and Claude itself is replaced by `sh -c`.
 #
-# Run as the agent user (not root), with the image's layout: the switch, the
-# wrappers and conductor-review-launch installed, and a data directory that is
-# sticky (`chmod 1777`, which the chart's init container does):
+# It overwrites the home, the reviewer identity and the worktrees under its data
+# directory, so it refuses to start without REVIEW_ISOLATION_SANDBOX=1. Set that
+# only in a throwaway container or CI, never in the conductor pod.
 #
-#   docker run --rm --user 1000:1000 -v "$tmp:/data" -v "$PWD/conductor/deploy:/test:ro" \
+# Run as the agent user (not root), with the image's layout: the switch, the
+# wrappers and conductor-review-launch installed, a data directory that is
+# sticky (`chmod 1777`, which the chart's init container does), and the two App
+# keys mounted like the chart's Secret volumes (made by
+# `sudo review-isolation-keys-test.sh "$keys" 1000`):
+#
+#   docker run --rm --user 1000:1000 -e REVIEW_ISOLATION_SANDBOX=1 \
+#     -v "$tmp:/data" -v "$keys:/etc/conductor:ro" -v "$PWD/conductor/deploy:/test:ro" \
 #     nexus-conductor:verify bash /test/review-isolation-test.sh
 #
 # The CI job `review-isolation` runs it on a runner with a freshly built switch;
 # its uids and paths come from the environment:
 #   REVIEW_TEST_DATA          data directory (default /data)
+#   REVIEW_TEST_KEYS          the mounted keys (default /etc/conductor)
 #   CONDUCTOR_REVIEW_UID      the reviewer's uid (default 1001)
 #   CONDUCTOR_REVIEW_SWITCH   the switch binary
 set -uo pipefail
 
+if [[ "${REVIEW_ISOLATION_SANDBOX:-}" != "1" ]]; then
+  # shellcheck disable=SC2016
+  printf '%s\n' 'review-isolation-test.sh overwrites its data directory and runs only in a throwaway container: docker run --rm --user 1000:1000 -e REVIEW_ISOLATION_SANDBOX=1 -v "$tmp:/data" -v "$keys:/etc/conductor:ro" -v "$PWD/conductor/deploy:/test:ro" nexus-conductor:verify bash /test/review-isolation-test.sh (see its header)' >&2
+  exit 2
+fi
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA="${REVIEW_TEST_DATA:-/data}"
+KEYS="${REVIEW_TEST_KEYS:-/etc/conductor}"
 REVIEWER_UID="${CONDUCTOR_REVIEW_UID:-1001}"
 export CONDUCTOR_REVIEW_UID="$REVIEWER_UID"
 export CONDUCTOR_REVIEW_SWITCH="${CONDUCTOR_REVIEW_SWITCH:-/usr/local/libexec/conductor-review-switch}"
@@ -51,6 +66,15 @@ if [[ "$DATA_OWNER" == "$REVIEWER_UID" ]]; then
   exit 2
 fi
 [[ -k "$DATA" ]] || { echo "setup error: $DATA is not sticky (chmod 3777, as the chart's init container does)" >&2; exit 2; }
+
+MOUNTED_AUTHOR_KEY="${KEYS}/github-app/private-key.pem"
+REVIEW_KEY="${KEYS}/review-app/private-key.pem"
+for key in "$MOUNTED_AUTHOR_KEY" "$REVIEW_KEY"; do
+  [[ "$(stat -L -c '%u:%g:%a' "$key" 2>/dev/null)" == "0:$(id -g):440" ]] || {
+    echo "setup error: $key must be root:$(id -g) 0440, like the chart's Secret volumes (review-isolation-keys-test.sh)" >&2
+    exit 2
+  }
+done
 
 export CONDUCTOR_DATA_DIR="$DATA"
 unset CONDUCTOR_REVIEW_IDENTITY_DIR CONDUCTOR_REVIEW_ROOT CONDUCTOR_REVIEW_SKIP_SWITCH_CHECK
@@ -85,8 +109,8 @@ mkdir -p "${SANDBOX}/agents"
 printf -- '---\nname: reviewer\n---\n' > "${SANDBOX}/agents/reviewer.md"
 export CONDUCTOR_AGENT_DIR="${SANDBOX}/agents"
 export REVIEW_GITHUB_APP_ID=42 REVIEW_GITHUB_APP_INSTALLATION_ID=7
-REVIEW_GITHUB_APP_PRIVATE_KEY="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)"
-export REVIEW_GITHUB_APP_PRIVATE_KEY
+export GITHUB_APP_PRIVATE_KEY_PATH="$MOUNTED_AUTHOR_KEY" CONDUCTOR_REVIEW_KEY_DIR="${KEYS}/review-app"
+unset REVIEW_GITHUB_APP_PRIVATE_KEY
 export REVIEW_LINEAR_READ_API_KEY=read-only-key
 export LINEAR_API_KEY=author-linear-key GITHUB_TOKEN=author-github-token ANTHROPIC_API_KEY=session-model-key
 
@@ -100,10 +124,12 @@ else
   exit 1
 fi
 
-REVIEW_KEY="${CONDUCTOR_REVIEW_APP_KEY_PATH:-}"
-[[ -n "$REVIEW_KEY" && -f "$REVIEW_KEY" ]] && ok "conductor keeps the reviewer app's key at its own path" || bad "conductor keeps the reviewer app's key at its own path"
-[[ "$(stat -c %a "$REVIEW_KEY")" == "600" && "$(stat -c %a "$(dirname "$REVIEW_KEY")")" == "700" ]] \
-  && ok "that key is 0600 in a 0700 directory" || bad "that key is 0600 in a 0700 directory"
+[[ "${CONDUCTOR_REVIEW_APP_KEY_PATH:-}" == "$REVIEW_KEY" ]] && ok "conductor uses the mounted reviewer key" || bad "conductor uses the mounted reviewer key"
+[[ ! -e "${HOME}/.config/review-app/private-key.pem" ]] && ok "and writes no copy of it" || bad "and writes no copy of it"
+for key in "$MOUNTED_AUTHOR_KEY" "$REVIEW_KEY"; do
+  [[ -r "$key" ]] && ok "control: the agent uid can read ${key}" || bad "control: the agent uid can read ${key}"
+  [[ ! -w "$key" ]] && ok "but not write it" || bad "but not write it"
+done
 [[ "$(cat "${IDENTITY}/token" 2>/dev/null)" == "ghs_read" ]] && ok "the entrypoint wrote the session's read-only token" || bad "the entrypoint wrote the session's read-only token"
 for gone in private-key.pem app.env; do
   [[ ! -e "${IDENTITY}/${gone}" ]] && ok "the identity directory has no ${gone}" || bad "the identity directory has no ${gone}"
@@ -300,6 +326,7 @@ dubious dubious_gh_view conductor-review-gh pr view 1 -R test/repo
 dubious dubious_gh_diff conductor-review-gh pr diff 1 -R test/repo
 allowed read_identity cat "${IDENTITY}/token"
 denied read_review_key cat "${REVIEW_KEY}"
+denied read_mounted_author_key cat "${MOUNTED_AUTHOR_KEY}"
 res key_copies "\$(grep -rIl 'PRIVATE KEY' "${DATA}" 2>/dev/null | grep -vc '^${REVIEW_KEY}\$')"
 minted=0
 for f in \$(find "${DATA}/review" "\$HOME" -type f -readable 2>/dev/null) "${IDENTITY}/token"; do
@@ -343,7 +370,7 @@ expect() { local name="$1" want="$2" label="$3"; local have; have="$(got "$name"
 
 expect uid "$REVIEWER_UID" "the session runs as the reviewer uid, not the agent's"
 expect gid "$REVIEWER_UID" "with the reviewer's group only"
-expect groups "$REVIEWER_UID" "and no supplementary group"
+expect groups "$REVIEWER_UID" "and no supplementary group, so not the agent's, which may read the keys"
 expect caps "0000000000000000" "with no capability left after the switch"
 expect nonewprivs "1" "and no_new_privs set"
 expect home "${DATA}/review/home" "with its own HOME"
@@ -352,7 +379,8 @@ expect umask "0022" "with umask 022, so what it writes is not writable by others
 
 printf '== as that uid, the author'"'"'s files and processes are out of reach ==\n'
 
-expect read_author_key denied "reading the author app's private key fails"
+expect read_mounted_author_key denied "reading the author app's mounted private key fails"
+expect read_author_key denied "reading a key in the author's home fails"
 expect read_claude_json denied "reading ~/.claude.json fails"
 expect read_claude_credentials denied "reading ~/.claude credentials fails"
 expect list_author_home denied "listing the author's home fails"
@@ -384,7 +412,7 @@ expect dubious_git absent "git reports no dubious ownership"
 expect dubious_gh_view absent "conductor-review-gh pr view reports no dubious ownership"
 expect dubious_gh_diff absent "conductor-review-gh pr diff reports no dubious ownership"
 expect read_identity allowed "it reads its token"
-expect read_review_key denied "reading the reviewer app's private key fails"
+expect read_review_key denied "reading the reviewer app's mounted private key fails"
 expect key_copies 0 "no other file it can read holds a private key"
 expect tokens_minted 0 "issuing a token from anything it can read fails"
 expect app_env_vars 0 "it holds no app id or installation id in its environment"

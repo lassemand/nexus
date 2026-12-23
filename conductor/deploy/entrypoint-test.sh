@@ -36,6 +36,7 @@ new_sandbox() {
   export CONDUCTOR_DATA_DIR="$SANDBOX"
   # Never reach the network or a real credential by accident.
   unset GITHUB_TOKEN LINEAR_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+  unset GITHUB_APP_PRIVATE_KEY_PATH CONDUCTOR_REVIEW_KEY_DIR
   export CLAUDE_CODE_VERSION="9.9.9-test"
 }
 
@@ -196,6 +197,79 @@ printf '== github mode ==\n'
   out="$(configure_gh 2>&1)"; rc=$?
   [[ $rc -ne 0 ]] && ok "a malformed private key is rejected" || bad "a malformed private key is rejected" "$out"
   unset GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_PRIVATE_KEY
+  rm -rf "$SANDBOX"
+)
+
+printf '== a mounted author key ==\n'
+
+mounted_author_sandbox() {
+  new_sandbox; init_layout >/dev/null
+  GITHUB_MODE=app
+  export GITHUB_APP_ID=1 GITHUB_APP_INSTALLATION_ID=2
+  unset GITHUB_APP_PRIVATE_KEY
+  mkdir -p "${SANDBOX}/mount/github-app" "$HOME/.config/github-app"
+  export GITHUB_APP_PRIVATE_KEY_PATH="${SANDBOX}/mount/github-app/private-key.pem"
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$GITHUB_APP_PRIVATE_KEY_PATH" 2>/dev/null
+  chmod 0444 "$GITHUB_APP_PRIVATE_KEY_PATH"
+  printf 'old copy\n' > "$HOME/.config/github-app/private-key.pem"
+  cat > "${SANDBOX}/helper" <<STUB
+#!/usr/bin/env bash
+cat >/dev/null
+printf '%s\n' "\$GITHUB_APP_PRIVATE_KEY_PATH" > "${SANDBOX}/key-used"
+openssl pkey -in "\$GITHUB_APP_PRIVATE_KEY_PATH" -noout
+STUB
+  chmod 0755 "${SANDBOX}/helper"
+  export GITHUB_APP_CREDENTIAL_HELPER="${SANDBOX}/helper"
+}
+key_state() { stat -L -c '%a %Y %i' "$1"; sha256sum "$1"; }
+
+(
+  mounted_author_sandbox
+  mounted="$GITHUB_APP_PRIVATE_KEY_PATH"
+  touch -d '2020-01-01 00:00:00' "$mounted"
+  before="$(key_state "$mounted")"
+  export LINEAR_API_KEY=y ANTHROPIC_API_KEY=a
+  unset GITHUB_MODE
+  check_env >/dev/null 2>&1
+  check "a mounted key counts as app credentials without the variable" "${GITHUB_MODE:-}" "app"
+  configure_gh >/dev/null 2>&1
+  check "configure_gh accepts it" "$?" "0"
+  check "the mounted author key is not modified" "$(key_state "$mounted")" "$before"
+  check "the path is unchanged" "$GITHUB_APP_PRIVATE_KEY_PATH" "$mounted"
+  check "the credential helper signs with it" "$(cat "${SANDBOX}/key-used" 2>/dev/null)" "$mounted"
+  [[ ! -e "$HOME/.config/github-app/private-key.pem" ]] && ok "the old copy of the author key is deleted" || bad "the old copy of the author key is deleted"
+  rm -rf "$SANDBOX"
+)
+
+(
+  mounted_author_sandbox
+  chmod 0644 "$GITHUB_APP_PRIVATE_KEY_PATH"
+  printf 'not a key\n' > "$GITHUB_APP_PRIVATE_KEY_PATH"
+  out="$(configure_gh 2>&1)"; rc=$?
+  [[ $rc -ne 0 ]] && grep -q "FATAL: .*not a usable private key" <<<"$out" \
+    && ok "an unusable mounted author key is fatal" || bad "an unusable mounted author key is fatal" "rc=$rc $out"
+  rm -rf "$SANDBOX"
+)
+
+(
+  mounted_author_sandbox
+  GITHUB_APP_PRIVATE_KEY="$(cat "$GITHUB_APP_PRIVATE_KEY_PATH")"
+  export GITHUB_APP_PRIVATE_KEY
+  unset GITHUB_APP_PRIVATE_KEY_PATH
+  configure_gh >/dev/null 2>&1
+  check "without a mounted key it is written under HOME" "${GITHUB_APP_PRIVATE_KEY_PATH:-}" "$HOME/.config/github-app/private-key.pem"
+  check "with mode 0600" "$(stat -c %a "$HOME/.config/github-app/private-key.pem")" "600"
+  check "and holds the variable's key" "$(cat "$HOME/.config/github-app/private-key.pem")" "$GITHUB_APP_PRIVATE_KEY"
+  rm -rf "$SANDBOX"
+)
+
+(
+  mounted_author_sandbox
+  own="$HOME/.config/github-app/private-key.pem"
+  mv -f "$GITHUB_APP_PRIVATE_KEY_PATH" "$own"
+  export GITHUB_APP_PRIVATE_KEY_PATH="$own"
+  configure_gh >/dev/null 2>&1
+  [[ -f "$own" ]] && ok "a key path that is the old path itself is kept" || bad "a key path that is the old path itself is kept"
   rm -rf "$SANDBOX"
 )
 
@@ -817,6 +891,49 @@ not_ready_case() {
   rm -rf "$SANDBOX"
 )
 
+mounted_review_sandbox() {
+  review_sandbox
+  mkdir -p "${SANDBOX}/mount/review-app" "$HOME/.config/review-app"
+  export CONDUCTOR_REVIEW_KEY_DIR="${SANDBOX}/mount/review-app"
+  MOUNTED="${CONDUCTOR_REVIEW_KEY_DIR}/private-key.pem"
+  printf '%s\n' "$REVIEW_GITHUB_APP_PRIVATE_KEY" > "$MOUNTED"
+  chmod 0444 "$MOUNTED"
+  unset REVIEW_GITHUB_APP_PRIVATE_KEY
+  printf 'old copy\n' > "$HOME/.config/review-app/private-key.pem"
+}
+
+(
+  mounted_review_sandbox
+  touch -d '2020-01-01 00:00:00' "$MOUNTED"
+  chmod 0555 "$CONDUCTOR_REVIEW_KEY_DIR"
+  before="$(key_state "$MOUNTED")"
+  configure_review_identity >/dev/null 2>&1
+  [[ -f "${REVIEW_DIR}/ready" ]] && ok "a mounted review key is ready" || bad "a mounted review key is ready" "$(cat "${REVIEW_DIR}/not-ready" 2>/dev/null)"
+  check "the mounted review key is not modified" "$(key_state "$MOUNTED")" "$before"
+  check "nor is its directory" "$(stat -c %a "$CONDUCTOR_REVIEW_KEY_DIR")" "555"
+  check "conductor is given the mounted path" "${CONDUCTOR_REVIEW_APP_KEY_PATH:-}" "$MOUNTED"
+  [[ ! -e "$HOME/.config/review-app/private-key.pem" ]] && ok "the old copy of the review key is deleted" || bad "the old copy of the review key is deleted"
+  chmod 0755 "$CONDUCTOR_REVIEW_KEY_DIR"
+  rm -rf "$SANDBOX"
+)
+
+(
+  mounted_review_sandbox
+  chmod 0644 "$MOUNTED"; printf 'not a key\n' > "$MOUNTED"
+  not_ready_case "a broken mounted key" "not a usable private key"
+  rm -rf "$SANDBOX"
+)
+
+(
+  mounted_review_sandbox
+  rm -f "$MOUNTED"
+  not_ready_case "no key in the mount" "REVIEW_GITHUB_APP_PRIVATE_KEY"
+  export REVIEW_GITHUB_APP_PRIVATE_KEY=from-the-environment
+  not_ready_case "a key in the environment only" "missing or not readable"
+  [[ ! -e "$MOUNTED" ]] && ok "and nothing is written to the mount" || bad "and nothing is written to the mount"
+  rm -rf "$SANDBOX"
+)
+
 (
   review_sandbox
   export CONDUCTOR_REVIEW_SETTINGS_SRC="${SANDBOX}/missing.json"
@@ -958,6 +1075,27 @@ printf '== author app login ==\n'
   export GITHUB_APP_CREDENTIAL_HELPER=/nonexistent
   out="$(read_author_bot_login 2>&1)"
   grep -q "CONDUCTOR_AUTHOR_BOT_LOGIN" <<<"$out" && ok "a failed read warns and names the override" || bad "a failed read warns and names the override" "$out"
+  rm -rf "$SANDBOX"
+)
+
+printf '== the isolation test runs only in its sandbox ==\n'
+
+(
+  new_sandbox
+  mkdir -p "${SANDBOX}/home/.config/github-app" "${SANDBOX}/data/review/identity" "${SANDBOX}/tmp"
+  printf 'real key\n' > "${SANDBOX}/home/.config/github-app/private-key.pem"
+  printf 'real settings\n' > "${SANDBOX}/home/.claude.json"
+  printf 'real token\n' > "${SANDBOX}/data/review/identity/token"
+  listing() { find "$SANDBOX" -printf '%p %y %m %s %T@\n' | sort; find "$SANDBOX" -type f -exec sha256sum {} + | sort; }
+  before="$(listing)"
+  for value in "" 0; do
+    out="$(HOME="${SANDBOX}/home" TMPDIR="${SANDBOX}/tmp" CONDUCTOR_DATA_DIR="${SANDBOX}/data" REVIEW_TEST_DATA="${SANDBOX}/data" \
+      REVIEW_ISOLATION_SANDBOX="$value" bash "${HERE}/review-isolation-test.sh" 2>&1)"; rc=$?
+    check "REVIEW_ISOLATION_SANDBOX='${value}' exits 2" "$rc" "2"
+    check "with one line" "$(wc -l <<<"$out" | tr -d ' ')" "1"
+    grep -q "docker run .*REVIEW_ISOLATION_SANDBOX=1" <<<"$out" && ok "that names the docker command" || bad "that names the docker command" "$out"
+    check "and nothing is created or changed" "$(listing)" "$before"
+  done
   rm -rf "$SANDBOX"
 )
 

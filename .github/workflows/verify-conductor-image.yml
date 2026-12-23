@@ -102,8 +102,10 @@ jobs:
           sudo install -d -o 1000 -g 1000 -m 0755 "$data/review"
           init_data
           [[ "$(stat -c '%u:%a' "$data/review/checkouts")" == "1001:755" ]]
-          docker run --rm --user 1000:1000 \
-            -v "$data:/data" -v "$PWD/conductor/deploy:/test:ro" \
+          keys="$(mktemp -d)"
+          sudo conductor/deploy/review-isolation-keys-test.sh "$keys" 1000
+          docker run --rm --user 1000:1000 -e REVIEW_ISOLATION_SANDBOX=1 \
+            -v "$data:/data" -v "$keys:/etc/conductor:ro" -v "$PWD/conductor/deploy:/test:ro" \
             nexus-conductor:verify bash /test/review-isolation-test.sh
 
       # End to end as far as it can go without secrets. With none set it must
