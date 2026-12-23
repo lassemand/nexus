@@ -40,6 +40,8 @@ spec:
               value: {{ .Values.nordicLive.logLevel | quote }}
             - name: OTEL_SERVICE_NAME
               value: nordic-live
+            - name: MFN_PING_INTERVAL
+              value: {{ .Values.nordicLive.mfnPingInterval | quote }}
             # Finnish managers' transactions go here within seconds (NEX-279), the topic
             # the nordic-reports poll (the fallback and backfill) publishes them to.
             - name: INSIDER_TRANSACTIONS_TOPIC
