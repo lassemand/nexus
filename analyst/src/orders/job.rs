@@ -413,6 +413,7 @@ mod tests {
                 })
                 .collect(),
             excluded: None,
+            only_several: false,
         }
     }
 

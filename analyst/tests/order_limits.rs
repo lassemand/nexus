@@ -1201,3 +1201,83 @@ async fn the_unit_is_a_currency_or_mw_without_rates(pool: PgPool) {
     let zero = orders.set_override("AAA", "XSTO", limits_in_mw("0")).await;
     assert!(matches!(zero, Err(OrderError::OutOfRange(_))));
 }
+
+/// Two small orders on 10 March that together reach 25 MSEK at the second.
+async fn busy_day(w: &World) {
+    for (id, minute, msek) in [("d1", 0, 10), ("d2", 5, 15)] {
+        announcement(
+            w,
+            id,
+            utc(2026, 3, 10, 7, minute),
+            &format!("AAA erhåller order värd {msek} MSEK"),
+            &format!(
+                "AAA har erhållit en order från en kund. Ordervärdet uppgår till {msek} MSEK."
+            ),
+            Some("5"),
+        )
+        .await;
+    }
+}
+
+fn day_limits(min_msek: &str, day_msek: &str) -> ProposedLimits {
+    let mut proposed = limits(min_msek);
+    proposed.limits = proposed
+        .limits
+        .with_min_day_value(Some(dec(day_msek) * Decimal::from(1_000_000)));
+    proposed
+}
+
+#[sqlx::test]
+async fn a_day_limit_is_stored_and_its_days_are_checked(pool: PgPool) {
+    let (w, _) = enabled_world(pool).await;
+    let bars = Arc::new(CountingBars {
+        asked: Mutex::new(0),
+    });
+    let orders = service(&w, Some(bars.clone() as Arc<dyn BarSource>));
+    six_orders(&w).await;
+    busy_day(&w).await;
+
+    let without = orders
+        .propose("AAA", "XSTO", limits("20"))
+        .await
+        .expect("propose");
+    assert_eq!(without.version.limits.min_day_value, None);
+    assert_eq!(without.report.orders_bought, 5);
+    assert_eq!(bars.asked(), 6, "the busy day's orders are not asked for");
+
+    let with = orders
+        .propose("AAA", "XSTO", day_limits("20", "25"))
+        .await
+        .expect("propose");
+    assert_eq!(with.version.status, "active", "{:?}", with.report.failed());
+    assert_eq!(with.version.limits.min_day_value, Some(dec("25000000")));
+    assert_eq!(with.report.orders_bought, 6);
+    assert_eq!(with.report.day_total_buys, 1);
+    assert_eq!(bars.asked(), 7, "only the crossing announcement's moves");
+    assert_eq!(cached_outcome(&w, "d1").await, None);
+    assert!(cached_outcome(&w, "d2").await.is_some());
+    let active = orders.book().get("AAA", "XSTO").expect("active");
+    assert_eq!(active.limits.min_day_value, Some(dec("25000000")));
+}
+
+#[sqlx::test]
+async fn a_day_limit_below_the_firm_limit_is_rejected(pool: PgPool) {
+    let (w, orders) = enabled_world(pool).await;
+    six_orders(&w).await;
+    let proposed = orders
+        .propose("AAA", "XSTO", day_limits("20", "19"))
+        .await
+        .expect("stored as rejected");
+    assert_eq!(proposed.version.status, "rejected");
+    assert!(proposed
+        .report
+        .failed()
+        .iter()
+        .any(|c| c.name == "min_day_value_at_least_firm"));
+    assert!(matches!(
+        orders
+            .set_override("AAA", "XSTO", day_limits("20", "19"))
+            .await,
+        Err(OrderError::OutOfRange(_))
+    ));
+}

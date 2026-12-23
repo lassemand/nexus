@@ -37,6 +37,11 @@ pub struct Limits {
     /// The same for `framework` orders; `None`: never buy on those.
     #[serde(default, with = "super::money::optional_decimal_string")]
     pub min_framework_value: Option<Decimal>,
+    /// Buy at the announcement that brings the day's `firm` orders together
+    /// to this, in `unit` (NEX-373); `None`: orders are never summed. At
+    /// least `min_firm_value`.
+    #[serde(default, with = "super::money::optional_decimal_string")]
+    pub min_day_value: Option<Decimal>,
     /// How long to hold, in trading minutes (capped at the session close).
     pub hold_minutes: u32,
     /// Fixed rates from other currencies to `unit`, when `unit` is one.
@@ -45,7 +50,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Limits in `unit`.
+    /// Limits in `unit`, without a day total.
     pub fn new(
         unit: Unit,
         min_firm_value: Decimal,
@@ -57,9 +62,16 @@ impl Limits {
             unit,
             min_firm_value,
             min_framework_value,
+            min_day_value: None,
             hold_minutes,
             fx_rates,
         }
+    }
+
+    /// The same limits with this day total.
+    pub fn with_min_day_value(mut self, min_day_value: Option<Decimal>) -> Limits {
+        self.min_day_value = min_day_value;
+        self
     }
 
     /// The limits' unit, when it is a currency.
@@ -111,6 +123,9 @@ pub enum NoBuy {
     FrameworkNotBought,
     /// The order is smaller than the limit.
     BelowLimit,
+    /// The company was bought already that trading day (only with
+    /// `min_day_value`, NEX-373).
+    AlreadyBoughtToday,
 }
 
 impl NoBuy {
@@ -121,6 +136,7 @@ impl NoBuy {
             NoBuy::KindNotBought => "kind_not_bought",
             NoBuy::FrameworkNotBought => "framework_not_bought",
             NoBuy::BelowLimit => "below_limit",
+            NoBuy::AlreadyBoughtToday => "already_bought_today",
         }
     }
 }
@@ -157,6 +173,13 @@ pub enum Decision {
         #[serde(with = "super::money::decimal_string")]
         value: Decimal,
     },
+    /// Buy: the day's firm orders together reach `min_day_value` with this
+    /// one, which is below the limit alone (NEX-373).
+    DayTotal {
+        /// The day's sum in the limits' unit, this order included.
+        #[serde(with = "super::money::decimal_string")]
+        total: Decimal,
+    },
     /// Do not buy.
     NoBuy {
         /// Why.
@@ -170,9 +193,9 @@ pub enum Decision {
 }
 
 impl Decision {
-    /// True for [`Decision::Buy`].
+    /// True for [`Decision::Buy`] and [`Decision::DayTotal`].
     pub fn is_buy(&self) -> bool {
-        matches!(self, Decision::Buy { .. })
+        matches!(self, Decision::Buy { .. } | Decision::DayTotal { .. })
     }
 }
 

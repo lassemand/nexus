@@ -19,7 +19,7 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use tracing::{info, warn};
 
-use super::checks::{check, check_ranges, CheckReport, CheckSettings, MoveBasis};
+use super::checks::{check, check_ranges, replay, CheckReport, CheckSettings, MoveBasis};
 use super::decide::{FxRate, Limits};
 use super::history::{assemble, History, PostMove, PostMoves};
 use super::money::Currency;
@@ -300,7 +300,7 @@ pub struct OrderLimits {
 
 const VERSION_COLUMNS: &str =
     "id, ticker, exchange_mic, version, origin, unit, min_firm_value, min_framework_value, \
-     hold_minutes, fx_rates, rationale, sources, proposed_by, created_at, status, \
+     min_day_value, hold_minutes, fx_rates, rationale, sources, proposed_by, created_at, status, \
      status_changed_at";
 
 fn version_of(row: &sqlx::postgres::PgRow) -> Result<Version, sqlx::Error> {
@@ -314,6 +314,7 @@ fn version_of(row: &sqlx::postgres::PgRow) -> Result<Version, sqlx::Error> {
             .ok_or_else(|| sqlx::Error::Decode(format!("bad limit unit {unit}").into()))?,
         min_firm_value: row.try_get("min_firm_value")?,
         min_framework_value: row.try_get("min_framework_value")?,
+        min_day_value: row.try_get("min_day_value")?,
         hold_minutes: u32::try_from(hold).unwrap_or(0),
         fx_rates,
     };
@@ -467,13 +468,14 @@ impl OrderLimits {
             return Err(OrderError::Unregistered(ticker.into(), exchange_mic.into()));
         }
         let history = self
-            .history(ticker, exchange_mic, self.clock.now(), true)
+            .history_for(ticker, exchange_mic, self.clock.now(), limits)
             .await?;
         Ok(check(limits, &history, &self.settings.checks))
     }
 
     /// The company's newest live order decisions, newest first. The money
-    /// columns (`value_amount`, `limit_value`, `converted_value`, `fx_rate`)
+    /// columns (`value_amount`, `limit_value`, `converted_value`, `fx_rate`,
+    /// `day_total`)
     /// are decimal strings, never JSON numbers, so no amount passes through
     /// floating point.
     pub async fn decisions(
@@ -487,7 +489,8 @@ impl OrderLimits {
                         'value_amount', d.value_amount::text,
                         'limit_value', d.limit_value::text,
                         'converted_value', d.converted_value::text,
-                        'fx_rate', d.fx_rate::text)
+                        'fx_rate', d.fx_rate::text,
+                        'day_total', d.day_total::text)
              FROM order_decisions d
              WHERE d.ticker = $1 AND d.exchange_mic = $2
              ORDER BY d.published_at DESC, d.id DESC LIMIT $3",
@@ -890,6 +893,33 @@ impl OrderLimits {
         as_of: DateTime<Utc>,
         fetch_moves: bool,
     ) -> Result<History, OrderError> {
+        self.build_history(ticker, exchange_mic, as_of, fetch_moves, None)
+            .await
+    }
+
+    /// The history the checks of `limits` replay: [`OrderLimits::history`],
+    /// and with a day total also the minute-bar moves after the
+    /// announcements it would have bought on days with several (only those,
+    /// so a company with hundreds of such orders costs a few requests).
+    async fn history_for(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        as_of: DateTime<Utc>,
+        limits: &Limits,
+    ) -> Result<History, OrderError> {
+        self.build_history(ticker, exchange_mic, as_of, true, Some(limits))
+            .await
+    }
+
+    async fn build_history(
+        &self,
+        ticker: &str,
+        exchange_mic: &str,
+        as_of: DateTime<Utc>,
+        fetch_moves: bool,
+        limits: Option<&Limits>,
+    ) -> Result<History, OrderError> {
         let company = self.signal.company(ticker, exchange_mic).await?;
         let home = company
             .as_ref()
@@ -913,8 +943,16 @@ impl OrderLimits {
         let Some(bars) = self.bars.as_ref().filter(|_| fetch_moves) else {
             return Ok(history);
         };
+        let bought_in_days = limits
+            .filter(|l| l.min_day_value.is_some())
+            .map(|l| replay(l, &history))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(row, _)| row)
+            .filter(|row| row.only_several);
         let missing: Vec<(String, DateTime<Utc>)> = history
             .included()
+            .chain(bought_in_days)
             .filter(|row| row.value.is_some() && !moves.contains_key(&row.news_id))
             .map(|row| (row.news_id.clone(), row.published_at))
             .collect();
@@ -1055,7 +1093,9 @@ impl OrderLimits {
             return Err(OrderError::NotEnabled(ticker.into(), exchange_mic.into()));
         }
         let now = self.clock.now();
-        let history = self.history(ticker, exchange_mic, now, true).await?;
+        let history = self
+            .history_for(ticker, exchange_mic, now, &proposed.limits)
+            .await?;
         let report = check(&proposed.limits, &history, &self.settings.checks);
         self.store(ticker, exchange_mic, Origin::Agent, proposed, report)
             .await
@@ -1150,8 +1190,8 @@ impl OrderLimits {
             "INSERT INTO order_limit_versions
                  (ticker, exchange_mic, version, origin, unit, min_firm_value,
                   min_framework_value, hold_minutes, fx_rates, rationale, sources, proposed_by,
-                  created_at, status, status_changed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $13)
+                  created_at, status, status_changed_at, min_day_value)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $13, $15)
              RETURNING {VERSION_COLUMNS}"
         ))
         .bind(ticker)
@@ -1168,6 +1208,7 @@ impl OrderLimits {
         .bind(&proposed.proposed_by)
         .bind(now)
         .bind(status)
+        .bind(limits.min_day_value)
         .fetch_one(&mut *tx)
         .await?;
         let version = version_of(&row)?;

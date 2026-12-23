@@ -453,8 +453,10 @@ while the company is enabled without an owner's override and 0 once it is not (a
 ## analyst order trades
 
 The order path (NEX-351, `analyst/README.md`, "Order trades"), kept apart from the report metrics.
-`analyst_order_decisions_total{decision}` counts the stored order decisions (`buy`, `no_buy`,
-`undetermined`, `no_limits`, `stale`, `language_version`). `analyst_order_events_total{outcome}`
+`analyst_order_decisions_total{decision,reason}` counts the stored order decisions (`buy`, `no_buy`,
+`undetermined`, `no_limits`, `stale`, `language_version`) by reason: a `buy` is `at_or_above_limit`
+(one order) or `day_total` (the day's orders together, NEX-373), a `no_buy` `below_limit`,
+`already_bought_today`, `kind_not_bought` or `framework_not_bought`. `analyst_order_events_total{outcome}`
 counts the `special.events` messages the order consumer saw: `decided`, `upgraded`, `duplicate`,
 `not_an_order` and `ignored_<reason>` (`ignored_too_old`: published more than `REPLAY_MAX_AGE` ago, nothing written). `analyst_order_publish_to_decision_seconds` (histogram, 0.5 s to
 30 min) is the time from MFN publishing an announcement to its decision;

@@ -14,6 +14,7 @@ mod capacity;
 pub mod checks;
 pub mod consumer;
 mod da;
+pub mod day;
 pub mod decide;
 mod en;
 mod fi;

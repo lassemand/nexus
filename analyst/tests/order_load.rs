@@ -62,6 +62,13 @@ impl OrderStore for Orders {
     async fn recent(&self, _since: DateTime<Utc>) -> Result<Vec<RecentDecision>, sqlx::Error> {
         Ok(Vec::new())
     }
+
+    async fn day_rows(
+        &self,
+        _since: chrono::NaiveDate,
+    ) -> Result<Vec<analyst::orders::day::DayRow>, sqlx::Error> {
+        Ok(Vec::new())
+    }
 }
 
 struct Timed {

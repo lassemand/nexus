@@ -53,6 +53,7 @@ const LIMITS_FIELDS: &[&str] = &[
     "currency",
     "min_firm_value",
     "min_framework_value",
+    "min_day_value",
     "hold_minutes",
     "fx_rates",
     "rationale",

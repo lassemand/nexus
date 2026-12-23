@@ -785,8 +785,15 @@ fn render_limits(version: &Value, mic: &str, out: &mut String) {
         Some(_) => format!("from {}", money(limits, "min_framework_value")),
         None => "never".to_owned(),
     };
+    let day = match opt_str(limits, "min_day_value") {
+        Some(_) => format!(
+            "from {} (one buy a day at most)",
+            money(limits, "min_day_value")
+        ),
+        None => "never".to_owned(),
+    };
     out.push_str(&format!(
-        "  firm orders from {}\n  framework agreements {framework}\n  hold {} trading minutes (closed at the session close at the latest)\n",
+        "  firm orders from {}\n  the day's firm orders together {day}\n  framework agreements {framework}\n  hold {} trading minutes (closed at the session close at the latest)\n",
         money(limits, "min_firm_value"),
         str_of(limits, "hold_minutes")
     ));
@@ -1107,6 +1114,8 @@ pub struct SetArgs {
     pub min_value: String,
     /// `--min-framework-value`.
     pub min_framework_value: Option<String>,
+    /// `--min-day-value`.
+    pub min_day_value: Option<String>,
     /// `--unit` (also `--currency`): an ISO currency code, or `MW`.
     pub unit: String,
     /// `--hold`.
@@ -1136,8 +1145,20 @@ pub fn limits_from(args: &SetArgs) -> Result<(Value, Vec<String>)> {
         .as_deref()
         .map(parse_amount)
         .transpose()?;
+    let day = args
+        .min_day_value
+        .as_deref()
+        .map(parse_amount)
+        .transpose()?;
     let mut lines = vec![
         format!("firm orders from {} {currency}", grouped(&firm.value)),
+        match &day {
+            Some(d) => format!(
+                "the day's firm orders together from {} {currency} (one buy a day at most)",
+                grouped(&d.value)
+            ),
+            None => "the day's firm orders together never".to_owned(),
+        },
         match &framework {
             Some(f) => format!("framework agreements from {} {currency}", grouped(&f.value)),
             None => "framework agreements never".to_owned(),
@@ -1146,6 +1167,7 @@ pub fn limits_from(args: &SetArgs) -> Result<(Value, Vec<String>)> {
     ];
     for amount in std::iter::once(&firm)
         .chain(framework.as_ref())
+        .chain(day.as_ref())
         .filter(|_| is_currency)
     {
         if let Some(warning) = small_amount_warning(amount, &currency) {
@@ -1156,6 +1178,7 @@ pub fn limits_from(args: &SetArgs) -> Result<(Value, Vec<String>)> {
         "unit": currency,
         "min_firm_value": firm.value,
         "min_framework_value": framework.map(|f| f.value),
+        "min_day_value": day.map(|d| d.value),
         "hold_minutes": hold,
         "fx_rates": [],
     });
@@ -1168,6 +1191,9 @@ fn render_preview(report: &Value) -> String {
         str_of(report, "orders_bought"),
         str_of(report, "orders_with_value")
     );
+    if let Some(days) = report["day_total_buys"].as_u64().filter(|n| *n > 0) {
+        out.push_str(&format!(", {days} of them on the day's total"));
+    }
     if !report["mean_move"].is_null() {
         out.push_str(&format!(
             "; mean move {}, median {}, worst {}",
@@ -1311,6 +1337,7 @@ mod tests {
         let (limits, lines) = limits_from(&SetArgs {
             min_value: "50".into(),
             min_framework_value: Some("1.2bn".into()),
+            min_day_value: None,
             unit: "sek".into(),
             hold: Some("90m".into()),
             reason: None,
@@ -1319,15 +1346,18 @@ mod tests {
         assert_eq!(
             limits,
             json!({"unit": "SEK", "min_firm_value": "50", "min_framework_value": "1200000000",
+                   "min_day_value": null,
                    "hold_minutes": 90, "fx_rates": []})
         );
         assert_eq!(lines[0], "firm orders from 50 SEK");
-        assert_eq!(lines[1], "framework agreements from 1 200 000 000 SEK");
-        assert_eq!(lines[2], "hold 90 trading minutes");
-        assert!(lines[3].starts_with("warning: 50 means 50 SEK"));
+        assert_eq!(lines[1], "the day's firm orders together never");
+        assert_eq!(lines[2], "framework agreements from 1 200 000 000 SEK");
+        assert_eq!(lines[3], "hold 90 trading minutes");
+        assert!(lines[4].starts_with("warning: 50 means 50 SEK"));
         assert!(limits_from(&SetArgs {
             min_value: "5m".into(),
             min_framework_value: None,
+            min_day_value: None,
             unit: "kronor".into(),
             hold: None,
             reason: None,
@@ -1340,6 +1370,7 @@ mod tests {
         let (limits, lines) = limits_from(&SetArgs {
             min_value: "300".into(),
             min_framework_value: Some("1000".into()),
+            min_day_value: Some("500".into()),
             unit: "mw".into(),
             hold: Some("2h".into()),
             reason: None,
@@ -1348,10 +1379,15 @@ mod tests {
         assert_eq!(
             limits,
             json!({"unit": "MW", "min_firm_value": "300", "min_framework_value": "1000",
+                   "min_day_value": "500",
                    "hold_minutes": 120, "fx_rates": []})
         );
         assert_eq!(lines[0], "firm orders from 300 MW");
-        assert_eq!(lines[1], "framework agreements from 1 000 MW");
+        assert_eq!(
+            lines[1],
+            "the day's firm orders together from 500 MW (one buy a day at most)"
+        );
+        assert_eq!(lines[2], "framework agreements from 1 000 MW");
         assert!(
             lines.iter().all(|l| !l.starts_with("warning")),
             "no million warning for MW"
@@ -1359,6 +1395,7 @@ mod tests {
         assert!(limits_from(&SetArgs {
             min_value: "300".into(),
             min_framework_value: None,
+            min_day_value: None,
             unit: "GW".into(),
             hold: None,
             reason: None,
@@ -1370,6 +1407,7 @@ mod tests {
     fn show_and_list_print_mw() {
         let now = Utc::now();
         let limits = json!({"unit": "MW", "min_firm_value": "250", "min_framework_value": null,
+                            "min_day_value": "500",
                             "hold_minutes": 120, "fx_rates": []});
         let company = json!({
             "ticker": "VWS", "exchange_mic": "XCSE", "enabled": true, "state": "active",
@@ -1390,6 +1428,10 @@ mod tests {
             "reason": "at_or_above_limit"})];
         let text = render_show(&shown);
         assert!(text.contains("firm orders from 250 MW"), "{text}");
+        assert!(
+            text.contains("the day's firm orders together from 500 MW (one buy a day at most)"),
+            "{text}"
+        );
         assert!(text.contains("293 MW"), "{text}");
         assert!(!text.contains("no value"), "{text}");
     }
@@ -1703,6 +1745,7 @@ mod tests {
         let args = SetArgs {
             min_value: "50m".into(),
             min_framework_value: None,
+            min_day_value: None,
             unit: "SEK".into(),
             hold: Some("90m".into()),
             reason: Some("my view".into()),
@@ -2001,5 +2044,17 @@ mod tests {
             error.starts_with("the analyst is unreachable") && !error.contains('\n'),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_preview_says_how_many_buys_are_on_the_days_total() {
+        let report = json!({"orders_bought": 6, "orders_with_value": 11, "day_total_buys": 1,
+                            "mean_move": null});
+        assert!(render_preview(&report).ends_with(
+            "they would have bought 6 of 11 past orders with a readable value, 1 of them on the day's total"
+        ));
+        let none = json!({"orders_bought": 5, "orders_with_value": 6, "day_total_buys": 0,
+                          "mean_move": null});
+        assert!(render_preview(&none).ends_with("with a readable value"));
     }
 }

@@ -27,6 +27,13 @@ think about it.
   then compare the orders at or above it with those below it: count, mean and
   median move, how many rose. Put both groups in the rationale. Small orders
   that do nothing say nothing about large ones.
+* **A day of small orders can add up.** For a company that often announces
+  several orders a day, `min_day_value` buys at the announcement that brings the
+  day's firm orders to that total. It is derived from the company's size like
+  the limit for one order, is at least that limit, and is judged on its own
+  evidence: sum the past orders by reaction day and compare the days at or above
+  it with those below, both groups in the rationale. Leave it out when such days
+  are rare.
 * **Choose the unit the company announces in.** Limits are in money unless the
   company's orders state a capacity rather than a value (a wind turbine maker
   announces "a 300 MW order"); then propose limits in MW and judge them against

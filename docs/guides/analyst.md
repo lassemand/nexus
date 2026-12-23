@@ -295,12 +295,22 @@ special.events (company_announcement, own group analyst-orders)
 | Situation | Decision | Trade |
 |---|---|---|
 | Value at or above the limit (in the limits' unit) | `buy` | yes |
+| Below the limit alone, but the day's firm orders together reach `min_day_value` with it (NEX-373) | `buy`, reason `day_total` | yes |
+| Limits with a `min_day_value`, and the company was bought already that trading day | `no_buy`, reason `already_bought_today` | shadow |
 | Below the limit, or a kind never bought (`option`, `intent`, `negative`, a framework without its limit) | `no_buy` | shadow |
 | No readable value, or none in the limits' unit or convertible to it (`no_fx_rate`) | `undetermined` | shadow |
 | An enabled company without active limits | `no_limits` | shadow, held for `HOLD` |
 | Published more than `MAX_RELEASE_AGE` before it was consumed | `stale` | none |
 | Another language version of an announcement already decided | `language_version` | none |
 | Not an order | none, counted in `analyst_order_events_total{outcome="not_an_order"}` | none |
+
+**Several orders a day.** Some companies announce several orders a day, none at the limit alone.
+Limits with a `min_day_value` (the agent may propose one, the owner sets it with
+`--min-day-value`) buy at the announcement that brings the day's firm orders to that total, at
+most once per company and trading day. An order after the close counts toward the next trading
+day. The sums are kept in memory, so nothing is added to the time from an announcement to its
+entry price, and they are rebuilt from `order_decisions` after a restart. Rules:
+`analyst/README.md`, "The day total".
 
 A shadow trade shows what buying would have given; it is the only honest test of the limits,
 because the history they were chosen on cannot be. The position is held for the limits'
@@ -326,7 +336,7 @@ JSON document on stdout, progress on stderr). Everything is simulated: no comman
 | `nexus orders list [--all]` | The enabled companies (`--all`: also the disabled ones) with state, firm and framework limit (an amount with its unit: a currency, or MW), hold, age of the limits and who set them (`owner`, or `agent` with its run). |
 | `nexus orders show <TICKER> [--mic <MIC>]` | In plain words why it is (not) trading, then the active limits (with their unit) with the agent's reasons and sources, the newest version's checks (labelled in-sample), the past orders with their value and unit, and moves (20 newest; `--json` has all), the latest setup run and the latest decisions. |
 | `nexus orders refresh <TICKER> [--mic <MIC>] [--no-follow]` | Queues a setup run (or follows the one already queued or running), prints its id and follows it every 5 s until it ends. Ctrl-C stops following, not the run; `--no-follow` returns at once. Exit 1 for a rejected, failed, timed-out or cancelled run. |
-| `nexus orders set <TICKER> --min-value 50m --unit <CUR> [--min-framework-value <AMOUNT>] [--hold 90m] [--reason <TEXT>]` (`--currency` is the same as `--unit`) | The owner's limits, which win over the agent's. The amounts are shown back in full first, then what the limits would have bought on the company's past orders (in-sample: the same history, no forecast), then they are set. |
+| `nexus orders set <TICKER> --min-value 50m --unit <CUR> [--min-framework-value <AMOUNT>] [--min-day-value <AMOUNT>] [--hold 90m] [--reason <TEXT>]` (`--currency` is the same as `--unit`) | The owner's limits, which win over the agent's. `--min-day-value` also buys when the day's firm orders together reach it (at least `--min-value`). The amounts are shown back in full first, then what the limits would have bought on the company's past orders (in-sample: the same history, no forecast), then they are set. |
 | `nexus orders set <TICKER> --unit MW --min-value 300 [--min-framework-value 1000] [--hold 2h] [--reason <TEXT>]` | The same in MW (NEX-364), for a company whose orders state a capacity rather than a value. Every unit is handled alike: an order is compared in the limits' unit only, so an order stated in another unit is not bought (`undetermined`, `no_fx_rate`). |
 | `nexus orders unset <TICKER> [--mic <MIC>]` | Removes the owner's limits. The newest agent version that passed its checks while they were set applies again, else the one active before them, never one from before the agent's last "no limits". |
 
