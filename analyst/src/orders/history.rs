@@ -120,6 +120,11 @@ pub struct HistoryRow {
     pub moves: Vec<PostMove>,
     /// Why the row is left out of the checks.
     pub excluded: Option<Exclusion>,
+    /// True when the only reason is that the company published several
+    /// announcements that day: limits with a day total use the row
+    /// (NEX-373).
+    #[serde(skip)]
+    pub only_several: bool,
 }
 
 impl HistoryRow {
@@ -149,6 +154,14 @@ impl History {
     /// The rows the checks use.
     pub fn included(&self) -> impl Iterator<Item = &HistoryRow> {
         self.rows.iter().filter(|r| r.excluded.is_none())
+    }
+
+    /// The rows the checks use for limits with a day total: the included
+    /// ones and those of days with several announcements.
+    pub fn included_with_days(&self) -> impl Iterator<Item = &HistoryRow> {
+        self.rows
+            .iter()
+            .filter(|r| r.excluded.is_none() || r.only_several)
     }
 }
 
@@ -222,6 +235,8 @@ pub fn assemble(
             reaction_date: announcement.reaction_date,
             moves: row_moves,
             excluded,
+            only_several: excluded == Some(Exclusion::SeveralAnnouncements)
+                && unusable_reaction(announcement, &closed_by).is_none(),
         });
     }
     rows.sort_by_key(|row| std::cmp::Reverse(row.published_at));
@@ -247,6 +262,13 @@ fn exclusion(
             return Some(Exclusion::SeveralAnnouncements);
         }
     }
+    unusable_reaction(announcement, closed_by)
+}
+
+fn unusable_reaction(
+    announcement: &PastAnnouncement,
+    closed_by: &impl Fn(NaiveDate) -> bool,
+) -> Option<Exclusion> {
     if announcement.data_status.as_deref() != Some("ok") || announcement.move_pct.is_none() {
         return Some(Exclusion::ReactionNotOk);
     }

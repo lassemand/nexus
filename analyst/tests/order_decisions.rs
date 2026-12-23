@@ -50,6 +50,8 @@ fn decision(news: &str, lang: &str, decision: OrderDecision) -> NewOrderDecision
         limit_value: Some(dec("20000000")),
         converted_value: value.map(|v| v.amount),
         fx_rate: None,
+        reaction_date: chrono::NaiveDate::from_ymd_opt(2026, 11, 10),
+        day_total: None,
         hold_minutes: Some(15),
         trace_id: Some("0123456789abcdef0123456789abcdef".into()),
     }
@@ -329,4 +331,80 @@ async fn a_decision_in_mw_stores_its_size_and_the_limit_with_their_unit(pool: Pg
             unit: Unit::Mw
         })
     );
+}
+
+/// The day sums are rebuilt from these rows (NEX-373): firm orders with
+/// their value in the version's unit, buys, and nothing that adds nothing.
+#[sqlx::test]
+async fn the_day_rows_are_what_the_sums_are_rebuilt_from(pool: PgPool) {
+    let store = PgOrderStore::new(pool.clone());
+    let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 11, d).expect("date");
+    let firm = |news: &str, reaction: u32, kind: OrderDecision| {
+        let mut d = decision(news, "sv", kind);
+        d.reaction_date = Some(day(reaction));
+        d
+    };
+    inserted(&store, &firm("yesterday", 9, OrderDecision::NoBuy)).await;
+    let first = inserted(&store, &firm("small", 10, OrderDecision::NoBuy)).await;
+    let mut crossing = firm("crossing", 10, OrderDecision::Buy);
+    crossing.published_at = at(5);
+    crossing.reason = "day_total".into();
+    crossing.day_total = Some(dec("50000000"));
+    inserted(&store, &crossing).await;
+    let mut framework = firm("framework", 11, OrderDecision::NoBuy);
+    framework.published_at = at(6);
+    framework.kind = Some(OrderKind::Framework);
+    inserted(&store, &framework).await;
+    inserted(&store, &firm("unread", 10, OrderDecision::Undetermined)).await;
+    inserted(&store, &firm("old", 10, OrderDecision::Stale)).await;
+    let mut unknown_day = firm("unknown-day", 10, OrderDecision::NoBuy);
+    unknown_day.reaction_date = None;
+    inserted(&store, &unknown_day).await;
+    store
+        .insert(&firm("twin", 10, OrderDecision::NoBuy), Some(first))
+        .await
+        .expect("language version");
+
+    let rows = store.day_rows(day(10)).await.expect("rows");
+    let seen: Vec<_> = rows
+        .iter()
+        .map(|r| (r.news_id.as_str(), r.day, r.counted, r.bought))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("small", day(10), Some(dec("25000000")), false),
+            ("crossing", day(10), Some(dec("25000000")), true),
+            ("framework", day(11), None, false),
+        ]
+    );
+    let total: Option<Decimal> =
+        sqlx::query_scalar("SELECT day_total FROM order_decisions WHERE news_id = 'crossing'")
+            .fetch_one(&pool)
+            .await
+            .expect("total");
+    assert_eq!(total, Some(dec("50000000")));
+}
+
+/// An upgraded first version carries its value and day, so it is counted
+/// after a restart, once.
+#[sqlx::test]
+async fn an_upgraded_decision_is_a_day_row(pool: PgPool) {
+    let store = PgOrderStore::new(pool.clone());
+    let first = inserted(&store, &decision("n1", "sv", OrderDecision::Undetermined)).await;
+    let since = chrono::NaiveDate::from_ymd_opt(2026, 11, 10).expect("date");
+    assert!(store.day_rows(since).await.expect("rows").is_empty());
+    let version = decision("n2", "en", OrderDecision::Buy);
+    assert_eq!(
+        store
+            .upgrade(first, &version, &version)
+            .await
+            .expect("upgrade"),
+        Upgraded::Upgraded
+    );
+    let rows = store.day_rows(since).await.expect("rows");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].news_id, "n1");
+    assert_eq!(rows[0].counted, Some(dec("25000000")));
+    assert!(rows[0].bought);
 }

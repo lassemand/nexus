@@ -413,7 +413,11 @@ async fn rows_by_title(
 async fn every_orders_query_runs_on_an_empty_database(pool: PgPool) {
     let rows = rows_by_title(&pool).await;
     let compared = &rows["Bought against not bought"];
-    assert_eq!(compared.len(), 4, "the four decisions, even without trades");
+    assert_eq!(
+        compared.len(),
+        5,
+        "the four decisions, buys apart by why, even without trades"
+    );
     for row in compared {
         assert_eq!(row.get::<i64, _>("trades"), 0);
         assert_eq!(
@@ -564,6 +568,7 @@ async fn the_orders_dashboard_shows_seeded_companies_decisions_and_results(pool:
     assert_eq!(aaa.get::<String, _>("state"), "active");
     assert_eq!(aaa.get::<String, _>("firm_limit"), "50000000.0000");
     assert_eq!(aaa.get::<String, _>("framework_limit"), "never");
+    assert_eq!(aaa.get::<String, _>("day_limit"), "never");
     assert_eq!(aaa.get::<String, _>("set_by"), "agent (order-limits run 1)");
     assert_eq!(aaa.get::<Option<i32>, _>("past_orders_used"), Some(6));
     assert_eq!(aaa.get::<Option<i32>, _>("in_sample_moves"), Some(5));
@@ -994,5 +999,63 @@ async fn the_results_dashboard_splits_and_filters_by_model_version(pool: PgPool)
     assert_eq!(
         reports, 1,
         "the coverage follows the selection, shadow decisions too"
+    );
+}
+
+#[sqlx::test]
+async fn the_orders_dashboard_shows_day_total_buys_apart(pool: PgPool) {
+    seed_orders(&pool).await;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO order_decisions (news_id, ticker, exchange_mic, title, published_at,
+             received_at, decided_at, decision, reason, kind, value_amount, value_unit,
+             limit_value, limit_unit, converted_value, day_total, reaction_date, evidence)
+         VALUES ('day', 'AAA', 'XSTO', 'AAA wins a third order', now() - interval '1 hour',
+                 now() - interval '1 hour', now() - interval '1 hour', 'buy', 'day_total', 'firm',
+                 20000000, 'SEK', 50000000, 'SEK', 20000000, 60000000, current_date,
+                 'day total 60000000 SEK: a 20000000 + b 20000000 + day 20000000. ')
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("decision");
+    sqlx::query(
+        "INSERT INTO sim_trades (order_decision_id, ticker, exchange_mic, decision, shadow,
+             published_at, hold_minutes, status, entry_at, entry_ask, exit_bid, pnl_pct)
+         VALUES ($1, 'AAA', 'XSTO', 'buy', false, now() - interval '1 hour', 120, 'closed',
+                 now() - interval '59 minutes', 100, 103, 3)",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("trade");
+    let rows = rows_by_title(&pool).await;
+    let compared = |name: &str| {
+        rows["Bought against not bought"]
+            .iter()
+            .find(|r| r.get::<String, _>("decision") == name)
+            .unwrap_or_else(|| panic!("no row {name}"))
+            .get::<i64, _>("trades")
+    };
+    assert_eq!(compared("buy (day total)"), 1);
+    assert_eq!(compared("buy"), 2, "the single-order buys alone");
+    let counts = &rows["Orders and buys"][0];
+    assert_eq!(counts.get::<i64, _>("day_total_buys"), 1);
+    assert_eq!(counts.get::<i64, _>("buys"), 4);
+    let times = rows["By how many times the limit the order was"]
+        .iter()
+        .find(|r| r.get::<String, _>("times_the_limit") == "1x to 2x")
+        .expect("the bucket");
+    assert!(
+        times.get::<i64, _>("trades") >= 1,
+        "60 against 50, not 20 against 50"
+    );
+    let below = rows["By how many times the limit the order was"]
+        .iter()
+        .find(|r| r.get::<String, _>("times_the_limit") == "under 0.5x")
+        .expect("the bucket");
+    assert_eq!(
+        below.get::<i64, _>("trades"),
+        1,
+        "only the seeded small order"
     );
 }

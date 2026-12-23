@@ -417,6 +417,12 @@ enum OrdersAction {
         #[arg(long)]
         min_framework_value: Option<String>,
 
+        /// Buy also when the day's firm orders together reach this value, at
+        /// the announcement that crosses it (at least --min-value); without
+        /// it, orders are never summed.
+        #[arg(long)]
+        min_day_value: Option<String>,
+
         /// How long to hold, in trading minutes: 90m, 2h, 1h30m (default 2h).
         #[arg(long)]
         hold: Option<String>,
@@ -1412,6 +1418,7 @@ async fn cmd_orders(action: OrdersAction, common: AnalystCommon) -> Result<()> {
                 min_value,
                 unit,
                 min_framework_value,
+                min_day_value,
                 hold,
                 reason,
             } => {
@@ -1419,6 +1426,7 @@ async fn cmd_orders(action: OrdersAction, common: AnalystCommon) -> Result<()> {
                 let args = orders::SetArgs {
                     min_value,
                     min_framework_value,
+                    min_day_value,
                     unit,
                     hold,
                     reason,
@@ -1860,6 +1868,17 @@ mod tests {
             &["orders", "list", "--all"],
             &["orders", "show", "<A>", "--json"],
             &["orders", "unset", "<A>", "--mic", "XSTO"],
+            &[
+                "orders",
+                "set",
+                "<A>",
+                "--min-value",
+                "300",
+                "--min-day-value",
+                "500",
+                "--unit",
+                "MW",
+            ],
             &[
                 "orders",
                 "set",

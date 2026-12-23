@@ -16,13 +16,19 @@
 //! a first version that is `undetermined` is upgraded once by a later version
 //! that has a value: the decision and the existing trade row change together,
 //! and the trade keeps its entry. A `buy` is never withdrawn.
+//!
+//! With `min_day_value` in the limits, the firm orders of one company on one
+//! trading day are summed in memory ([`DayLedger`], NEX-373), after the
+//! language versions are recognised, so an announcement counts once. The sums
+//! are rebuilt from `order_decisions` at startup; a stale announcement adds
+//! nothing.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, TimeZone, Utc};
 use model::generated::SpecialEvent;
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -30,10 +36,12 @@ use sqlx::{PgPool, Row};
 use telemetry::trace::OpenTelemetrySpanExt;
 use tracing::{error, info, info_span, warn, Instrument, Span};
 
+use super::day::{order_day, DayLedger, DayRow};
 use super::decide::{decide, Decision, FxRate};
 use super::limits::{ActiveLimits, LimitsBook};
 use super::money::{Currency, Quantity, Unit};
 use super::parse::{parse_order, NoValue, OrderInput as ParseInput, OrderKind, Parsed};
+use crate::calendar::SessionsCache;
 use crate::clock::Clock;
 use crate::decision::DecisionKind;
 use crate::handoff::{
@@ -218,6 +226,12 @@ pub struct NewOrderDecision {
     pub converted_value: Option<Decimal>,
     /// The fixed rate used for the conversion.
     pub fx_rate: Option<FxRate>,
+    /// The trading day the announcement counts toward; `None` when the
+    /// calendar does not know it.
+    pub reaction_date: Option<NaiveDate>,
+    /// The company's sum for that day with this order, when the limits have
+    /// a `min_day_value` and the order adds to it.
+    pub day_total: Option<Decimal>,
     /// How long the trade is held.
     pub hold_minutes: Option<i32>,
     /// The announcement's trace.
@@ -291,6 +305,10 @@ pub trait OrderStore: Send + Sync {
     ) -> Result<Upgraded, sqlx::Error>;
     /// Decisions on announcements published at or after `since`.
     async fn recent(&self, since: DateTime<Utc>) -> Result<Vec<RecentDecision>, sqlx::Error>;
+    /// What the decisions on orders of the trading day `since` and later add
+    /// to the day sums, in the order they were published. Stale
+    /// announcements and language versions are left out.
+    async fn day_rows(&self, since: NaiveDate) -> Result<Vec<DayRow>, sqlx::Error>;
 }
 
 /// [`OrderStore`] on the analyst's database.
@@ -310,9 +328,9 @@ const INSERT_DECISION: &str = "INSERT INTO order_decisions
      (news_id, ticker, exchange_mic, lang, title, published_at, received_at, decided_at, decision,
       reason, kind, value_amount, value_unit, parse_reason, evidence, limit_version_id,
       limit_version, limit_unit, limit_value, converted_value, fx_rate, fx_rate_as_of,
-      fx_rate_source, hold_minutes, language_version_of, trace_id, url)
+      fx_rate_source, hold_minutes, language_version_of, trace_id, url, reaction_date, day_total)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
-             $20, $21, $22, $23, $24, $25, $26, $27)
+             $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
      ON CONFLICT (news_id) DO NOTHING RETURNING id";
 
 fn bind_decision<'q>(
@@ -349,6 +367,8 @@ fn bind_decision<'q>(
         .bind(language_version_of)
         .bind(&d.trace_id)
         .bind(&d.url)
+        .bind(d.reaction_date)
+        .bind(d.day_total)
 }
 
 #[async_trait]
@@ -398,7 +418,7 @@ impl OrderStore for PgOrderStore {
                      limit_version_id = $9, limit_version = $10, limit_unit = $11,
                      limit_value = $12, converted_value = $13, fx_rate = $14, fx_rate_as_of = $15,
                      fx_rate_source = $16, upgraded_from = decision, upgraded_at = $17,
-                     upgraded_by = $18
+                     upgraded_by = $18, reaction_date = $19, day_total = $20
                  WHERE id = $1",
             )
             .bind(first)
@@ -419,6 +439,8 @@ impl OrderStore for PgOrderStore {
             .bind(d.fx_rate.as_ref().map(|r| r.source.clone()))
             .bind(d.decided_at)
             .bind(&version.news_id)
+            .bind(d.reaction_date)
+            .bind(d.day_total)
             .execute(&mut *tx)
             .await?;
             sqlx::query(
@@ -483,12 +505,40 @@ impl OrderStore for PgOrderStore {
             })
             .collect()
     }
+
+    async fn day_rows(&self, since: NaiveDate) -> Result<Vec<DayRow>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT ticker, exchange_mic, reaction_date, limit_version_id, news_id, decision,
+                    CASE WHEN kind = 'firm' THEN converted_value END AS counted
+             FROM order_decisions
+             WHERE reaction_date >= $1 AND decision IN ('buy', 'no_buy')
+             ORDER BY published_at, id",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let decision: String = row.try_get("decision")?;
+                Ok(DayRow {
+                    ticker: row.try_get("ticker")?,
+                    exchange_mic: row.try_get("exchange_mic")?,
+                    day: row.try_get("reaction_date")?,
+                    version_id: row.try_get("limit_version_id")?,
+                    news_id: row.try_get("news_id")?,
+                    counted: row.try_get("counted")?,
+                    bought: decision == OrderDecision::Buy.as_str(),
+                })
+            })
+            .collect()
+    }
 }
 
 /// A decision of the last [`LANGUAGE_WINDOW`], to recognise its language
 /// versions.
 #[derive(Debug, Clone)]
 struct Recent {
+    news_id: String,
     lang: String,
     published_at: DateTime<Utc>,
     decision: OrderDecision,
@@ -502,8 +552,14 @@ struct Recent {
 enum Twin {
     /// Not a language version of any: decided and traded on its own.
     Alone,
-    /// A language version that upgrades the first version's `undetermined`.
-    Upgrade(DecisionHandle),
+    /// A language version that upgrades the first version's `undetermined`:
+    /// that version's row, news id and publication, which is what counts
+    /// toward the day.
+    Upgrade {
+        row: DecisionHandle,
+        news_id: String,
+        published_at: DateTime<Utc>,
+    },
     /// A language version that changes nothing.
     Version(DecisionHandle),
 }
@@ -512,10 +568,17 @@ enum Twin {
 struct Tracker {
     recent: HashMap<(String, String), Vec<Recent>>,
     seen: HashMap<String, DateTime<Utc>>,
+    days: DayLedger,
 }
 
 fn conflicting(a: Option<Quantity>, b: Option<Quantity>) -> bool {
     matches!((a, b), (Some(a), Some(b)) if a.unit == b.unit && a.amount != b.amount)
+}
+
+/// The oldest trading day whose sum may still change at `now`: today on any
+/// exchange, with a day of margin for its time zone.
+fn oldest_day(now: DateTime<Utc>) -> NaiveDate {
+    (now - ChronoDuration::days(1)).date_naive()
 }
 
 impl Tracker {
@@ -527,6 +590,7 @@ impl Tracker {
         }
         self.recent.retain(|_, entries| !entries.is_empty());
         self.seen.retain(|_, at| now - *at <= seen_for);
+        self.days.prune(oldest_day(now));
     }
 
     /// Marks `news_id` as seen; false if it was seen already.
@@ -560,7 +624,11 @@ impl Tracker {
                     first.upgraded = true;
                     first.decision = decision;
                     first.value = value;
-                    Twin::Upgrade(first.row.clone())
+                    Twin::Upgrade {
+                        row: first.row.clone(),
+                        news_id: first.news_id.clone(),
+                        published_at: first.published_at,
+                    }
                 } else {
                     Twin::Version(first.row.clone())
                 }
@@ -580,6 +648,7 @@ impl Tracker {
             .entry((input.ticker.clone(), input.exchange_mic.clone()))
             .or_default()
             .push(Recent {
+                news_id: input.news_id.clone(),
                 lang: input.lang.clone(),
                 published_at: input.published_at,
                 decision,
@@ -640,6 +709,7 @@ pub struct OrderProcessor {
     max_age: Duration,
     replay_max_age: Duration,
     default_hold: Duration,
+    sessions: SessionsCache,
     tracker: Mutex<Tracker>,
     retry: RetryPolicy,
 }
@@ -647,8 +717,17 @@ pub struct OrderProcessor {
 fn reason_of(decision: &Decision) -> String {
     match decision {
         Decision::Buy { .. } => "at_or_above_limit".to_owned(),
+        Decision::DayTotal { .. } => "day_total".to_owned(),
         Decision::NoBuy { reason } => reason.as_str().to_owned(),
         Decision::Undetermined { reason } => reason.as_str().to_owned(),
+    }
+}
+
+fn kind_of_decision(decision: &Decision) -> OrderDecision {
+    match decision {
+        Decision::Buy { .. } | Decision::DayTotal { .. } => OrderDecision::Buy,
+        Decision::NoBuy { .. } => OrderDecision::NoBuy,
+        Decision::Undetermined { .. } => OrderDecision::Undetermined,
     }
 }
 
@@ -673,6 +752,7 @@ impl OrderProcessor {
             max_age,
             replay_max_age: crate::replay::DEFAULT_REPLAY_MAX_AGE,
             default_hold,
+            sessions: SessionsCache::default(),
             tracker: Mutex::new(Tracker::default()),
             retry: RetryPolicy::default(),
         }
@@ -682,6 +762,13 @@ impl OrderProcessor {
     /// writes no row and opens no trade.
     pub fn with_replay_max_age(mut self, replay_max_age: Duration) -> OrderProcessor {
         self.replay_max_age = replay_max_age;
+        self
+    }
+
+    /// The exchange calendars, which say what trading day an order counts
+    /// toward. Without them no orders are summed.
+    pub fn with_sessions(mut self, sessions: SessionsCache) -> OrderProcessor {
+        self.sessions = sessions;
         self
     }
 
@@ -707,13 +794,22 @@ impl OrderProcessor {
 
     /// Reads the decisions of the last [`SEEN_FOR`] back into memory, so a
     /// redelivery or a language version arriving after a restart is still
-    /// recognised. Run once at startup, before consuming.
+    /// recognised, and rebuilds the day sums of the current and the next
+    /// trading day. Run once at startup, before consuming.
+    ///
+    /// A reload of the limits needs no rebuild: the sums are kept per limit
+    /// version, so a new version starts from zero and a restored one finds
+    /// its own.
     pub async fn load_recent(&self) -> Result<usize, sqlx::Error> {
         let now = self.clock.now();
         let since = now - ChronoDuration::from_std(SEEN_FOR).unwrap_or(ChronoDuration::MAX);
         let rows = self.store.recent(since).await?;
+        let day_rows = self.store.day_rows(oldest_day(now)).await?;
         let window = ChronoDuration::from_std(LANGUAGE_WINDOW).unwrap_or(ChronoDuration::MAX);
         let mut tracker = self.tracker();
+        for row in &day_rows {
+            tracker.days.restore(row);
+        }
         for row in &rows {
             tracker.seen.insert(row.news_id.clone(), now);
             if row.is_version || now - row.published_at > window * 2 {
@@ -728,6 +824,7 @@ impl OrderProcessor {
                 .entry((row.ticker.clone(), row.exchange_mic.clone()))
                 .or_default()
                 .push(Recent {
+                    news_id: row.news_id.clone(),
                     lang: row.lang.clone(),
                     published_at: row.published_at,
                     decision,
@@ -803,6 +900,12 @@ impl OrderProcessor {
             limit_value: None,
             converted_value: None,
             fx_rate: None,
+            reaction_date: order_day(
+                &self.sessions.get(),
+                &input.exchange_mic,
+                input.published_at,
+            ),
+            day_total: None,
             hold_minutes: Some(default_hold),
             trace_id: trace_id_of(&Span::current()),
         };
@@ -823,11 +926,7 @@ impl OrderProcessor {
                 });
             new.hold_minutes = i32::try_from(l.hold_minutes).ok();
             new.reason = reason_of(&decision);
-            new.decision = match decision {
-                Decision::Buy { .. } => OrderDecision::Buy,
-                Decision::NoBuy { .. } => OrderDecision::NoBuy,
-                Decision::Undetermined { .. } => OrderDecision::Undetermined,
-            };
+            new.decision = kind_of_decision(&decision);
         } else {
             new.reason = "no_limits".to_owned();
         }
@@ -836,10 +935,23 @@ impl OrderProcessor {
         } else {
             Twin::Alone
         };
+        match &twin {
+            Twin::Alone => self.count_in_day(&mut new, &parsed, &input.news_id),
+            Twin::Upgrade {
+                news_id,
+                published_at,
+                ..
+            } => {
+                new.reaction_date =
+                    order_day(&self.sessions.get(), &input.exchange_mic, *published_at);
+                self.count_in_day(&mut new, &parsed, news_id);
+            }
+            Twin::Version(_) => {}
+        }
         let pending = match twin {
-            Twin::Upgrade(first) => Pending {
+            Twin::Upgrade { row, .. } => Pending {
                 decision: new,
-                action: Action::Upgrade(first),
+                action: Action::Upgrade(row),
                 slot: None,
             },
             Twin::Version(first) => Pending {
@@ -864,6 +976,49 @@ impl OrderProcessor {
             (decided_at - input.published_at).num_milliseconds() as f64 / 1000.0,
         );
         Ok(pending)
+    }
+
+    /// Decides `new` again as part of its company's trading day (NEX-373):
+    /// adds it to the day's sum in memory and changes the decision when the
+    /// sum crosses `min_day_value` or the company was bought already. Does
+    /// nothing for a decision that is not traded, a company without limits,
+    /// or a day the calendar does not know.
+    fn count_in_day(&self, new: &mut NewOrderDecision, parsed: &Parsed, news_id: &str) {
+        let (true, Some(active)) = (new.decision.traded(), &new.limits) else {
+            return;
+        };
+        let Some(day) = new.reaction_date else {
+            if active.limits.min_day_value.is_some() {
+                warn!(ticker = %new.ticker, exchange_mic = %new.exchange_mic, %news_id, "the trading day is unknown: the order is not summed with the day's others");
+            }
+            return;
+        };
+        let (decision, orders) = self.tracker().days.decide(
+            (&new.ticker, &new.exchange_mic),
+            day,
+            active.version_id,
+            &active.limits,
+            parsed,
+            news_id,
+        );
+        let Some(min_day_value) = active.limits.min_day_value else {
+            return;
+        };
+        if orders.counted.iter().any(|c| c.news_id == news_id) {
+            new.day_total = Some(orders.total());
+        }
+        if let Decision::DayTotal { total } = decision {
+            new.limit_value = Some(min_day_value);
+            let own = new.evidence.take().unwrap_or_default();
+            new.evidence = Some(format!(
+                "day total {} {}: {}. {own}",
+                total.normalize(),
+                active.limits.unit,
+                orders.listed()
+            ));
+        }
+        new.reason = reason_of(&decision);
+        new.decision = kind_of_decision(&decision);
     }
 
     /// Hands the trade to the runner, whose `hand_off` reads the entry quote
@@ -937,7 +1092,7 @@ impl OrderProcessor {
                                 kind: DecisionKind::NoBuy,
                             });
                         }
-                        metrics::order_decision(decision.decision.as_str());
+                        metrics::order_decision(decision.decision.as_str(), &decision.reason);
                         metrics::order_value(decision.value.is_some());
                         OrderProcessed::Decided(decision.decision)
                     }
@@ -982,14 +1137,20 @@ impl OrderProcessor {
                 };
                 match written {
                     Ok(Some(Upgraded::Upgraded)) => {
-                        metrics::order_decision(OrderDecision::LanguageVersion.as_str());
+                        metrics::order_decision(
+                            OrderDecision::LanguageVersion.as_str(),
+                            OrderDecision::LanguageVersion.as_str(),
+                        );
                         metrics::order_event("upgraded");
                         metrics::order_value_upgraded();
                         info!(news_id = %decision.news_id, first = persisted.id, decision = decision.decision.as_str(), "an undetermined order decision was upgraded by a language version");
                         OrderProcessed::Upgraded(decision.decision)
                     }
                     Ok(Some(Upgraded::AlreadySettled)) => {
-                        metrics::order_decision(OrderDecision::LanguageVersion.as_str());
+                        metrics::order_decision(
+                            OrderDecision::LanguageVersion.as_str(),
+                            OrderDecision::LanguageVersion.as_str(),
+                        );
                         OrderProcessed::LanguageVersion
                     }
                     Ok(Some(Upgraded::Duplicate)) | Ok(None) => {
@@ -1138,7 +1299,7 @@ mod tests {
         let mut t = tracker_with(OrderDecision::Undetermined, None);
         assert!(matches!(
             t.twin(&input("b", "en", 30), OrderDecision::Buy, sek(20)),
-            Twin::Upgrade(_)
+            Twin::Upgrade { .. }
         ));
         assert!(matches!(
             t.twin(&input("c", "fi", 40), OrderDecision::NoBuy, sek(20)),
@@ -1185,6 +1346,10 @@ mod tests {
         }
 
         async fn recent(&self, _since: DateTime<Utc>) -> Result<Vec<RecentDecision>, sqlx::Error> {
+            Ok(Vec::new())
+        }
+
+        async fn day_rows(&self, _since: NaiveDate) -> Result<Vec<DayRow>, sqlx::Error> {
             Ok(Vec::new())
         }
     }

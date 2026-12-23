@@ -567,6 +567,7 @@ async fn main() -> Result<()> {
             config.max_release_age,
             config.hold,
         )
+        .with_sessions(sessions.clone())
         .with_replay_max_age(config.replay_max_age),
     );
     let recent = orders

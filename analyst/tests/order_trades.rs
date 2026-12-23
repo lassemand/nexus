@@ -9,22 +9,23 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use analyst::orders::day::DayRow;
 use analyst::orders::decide::Limits;
 use analyst::orders::limits::ActiveLimits;
 use analyst::orders::live::{
     NewOrderDecision, OrderDecision, OrderInput, OrderProcessed, OrderProcessor, OrderStore,
     RecentDecision, Stored, Upgraded,
 };
-use analyst::orders::Currency;
 use analyst::orders::Unit;
+use analyst::orders::{Currency, OrderKind};
 use analyst::quote_book::key;
 use analyst::release::Receipt;
 use analyst::{
-    Clock, NewTrade, Quote, QuoteError, TradeHandOff, TradeRunner, TradeSignal, TradeStatus,
-    TradeStore,
+    Clock, NewTrade, Quote, QuoteError, SessionsCache, TradeHandOff, TradeRunner, TradeSignal,
+    TradeStatus, TradeStore,
 };
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use common::trading::{dec, quote, rig, sto, Rig};
 
 #[derive(Default)]
@@ -95,6 +96,29 @@ impl OrderStore for FakeOrders {
             })
             .collect())
     }
+
+    async fn day_rows(&self, since: NaiveDate) -> Result<Vec<DayRow>, sqlx::Error> {
+        Ok(self
+            .rows()
+            .into_iter()
+            .filter(|(_, d, of)| {
+                of.is_none()
+                    && matches!(d.decision, OrderDecision::Buy | OrderDecision::NoBuy)
+                    && d.reaction_date.is_some_and(|day| day >= since)
+            })
+            .map(|(_, d, _)| DayRow {
+                ticker: d.ticker,
+                exchange_mic: d.exchange_mic,
+                day: d.reaction_date.expect("filtered"),
+                version_id: d.limits.as_ref().map(|l| l.version_id),
+                news_id: d.news_id,
+                counted: d
+                    .converted_value
+                    .filter(|_| d.kind == Some(OrderKind::Firm)),
+                bought: d.decision == OrderDecision::Buy,
+            })
+            .collect())
+    }
 }
 
 /// The runner's hand-off, timed: when it returns, the entry quote was read.
@@ -153,6 +177,7 @@ fn processor(
         Duration::from_secs(15 * 60),
         Duration::from_secs(30 * 60),
     )
+    .with_sessions(SessionsCache::new(common::trading::sessions()))
 }
 
 fn world(
@@ -667,4 +692,237 @@ async fn limits_in_mw_decide_on_the_megawatts_read() {
         "no_fx_rate",
         "an order in SEK has no rate to MW"
     );
+}
+
+const DAY_LIMIT: &str = "500";
+
+/// The world with limits of 500 MW alone and `day` MW for the day's orders.
+fn day_world(at: DateTime<Utc>, day: Option<&str>) -> World {
+    let w = world(at, true, &["XSTO"], flat("99.50", "100.00"));
+    set_limits(&w.processor, 7, day);
+    w
+}
+
+fn set_limits(processor: &OrderProcessor, version_id: i64, day: Option<&str>) {
+    let mut active = limits();
+    active.version_id = version_id;
+    active.limits = Limits::new(Unit::Mw, dec("500"), None, HOLD_MINUTES, Vec::new())
+        .with_min_day_value(day.map(dec));
+    let company = ("AAA".to_owned(), "XSTO".to_owned());
+    processor.book().set(
+        [(company.clone(), active)].into_iter().collect(),
+        [(company, Some(Currency::SEK))].into_iter().collect(),
+    );
+}
+
+/// Processes an order of `mw` MW published now, three minutes after the last.
+async fn next_order(w: &World, news: &str, mw: u32) -> NewOrderDecision {
+    tokio::time::advance(Duration::from_secs(180)).await;
+    let now = w.rig.clock.now();
+    process(w, &mw_announcement(news, mw, now)).await;
+    settle().await;
+    row_of(w, news)
+}
+
+fn row_of(w: &World, news: &str) -> NewOrderDecision {
+    w.store
+        .rows()
+        .into_iter()
+        .map(|(_, d, _)| d)
+        .find(|d| d.news_id == news)
+        .unwrap_or_else(|| panic!("no row {news}"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_days_orders_together_are_bought_at_the_one_that_crosses() {
+    let at = sto(11, 10, 11, 0, 0);
+    let w = day_world(at, Some(DAY_LIMIT));
+    for (news, mw) in [("n1", 100), ("n2", 150)] {
+        let row = next_order(&w, news, mw).await;
+        assert_eq!(
+            (row.decision, row.reason.as_str()),
+            (OrderDecision::NoBuy, "below_limit")
+        );
+    }
+    let crossing = next_order(&w, "n3", 300).await;
+    assert_eq!(
+        (crossing.decision, crossing.reason.as_str()),
+        (OrderDecision::Buy, "day_total")
+    );
+    assert_eq!(crossing.day_total, Some(dec("550")));
+    assert_eq!(crossing.limit_value, Some(dec(DAY_LIMIT)));
+    assert_eq!(crossing.converted_value, Some(dec("300")), "its own size");
+    assert_eq!(
+        crossing.reaction_date,
+        NaiveDate::from_ymd_opt(2026, 11, 10)
+    );
+    let evidence = crossing.evidence.clone().expect("evidence");
+    assert!(
+        evidence.starts_with("day total 550 MW: n1 100 + n2 150 + n3 300. "),
+        "{evidence}"
+    );
+    let after = next_order(&w, "n4", 600).await;
+    assert_eq!(
+        (after.decision, after.reason.as_str()),
+        (OrderDecision::NoBuy, "already_bought_today")
+    );
+    assert_eq!(after.day_total, Some(dec("1150")), "still recorded");
+    settle().await;
+    let buys: Vec<_> = w
+        .rig
+        .store
+        .trades()
+        .into_iter()
+        .filter(|t| !t.shadow)
+        .collect();
+    assert_eq!(buys.len(), 1, "one buy a day");
+    assert_eq!(
+        buys[0].entry_at,
+        Some(crossing.decided_at),
+        "entered at the crossing announcement"
+    );
+    assert_eq!(buys[0].hold_minutes, Decimal::from(HOLD_MINUTES));
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_day_limit_nothing_is_summed_or_capped() {
+    let w = day_world(sto(11, 10, 11, 0, 0), None);
+    for (news, mw, reason) in [
+        ("n1", 300, "below_limit"),
+        ("n2", 300, "below_limit"),
+        ("n3", 600, "at_or_above_limit"),
+        ("n4", 700, "at_or_above_limit"),
+    ] {
+        let row = next_order(&w, news, mw).await;
+        assert_eq!((row.reason.as_str(), row.day_total), (reason, None));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_after_the_close_counts_toward_the_next_trading_day() {
+    let w = day_world(sto(11, 10, 17, 20, 0), Some(DAY_LIMIT));
+    next_order(&w, "n1", 300).await;
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    let evening = next_order(&w, "n2", 300).await;
+    assert_eq!(evening.reason, "below_limit", "300 the next day, not 600");
+    assert_eq!(evening.day_total, Some(dec("300")));
+    assert_eq!(evening.reaction_date, NaiveDate::from_ymd_opt(2026, 11, 11));
+    tokio::time::advance(Duration::from_secs(14 * 3600)).await;
+    let morning = next_order(&w, "n3", 250).await;
+    assert_eq!(morning.reason, "day_total", "the evening's 300 and 250");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_language_version_counts_once_and_an_upgrade_counts_then() {
+    let w = day_world(sto(11, 10, 11, 0, 0), Some(DAY_LIMIT));
+    next_order(&w, "n1", 300).await;
+    let twin = OrderInput {
+        lang: "en".into(),
+        ..mw_announcement("n1en", 300, w.rig.clock.now())
+    };
+    assert_eq!(process(&w, &twin).await, OrderProcessed::LanguageVersion);
+    tokio::time::advance(Duration::from_secs(180)).await;
+    let unread = announcement("n2", "sv", None, w.rig.clock.now(), "XSTO");
+    assert_eq!(
+        process(&w, &unread).await,
+        OrderProcessed::Decided(OrderDecision::Undetermined)
+    );
+    let readable = OrderInput {
+        lang: "en".into(),
+        ..mw_announcement("n2en", 200, w.rig.clock.now())
+    };
+    assert_eq!(
+        process(&w, &readable).await,
+        OrderProcessed::Upgraded(OrderDecision::Buy),
+        "300 and the upgraded 200"
+    );
+    let upgraded = row_of(&w, "n2en");
+    assert_eq!(upgraded.reason, "day_total");
+    assert!(
+        upgraded
+            .evidence
+            .as_deref()
+            .is_some_and(|e| e.contains("n1 300 + n2 200")),
+        "the first version is what counts: {:?}",
+        upgraded.evidence
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replay_and_a_stale_announcement_add_nothing() {
+    let w = day_world(sto(11, 10, 11, 0, 0), Some(DAY_LIMIT));
+    let first = mw_announcement("n1", 300, w.rig.clock.now());
+    process(&w, &first).await;
+    assert_eq!(process(&w, &first).await, OrderProcessed::Duplicate);
+    let mut stale = mw_announcement("old", 300, w.rig.clock.now());
+    stale.published_at -= ChronoDuration::minutes(20);
+    assert_eq!(
+        process(&w, &stale).await,
+        OrderProcessed::Decided(OrderDecision::Stale)
+    );
+    let next = next_order(&w, "n2", 100).await;
+    assert_eq!(next.day_total, Some(dec("400")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_rebuilds_the_sum_and_remembers_the_buy() {
+    let mut w = day_world(sto(11, 10, 11, 0, 0), Some(DAY_LIMIT));
+    next_order(&w, "n1", 100).await;
+    next_order(&w, "n2", 150).await;
+    let restart = |w: &mut World| {
+        w.processor = processor(&w.rig, Arc::clone(&w.store), Arc::clone(&w.handed));
+        set_limits(&w.processor, 7, Some(DAY_LIMIT));
+    };
+    restart(&mut w);
+    w.processor.load_recent().await.expect("load");
+    let crossing = next_order(&w, "n3", 300).await;
+    assert_eq!(crossing.reason, "day_total");
+    assert_eq!(crossing.day_total, Some(dec("550")));
+    restart(&mut w);
+    w.processor.load_recent().await.expect("load");
+    assert_eq!(
+        next_order(&w, "n4", 900).await.reason,
+        "already_bought_today"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_limit_version_starts_its_own_sum() {
+    let w = day_world(sto(11, 10, 11, 0, 0), Some(DAY_LIMIT));
+    next_order(&w, "n1", 400).await;
+    set_limits(&w.processor, 8, Some(DAY_LIMIT));
+    let under_new = next_order(&w, "n2", 400).await;
+    assert_eq!(under_new.reason, "below_limit");
+    assert_eq!(under_new.day_total, Some(dec("400")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_day_total_buy_reads_its_price_within_the_budget_and_before_the_database() {
+    let at = sto(11, 10, 11, 0, 0);
+    let w = day_world(at, Some(DAY_LIMIT));
+    stream_up(&w, at);
+    let alive = keep_alive(&w);
+    let first = w
+        .processor
+        .decide(
+            &mw_announcement("n1", 300, at),
+            Receipt::now(w.rig.clock.as_ref()),
+        )
+        .expect("decided");
+    assert_eq!(first.decision().decision, OrderDecision::NoBuy);
+    *w.handed.lock().expect("lock") = None;
+    let receipt = Receipt::now(w.rig.clock.as_ref());
+    let crossing = w
+        .processor
+        .decide(&mw_announcement("n2", 300, at), receipt)
+        .expect("decided");
+    let handed = w.handed.lock().expect("lock").expect("handed over");
+    assert_eq!(crossing.decision().reason, "day_total");
+    assert!(
+        w.store.first_call.lock().expect("lock").is_none(),
+        "the sum is in memory, also before the first order is written"
+    );
+    let to_price = handed - receipt.started;
+    assert!(to_price < Duration::from_millis(50), "{to_price:?}");
+    alive.abort();
 }

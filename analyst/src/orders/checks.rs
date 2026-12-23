@@ -12,8 +12,9 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-use super::decide::{decide, Decision, Limits};
-use super::history::History;
+use super::day::{decide_in_day, DayOrders};
+use super::decide::{Decision, Limits};
+use super::history::{Exclusion, History, HistoryRow};
 use super::money::Unit;
 
 /// The minute-bar horizons a history row can have, shortest first.
@@ -149,6 +150,9 @@ pub struct CheckReport {
     pub orders_with_value: usize,
     /// Of those, the ones the limits would have bought.
     pub orders_bought: usize,
+    /// Of the bought ones, those bought on the day total (NEX-373).
+    #[serde(default)]
+    pub day_total_buys: usize,
     /// Included past orders with a readable value and minute-bar moves.
     pub bar_orders: usize,
     /// Which moves the statistics are over.
@@ -257,6 +261,17 @@ pub fn range_checks(
             "above 0",
         ));
     }
+    if let Some(day) = limits.min_day_value {
+        checks.push(result(
+            "min_day_value_at_least_firm",
+            day >= limits.min_firm_value,
+            day.normalize(),
+            format!(
+                "at least min_firm_value {}",
+                limits.min_firm_value.normalize()
+            ),
+        ));
+    }
     checks.push(result(
         "hold_minutes_range",
         (settings.hold_min_minutes..=settings.hold_max_minutes).contains(&limits.hold_minutes),
@@ -324,6 +339,7 @@ pub fn check_ranges(limits: &Limits, settings: &CheckSettings, today: NaiveDate)
         orders_total: 0,
         orders_with_value: 0,
         orders_bought: 0,
+        day_total_buys: 0,
         bar_orders: 0,
         move_basis: None,
         moves: 0,
@@ -337,14 +353,57 @@ pub fn check_ranges(limits: &Limits, settings: &CheckSettings, today: NaiveDate)
     }
 }
 
+/// The past orders `limits` would have bought, newest first, each with
+/// whether it was bought on the day total.
+///
+/// Without `min_day_value` these are the included orders at or above the
+/// limit. With it, the days with several announcements count too: each day's
+/// orders are replayed in the order they were published with the live
+/// [`decide_in_day`], so a day has at most one buy, at the announcement that
+/// was large enough or that brought the sum to the day limit.
+pub fn replay<'h>(limits: &Limits, history: &'h History) -> Vec<(&'h HistoryRow, bool)> {
+    let mut days: BTreeMap<Option<NaiveDate>, DayOrders> = BTreeMap::new();
+    let mut rows = used(limits, history);
+    rows.reverse();
+    let mut bought: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let day = days.entry(row.reaction_date).or_default();
+            match decide_in_day(limits, &row.parsed, &row.news_id, day) {
+                Decision::Buy { .. } => Some((row, false)),
+                Decision::DayTotal { .. } => Some((row, true)),
+                Decision::NoBuy { .. } | Decision::Undetermined { .. } => None,
+            }
+        })
+        .collect();
+    bought.reverse();
+    bought
+}
+
+/// The past orders the checks of `limits` use, newest first.
+fn used<'h>(limits: &Limits, history: &'h History) -> Vec<&'h HistoryRow> {
+    if limits.min_day_value.is_some() {
+        history.included_with_days().collect()
+    } else {
+        history.included().collect()
+    }
+}
+
 /// Replays `limits` over `history` and runs every check.
 pub fn check(limits: &Limits, history: &History, settings: &CheckSettings) -> CheckReport {
     let today = history.as_of.date_naive();
     let unit = limits.unit;
-    let with_value: Vec<_> = history
-        .included()
-        .filter(|row| row.value.is_some())
-        .collect();
+    let used = used(limits, history);
+    let mut exclusions = history.exclusions.clone();
+    let days_used = used.iter().filter(|row| row.only_several).count();
+    if days_used > 0 {
+        let several = Exclusion::SeveralAnnouncements.as_str();
+        if let Some(count) = exclusions.get_mut(several) {
+            *count = count.saturating_sub(days_used);
+        }
+        exclusions.retain(|_, count| *count > 0);
+    }
+    let with_value: Vec<_> = used.into_iter().filter(|row| row.value.is_some()).collect();
     let mut unconverted = 0;
     let mut largest: Option<Decimal> = None;
     for row in &with_value {
@@ -353,10 +412,9 @@ pub fn check(limits: &Limits, history: &History, settings: &CheckSettings) -> Ch
             None => unconverted += 1,
         }
     }
-    let bought: Vec<_> = with_value
-        .iter()
-        .filter(|row| matches!(decide(limits, &row.parsed), Decision::Buy { .. }))
-        .collect();
+    let replayed = replay(limits, history);
+    let day_total_buys = replayed.iter().filter(|(_, on_total)| *on_total).count();
+    let bought: Vec<_> = replayed.into_iter().map(|(row, _)| row).collect();
     let bar_orders = with_value
         .iter()
         .filter(|row| !row.moves.is_empty())
@@ -448,6 +506,7 @@ pub fn check(limits: &Limits, history: &History, settings: &CheckSettings) -> Ch
         orders_total: history.rows.len(),
         orders_with_value: with_value.len(),
         orders_bought: bought.len(),
+        day_total_buys,
         bar_orders,
         move_basis: Some(basis),
         moves: values.len(),
@@ -456,7 +515,7 @@ pub fn check(limits: &Limits, history: &History, settings: &CheckSettings) -> Ch
         worst_move: worst,
         largest_order: largest,
         unconverted,
-        exclusions: history.exclusions.clone(),
+        exclusions,
         checks,
     }
 }
@@ -813,5 +872,122 @@ mod tests {
             !named(&report, "fx_rates").passed,
             "limits in MW take no rates"
         );
+    }
+
+    /// The orders of `past`, and two days with several announcements: on 10
+    /// March 8, 9 and 7 MSEK (the sum reaches 24 at the third), moving 5
+    /// percent, and on 11 March 3 and 4 MSEK, moving -9.
+    fn past_with_busy_days() -> Vec<PastAnnouncement> {
+        let mut all = past();
+        for (id, day, minute, msek, pct) in [
+            ("d1", 10, 0, 8, "5"),
+            ("d2", 10, 5, 9, "5"),
+            ("d3", 10, 10, 7, "5"),
+            ("e1", 11, 0, 3, "-9"),
+            ("e2", 11, 5, 4, "-9"),
+        ] {
+            let mut a = order(id, day, msek, pct);
+            a.published_at += chrono::Duration::minutes(minute);
+            all.push(a);
+        }
+        all
+    }
+
+    fn with_day(msek: u32) -> Limits {
+        limits().with_min_day_value(Some(Decimal::from(msek) * Decimal::from(1_000_000)))
+    }
+
+    #[test]
+    fn a_busy_day_is_bought_once_at_the_announcement_that_crosses() {
+        let history = history_with(&past_with_busy_days(), &HashMap::new());
+        let bought = replay(&with_day(24), &history);
+        let on_total: Vec<&str> = bought
+            .iter()
+            .filter(|(_, on_total)| *on_total)
+            .map(|(row, _)| row.news_id.as_str())
+            .collect();
+        assert_eq!(on_total, ["d3"]);
+        let report = check(&with_day(24), &history, &CheckSettings::default());
+        assert_eq!((report.orders_bought, report.day_total_buys), (6, 1));
+        assert_eq!(report.moves, 6);
+        assert_eq!(
+            report.mean_move,
+            Some(d("3")),
+            "13 % over five orders and 5 % for the day"
+        );
+        assert_eq!(report.orders_with_value, 11);
+        assert!(!report.exclusions.contains_key("several_announcements"));
+        assert_eq!(report.outcome, Outcome::Passed, "{:?}", report.failed());
+    }
+
+    #[test]
+    fn a_busy_day_uses_the_minute_moves_of_the_crossing_announcement() {
+        let post = |pct: &str| PostMoves {
+            outcome: "closed".into(),
+            entry_at: Some(at(2, 8)),
+            moves: vec![PostMove {
+                horizon: "120m".into(),
+                at: at(2, 10),
+                pct: d(pct),
+            }],
+        };
+        let mut moves: HashMap<String, PostMoves> = ["n3", "n4", "n5", "n6", "n9"]
+            .iter()
+            .map(|id| ((*id).to_owned(), post("1")))
+            .collect();
+        moves.insert("d1".into(), post("50"));
+        moves.insert("d3".into(), post("7"));
+        let history = history_with(&past_with_busy_days(), &moves);
+        let report = check(&with_day(24), &history, &CheckSettings::default());
+        assert_eq!(report.mean_move, Some(d("2")), "five times 1 and one 7");
+    }
+
+    #[test]
+    fn without_a_day_limit_busy_days_stay_out_as_before() {
+        let busy = check(
+            &limits(),
+            &history_with(&past_with_busy_days(), &HashMap::new()),
+            &CheckSettings::default(),
+        );
+        let quiet = check(&limits(), &history(), &CheckSettings::default());
+        assert_eq!(busy.exclusions.get("several_announcements"), Some(&5));
+        assert_eq!(busy.day_total_buys, 0);
+        assert_eq!(
+            CheckReport {
+                orders_total: quiet.orders_total,
+                exclusions: quiet.exclusions.clone(),
+                ..busy
+            },
+            quiet
+        );
+    }
+
+    #[test]
+    fn a_busy_day_whose_reaction_cannot_be_used_stays_out() {
+        let mut past = past_with_busy_days();
+        for a in past.iter_mut().filter(|a| a.news_id.starts_with('d')) {
+            a.needs_review = Some(true);
+        }
+        let report = check(
+            &with_day(24),
+            &history_with(&past, &HashMap::new()),
+            &CheckSettings::default(),
+        );
+        assert_eq!(report.day_total_buys, 0);
+        assert_eq!(report.exclusions.get("several_announcements"), Some(&3));
+    }
+
+    #[test]
+    fn the_day_limit_is_at_least_the_firm_limit() {
+        let report = check_ranges(&with_day(19), &CheckSettings::default(), date(20));
+        assert!(!named(&report, "min_day_value_at_least_firm").passed);
+        assert_eq!(report.outcome, Outcome::Failed);
+        let report = check_ranges(&with_day(20), &CheckSettings::default(), date(20));
+        assert_eq!(report.outcome, Outcome::Override);
+        let report = check_ranges(&limits(), &CheckSettings::default(), date(20));
+        assert!(report
+            .checks
+            .iter()
+            .all(|c| c.name != "min_day_value_at_least_firm"));
     }
 }

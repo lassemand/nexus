@@ -942,7 +942,9 @@ case, through a sweep every minute that disables enabled companies signal no lon
 
 **Limits.** One version (`order_limit_versions`) holds `unit` (an ISO currency code, normally the
 company's reporting currency, or `MW`, NEX-364), `min_firm_value` (buy a `firm` order at least
-this big, in `unit`), `min_framework_value` (the same for `framework`, or null: never),
+this big, in `unit`), `min_framework_value` (the same for `framework`, or null: never), `min_day_value` (NEX-373: buy
+when the day's `firm` orders together reach this, in `unit`; null, as in every version before it:
+orders are never summed; at least `min_firm_value`, see "The day total"),
 `hold_minutes` (trading minutes, capped at the session close, so 480 in practice means "until
 the close"), `fx_rates` (fixed rates from other order currencies to `unit`, each `{from, rate,
 as_of, source}`: nexus has no exchange-rate source; none for `MW`, a check constraint keeps it
@@ -958,6 +960,23 @@ at the limit is a buy. `NoBuy` reasons: `not_an_order`, `kind_not_bought`,
 `no_fx_rate` (the order's unit is not the version's and no fixed rate converts it: a currency
 without a rate, or `MW` against a currency, or the other way round). Sizes are compared only in
 the version's unit; every unit is handled alike. `Buy {value}` is the order's size in that unit.
+
+**The day total** (NEX-373, `src/orders/day.rs`). A company may announce several orders a day, none
+of them at the limit alone. With `min_day_value` the pure `orders::day::decide_in_day(limits, parsed,
+news_id, day)` decides on top of `decide`, for the live path and the checks alike:
+
+* Every `firm` order with a value in the version's unit (or converted to it) adds to its company's
+  sum for its trading day, a news id once. Nothing else adds: no value, another unit, frameworks,
+  options, intents, negative orders.
+* The day is the reaction day as signal defines it (`model::session::plan`): a release before the
+  open or during the session counts toward that day, one after the close or on a non-trading day
+  toward the next trading day. When the calendar does not know the day, nothing is summed.
+* An order that is a buy alone is that buy. Else the order that brings the sum to `min_day_value`
+  is a buy with reason `day_total` (`Decision::DayTotal {total}`), a sum exactly at it included.
+* A company is bought at most once a day, whether by one order or by the sum: a later order that
+  would count or would be bought is `no_buy` with reason `already_bought_today`. It still adds to
+  the sum. This cap applies only to limits with a `min_day_value`; without one every order is
+  decided alone, as before.
 
 **History.** One row per past order announcement of the company (signal's `special_events`,
 `company_announcement`, language twins merged, English preferred), read through the
@@ -981,8 +1000,14 @@ closed at the "as of" instant (`after_as_of`). The history takes an "as of" inst
 nothing published, and no price, after it. Old foreign-currency orders are converted with the
 version's fixed rates, which is an approximation: the rate of today, not of the order's day.
 
-**Checks** replay a proposed version over the history as of now with `decide`. Thresholds
-are settings:
+**Checks** replay a proposed version over the history as of now with `decide_in_day`. For a
+version with a `min_day_value` the days excluded as `several_announcements` are used too (if
+their reaction is otherwise usable): each day's orders are replayed in the order they were
+published, and a day bought on its total counts as one buy with the moves of the crossing
+announcement. Its minute-bar moves are requested then, and only its, so a company with hundreds
+of such days costs a few requests. These orders also count as past orders, since the check uses
+them. Without a `min_day_value` those days stay out and the results are what they were.
+Thresholds are settings:
 
 | Check (`checks[].name`) | Passes when | Setting (default) |
 |---|---|---|
@@ -992,6 +1017,7 @@ are settings:
 | `median_move` | their median move is above ... | `ORDER_MIN_MEDIAN_MOVE_PCT` (0) |
 | `min_firm_value_positive`, `min_framework_value_positive` | above 0 | |
 | `min_firm_value_at_most_largest_order` | no more than the largest past order (in the limits' unit) | |
+| `min_day_value_at_least_firm` | only with a `min_day_value`: at least `min_firm_value` | |
 | `hold_minutes_range` | from ... to ... | `ORDER_HOLD_MIN_MINUTES` (5), `ORDER_HOLD_MAX_MINUTES` (480) |
 | `hold_minutes_with_bars` | only for a hold other than `HOLD`: past orders with minute bars at least ... | `ORDER_MIN_BAR_ORDERS` (5) |
 | `fx_rates` | positive, one per currency, dated at most ... before today; none for `MW` | `ORDER_FX_MAX_AGE` (`7d`) |
@@ -1048,8 +1074,8 @@ known limits and counts `analyst_order_limits_reload_failures_total`.
 * `POST /orders/companies/<ticker>/<mic>/enable` and `.../disable`: 200 `{"enabled", "changed"}`;
   enable gives 422 for a company that is not registered.
 * `PUT /orders/companies/<ticker>/<mic>/override` with `{"unit", "min_firm_value",
-  "min_framework_value", "hold_minutes", "fx_rates", "rationale", "sources"}` (`unit` a currency
-  or `MW`, also read as `currency`; amounts as decimal strings): 201 with the version and its checks; 422 with the failed range checks; 409
+  "min_framework_value", "min_day_value", "hold_minutes", "fx_rates", "rationale", "sources"}`
+  (`min_framework_value` and `min_day_value` may be null or left out; `unit` a currency or `MW`, also read as `currency`; amounts as decimal strings): 201 with the version and its checks; 422 with the failed range checks; 409
   when the company is not enabled.
 * `DELETE /orders/companies/<ticker>/<mic>/override`: 200 with the restored agent version, if
   any; 404 without an active override.
@@ -1140,7 +1166,7 @@ Exactly one of:
 
 | Body | Answer |
 |---|---|
-| `{"limits": {unit, min_firm_value, min_framework_value?, hold_minutes, fx_rates?, rationale, sources}}` (`unit` a currency or `MW`; `currency` from an older prep image is read as `unit`, both at once is a 400, and so are fixed rates with `MW`) | The checks of "Order limits" run. Passed: 201 `{"status", "version", "checks"}`, the run `succeeded` (`active`, or `held` under the owner's override). Failed: 422 `{"status": "failed_checks", "outcome", "failed": [{check, expected, actual}], "uploads_left"}` and the run keeps running; the third failed upload answers `"status": "rejected"` and ends the run `rejected`. The active limits never change on a failed upload. |
+| `{"limits": {unit, min_firm_value, min_framework_value?, min_day_value?, hold_minutes, fx_rates?, rationale, sources}}` (`unit` a currency or `MW`; `currency` from an older prep image is read as `unit`, both at once is a 400, and so are fixed rates with `MW`) | The checks of "Order limits" run. Passed: 201 `{"status", "version", "checks"}`, the run `succeeded` (`active`, or `held` under the owner's override). Failed: 422 `{"status": "failed_checks", "outcome", "failed": [{check, expected, actual}], "uploads_left"}` and the run keeps running; the third failed upload answers `"status": "rejected"` and ends the run `rejected`. The active limits never change on a failed upload. |
 | `{"no_limits": "<reason>"}` | 201; the run ends `no_limits`, a success. The company's active and held agent versions (and its newest agent version if an override superseded it, so removing the override restores nothing) become `withdrawn`, the reason is kept on the company (`declined_at`, `declined_reason`) and its state is `declined` until a newer version. An owner's override stays active. |
 | `{"abort": "<reason>"}` | 200 `{"status": "aborted", "retry"}`; the run `failed` and is retried. With `failure_reason: "rate_limited"` (and optionally `rate_limit_resets_at`) it starts the shared pause and goes back to the queue without using an attempt. |
 
@@ -1188,7 +1214,7 @@ everything before them is written ([`OffsetTracker`]).
 **The hot path.** For each message, in the consumer loop and without a database call or a
 network request: classify against the in-memory book (enabled companies and their listing
 currency, active limits), parse (`parse_order`), decide (`decide`), check the language
-versions in memory, and hand the decision to the runner, whose `hand_off` reads the entry quote
+versions in memory, add the order to its company's day (`DayLedger`, in memory), and hand the decision to the runner, whose `hand_off` reads the entry quote
 from the quote book at once (inside trading hours with a healthy stream). Only then is the
 decision written to `order_decisions`, in its own task. Budget: at most 50 ms at p99 from
 consuming the message to reading the entry price; `tests/order_trades.rs` measures it with a
@@ -1206,7 +1232,9 @@ counted. Each row stores the announcement (news id, title, release URL, language
 receipt and decision times), what the parser read (kind, `value_amount` with `value_unit`, a
 currency or `MW`, parser reason, evidence sentence), the comparison (limit version,
 `limit_unit`, the limit applied, the value in that unit (`converted_value`), the fixed rate with
-its date and source, the hold; the two unit columns were `value_currency` and `limit_currency`
+its date and source, the hold, `reaction_date` and `day_total` (the day's sum with this order,
+with a `min_day_value`); for reason `day_total` the limit applied is `min_day_value` and the
+evidence lists the news ids and values of the sum; the two unit columns were `value_currency` and `limit_currency`
 before NEX-364), the reason code and the trace id. A redelivered announcement gives no
 second decision or trade: the news ids of the last 24 h are kept in memory (read back from the
 table at startup), and the table's unique news id stops the write (the trade, waiting for its
@@ -1241,6 +1269,17 @@ the trade keeps its entry (a second entry would be at a later price) and follows
 and `shadow`. A `buy` is never withdrawn. Two announcements in the same language within a minute
 are decided and traded separately.
 
+**The day's sums** are kept in memory per company, trading day and limit version (`DayLedger`), so
+the hot path reads no database. A new limit version therefore starts from zero, a restored one
+finds its own sum again, and a reload of the limits needs no rebuild; "bought today" holds for the
+company under any version. At startup `load_recent` rebuilds them from `order_decisions`
+(`reaction_date`, `converted_value` of `firm` rows, `buy`), so a restart loses nothing. The
+language versions are recognised first: a version adds nothing, and an `undetermined` first
+version adds its value when it is upgraded, under its own news id and day. A `stale`
+announcement adds nothing: it is neither compared with the limits nor recognised as a language
+version, so counting it could count one order twice. Two language versions published more than
+120 s apart are two orders to the live path and both count (signal merges them in the history).
+
 **Watch list.** Every enabled company is on the quote stream's watch list the whole time (the
 book's standing part, set with every reload of the limits), since orders are not scheduled; a
 company disabled while a trade is open stays watched until its trades end (the trade's pin). As a
@@ -1253,7 +1292,7 @@ message (marked `nexus.path = "order"`), with the child spans `analyst.order_dec
 and the trace id is stored in `order_decisions.trace_id`.
 
 **Metrics** (`docs/guides/metrics.md`, "analyst order trades"):
-`analyst_order_decisions_total{decision}`, `analyst_order_events_total{outcome}`,
+`analyst_order_decisions_total{decision,reason}`, `analyst_order_events_total{outcome}`,
 `analyst_order_publish_to_decision_seconds`, `analyst_order_receipt_to_entry_seconds` and
 `analyst_order_trades_total{status,shadow}`.
 

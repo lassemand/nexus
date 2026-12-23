@@ -223,8 +223,25 @@ pub const ORDER_TRADES_TOTAL: &str = "analyst_order_trades_total";
 /// `not_enabled`, `undecodable`, `no_payload`).
 pub const ORDER_EVENTS_TOTAL: &str = "analyst_order_events_total";
 /// Counter: order decisions stored, labelled `decision` (`buy`, `no_buy`,
-/// `undetermined`, `no_limits`, `stale`, `language_version`).
+/// `undetermined`, `no_limits`, `stale`, `language_version`) and `reason`
+/// (`order_decisions.reason`: `at_or_above_limit`, `day_total`,
+/// `already_bought_today`, `below_limit`, ...).
 pub const ORDER_DECISIONS_TOTAL: &str = "analyst_order_decisions_total";
+/// Every `decision` and `reason` pair of [`ORDER_DECISIONS_TOTAL`],
+/// registered at zero.
+const ORDER_DECISION_REASONS: [(&str, &str); 11] = [
+    ("buy", "at_or_above_limit"),
+    ("buy", "day_total"),
+    ("no_buy", "below_limit"),
+    ("no_buy", "already_bought_today"),
+    ("no_buy", "kind_not_bought"),
+    ("no_buy", "framework_not_bought"),
+    ("undetermined", "no_value"),
+    ("undetermined", "no_fx_rate"),
+    ("no_limits", "no_limits"),
+    ("stale", "stale"),
+    ("language_version", "language_version"),
+];
 /// Counter: order announcements decided (each once, language versions not
 /// counted), labelled `read` (`yes`: the parser read a value, or a capacity
 /// for a company whose limits are in MW; `no`: it could not), and `read="upgraded"` once for each `no` that a later language
@@ -608,7 +625,10 @@ pub fn describe_orders() {
         ORDER_EVENTS_TOTAL,
         "special.events messages seen by the order path, by outcome"
     );
-    metrics::describe_counter!(ORDER_DECISIONS_TOTAL, "Order decisions stored, by decision");
+    metrics::describe_counter!(
+        ORDER_DECISIONS_TOTAL,
+        "Order decisions stored, by decision and reason"
+    );
     metrics::describe_counter!(
         ORDER_VALUES_TOTAL,
         "Order announcements decided, by whether the parser read their value"
@@ -616,8 +636,9 @@ pub fn describe_orders() {
     for read in ["yes", "no", "upgraded"] {
         metrics::counter!(ORDER_VALUES_TOTAL, "read" => read).absolute(0);
     }
-    for decision in crate::orders::live::OrderDecision::ALL {
-        metrics::counter!(ORDER_DECISIONS_TOTAL, "decision" => decision.as_str()).absolute(0);
+    for (decision, reason) in ORDER_DECISION_REASONS {
+        metrics::counter!(ORDER_DECISIONS_TOTAL, "decision" => decision, "reason" => reason)
+            .absolute(0);
     }
     metrics::describe_histogram!(
         ORDER_PUBLISH_TO_DECISION_SECONDS,
@@ -645,8 +666,9 @@ pub(crate) fn order_value_upgraded() {
     metrics::counter!(ORDER_VALUES_TOTAL, "read" => "upgraded").increment(1);
 }
 
-pub(crate) fn order_decision(decision: &'static str) {
-    metrics::counter!(ORDER_DECISIONS_TOTAL, "decision" => decision).increment(1);
+pub(crate) fn order_decision(decision: &'static str, reason: &str) {
+    metrics::counter!(ORDER_DECISIONS_TOTAL, "decision" => decision, "reason" => reason.to_owned())
+        .increment(1);
 }
 
 pub(crate) fn order_publish_to_decision(seconds: f64) {
