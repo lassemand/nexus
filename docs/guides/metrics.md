@@ -147,6 +147,17 @@ staleness alert. Dashboard `Chronicle Jobs`; alerts group `nexus.chronicle-jobs`
 `ChronicleJobPartialFailure`, `NordicMarParseErrors`. `ChronicleJobFailed` (Kubernetes Job failed)
 is kept next to `NexusJobLastRunFailed`: only the former sees a job that died before it could push.
 
+### nordic-live: WebSocket keepalive
+
+The pings on MFN's WebSocket (NEX-376, `chronicle_lib::nordic::live`). Reconnects by reason are
+`nordic_live_reconnects_total{reason="server_close_3000|error|timeout|other"}`.
+
+| Metric | Meaning |
+|---|---|
+| `nordic_live_pings_sent_total` | Pings sent |
+| `nordic_live_pong_timeouts_total` | Connections dropped because a ping had no pong within 2 intervals; also counted as a `timeout` reconnect |
+| `nordic_live_pong_seconds` | Time from a ping to its pong (buckets 10 ms to 60 s) |
+
 ### nordic-live: Finnish and Danish insider transactions
 
 The live path of Finnish (NEX-279) and Danish (NEX-282) managers' transactions

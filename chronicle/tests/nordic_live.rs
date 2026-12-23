@@ -5,12 +5,13 @@
 mod common;
 
 use chronicle_lib::nordic::live::{
-    handle_message, Companies, ConnEvent, Disposition, Listener, Received, Registered, SeenSet,
-    SignalDb,
+    describe_metrics, handle_message, Companies, ConnEvent, Disposition, Listener, Received,
+    Registered, SeenSet, SignalDb,
 };
 use chrono::Utc;
 use common::TestDb;
 use futures_util::{SinkExt, StreamExt};
+use metrics_exporter_prometheus::PrometheusBuilder;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -31,6 +32,13 @@ enum Script {
     Silent,
     /// Ping every 50 ms for `for_ms`, then send `text` and hold.
     Pings { for_ms: u64, text: &'static str },
+    /// Keep the socket open without ever reading it, so no ping is answered.
+    Deaf,
+    /// Send a numbered text every 20 ms and report when each ping arrives.
+    Record {
+        pings: mpsc::UnboundedSender<Duration>,
+        texts: usize,
+    },
 }
 
 async fn serve(scripts: Vec<Script>) -> String {
@@ -42,6 +50,7 @@ async fn serve(scripts: Vec<Script>) -> String {
             let script = scripts.get(n).cloned().unwrap_or(Script::Silent);
             n += 1;
             tokio::spawn(async move {
+                let accepting = tokio::time::Instant::now();
                 let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
                     return;
                 };
@@ -60,6 +69,26 @@ async fn serve(scripts: Vec<Script>) -> String {
                         while ws.next().await.is_some() {}
                     }
                     Script::Silent => while ws.next().await.is_some() {},
+                    Script::Deaf => std::future::pending::<()>().await,
+                    Script::Record { pings, texts } => {
+                        let mut every = tokio::time::interval(Duration::from_millis(20));
+                        let mut sent = 0;
+                        loop {
+                            tokio::select! {
+                                _ = every.tick(), if sent < texts => {
+                                    ws.send(Message::Text(sent.to_string())).await.unwrap();
+                                    sent += 1;
+                                }
+                                frame = ws.next() => match frame {
+                                    Some(Ok(Message::Ping(_))) => {
+                                        let _ = pings.send(accepting.elapsed());
+                                    }
+                                    Some(Ok(_)) => {}
+                                    _ => break,
+                                }
+                            }
+                        }
+                    }
                     Script::Pings { for_ms, text } => {
                         let end = tokio::time::Instant::now() + Duration::from_millis(for_ms);
                         while tokio::time::Instant::now() < end {
@@ -83,10 +112,15 @@ struct Run {
 }
 
 fn start(url: String, dead_after: Duration) -> Run {
+    start_with(url, dead_after, Duration::from_secs(30))
+}
+
+fn start_with(url: String, dead_after: Duration, ping_interval: Duration) -> Run {
     let (tx, messages) = mpsc::channel(16);
     let (etx, events) = mpsc::unbounded_channel();
     let mut listener = Listener::new(url, "nordic-live-test");
     listener.dead_after = dead_after;
+    listener.ping_interval = ping_interval;
     listener.events = Some(etx);
     let handle = tokio::spawn(async move { listener.run(tx).await });
     Run {
@@ -181,6 +215,90 @@ async fn pings_keep_a_quiet_connection_alive() {
     while let Ok(e) = run.events.try_recv() {
         assert_ne!(e, ConnEvent::Dead);
     }
+    run.handle.abort();
+}
+
+const PING: Duration = Duration::from_millis(50);
+
+#[tokio::test]
+async fn pings_go_out_at_the_interval_without_disturbing_messages() {
+    let (pings, mut arrived) = mpsc::unbounded_channel();
+    let url = serve(vec![Script::Record { pings, texts: 30 }]).await;
+    let mut run = start_with(url, Duration::from_secs(60), PING);
+
+    for n in 0..30 {
+        assert_eq!(next_text(&mut run).await, n.to_string());
+    }
+    let mut times = vec![];
+    while times.len() < 6 {
+        let at = tokio::time::timeout(Duration::from_secs(5), arrived.recv())
+            .await
+            .expect("timed out waiting for a ping");
+        times.push(at.unwrap());
+    }
+    assert!(times[0] >= PING, "{times:?}");
+    assert!(times[5] - times[0] >= PING * 4, "{times:?}");
+    assert!(times[5] - times[0] < PING * 15, "{times:?}");
+    run.handle.abort();
+}
+
+#[tokio::test]
+async fn an_unanswered_ping_drops_the_connection() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    describe_metrics();
+    let url = serve(vec![Script::Deaf, Script::SendThenHold { text: "back" }]).await;
+    let mut run = start_with(url, Duration::from_secs(60), PING);
+
+    assert_eq!(next_event(&mut run).await, ConnEvent::Connected);
+    let connected = tokio::time::Instant::now();
+    match next_event(&mut run).await {
+        ConnEvent::Backoff { reason, .. } => assert_eq!(reason, "no pong"),
+        other => panic!("expected a pong timeout, got {other:?}"),
+    }
+    assert!(connected.elapsed() >= PING * 2, "{:?}", connected.elapsed());
+    assert_eq!(next_event(&mut run).await, ConnEvent::Connected);
+    assert_eq!(next_text(&mut run).await, "back");
+
+    let metrics = handle.render();
+    assert!(
+        metrics.contains("nordic_live_pong_timeouts_total 1\n"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("nordic_live_reconnects_total{reason=\"timeout\"} 1\n"),
+        "{metrics}"
+    );
+    run.handle.abort();
+}
+
+#[tokio::test]
+async fn answered_pings_keep_a_silent_connection_open() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    describe_metrics();
+    let url = serve(vec![Script::Silent]).await;
+    let mut run = start_with(url, Duration::from_secs(60), PING);
+
+    assert_eq!(next_event(&mut run).await, ConnEvent::Connected);
+    tokio::time::sleep(PING * 12).await;
+    assert!(run.events.try_recv().is_err());
+
+    let metrics = handle.render();
+    assert!(
+        metrics.contains("nordic_live_pong_timeouts_total 0\n"),
+        "{metrics}"
+    );
+    assert!(
+        !metrics.contains("nordic_live_pings_sent_total 0\n"),
+        "{metrics}"
+    );
+    assert!(
+        !metrics.contains("nordic_live_pong_seconds_count 0\n"),
+        "{metrics}"
+    );
     run.handle.abort();
 }
 

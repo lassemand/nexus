@@ -23,9 +23,9 @@ use chronicle_lib::nordic::inderes::{HttpInderes, DEFAULT_BASE_URL, DEFAULT_LOAD
 use chronicle_lib::nordic::insiders::{InsiderSink, KafkaInsiderSink, INSIDER_TRANSACTIONS_TOPIC};
 use chronicle_lib::nordic::live::{
     describe_metrics, describe_publish_metrics, handle_catchup_items, handle_inderes_items,
-    handle_message_full, publications, publish_live, Companies, Counters, Handling, IngestedCheck,
-    Listener, Registered, SeenSet, SignalDb, SlackChannels, DEFAULT_SLACK_MAX_AGE, DEFAULT_WS_URL,
-    LATENCY_BUCKETS, SEEN_CAPACITY,
+    handle_message_full, parse_ping_interval, publications, publish_live, Companies, Counters,
+    Handling, IngestedCheck, Listener, Registered, SeenSet, SignalDb, SlackChannels,
+    DEFAULT_SLACK_MAX_AGE, DEFAULT_WS_URL, LATENCY_BUCKETS, PONG_BUCKETS, SEEN_CAPACITY,
 };
 use chronicle_lib::nordic::live_catchup::{
     self, describe_catchup_metrics, page_backoff, run_coordinator, run_once, Fetched,
@@ -70,6 +70,11 @@ struct Args {
     /// MFN WebSocket (JSON, not the HTML-fragment variant without `.json`).
     #[arg(long, env = "MFN_WS_URL", default_value = DEFAULT_WS_URL)]
     ws_url: String,
+
+    /// How often a ping is sent on the MFN WebSocket, as `30` or `30s`; above 0
+    /// and below 120 s, MFN's idle timeout.
+    #[arg(long, env = "MFN_PING_INTERVAL", default_value = "30s", value_parser = parse_ping_interval)]
+    mfn_ping_interval: Duration,
 
     /// Chronicle's database: the registered companies (`companies.mfn_slug`).
     #[arg(long, env = "DATABASE_URL")]
@@ -316,6 +321,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         args.metrics_port,
         &[
             ("nordic_live_release_latency_seconds", LATENCY_BUCKETS),
+            ("nordic_live_pong_seconds", PONG_BUCKETS),
             ("nordic_live_emit_latency_seconds", EMIT_LATENCY_BUCKETS),
             (
                 "nordic_live_insider_latency_seconds",
@@ -486,6 +492,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
     let mut listener = Listener::new(args.ws_url.clone(), USER_AGENT);
     listener.events = Some(conn_tx);
+    listener.ping_interval = args.mfn_ping_interval;
     tokio::spawn(async move { listener.run(tx).await });
     let slack_max_age = Duration::from_secs(args.slack_max_age_minutes * 60);
 
