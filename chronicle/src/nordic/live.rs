@@ -6,7 +6,10 @@
 //! undocumented and may change without notice. It carries every Nordic release
 //! as one JSON Feed document per message (usually one item), has no replay, and
 //! the server closes the connection every 300 s with code 3000 ("fast
-//! reconnect"). **Fallback:** the hourly `nordic-reports` poll reads the same
+//! reconnect"). Something in front of it also resets a connection after 120 s
+//! without traffic, so [`Listener`] sends a ping every
+//! [`Listener::ping_interval`] and drops a connection whose pings go unanswered
+//! for two intervals. **Fallback:** the hourly `nordic-reports` poll reads the same
 //! items from MFN's feed, so anything missed while disconnected is still
 //! ingested, only later. MFN's `robots.txt` does not apply to WebSocket upgrades,
 //! and the repository owner approved MFN JSON access anyway (2026-10-21).
@@ -19,8 +22,8 @@
 //! * [`process_message`] is pure: message in, relevant items out.
 //! * [`dispose`] asks signal's database whether the poll already stored an item
 //!   (the poll "cancels" the live path for it).
-//! * [`Listener`] owns the connection and its reconnect rules and hands raw
-//!   messages to a channel.
+//! * [`Listener`] owns the connection, its keepalive and its reconnect rules and
+//!   hands raw messages to a channel.
 
 use super::announcement::is_announcement_class;
 use super::calendar_release::parse_calendar_release;
@@ -34,20 +37,21 @@ use super::slack::NoticeKind;
 use async_trait::async_trait;
 use backon::{BackoffBuilder, ExponentialBuilder};
 use chrono::{DateTime, Utc};
-use futures_util::StreamExt;
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use metrics::{counter, gauge, histogram};
 use model::generated::SpecialEvent;
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use telemetry::trace::opentelemetry::trace::Status;
 use telemetry::trace::opentelemetry::{Context as OtelContext, KeyValue};
 use telemetry::trace::{span_between, span_from, OpenTelemetrySpanExt};
 use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio::time::{sleep_until, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::USER_AGENT;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tracing::{debug, info, info_span, warn, Instrument, Span};
 use uuid::Uuid;
 
@@ -55,8 +59,17 @@ use uuid::Uuid;
 pub const DEFAULT_WS_URL: &str = "wss://mfn.se/all/s/nordic.json";
 /// Close code the server uses every 300 s: reconnect at once.
 pub const FAST_RECONNECT_CODE: u16 = 3000;
-/// No message and no ping/pong for this long means a dead connection.
+/// No message and no ping/pong for this long means a dead connection. A second
+/// guard behind the pong timeout of [`Listener::ping_interval`].
 pub const DEAD_AFTER: Duration = Duration::from_secs(15 * 60);
+/// How often a ping is sent to keep the connection open.
+pub const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// The idle time after which MFN's side resets a connection.
+pub const MFN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long sending one ping may take.
+const PING_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many ping intervals a ping may stay without a pong.
+const PONG_TIMEOUT_INTERVALS: u32 = 2;
 /// A connection that stayed up this long resets the backoff.
 pub const STABLE_AFTER: Duration = Duration::from_secs(60);
 /// How many recent `news_id`s are remembered to drop duplicates.
@@ -779,6 +792,26 @@ impl Counters {
     }
 }
 
+/// Histogram buckets (seconds) for `nordic_live_pong_seconds`.
+pub const PONG_BUCKETS: &[f64] = &[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 30.0, 60.0];
+
+/// Parses `MFN_PING_INTERVAL`: seconds, as `30` or `30s`, above 0 and below
+/// [`MFN_IDLE_TIMEOUT`].
+pub fn parse_ping_interval(value: &str) -> Result<Duration, String> {
+    let digits = value.strip_suffix('s').unwrap_or(value);
+    digits
+        .parse()
+        .ok()
+        .map(Duration::from_secs)
+        .filter(|d| !d.is_zero() && *d < MFN_IDLE_TIMEOUT)
+        .ok_or_else(|| {
+            format!(
+                "MFN_PING_INTERVAL must be 1s to {}s, got {value:?}",
+                MFN_IDLE_TIMEOUT.as_secs() - 1
+            )
+        })
+}
+
 /// Histogram buckets (seconds) for `nordic_live_release_latency_seconds`.
 pub const LATENCY_BUCKETS: &[f64] = &[1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0, 1800.0];
 
@@ -801,9 +834,12 @@ pub fn describe_metrics() {
         "nordic_live_negative_latency_total",
         "nordic_live_company_reload_failures_total",
         "nordic_live_signal_check_failures_total",
+        "nordic_live_pings_sent_total",
+        "nordic_live_pong_timeouts_total",
     ] {
         counter!(name).absolute(0);
     }
+    let _ = histogram!("nordic_live_pong_seconds");
     gauge!("nordic_live_connected").set(0.0);
     super::classification::describe_metrics();
 }
@@ -1177,6 +1213,8 @@ pub struct Listener {
     pub dead_after: Duration,
     /// See [`STABLE_AFTER`].
     pub stable_after: Duration,
+    /// See [`PING_INTERVAL`]. Must not be zero.
+    pub ping_interval: Duration,
     /// Delays between reconnects; tests seed its jitter.
     pub reconnect: ExponentialBuilder,
     /// Connection events, if someone wants them.
@@ -1191,6 +1229,7 @@ impl Listener {
             user_agent: user_agent.into(),
             dead_after: DEAD_AFTER,
             stable_after: STABLE_AFTER,
+            ping_interval: PING_INTERVAL,
             reconnect: reconnect_backoff(),
             events: None,
         }
@@ -1251,7 +1290,7 @@ impl Listener {
             request.headers_mut().insert(USER_AGENT, ua);
         }
         let connect = tokio_tungstenite::connect_async(request);
-        let mut ws = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+        let ws = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
             Ok(Ok((ws, _))) => ws,
             Ok(Err(e)) => {
                 return (
@@ -1270,63 +1309,198 @@ impl Listener {
         self.emit(ConnEvent::Connected);
         gauge!("nordic_live_connected").set(1.0);
         let up_since = Instant::now();
+        let keepalive = Keepalive::new(up_since);
+        let (mut sink, mut stream) = ws.split();
+        // Two futures, so that a slow ping send never delays reading and a full
+        // channel never delays pinging.
+        let end = tokio::select! {
+            biased;
+            end = self.read(&mut stream, tx, &keepalive) => end,
+            end = self.ping(&mut sink, &keepalive) => end,
+        };
+        (end, Some(up_since.elapsed()))
+    }
 
+    /// Forwards text messages and notes pongs until the connection ends.
+    async fn read<S>(
+        &self,
+        stream: &mut S,
+        tx: &mpsc::Sender<Received>,
+        keepalive: &Keepalive,
+    ) -> SessionEnd
+    where
+        S: Stream<Item = Result<Message, WsError>> + Unpin,
+    {
         loop {
             // Any frame, including ping and pong, shows the peer is alive.
-            let next = match tokio::time::timeout(self.dead_after, ws.next()).await {
+            let next = match tokio::time::timeout(self.dead_after, stream.next()).await {
                 Ok(n) => n,
                 Err(_) => {
                     warn!(silent_for = ?self.dead_after, "no message or ping from MFN, dropping the connection");
                     self.emit(ConnEvent::Dead);
-                    return (
-                        SessionEnd::Failed(
-                            FailKind::Timeout,
-                            "no message or ping/pong".to_string(),
-                        ),
-                        Some(up_since.elapsed()),
+                    return SessionEnd::Failed(
+                        FailKind::Timeout,
+                        "no message or ping/pong".to_string(),
                     );
                 }
             };
             match next {
                 None => {
-                    return (
-                        SessionEnd::Failed(FailKind::Error, "stream ended".to_string()),
-                        Some(up_since.elapsed()),
-                    )
+                    return SessionEnd::Failed(FailKind::Error, "stream ended".to_string());
                 }
-                Some(Err(e)) => {
-                    return (
-                        SessionEnd::Failed(FailKind::Error, e.to_string()),
-                        Some(up_since.elapsed()),
-                    )
-                }
+                Some(Err(e)) => return SessionEnd::Failed(FailKind::Error, e.to_string()),
                 Some(Ok(Message::Text(text))) => {
                     let received = Received {
                         text: text.to_string(),
                         received_at: Utc::now(),
                     };
-                    if tx.send(received).await.is_err() {
-                        return (SessionEnd::ReceiverGone, Some(up_since.elapsed()));
+                    keepalive.state().handing_over = true;
+                    let sent = tx.send(received).await;
+                    keepalive.handed_over();
+                    if sent.is_err() {
+                        return SessionEnd::ReceiverGone;
                     }
                 }
+                Some(Ok(Message::Pong(payload))) => keepalive.pong(&payload),
                 Some(Ok(Message::Close(frame))) => {
-                    let up = Some(up_since.elapsed());
                     return match frame {
                         Some(f) if u16::from(f.code) == FAST_RECONNECT_CODE => {
-                            (SessionEnd::FastReconnect, up)
+                            SessionEnd::FastReconnect
                         }
-                        other => (
-                            SessionEnd::Failed(
-                                FailKind::Other,
-                                format!("closed by server: {other:?}"),
-                            ),
-                            up,
+                        other => SessionEnd::Failed(
+                            FailKind::Other,
+                            format!("closed by server: {other:?}"),
                         ),
                     };
                 }
-                // Ping, pong, binary and raw frames: tungstenite answers pings itself.
+                // Ping, binary and raw frames: tungstenite answers pings itself.
                 Some(Ok(_)) => {}
             }
+        }
+    }
+
+    /// Pings every [`Listener::ping_interval`]. Returns only when a ping cannot
+    /// be sent or its pong does not come.
+    async fn ping<S>(&self, sink: &mut S, keepalive: &Keepalive) -> SessionEnd
+    where
+        S: Sink<Message, Error = WsError> + Unpin,
+    {
+        let mut ticks = tokio::time::interval_at(
+            keepalive.connected_at + self.ping_interval,
+            self.ping_interval,
+        );
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let timeout = self.ping_interval * PONG_TIMEOUT_INTERVALS;
+        loop {
+            let deadline = keepalive.state().deadline(timeout);
+            tokio::select! {
+                _ = ticks.tick() => {
+                    let payload = keepalive.ping();
+                    let send = sink.send(Message::Ping(payload));
+                    match tokio::time::timeout(PING_SEND_TIMEOUT, send).await {
+                        Ok(Ok(())) => counter!("nordic_live_pings_sent_total").increment(1),
+                        Ok(Err(e)) => {
+                            return SessionEnd::Failed(
+                                FailKind::Error,
+                                format!("sending a ping failed: {e}"),
+                            )
+                        }
+                        Err(_) => {
+                            return SessionEnd::Failed(
+                                FailKind::Error,
+                                "sending a ping timed out".to_string(),
+                            )
+                        }
+                    }
+                }
+                _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+                    let since_last_pong = {
+                        let state = keepalive.state();
+                        state
+                            .deadline(timeout)
+                            .filter(|d| *d <= Instant::now())
+                            .map(|_| state.last_pong.elapsed())
+                    };
+                    if let Some(since_last_pong) = since_last_pong {
+                        warn!(?since_last_pong, "no pong from MFN, dropping the connection");
+                        counter!("nordic_live_pong_timeouts_total").increment(1);
+                        return SessionEnd::Failed(FailKind::Timeout, "no pong".to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the two halves of a session know about the pings.
+struct Keepalive {
+    connected_at: Instant,
+    state: Mutex<PingState>,
+}
+
+struct PingState {
+    /// When the oldest ping without a pong was sent.
+    unanswered_since: Option<Instant>,
+    /// The connect time until the first pong.
+    last_pong: Instant,
+    /// The reader is waiting for room in the channel, so a pong may be unread.
+    handing_over: bool,
+}
+
+impl PingState {
+    fn deadline(&self, timeout: Duration) -> Option<Instant> {
+        self.unanswered_since
+            .filter(|_| !self.handing_over)
+            .map(|since| since + timeout)
+    }
+}
+
+impl Keepalive {
+    fn new(connected_at: Instant) -> Self {
+        Self {
+            connected_at,
+            state: Mutex::new(PingState {
+                unanswered_since: None,
+                last_pong: connected_at,
+                handing_over: false,
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, PingState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes a ping and returns its payload: the send time, echoed by the pong.
+    fn ping(&self) -> Vec<u8> {
+        let now = Instant::now();
+        self.state().unanswered_since.get_or_insert(now);
+        let nanos = u64::try_from((now - self.connected_at).as_nanos()).unwrap_or(u64::MAX);
+        nanos.to_be_bytes().to_vec()
+    }
+
+    fn pong(&self, payload: &[u8]) {
+        let now = Instant::now();
+        {
+            let mut state = self.state();
+            state.unanswered_since = None;
+            state.last_pong = now;
+        }
+        let round_trip = <[u8; 8]>::try_from(payload).ok().and_then(|bytes| {
+            let sent = Duration::from_nanos(u64::from_be_bytes(bytes));
+            (now - self.connected_at).checked_sub(sent)
+        });
+        if let Some(round_trip) = round_trip {
+            histogram!("nordic_live_pong_seconds").record(round_trip.as_secs_f64());
+        }
+    }
+
+    /// Gives an unanswered ping its full time again: its pong could not be read.
+    fn handed_over(&self) {
+        let mut state = self.state();
+        state.handing_over = false;
+        if let Some(since) = &mut state.unanswered_since {
+            *since = Instant::now();
         }
     }
 }
@@ -1338,6 +1512,18 @@ mod tests {
 
     const GOMSPACE: &str = include_str!("../../tests/fixtures/mfn_ws_gomspace_report.json");
     const VOLVO: &str = include_str!("../../tests/fixtures/mfn_ws_volvo_report.json");
+
+    #[test]
+    fn a_ping_interval_is_above_zero_and_below_mfns_idle_timeout() {
+        for bad in ["0s", "0", "120s", "121", "", "s", "30ms", "-1"] {
+            let error = parse_ping_interval(bad).unwrap_err();
+            assert!(error.contains("MFN_PING_INTERVAL"), "{error}");
+        }
+        assert_eq!(parse_ping_interval("119s"), Ok(Duration::from_secs(119)));
+        assert_eq!(parse_ping_interval("30s"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_ping_interval("30"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_ping_interval("30s"), Ok(PING_INTERVAL));
+    }
 
     fn companies() -> Companies {
         Companies::new(vec![Registered {

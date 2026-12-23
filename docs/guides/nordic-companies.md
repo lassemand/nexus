@@ -812,9 +812,14 @@ kubectl --context orbstack -n chronicle logs deploy/nordic-live -f
 - Every 10 minutes: `nordic-live: N items seen, M relevant`. Registered companies are reloaded every 10 minutes.
 - `already ingested by poll`: the item is already in signal's `special_events` (`source = 'mfn'`, `source_id` = the MFN
   news id), checked through `SIGNAL_DATABASE_URL` (read-only). If that lookup fails, the item is logged anyway.
-- Reconnects: close code 3000 at once (debug log); anything else backs off 10 ms doubling to 15 s, each wait jittered to 1-2x (so under 30 s; reset after 60 s up);
-  15 minutes without a message or ping drops the connection and reconnects.
-- Env: `MFN_WS_URL`, `DATABASE_URL`, `SIGNAL_DATABASE_URL` (optional), `SLACK_BOT_TOKEN`, `SLACK_CHANNEL` and `SLACK_ANNOUNCEMENTS_CHANNEL` (optional, see
+- Keepalive (NEX-376): the connection is reset after 120 s without traffic, so nordic-live sends a WebSocket ping every
+  `MFN_PING_INTERVAL` (default `30s`; above 0 and below `120s`, checked at startup), the first one interval after
+  connecting. A ping that cannot be sent within 5 s ends the session (`reason="error"`). A ping with no pong within 2
+  intervals (60 s by default) ends it too (`reason="timeout"`, a `warn` with the time since the last pong,
+  `nordic_live_pong_timeouts_total`). 15 minutes without any frame is the second guard.
+- Reconnects: close code 3000 at once (debug log); anything else, an unexpected reset included, is a `warn` and backs off
+  10 ms doubling to 15 s, each wait jittered to 1-2x (so under 30 s; reset after 60 s up).
+- Env: `MFN_WS_URL`, `MFN_PING_INTERVAL`, `DATABASE_URL`, `SIGNAL_DATABASE_URL` (optional), `SLACK_BOT_TOKEN`, `SLACK_CHANNEL` and `SLACK_ANNOUNCEMENTS_CHANNEL` (optional, see
   below), `SLACK_API_URL`, `METRICS_PORT` (9464), `RUST_LOG`, `LOG_FORMAT` (`json` default or `text`).
 
 ### Inderes newsrooms (non-regulatory press releases)
