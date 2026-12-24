@@ -46,6 +46,9 @@ saxo:
 nordicLive:
   # RUST_LOG for the live listener (info logs every new relevant item).
   logLevel: "info"
+  # How often a ping is sent on the MFN WebSocket (MFN_PING_INTERVAL): 1s to 119s, below
+  # the 120 s of silence after which MFN's side resets a connection.
+  pingInterval: "30s"
   # Slack channel ID (for example "C0123456789") that results releases are posted to.
   # Empty disables Slack posting. Invite the Argo CD notifications Slack app first.
   slackChannel: "C0CDPCD42Q2" # #nordic-reports

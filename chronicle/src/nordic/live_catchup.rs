@@ -1,7 +1,8 @@
-//! Catch-up for `nordic-live` after every (re)connect (NEX-242).
+//! Catch-up for `nordic-live` after every connect that follows a gap (NEX-242).
 //!
-//! MFN's WebSocket has no replay, so an item published while the socket is
-//! down is never sent. After each successful connect a catch-up reads MFN's
+//! MFN's WebSocket has no replay, so an item published while no socket is
+//! open is never sent. After each connect made while none was open (the first at
+//! startup included; a rotation leaves no gap and needs none) a catch-up reads MFN's
 //! HTTP feed of the same stream (`https://mfn.se/all/s/nordic.json`, newest
 //! first, `next_url` paging) back to the *watermark* (the newest `publish_date`
 //! processed so far, from the socket or an earlier catch-up) minus a 2 minute
@@ -158,8 +159,8 @@ pub struct Fetched {
 
 /// Reads the HTTP feed from `first_page` back to `watermark − 2 min` (and never
 /// beyond 24 h or [`MAX_PAGES`] pages). A page that fails is retried per
-/// `backoff`; if it still fails the whole catch-up fails and the next reconnect
-/// tries again.
+/// `backoff`; if it still fails the whole catch-up fails, and the one after the
+/// next gap tries again.
 pub async fn fetch_catchup(
     client: &tokio::sync::Mutex<MfnClient>,
     first_page: reqwest::Url,
@@ -250,13 +251,14 @@ pub async fn run_once(
             counter!("nordic_live_catchup_runs_total", "result" => "failed").increment(1);
             warn!(
                 error = format!("{e:#}"),
-                "catch-up failed, waiting for the next reconnect"
+                "catch-up failed, waiting for the next connect after a gap"
             );
         }
     }
 }
 
-/// Starts `run` after a (re)connect, one run at a time. Connects that arrive
+/// Starts `run` after a connect that follows a gap ([`ConnEvent::Connected`];
+/// [`ConnEvent::Rotated`] starts nothing), one run at a time. Connects that arrive
 /// together, or while a run is going, are merged: together they cause one run
 /// (or, if they arrived during one, a single follow-up run, because the gap
 /// they close may have opened after that run's first page). Returns when the
@@ -343,6 +345,39 @@ mod tests {
         })
         .await;
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rotation_starts_no_run_and_a_connect_after_a_gap_does() {
+        async fn runs_after(events: Vec<ConnEvent>) -> usize {
+            let (tx, rx) = mpsc::unbounded_channel();
+            for event in events {
+                tx.send(event).unwrap();
+            }
+            drop(tx);
+            let runs = Arc::new(AtomicUsize::new(0));
+            let counted = runs.clone();
+            run_coordinator(rx, move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(())
+            })
+            .await;
+            runs.load(Ordering::SeqCst)
+        }
+        assert_eq!(
+            runs_after(vec![ConnEvent::Rotated, ConnEvent::Rotated]).await,
+            0
+        );
+        let gap = vec![
+            ConnEvent::Rotated,
+            ConnEvent::Backoff {
+                reason: "cut".into(),
+                delay: Duration::ZERO,
+            },
+            ConnEvent::Connected,
+            ConnEvent::Uncovered(Duration::from_millis(200)),
+        ];
+        assert_eq!(runs_after(gap).await, 1);
     }
 
     #[tokio::test]

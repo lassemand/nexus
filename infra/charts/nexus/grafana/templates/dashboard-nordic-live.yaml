@@ -58,6 +58,10 @@ data:
                     "1": {
                       "text": "up",
                       "color": "green"
+                    },
+                    "2": {
+                      "text": "rotating",
+                      "color": "green"
                     }
                   }
                 }
@@ -87,7 +91,7 @@ data:
               "legendFormat": "connected"
             }
           ],
-          "description": "1 while the MFN WebSocket is open. MFN closes it every 300 s, so short dips are normal."
+          "description": "Open MFN WebSocket connections: normally 1, and 2 for up to MFN_ROTATE_OVERLAP while the next one replaces the current one, before MFN's load balancer ends it at 300 s. 0 is a gap."
         },
         {
           "id": 2,
@@ -127,7 +131,7 @@ data:
               "legendFormat": "{{ "{{" }}reason{{ "}}" }}"
             }
           ],
-          "description": "server_close_3000 is MFN's normal 300 s close; error, timeout and other are failures."
+          "description": "rotated is the normal end of a connection that was replaced in time (about 320 a day); error, timeout and other are real losses, server_close_3000 is MFN asking for a reconnect."
         },
         {
           "id": 3,

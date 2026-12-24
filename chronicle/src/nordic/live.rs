@@ -4,12 +4,14 @@
 //!
 //! `wss://mfn.se/all/s/nordic.json` is the WebSocket MFN's own website uses; it is
 //! undocumented and may change without notice. It carries every Nordic release
-//! as one JSON Feed document per message (usually one item), has no replay, and
-//! the server closes the connection every 300 s with code 3000 ("fast
-//! reconnect"). Something in front of it also resets a connection after 120 s
-//! without traffic, so [`Listener`] sends a ping every
-//! [`Listener::ping_interval`] and drops a connection whose pings go unanswered
-//! for two intervals. **Fallback:** the hourly `nordic-reports` poll reads the same
+//! as one JSON Feed document per message (usually one item) and has no replay.
+//! The load balancer in front of it ends every connection 300 s after it was
+//! opened, whatever is sent on it, so [`Listener`] opens the next connection at
+//! [`Listener::rotate_after`] and lets the two overlap: normally at least one is
+//! always open. The server can also close with code 3000 ("fast reconnect"), and
+//! a connection is reset after 120 s without traffic, so [`Listener`] sends a
+//! ping every [`Listener::ping_interval`] and drops a connection whose pings go
+//! unanswered for two intervals. **Fallback:** the hourly `nordic-reports` poll reads the same
 //! items from MFN's feed, so anything missed while disconnected is still
 //! ingested, only later. MFN's `robots.txt` does not apply to WebSocket upgrades,
 //! and the repository owner approved MFN JSON access anyway (2026-10-21).
@@ -22,8 +24,8 @@
 //! * [`process_message`] is pure: message in, relevant items out.
 //! * [`dispose`] asks signal's database whether the poll already stored an item
 //!   (the poll "cancels" the live path for it).
-//! * [`Listener`] owns the connection, its keepalive and its reconnect rules and
-//!   hands raw messages to a channel.
+//! * [`Listener`] owns the connections, their keepalive, the rotation and the
+//!   reconnect rules, and hands raw messages to a channel.
 
 use super::announcement::is_announcement_class;
 use super::calendar_release::parse_calendar_release;
@@ -35,29 +37,35 @@ use super::live_emit::{EmitJob, Emitter};
 use super::live_insiders::{is_insider_release, InsiderJob, InsiderQueue};
 use super::slack::NoticeKind;
 use async_trait::async_trait;
-use backon::{BackoffBuilder, ExponentialBuilder};
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use chrono::{DateTime, Utc};
-use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use metrics::{counter, gauge, histogram};
 use model::generated::SpecialEvent;
 use sqlx::PgPool;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use telemetry::trace::opentelemetry::trace::Status;
 use telemetry::trace::opentelemetry::{Context as OtelContext, KeyValue};
 use telemetry::trace::{span_between, span_from, OpenTelemetrySpanExt};
-use tokio::sync::mpsc;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, Notify};
 use tokio::time::{sleep_until, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::USER_AGENT;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{debug, info, info_span, warn, Instrument, Span};
 use uuid::Uuid;
 
 /// Default stream: all Nordic news.
 pub const DEFAULT_WS_URL: &str = "wss://mfn.se/all/s/nordic.json";
-/// Close code the server uses every 300 s: reconnect at once.
+/// Close code with which the server asks for a reconnect at once.
 pub const FAST_RECONNECT_CODE: u16 = 3000;
 /// No message and no ping/pong for this long means a dead connection. A second
 /// guard behind the pong timeout of [`Listener::ping_interval`].
@@ -76,6 +84,21 @@ pub const STABLE_AFTER: Duration = Duration::from_secs(60);
 pub const SEEN_CAPACITY: usize = 10_000;
 /// How long a connection attempt may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the connection attempt of a rotation may take, so that it cannot run
+/// past the end of the current connection.
+const ROTATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Age at which the next connection is opened, before the load balancer ends the
+/// current one at 300 s.
+pub const ROTATE_AFTER: Duration = Duration::from_secs(270);
+/// How long the old connection stays open after the next one is up.
+pub const ROTATE_OVERLAP: Duration = Duration::from_secs(20);
+/// Most connections open at once.
+const MAX_CONNECTIONS: usize = 2;
+/// How many connections in a row must end early, at ages within
+/// [`EARLY_CUT_SPREAD`] of each other, before [`EarlyCuts`] reports them.
+const EARLY_CUTS: usize = 3;
+/// See [`EARLY_CUTS`].
+const EARLY_CUT_SPREAD: Duration = Duration::from_secs(10);
 
 // ── Registered companies ────────────────────────────────────────────────────
 
@@ -812,15 +835,56 @@ pub fn parse_ping_interval(value: &str) -> Result<Duration, String> {
         })
 }
 
+fn parse_seconds(name: &str, value: &str, min: u64, max: u64) -> Result<Duration, String> {
+    value
+        .strip_suffix('s')
+        .unwrap_or(value)
+        .parse()
+        .ok()
+        .filter(|secs| (min..=max).contains(secs))
+        .map(Duration::from_secs)
+        .ok_or_else(|| format!("{name} must be {min}s to {max}s, got {value:?}"))
+}
+
+/// Parses `MFN_ROTATE_AFTER`: seconds, as `270` or `270s`, from 60 to 280. The
+/// upper bound leaves a rotation's connect attempt time to finish before the
+/// load balancer's 300 s.
+pub fn parse_rotate_after(value: &str) -> Result<Duration, String> {
+    parse_seconds("MFN_ROTATE_AFTER", value, 60, 280)
+}
+
+/// Parses `MFN_ROTATE_OVERLAP`: seconds, as `20` or `20s`, from 1 to 60.
+pub fn parse_rotate_overlap(value: &str) -> Result<Duration, String> {
+    parse_seconds("MFN_ROTATE_OVERLAP", value, 1, 60)
+}
+
+/// Checks that `MFN_ROTATE_AFTER` is above `MFN_PING_INTERVAL`, so that every
+/// connection is pinged before it is replaced.
+pub fn check_rotate_after(rotate_after: Duration, ping_interval: Duration) -> Result<(), String> {
+    if rotate_after > ping_interval {
+        return Ok(());
+    }
+    Err(format!(
+        "MFN_ROTATE_AFTER ({rotate_after:?}) must be above MFN_PING_INTERVAL ({ping_interval:?})"
+    ))
+}
+
 /// Histogram buckets (seconds) for `nordic_live_release_latency_seconds`.
 pub const LATENCY_BUCKETS: &[f64] = &[1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 300.0, 1800.0];
 
 /// Registers every `nordic_live_*` series at zero so rates and alerts see them
 /// before the first event. Call once after the recorder is installed.
 pub fn describe_metrics() {
-    for reason in ["server_close_3000", "error", "timeout", "other"] {
+    for reason in ["server_close_3000", "error", "timeout", "other", "rotated"] {
         counter!("nordic_live_reconnects_total", "reason" => reason).absolute(0);
     }
+    for outcome in ["handed_over", "open_failed"] {
+        counter!("nordic_live_rotations_total", "outcome" => outcome).absolute(0);
+    }
+    for path in ["socket", "catch_up"] {
+        counter!("nordic_live_duplicate_items_total", "path" => path).absolute(0);
+    }
+    gauge!("nordic_live_uncovered_seconds_total").set(0.0);
     for relevance in ["relevant", "other"] {
         counter!("nordic_live_items_total", "relevance" => relevance).absolute(0);
     }
@@ -850,6 +914,11 @@ fn record_items(p: &Processed) {
     counter!("nordic_live_items_total", "relevance" => "relevant").increment(relevant as u64);
     counter!("nordic_live_items_total", "relevance" => "other")
         .increment(p.items_seen.saturating_sub(relevant) as u64);
+}
+
+/// Counts the message's (or catch-up batch's) items whose `news_id` was seen before.
+fn record_duplicates(p: &Processed, path: &'static str) {
+    counter!("nordic_live_duplicate_items_total", "path" => path).increment(p.duplicates as u64);
 }
 
 /// Records receive-time minus publish-time. Negative values (clock skew) are
@@ -975,6 +1044,7 @@ pub async fn handle_message_full(
         warn!(error = %why, message = %head, "unusable item in nordic-live message, skipped");
     }
     record_items(&processed);
+    record_duplicates(&processed, "socket");
     dispatch(processed, h, true).await
 }
 
@@ -992,6 +1062,7 @@ pub async fn handle_catchup_items(
     let parse_started = std::time::SystemTime::now();
     let processed = process_items(items, received_at, companies, seen);
     trace_parse(&processed, parse_started);
+    record_duplicates(&processed, "catch_up");
     dispatch(processed, h, false).await
 }
 
@@ -1166,17 +1237,21 @@ pub struct Received {
     pub received_at: DateTime<Utc>,
 }
 
-/// What happened to the connection; mainly for tests.
+/// What happened to the connections; the catch-up runs on
+/// [`ConnEvent::Connected`], the rest is mainly for tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnEvent {
+    /// A connection came up while none was open: at startup or after a gap.
     Connected,
-    /// Closed with code 3000: reconnecting at once.
+    /// The next connection came up while the current one was still open: no gap.
+    Rotated,
+    /// Sent after [`ConnEvent::Connected`] when a gap ended, with its length.
+    Uncovered(Duration),
+    /// The only connection was closed with code 3000: reconnecting at once.
     FastReconnect,
-    /// Another close or error: waiting `delay` before reconnecting.
-    Backoff {
-        reason: String,
-        delay: Duration,
-    },
+    /// The only connection was lost, or connecting failed while none was open:
+    /// waiting `delay` before reconnecting (zero if an attempt is already running).
+    Backoff { reason: String, delay: Duration },
     /// Nothing heard for [`Listener::dead_after`].
     Dead,
 }
@@ -1199,13 +1274,84 @@ impl FailKind {
     }
 }
 
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
 enum SessionEnd {
     FastReconnect,
     Failed(FailKind, String),
+    /// Closed by us at the end of a rotation's overlap.
+    Retired,
     ReceiverGone,
 }
 
-/// Keeps one WebSocket connection alive and forwards its text messages.
+/// What the supervisor tells a running session.
+#[derive(Default)]
+struct Link {
+    /// The next connection is up, so the end of this one is expected.
+    superseded: AtomicBool,
+    /// Asks the session to close its connection.
+    retire: Notify,
+}
+
+impl Link {
+    fn is_superseded(&self) -> bool {
+        self.superseded.load(Ordering::Relaxed)
+    }
+}
+
+/// The supervisor's record of one open connection.
+struct Conn {
+    id: u64,
+    up_since: Instant,
+    link: Arc<Link>,
+    /// Reached [`Listener::rotate_after`], so its replacement was started.
+    rotating: bool,
+    /// Told to close; no longer counted as open.
+    closing: bool,
+}
+
+/// Notices when connections end at about the same age before
+/// [`Listener::rotate_after`], that is when MFN's limit became shorter.
+#[derive(Debug, Default)]
+struct EarlyCuts {
+    ages: VecDeque<Duration>,
+    reported: bool,
+}
+
+impl EarlyCuts {
+    /// A connection reached the rotation age: the setting still fits.
+    fn reached(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A connection ended at `age`, before the rotation age. True when this
+    /// should be logged: once until [`EarlyCuts::reached`].
+    fn cut(&mut self, age: Duration) -> bool {
+        self.ages.push_back(age);
+        if self.ages.len() > EARLY_CUTS {
+            self.ages.pop_front();
+        }
+        let spread = self
+            .ages
+            .iter()
+            .max()
+            .zip(self.ages.iter().min())
+            .map(|(max, min)| *max - *min);
+        let report = !self.reported
+            && self.ages.len() == EARLY_CUTS
+            && spread.is_some_and(|s| s <= EARLY_CUT_SPREAD);
+        self.reported |= report;
+        report
+    }
+
+    /// The server asked for a reconnect: not a cut, so the row is broken.
+    fn asked_to_reconnect(&mut self) {
+        self.ages.clear();
+    }
+}
+
+/// Keeps a WebSocket connection to MFN open and forwards its text messages. The
+/// next connection is opened before the load balancer ends the current one.
 pub struct Listener {
     pub url: String,
     pub user_agent: String,
@@ -1215,10 +1361,237 @@ pub struct Listener {
     pub stable_after: Duration,
     /// See [`PING_INTERVAL`]. Must not be zero.
     pub ping_interval: Duration,
+    /// See [`ROTATE_AFTER`].
+    pub rotate_after: Duration,
+    /// See [`ROTATE_OVERLAP`].
+    pub rotate_overlap: Duration,
     /// Delays between reconnects; tests seed its jitter.
     pub reconnect: ExponentialBuilder,
     /// Connection events, if someone wants them.
     pub events: Option<mpsc::UnboundedSender<ConnEvent>>,
+}
+
+/// The state of [`Listener::run`]: which connections are open and what happens next.
+struct Supervisor<'a> {
+    listener: &'a Listener,
+    /// At most [`MAX_CONNECTIONS`], oldest first.
+    conns: Vec<Conn>,
+    next_id: u64,
+    backoff: ExponentialBackoff,
+    /// When to start the next connection attempt.
+    connect_at: Option<Instant>,
+    /// When to close the older of two connections.
+    retire_at: Option<Instant>,
+    /// Since when no connection has been open; `None` before the first one.
+    gap_since: Option<Instant>,
+    early_cuts: EarlyCuts,
+}
+
+impl<'a> Supervisor<'a> {
+    fn new(listener: &'a Listener) -> Self {
+        Self {
+            listener,
+            conns: Vec::new(),
+            next_id: 0,
+            backoff: listener.reconnect.build(),
+            connect_at: Some(Instant::now()),
+            retire_at: None,
+            gap_since: None,
+            early_cuts: EarlyCuts::default(),
+        }
+    }
+
+    /// Connections that are open and not being closed by us.
+    fn open(&self) -> usize {
+        self.conns.iter().filter(|c| !c.closing).count()
+    }
+
+    fn set_gauge(&self) {
+        gauge!("nordic_live_connected").set(self.open() as f64);
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        self.backoff.next().unwrap_or(Duration::from_secs(30))
+    }
+
+    /// When the only open connection is due to be replaced.
+    fn rotate_at(&self) -> Option<Instant> {
+        match self.conns.as_slice() {
+            [conn] if !conn.closing && !conn.rotating => {
+                Some(conn.up_since + self.listener.rotate_after)
+            }
+            _ => None,
+        }
+    }
+
+    /// The next instant at which [`Supervisor::on_timer`] or a connection
+    /// attempt has something to do.
+    fn wake_at(&self, connecting: bool) -> Option<Instant> {
+        let connect_at = self
+            .connect_at
+            .filter(|_| !connecting && self.conns.len() < MAX_CONNECTIONS);
+        [connect_at, self.retire_at, self.rotate_at()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Closes the old connection and starts a rotation when they are due.
+    fn on_timer(&mut self, now: Instant) {
+        if self.retire_at.is_some_and(|at| at <= now) {
+            self.retire_at = None;
+            for conn in self.conns.iter_mut().filter(|c| c.link.is_superseded()) {
+                conn.closing = true;
+                conn.link.retire.notify_one();
+            }
+            self.set_gauge();
+        }
+        if self.rotate_at().is_some_and(|at| at <= now) {
+            self.early_cuts.reached();
+            for conn in &mut self.conns {
+                conn.rotating = true;
+                if now - conn.up_since >= self.listener.stable_after {
+                    self.backoff = self.listener.reconnect.build();
+                }
+            }
+            self.connect_at = Some(now);
+        }
+    }
+
+    /// True, once, when a connection attempt is due and there is room for it.
+    fn take_connect(&mut self, now: Instant) -> bool {
+        let due = self.conns.len() < MAX_CONNECTIONS && self.connect_at.is_some_and(|at| at <= now);
+        if due {
+            self.connect_at = None;
+        }
+        due
+    }
+
+    /// Records a new connection and returns its id and link.
+    fn connected(&mut self, up_since: Instant) -> (u64, Arc<Link>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        if self.open() > 0 {
+            for conn in self.conns.iter().filter(|c| !c.closing) {
+                conn.link.superseded.store(true, Ordering::Relaxed);
+            }
+            self.retire_at = Some(up_since + self.listener.rotate_overlap);
+            counter!("nordic_live_rotations_total", "outcome" => "handed_over").increment(1);
+            info!(url = %self.listener.url, "connected to MFN, replacing the current connection");
+            self.listener.emit(ConnEvent::Rotated);
+        } else {
+            info!(url = %self.listener.url, "connected to MFN");
+            self.listener.emit(ConnEvent::Connected);
+            if let Some(since) = self.gap_since.take() {
+                let gap = up_since.saturating_duration_since(since);
+                gauge!("nordic_live_uncovered_seconds_total").increment(gap.as_secs_f64());
+                self.listener.emit(ConnEvent::Uncovered(gap));
+            }
+        }
+        let link = Arc::new(Link::default());
+        self.conns.push(Conn {
+            id,
+            up_since,
+            link: link.clone(),
+            rotating: false,
+            closing: false,
+        });
+        self.set_gauge();
+        (id, link)
+    }
+
+    fn connect_failed(&mut self, rotation: bool, kind: FailKind, reason: String) {
+        if rotation {
+            counter!("nordic_live_rotations_total", "outcome" => "open_failed").increment(1);
+        }
+        if self.open() == 0 {
+            return self.lost(kind, reason, false);
+        }
+        let delay = self.next_delay();
+        info!(%reason, ?delay, "opening the next MFN connection failed, keeping the current one");
+        self.connect_at = Some(Instant::now() + delay);
+    }
+
+    /// No connection is open: reconnect after the backoff, unless an attempt is
+    /// already running.
+    fn lost(&mut self, kind: FailKind, reason: String, connecting: bool) {
+        counter!("nordic_live_reconnects_total", "reason" => kind.label()).increment(1);
+        let delay = if connecting {
+            Duration::ZERO
+        } else {
+            self.next_delay()
+        };
+        warn!(%reason, ?delay, "MFN connection lost, backing off");
+        self.listener.emit(ConnEvent::Backoff { reason, delay });
+        self.connect_at = (!connecting).then(|| Instant::now() + delay);
+    }
+
+    /// Handles the end of connection `id`.
+    fn ended(&mut self, id: u64, end: SessionEnd, connecting: bool) {
+        let Some(at) = self.conns.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let conn = self.conns.remove(at);
+        self.set_gauge();
+        let now = Instant::now();
+        let age = now - conn.up_since;
+        if age >= self.listener.stable_after {
+            self.backoff = self.listener.reconnect.build();
+        }
+        if age >= self.listener.rotate_after {
+            self.early_cuts.reached();
+        } else if matches!(end, SessionEnd::FastReconnect) {
+            self.early_cuts.asked_to_reconnect();
+        } else if self.early_cuts.cut(age) {
+            warn!(
+                ?age,
+                rotate_after = ?self.listener.rotate_after,
+                "MFN ended {EARLY_CUTS} connections in a row at about this age, before MFN_ROTATE_AFTER; lower it"
+            );
+        }
+        if conn.link.is_superseded() {
+            counter!("nordic_live_reconnects_total", "reason" => "rotated").increment(1);
+            debug!(?age, "the replaced MFN connection ended");
+            self.retire_at = None;
+            return;
+        }
+        if self.open() > 0 {
+            self.lost_beside_another(end, age);
+            return;
+        }
+        self.gap_since = Some(now);
+        match end {
+            SessionEnd::FastReconnect => {
+                counter!("nordic_live_reconnects_total", "reason" => "server_close_3000")
+                    .increment(1);
+                debug!("MFN closed the connection with 3000, reconnecting");
+                self.listener.emit(ConnEvent::FastReconnect);
+                self.connect_at = (!connecting).then_some(now);
+            }
+            SessionEnd::Failed(kind, reason) => self.lost(kind, reason, connecting),
+            SessionEnd::Retired | SessionEnd::ReceiverGone => {}
+        }
+    }
+
+    /// The newer connection ended while the older one is still open: the older
+    /// one is kept and gets a new replacement.
+    fn lost_beside_another(&mut self, end: SessionEnd, age: Duration) {
+        self.retire_at = None;
+        for conn in self.conns.iter().filter(|c| !c.closing) {
+            conn.link.superseded.store(false, Ordering::Relaxed);
+        }
+        let (label, reason, delay) = match end {
+            SessionEnd::Failed(kind, reason) => (kind.label(), reason, self.next_delay()),
+            _ => (
+                "server_close_3000",
+                "closed with 3000".to_string(),
+                Duration::ZERO,
+            ),
+        };
+        counter!("nordic_live_reconnects_total", "reason" => label).increment(1);
+        info!(%reason, ?age, ?delay, "the new MFN connection was lost, keeping the older one");
+        self.connect_at = Some(Instant::now() + delay);
+    }
 }
 
 impl Listener {
@@ -1230,6 +1603,8 @@ impl Listener {
             dead_after: DEAD_AFTER,
             stable_after: STABLE_AFTER,
             ping_interval: PING_INTERVAL,
+            rotate_after: ROTATE_AFTER,
+            rotate_overlap: ROTATE_OVERLAP,
             reconnect: reconnect_backoff(),
             events: None,
         }
@@ -1242,101 +1617,142 @@ impl Listener {
     }
 
     /// Runs until `tx` is closed. Never returns because of network trouble.
+    ///
+    /// Supervises at most two connections, which all send to `tx`: at
+    /// [`Listener::rotate_after`] the next one is opened while the current one
+    /// keeps reading, and the old one is closed [`Listener::rotate_overlap`]
+    /// after the new one is up, unless it ended before.
     pub async fn run(&self, tx: mpsc::Sender<Received>) {
-        let mut backoff = self.reconnect.build();
+        let mut supervisor = Supervisor::new(self);
+        let mut sessions = FuturesUnordered::new();
+        let mut connecting: Option<BoxFuture<'_, _>> = None;
+        let mut rotation = false;
         loop {
-            if tx.is_closed() {
-                return;
+            let now = Instant::now();
+            supervisor.on_timer(now);
+            if connecting.is_none() && supervisor.take_connect(now) {
+                rotation = supervisor.open() > 0;
+                let timeout = if rotation {
+                    ROTATE_CONNECT_TIMEOUT
+                } else {
+                    CONNECT_TIMEOUT
+                };
+                connecting = Some(self.connect(timeout).boxed());
             }
-            let (end, up_for) = self.session(&tx).await;
-            gauge!("nordic_live_connected").set(0.0);
-            match end {
-                SessionEnd::ReceiverGone => return,
-                SessionEnd::FastReconnect => {
-                    counter!("nordic_live_reconnects_total", "reason" => "server_close_3000")
-                        .increment(1);
-                    debug!("MFN closed the connection with 3000, reconnecting");
-                    self.emit(ConnEvent::FastReconnect);
-                    if up_for.is_some_and(|d| d >= self.stable_after) {
-                        backoff = self.reconnect.build();
+            let wake_at = supervisor.wake_at(connecting.is_some());
+            tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                opened = async {
+                    match connecting.as_mut() {
+                        Some(attempt) => attempt.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    connecting = None;
+                    match opened {
+                        Ok((ws, up_since)) => {
+                            let (id, link) = supervisor.connected(up_since);
+                            sessions.push(self.session(id, ws, up_since, link, &tx));
+                        }
+                        Err((kind, reason)) => supervisor.connect_failed(rotation, kind, reason),
                     }
                 }
-                SessionEnd::Failed(kind, reason) => {
-                    counter!("nordic_live_reconnects_total", "reason" => kind.label()).increment(1);
-                    if up_for.is_some_and(|d| d >= self.stable_after) {
-                        backoff = self.reconnect.build();
+                Some((id, end)) = sessions.next() => {
+                    if matches!(end, SessionEnd::ReceiverGone) {
+                        return;
                     }
-                    let delay = backoff.next().unwrap_or(Duration::from_secs(30));
-                    warn!(%reason, ?delay, "MFN connection lost, backing off");
-                    self.emit(ConnEvent::Backoff { reason, delay });
-                    tokio::time::sleep(delay).await;
+                    supervisor.ended(id, end, connecting.is_some());
                 }
+                _ = sleep_until(wake_at.unwrap_or(now)), if wake_at.is_some() => {}
             }
         }
     }
 
-    /// One connection. Returns how it ended and how long it was up.
-    async fn session(&self, tx: &mpsc::Sender<Received>) -> (SessionEnd, Option<Duration>) {
-        let mut request = match self.url.as_str().into_client_request() {
-            Ok(r) => r,
-            Err(e) => {
-                return (
-                    SessionEnd::Failed(FailKind::Error, format!("bad url: {e}")),
-                    None,
-                )
-            }
-        };
+    /// Opens a connection; returns it with the instant it was upgraded.
+    async fn connect(&self, timeout: Duration) -> Result<(Ws, Instant), (FailKind, String)> {
+        let mut request = self
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| (FailKind::Error, format!("bad url: {e}")))?;
         if let Ok(ua) = self.user_agent.parse() {
             request.headers_mut().insert(USER_AGENT, ua);
         }
         let connect = tokio_tungstenite::connect_async(request);
-        let ws = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
-            Ok(Ok((ws, _))) => ws,
-            Ok(Err(e)) => {
-                return (
-                    SessionEnd::Failed(FailKind::Error, format!("connect failed: {e}")),
-                    None,
-                )
-            }
-            Err(_) => {
-                return (
-                    SessionEnd::Failed(FailKind::Timeout, "connect timed out".to_string()),
-                    None,
-                )
-            }
-        };
-        info!(url = %self.url, "connected to MFN");
-        self.emit(ConnEvent::Connected);
-        gauge!("nordic_live_connected").set(1.0);
-        let up_since = Instant::now();
+        match tokio::time::timeout(timeout, connect).await {
+            Ok(Ok((ws, _))) => Ok((ws, Instant::now())),
+            Ok(Err(e)) => Err((FailKind::Error, format!("connect failed: {e}"))),
+            Err(_) => Err((FailKind::Timeout, "connect timed out".to_string())),
+        }
+    }
+
+    /// Reads and pings connection `id` until it ends or is retired.
+    async fn session(
+        &self,
+        id: u64,
+        ws: Ws,
+        up_since: Instant,
+        link: Arc<Link>,
+        tx: &mpsc::Sender<Received>,
+    ) -> (u64, SessionEnd) {
         let keepalive = Keepalive::new(up_since);
         let (mut sink, mut stream) = ws.split();
+        let mut read = pin!(self.read(&mut stream, tx, &keepalive, &link));
         // Two futures, so that a slow ping send never delays reading and a full
         // channel never delays pinging.
         let end = tokio::select! {
             biased;
-            end = self.read(&mut stream, tx, &keepalive) => end,
-            end = self.ping(&mut sink, &keepalive) => end,
+            end = &mut read => return (id, end),
+            end = self.ping(&mut sink, &keepalive, &link) => end,
+            _ = link.retire.notified() => SessionEnd::Retired,
         };
-        (end, Some(up_since.elapsed()))
+        // A message waiting for room in the channel must still get there: with
+        // another connection open no catch-up would bring it back.
+        let handing_over = {
+            let mut state = keepalive.state();
+            state.stopping = true;
+            state.handing_over
+        };
+        if handing_over && matches!(read.await, SessionEnd::ReceiverGone) {
+            return (id, SessionEnd::ReceiverGone);
+        }
+        if matches!(end, SessionEnd::Retired) {
+            let close = sink.send(Message::Close(None));
+            let _ = tokio::time::timeout(PING_SEND_TIMEOUT, close).await;
+        }
+        (id, end)
     }
 
-    /// Forwards text messages and notes pongs until the connection ends.
+    /// Forwards text messages and notes pongs until the connection ends or, once
+    /// the session is stopping, until nothing more can be read at once.
     async fn read<S>(
         &self,
         stream: &mut S,
         tx: &mpsc::Sender<Received>,
         keepalive: &Keepalive,
+        link: &Link,
     ) -> SessionEnd
     where
         S: Stream<Item = Result<Message, WsError>> + Unpin,
     {
         loop {
             // Any frame, including ping and pong, shows the peer is alive.
-            let next = match tokio::time::timeout(self.dead_after, stream.next()).await {
+            let stopping = keepalive.state().stopping;
+            let wait = if stopping {
+                Duration::ZERO
+            } else {
+                self.dead_after
+            };
+            let next = match tokio::time::timeout(wait, stream.next()).await {
                 Ok(n) => n,
+                Err(_) if stopping => return SessionEnd::Retired,
                 Err(_) => {
-                    warn!(silent_for = ?self.dead_after, "no message or ping from MFN, dropping the connection");
+                    if link.is_superseded() {
+                        debug!(silent_for = ?self.dead_after, "no message or ping from MFN, dropping the replaced connection");
+                    } else {
+                        warn!(silent_for = ?self.dead_after, "no message or ping from MFN, dropping the connection");
+                    }
                     self.emit(ConnEvent::Dead);
                     return SessionEnd::Failed(
                         FailKind::Timeout,
@@ -1381,7 +1797,7 @@ impl Listener {
 
     /// Pings every [`Listener::ping_interval`]. Returns only when a ping cannot
     /// be sent or its pong does not come.
-    async fn ping<S>(&self, sink: &mut S, keepalive: &Keepalive) -> SessionEnd
+    async fn ping<S>(&self, sink: &mut S, keepalive: &Keepalive, link: &Link) -> SessionEnd
     where
         S: Sink<Message, Error = WsError> + Unpin,
     {
@@ -1422,7 +1838,11 @@ impl Listener {
                             .map(|_| state.last_pong.elapsed())
                     };
                     if let Some(since_last_pong) = since_last_pong {
-                        warn!(?since_last_pong, "no pong from MFN, dropping the connection");
+                        if link.is_superseded() {
+                            debug!(?since_last_pong, "no pong from MFN, dropping the replaced connection");
+                        } else {
+                            warn!(?since_last_pong, "no pong from MFN, dropping the connection");
+                        }
                         counter!("nordic_live_pong_timeouts_total").increment(1);
                         return SessionEnd::Failed(FailKind::Timeout, "no pong".to_string());
                     }
@@ -1445,6 +1865,8 @@ struct PingState {
     last_pong: Instant,
     /// The reader is waiting for room in the channel, so a pong may be unread.
     handing_over: bool,
+    /// The session is ending: the reader stops once it would have to wait.
+    stopping: bool,
 }
 
 impl PingState {
@@ -1463,6 +1885,7 @@ impl Keepalive {
                 unanswered_since: None,
                 last_pong: connected_at,
                 handing_over: false,
+                stopping: false,
             }),
         }
     }
@@ -1523,6 +1946,54 @@ mod tests {
         assert_eq!(parse_ping_interval("30s"), Ok(Duration::from_secs(30)));
         assert_eq!(parse_ping_interval("30"), Ok(Duration::from_secs(30)));
         assert_eq!(parse_ping_interval("30s"), Ok(PING_INTERVAL));
+    }
+
+    #[test]
+    fn the_rotation_settings_are_bounded() {
+        for bad in ["59", "281s", "0", "", "s", "270ms", "-1", "270 s"] {
+            let error = parse_rotate_after(bad).unwrap_err();
+            assert!(error.contains("MFN_ROTATE_AFTER"), "{error}");
+        }
+        assert_eq!(parse_rotate_after("60"), Ok(Duration::from_secs(60)));
+        assert_eq!(parse_rotate_after("280s"), Ok(Duration::from_secs(280)));
+        assert_eq!(parse_rotate_after("270"), Ok(ROTATE_AFTER));
+        for bad in ["0", "0s", "61", "61s", "", "1ms", "-1"] {
+            let error = parse_rotate_overlap(bad).unwrap_err();
+            assert!(error.contains("MFN_ROTATE_OVERLAP"), "{error}");
+        }
+        assert_eq!(parse_rotate_overlap("1"), Ok(Duration::from_secs(1)));
+        assert_eq!(parse_rotate_overlap("60s"), Ok(Duration::from_secs(60)));
+        assert_eq!(parse_rotate_overlap("20s"), Ok(ROTATE_OVERLAP));
+        assert!(ROTATE_CONNECT_TIMEOUT + Duration::from_secs(280) < Duration::from_secs(300));
+    }
+
+    #[test]
+    fn a_connection_is_pinged_before_it_is_replaced() {
+        let secs = Duration::from_secs;
+        assert_eq!(check_rotate_after(ROTATE_AFTER, PING_INTERVAL), Ok(()));
+        assert_eq!(check_rotate_after(secs(91), secs(90)), Ok(()));
+        for rotate_after in [89, 90] {
+            let error = check_rotate_after(secs(rotate_after), secs(90)).unwrap_err();
+            assert!(error.contains("MFN_PING_INTERVAL"), "{error}");
+        }
+    }
+
+    #[test]
+    fn early_cuts_are_reported_once_until_a_connection_lives_long_enough() {
+        let secs = Duration::from_secs;
+        let mut cuts = EarlyCuts::default();
+        assert!(!cuts.cut(secs(100)));
+        assert!(!cuts.cut(secs(120)));
+        assert!(!cuts.cut(secs(121)), "the three are 21 s apart");
+        assert!(cuts.cut(secs(130)));
+        assert!(!cuts.cut(secs(125)), "reported already");
+        cuts.reached();
+        assert!(!cuts.cut(secs(200)));
+        assert!(!cuts.cut(secs(200)));
+        cuts.asked_to_reconnect();
+        assert!(!cuts.cut(secs(200)), "a 3000 close breaks the row");
+        assert!(!cuts.cut(secs(200)));
+        assert!(cuts.cut(secs(200)));
     }
 
     fn companies() -> Companies {

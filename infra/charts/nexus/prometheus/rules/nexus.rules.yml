@@ -731,9 +731,28 @@ groups:
         annotations:
           summary: "nordic-live has been disconnected from MFN for 10 minutes"
           description: >-
-            The MFN WebSocket has no replay, so live releases are being missed.
-            The 22:00 nordic-reports poll is the fallback. See the Nordic Live
-            dashboard and the nordic-live pod logs.
+            No MFN WebSocket connection is open; normally 1 is, and 2 during a
+            rotation. The socket has no replay, so releases published now arrive
+            only through the catch-up after the next connect, or the 22:00
+            nordic-reports poll. See the Nordic Live dashboard and the
+            nordic-live pod logs.
+
+      # Each connection is replaced before MFN's load balancer ends it at 300 s,
+      # so normally there is no time without one and every end is `rotated`.
+      - alert: NordicLiveSocketGaps
+        expr: >
+          increase(nordic_live_uncovered_seconds_total{job="nordic-live"}[1h]) > 5
+          or sum(increase(nordic_live_reconnects_total{job="nordic-live",reason!="rotated"}[1h])) > 6
+        labels:
+          severity: warning
+        annotations:
+          summary: "nordic-live loses its MFN connection instead of rotating it"
+          description: >-
+            In the last hour nordic-live had no MFN connection for more than 5
+            seconds, or lost more than 6 connections outside a rotation.
+            Releases published in a gap arrive seconds later, through the
+            catch-up. If the pod logs say MFN ends connections before
+            MFN_ROTATE_AFTER, lower that setting. See the Nordic Live dashboard.
 
       # MFN is quiet at night and at weekends, so only Mon-Fri 07:00-20:00 UTC,
       # with both ends of the window checked now. From 07:00 the silent hour
@@ -786,7 +805,7 @@ groups:
           description: >-
             The newest publish_date nordic-live has processed is
             {{ $value | humanizeDuration }} old. The socket may be dead, or MFN
-            published nothing. The catch-up after each reconnect and the 22:00
+            published nothing. The catch-up after a gap and the 22:00
             poll are the fallback. See the Nordic Live dashboard.
 
       # nordic-live sets nordic_live_inderes_polling_hours to 1 for a company

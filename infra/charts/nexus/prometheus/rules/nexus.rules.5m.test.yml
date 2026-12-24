@@ -305,7 +305,7 @@ tests:
               job: nordic-live
             exp_annotations:
               summary: "nordic-live has seen no newer MFN item for 1 hour"
-              description: "The newest publish_date nordic-live has processed is 1h 21m 0s old. The socket may be dead, or MFN published nothing. The catch-up after each reconnect and the 22:00 poll are the fallback. See the Nordic Live dashboard."
+              description: "The newest publish_date nordic-live has processed is 1h 21m 0s old. The socket may be dead, or MFN published nothing. The catch-up after a gap and the 22:00 poll are the fallback. See the Nordic Live dashboard."
 
   - name: NordicLiveWatermarkLag is silent while the watermark is fresh
     start_timestamp: 32400 # Thu 09:00 UTC

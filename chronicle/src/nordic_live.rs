@@ -22,10 +22,11 @@ use chronicle_lib::nordic::events::{KafkaSink, SPECIAL_EVENTS_TOPIC};
 use chronicle_lib::nordic::inderes::{HttpInderes, DEFAULT_BASE_URL, DEFAULT_LOADER_URL};
 use chronicle_lib::nordic::insiders::{InsiderSink, KafkaInsiderSink, INSIDER_TRANSACTIONS_TOPIC};
 use chronicle_lib::nordic::live::{
-    describe_metrics, describe_publish_metrics, handle_catchup_items, handle_inderes_items,
-    handle_message_full, parse_ping_interval, publications, publish_live, Companies, Counters,
-    Handling, IngestedCheck, Listener, Registered, SeenSet, SignalDb, SlackChannels,
-    DEFAULT_SLACK_MAX_AGE, DEFAULT_WS_URL, LATENCY_BUCKETS, PONG_BUCKETS, SEEN_CAPACITY,
+    check_rotate_after, describe_metrics, describe_publish_metrics, handle_catchup_items,
+    handle_inderes_items, handle_message_full, parse_ping_interval, parse_rotate_after,
+    parse_rotate_overlap, publications, publish_live, Companies, Counters, Handling, IngestedCheck,
+    Listener, Registered, SeenSet, SignalDb, SlackChannels, DEFAULT_SLACK_MAX_AGE, DEFAULT_WS_URL,
+    LATENCY_BUCKETS, PONG_BUCKETS, SEEN_CAPACITY,
 };
 use chronicle_lib::nordic::live_catchup::{
     self, describe_catchup_metrics, page_backoff, run_coordinator, run_once, Fetched,
@@ -76,6 +77,17 @@ struct Args {
     #[arg(long, env = "MFN_PING_INTERVAL", default_value = "30s", value_parser = parse_ping_interval)]
     mfn_ping_interval: Duration,
 
+    /// Age at which the next MFN connection is opened, before the load balancer
+    /// ends the current one at 300 s; `270` or `270s`, 60 s to 280 s and above
+    /// `MFN_PING_INTERVAL`.
+    #[arg(long, env = "MFN_ROTATE_AFTER", default_value = "270s", value_parser = parse_rotate_after)]
+    mfn_rotate_after: Duration,
+
+    /// How long the old MFN connection stays open after the next one is up; `20`
+    /// or `20s`, 1 s to 60 s.
+    #[arg(long, env = "MFN_ROTATE_OVERLAP", default_value = "20s", value_parser = parse_rotate_overlap)]
+    mfn_rotate_overlap: Duration,
+
     /// Chronicle's database: the registered companies (`companies.mfn_slug`).
     #[arg(long, env = "DATABASE_URL")]
     database_url: String,
@@ -118,8 +130,8 @@ struct Args {
     #[arg(long, env = "SLACK_API_URL", default_value = DEFAULT_API_URL)]
     slack_api_url: String,
 
-    /// MFN's HTTP feed of the Nordic stream, read after every (re)connect to
-    /// catch up on items the socket missed.
+    /// MFN's HTTP feed of the Nordic stream, read after every connect that
+    /// follows a gap (startup included) to catch up on items the socket missed.
     #[arg(long, env = "MFN_FEED_URL", default_value = DEFAULT_FEED_URL)]
     feed_url: String,
 
@@ -289,6 +301,8 @@ async fn run_inderes_backfill(args: &Args, target: &str) -> anyhow::Result<()> {
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
+    check_rotate_after(args.mfn_rotate_after, args.mfn_ping_interval)
+        .map_err(anyhow::Error::msg)?;
     let pool = PgPoolOptions::new()
         .max_connections(3)
         .connect(&args.database_url)
@@ -493,6 +507,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let mut listener = Listener::new(args.ws_url.clone(), USER_AGENT);
     listener.events = Some(conn_tx);
     listener.ping_interval = args.mfn_ping_interval;
+    listener.rotate_after = args.mfn_rotate_after;
+    listener.rotate_overlap = args.mfn_rotate_overlap;
     tokio::spawn(async move { listener.run(tx).await });
     let slack_max_age = Duration::from_secs(args.slack_max_age_minutes * 60);
 
