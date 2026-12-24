@@ -690,7 +690,8 @@ as uid 1000 and the container never runs as root. A review set's tmux pane
 runs `conductor-review-launch claude ...` as uid 1000, which hands over to
 `/usr/local/libexec/conductor-review-switch`, which becomes uid/gid 1001 and
 execs `conductor-review-session` with an allow-listed environment. As 1001 the
-session cannot read the author app's key (`/data/home/.config/github-app`), the
+session cannot read either app's private key (`/etc/conductor/github-app` and
+`/etc/conductor/review-app`, `root:1000`, mode 0440), the
 git credential cache socket, `/data/home/.claude.json` or `~/.claude`
 credentials, a conductor process's `/proc/<pid>/environ`, or the tmux server's;
 and cannot write any author worktree, the author's home, or the identity
