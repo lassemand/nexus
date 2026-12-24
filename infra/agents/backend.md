@@ -87,6 +87,7 @@ A chart takes effect against the image it pins **now**, not the one your PR buil
 - Do not add code comments (`//`, `/* */`) unless the Linear issue or a reviewer explicitly asks for them. Rust docs (`///`, `//!`) are not included in this rule
 - All public types and functions require Rust doc comments (`///`)
 - Tests live alongside code in `#[cfg(test)]` modules; integration tests in `tests/`
+- Never run `conductor/deploy/review-isolation-test.sh` in the conductor pod: it overwrites the home, the reviewer identity and the worktrees under its data directory. It runs only in its throwaway container or in CI
 ---
  
 ## Pull Request Conventions

@@ -352,6 +352,7 @@ jobs:
       - name: Review session isolation
         env:
           MOON_CI_IGNORE_CI_CHECKS: '1'
+          REVIEW_ISOLATION_SANDBOX: '1'
         run: |
           grep -E 'Cap(Bnd|Eff)|NoNewPrivs' /proc/self/status
           /usr/local/libexec/conductor-review-switch --probe || true

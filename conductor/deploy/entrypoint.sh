@@ -69,13 +69,15 @@ check_env() {
   # App credentials are preferred and are what the developer's Mac already
   # uses. The App needs no long-lived secret: tokens are minted from the
   # private key, one hour at a time, by the credential helper for git and by
-  # github-mcp-server for the MCP tools.
+  # github-mcp-server for the MCP tools. The key is either a readable file at
+  # GITHUB_APP_PRIVATE_KEY_PATH (the chart's read-only mount) or the value of
+  # GITHUB_APP_PRIVATE_KEY.
   #
   # A PAT still works, because the branch lookup in `conductor serve` takes a
   # plain token and because it is one less moving part when debugging.
   local has_app=""
   [[ -n "${GITHUB_APP_ID:-}" && -n "${GITHUB_APP_INSTALLATION_ID:-}" \
-     && -n "${GITHUB_APP_PRIVATE_KEY:-}" ]] && has_app=1
+     && ( -n "${GITHUB_APP_PRIVATE_KEY:-}" || -r "${GITHUB_APP_PRIVATE_KEY_PATH:-}" ) ]] && has_app=1
 
   GITHUB_MODE="${CONDUCTOR_GITHUB_MODE:-}"
   if [[ -z "$GITHUB_MODE" ]]; then
@@ -185,23 +187,47 @@ configure_git() {
 
 # ── gh auth ──────────────────────────────────────────────────────────────────
 
+usable_private_key() {
+  openssl rsa -in "$1" -noout -check >/dev/null 2>&1 \
+    || openssl pkey -in "$1" -noout >/dev/null 2>&1
+}
+
+# Deletes the copy of a key an older version wrote on the volume, unless it is
+# the very file in use.
+remove_old_key_copy() {
+  local old="$1" in_use="$2"
+  [[ -e "$old" || -L "$old" ]] || return 0
+  [[ "$old" -ef "$in_use" ]] && return 0
+  rm -f "$old"
+  log "deleted ${old}; the key is read from ${in_use}"
+}
+
 configure_gh() {
   if [[ "$GITHUB_MODE" == "app" ]]; then
-    # The private key arrives as a secret property, so it has to be written
-    # before anything can sign a JWT with it.
-    local key_dir="$HOME/.config/github-app"
-    mkdir -p "$key_dir"
-    GITHUB_APP_PRIVATE_KEY_PATH="${key_dir}/private-key.pem"
-    local tmp
-    tmp="$(mktemp)"
-    printf '%s' "$GITHUB_APP_PRIVATE_KEY" > "$tmp"
-    if ! openssl rsa -in "$tmp" -noout -check >/dev/null 2>&1 \
-       && ! openssl pkey -in "$tmp" -noout >/dev/null 2>&1; then
-      rm -f "$tmp"
-      die "GITHUB_APP_PRIVATE_KEY is not a usable private key"
+    local written="$HOME/.config/github-app/private-key.pem"
+    if [[ -n "${GITHUB_APP_PRIVATE_KEY_PATH:-}" && -r "$GITHUB_APP_PRIVATE_KEY_PATH" ]]; then
+      # Mounted read-only from the Secret by the chart: used as it is, never
+      # written, so no process in the pod can replace it (NEX-371).
+      usable_private_key "$GITHUB_APP_PRIVATE_KEY_PATH" \
+        || die "${GITHUB_APP_PRIVATE_KEY_PATH} is not a usable private key"
+      remove_old_key_copy "$written" "$GITHUB_APP_PRIVATE_KEY_PATH"
+    else
+      # Without a mounted key it arrives in the environment, so it has to be
+      # written before anything can sign a JWT with it.
+      [[ -z "${GITHUB_APP_PRIVATE_KEY_PATH:-}" ]] \
+        || log "WARNING: ${GITHUB_APP_PRIVATE_KEY_PATH} is not readable; writing GITHUB_APP_PRIVATE_KEY to ${written}"
+      mkdir -p "$(dirname "$written")"
+      GITHUB_APP_PRIVATE_KEY_PATH="$written"
+      local tmp
+      tmp="$(mktemp)"
+      printf '%s' "$GITHUB_APP_PRIVATE_KEY" > "$tmp"
+      if ! usable_private_key "$tmp"; then
+        rm -f "$tmp"
+        die "GITHUB_APP_PRIVATE_KEY is not a usable private key"
+      fi
+      chmod 0600 "$tmp"
+      mv "$tmp" "$GITHUB_APP_PRIVATE_KEY_PATH"
     fi
-    chmod 0600 "$tmp"
-    mv "$tmp" "$GITHUB_APP_PRIVATE_KEY_PATH"
     export GITHUB_APP_PRIVATE_KEY_PATH
 
     # Git calls a credential helper per operation, so the one-hour token
@@ -578,7 +604,10 @@ check_mcp() {
 #              token conductor renews), gitconfig, mcp.json, settings.json,
 #              bot-login, ready (or not-ready). Never the app's private key:
 #              anyone holding it can mint a token with every permission the app
-#              has. It stays under conductor's own home, mode 0600.
+#              has. It is read from CONDUCTOR_REVIEW_KEY_DIR, which the chart
+#              mounts read-only from the Secret (root:1000, 0440, so not
+#              readable by the reviewer); without that variable it is written
+#              under conductor's own home, mode 0600.
 #   home/      the reviewer's HOME, writable by it
 #   cargo/     its own CARGO_HOME; target/ its own CARGO_TARGET_DIR
 #
@@ -627,6 +656,12 @@ configure_review_identity() {
         "${dir}/private-key.pem" "${dir}/app.env" "${dir}/token"
   rm -f "${root}/private-key.pem" "${root}/home/private-key.pem"
 
+  local written="$HOME/.config/review-app/private-key.pem" mounted=""
+  if [[ -n "${CONDUCTOR_REVIEW_KEY_DIR:-}" ]]; then
+    mounted="${CONDUCTOR_REVIEW_KEY_DIR}/private-key.pem"
+    [[ ! -r "$mounted" ]] || remove_old_key_copy "$written" "$mounted"
+  fi
+
   if ! review_data_dir_is_safe; then
     review_not_ready "${DATA_DIR} is writable by other users without the sticky bit, so the reviewer could replace the agents' directories (the chart's init container runs chmod 1777 on it)"
     return 0
@@ -650,7 +685,7 @@ configure_review_identity() {
   fi
 
   if [[ -z "${REVIEW_GITHUB_APP_ID:-}" || -z "${REVIEW_GITHUB_APP_INSTALLATION_ID:-}" \
-        || -z "${REVIEW_GITHUB_APP_PRIVATE_KEY:-}" ]]; then
+        || ( -z "${REVIEW_GITHUB_APP_PRIVATE_KEY:-}" && ! -r "$mounted" ) ]]; then
     review_not_ready "REVIEW_GITHUB_APP_ID, REVIEW_GITHUB_APP_INSTALLATION_ID and REVIEW_GITHUB_APP_PRIVATE_KEY are not all set"
     return 0
   fi
@@ -678,19 +713,33 @@ configure_review_identity() {
     return 0
   fi
 
-  local key_dir="${CONDUCTOR_REVIEW_KEY_DIR:-$HOME/.config/review-app}" key tmp
-  key="${key_dir}/private-key.pem"
-  mkdir -p "$key_dir"
-  chmod 0700 "$key_dir"
-  tmp="$(mktemp "${key_dir}/.key.XXXXXX")"
-  chmod 0600 "$tmp"
-  printf '%s' "$REVIEW_GITHUB_APP_PRIVATE_KEY" > "$tmp"
-  if ! openssl pkey -in "$tmp" -noout >/dev/null 2>&1; then
-    rm -f "$tmp"
-    review_not_ready "REVIEW_GITHUB_APP_PRIVATE_KEY is not a usable private key"
-    return 0
+  local key tmp
+  if [[ -n "$mounted" ]]; then
+    key="$mounted"
+    if [[ ! -r "$key" ]]; then
+      review_not_ready "${key} is missing or not readable"
+      return 0
+    fi
+    if ! openssl pkey -in "$key" -noout >/dev/null 2>&1; then
+      review_not_ready "${key} is not a usable private key"
+      return 0
+    fi
+  else
+    key="$written"
+    local key_dir
+    key_dir="$(dirname "$key")"
+    mkdir -p "$key_dir"
+    chmod 0700 "$key_dir"
+    tmp="$(mktemp "${key_dir}/.key.XXXXXX")"
+    chmod 0600 "$tmp"
+    printf '%s' "$REVIEW_GITHUB_APP_PRIVATE_KEY" > "$tmp"
+    if ! openssl pkey -in "$tmp" -noout >/dev/null 2>&1; then
+      rm -f "$tmp"
+      review_not_ready "REVIEW_GITHUB_APP_PRIVATE_KEY is not a usable private key"
+      return 0
+    fi
+    mv "$tmp" "$key"
   fi
-  mv "$tmp" "$key"
   export CONDUCTOR_REVIEW_APP_KEY_PATH="$key"
 
   rm -f "${dir}/gitconfig"

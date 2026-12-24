@@ -546,7 +546,12 @@ impl Reviews {
     }
 
     /// Moves a watched issue into review; the move's webhook runs the gate again.
+    ///
+    /// Holds the lock of the pull request checks: between the end of the watch
+    /// and the move they would find the issue unwatched and not in review, and
+    /// move it a second time.
     async fn promote(&self, issue: &ReviewIssue, watch: &CiWatch) {
+        let _guard = self.pr_checks_lock.lock().await;
         let pool = self.registry.pool();
         let _ = store::delete_watch(pool, &issue.id).await;
         let state = self.config.state.clone();

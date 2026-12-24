@@ -36,6 +36,7 @@ new_sandbox() {
   export CONDUCTOR_DATA_DIR="$SANDBOX"
   # Never reach the network or a real credential by accident.
   unset GITHUB_TOKEN LINEAR_API_KEY ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+  unset GITHUB_APP_PRIVATE_KEY_PATH CONDUCTOR_REVIEW_KEY_DIR
   export CLAUDE_CODE_VERSION="9.9.9-test"
 }
 
@@ -958,6 +959,27 @@ printf '== author app login ==\n'
   export GITHUB_APP_CREDENTIAL_HELPER=/nonexistent
   out="$(read_author_bot_login 2>&1)"
   grep -q "CONDUCTOR_AUTHOR_BOT_LOGIN" <<<"$out" && ok "a failed read warns and names the override" || bad "a failed read warns and names the override" "$out"
+  rm -rf "$SANDBOX"
+)
+
+printf '== the isolation test runs only in its sandbox ==\n'
+
+(
+  new_sandbox
+  mkdir -p "${SANDBOX}/home/.config/github-app" "${SANDBOX}/data/review/identity" "${SANDBOX}/tmp"
+  printf 'real key\n' > "${SANDBOX}/home/.config/github-app/private-key.pem"
+  printf 'real settings\n' > "${SANDBOX}/home/.claude.json"
+  printf 'real token\n' > "${SANDBOX}/data/review/identity/token"
+  listing() { find "$SANDBOX" -printf '%p %y %m %s %T@\n' | sort; find "$SANDBOX" -type f -exec sha256sum {} + | sort; }
+  before="$(listing)"
+  for value in "" 0; do
+    out="$(HOME="${SANDBOX}/home" TMPDIR="${SANDBOX}/tmp" CONDUCTOR_DATA_DIR="${SANDBOX}/data" REVIEW_TEST_DATA="${SANDBOX}/data" \
+      REVIEW_ISOLATION_SANDBOX="$value" bash "${HERE}/review-isolation-test.sh" 2>&1)"; rc=$?
+    check "REVIEW_ISOLATION_SANDBOX='${value}' exits 2" "$rc" "2"
+    check "with one line" "$(wc -l <<<"$out" | tr -d ' ')" "1"
+    grep -q "docker run .*REVIEW_ISOLATION_SANDBOX=1" <<<"$out" && ok "that names the docker command" || bad "that names the docker command" "$out"
+    check "and nothing is created or changed" "$(listing)" "$before"
+  done
   rm -rf "$SANDBOX"
 )
 

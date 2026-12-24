@@ -7,11 +7,16 @@
 # uid inside the session. Needs no network, GitHub or Linear: the GitHub App
 # credential helper is a stub and Claude itself is replaced by `sh -c`.
 #
+# It overwrites the home, the reviewer identity and the worktrees under its data
+# directory, so it refuses to start without REVIEW_ISOLATION_SANDBOX=1. Set that
+# only in a throwaway container or CI, never in the conductor pod.
+#
 # Run as the agent user (not root), with the image's layout: the switch, the
 # wrappers and conductor-review-launch installed, and a data directory that is
 # sticky (`chmod 1777`, which the chart's init container does):
 #
-#   docker run --rm --user 1000:1000 -v "$tmp:/data" -v "$PWD/conductor/deploy:/test:ro" \
+#   docker run --rm --user 1000:1000 -e REVIEW_ISOLATION_SANDBOX=1 \
+#     -v "$tmp:/data" -v "$PWD/conductor/deploy:/test:ro" \
 #     nexus-conductor:verify bash /test/review-isolation-test.sh
 #
 # The CI job `review-isolation` runs it on a runner with a freshly built switch;
@@ -20,6 +25,12 @@
 #   CONDUCTOR_REVIEW_UID      the reviewer's uid (default 1001)
 #   CONDUCTOR_REVIEW_SWITCH   the switch binary
 set -uo pipefail
+
+if [[ "${REVIEW_ISOLATION_SANDBOX:-}" != "1" ]]; then
+  # shellcheck disable=SC2016
+  printf '%s\n' 'review-isolation-test.sh overwrites its data directory and runs only in a throwaway container: docker run --rm --user 1000:1000 -e REVIEW_ISOLATION_SANDBOX=1 -v "$tmp:/data" -v "$PWD/conductor/deploy:/test:ro" nexus-conductor:verify bash /test/review-isolation-test.sh (see its header)' >&2
+  exit 2
+fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA="${REVIEW_TEST_DATA:-/data}"
@@ -54,6 +65,7 @@ fi
 
 export CONDUCTOR_DATA_DIR="$DATA"
 unset CONDUCTOR_REVIEW_IDENTITY_DIR CONDUCTOR_REVIEW_ROOT CONDUCTOR_REVIEW_SKIP_SWITCH_CHECK
+unset GITHUB_APP_PRIVATE_KEY_PATH CONDUCTOR_REVIEW_KEY_DIR
 export CLAUDE_CODE_VERSION=9.9.9-test
 # shellcheck source=conductor/deploy/entrypoint.sh
 CONDUCTOR_ENTRYPOINT_LIB=1 . "${HERE}/entrypoint.sh"

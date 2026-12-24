@@ -298,7 +298,11 @@ async fn timeout_case(pool: PgPool, stop_on_interrupt: bool) {
     } else {
         t.wait_state(&key, "no session", |s| *s == GroupState::NoSession)
             .await;
-        assert!(t.sessions().is_empty(), "no Stop, so the session is killed");
+        assert!(
+            t.h.wait_for(PATIENCE_TTY, |_| t.sessions().is_empty())
+                .await,
+            "no Stop, so the session is killed"
+        );
     }
     // Recorded as timed out either way, and the event is not re-queued.
     let group = t.group(&key).await;
