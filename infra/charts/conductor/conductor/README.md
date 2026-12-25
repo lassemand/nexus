@@ -369,10 +369,8 @@ ready starts no session (below). Metrics
 `conductor_review_label_identity_fallback_total`,
 `conductor_review_duration_seconds`, `conductor_review_limit_reached_total`,
 `conductor_review_sessions{kind}`, `conductor_review_linear_identity{kind}`,
-`conductor_review_linear_auth_failures_total`,
-`conductor_review_mcp_tools_problems{problem}`,
-`conductor_review_mcp_tools_check_failures_total`; alerts
-`ConductorReviewsFailing` and `ConductorReviewerToolsMissing`; row "Reviews" on the Conductor dashboard.
+`conductor_review_linear_auth_failures_total`; alert
+`ConductorReviewsFailing`; row "Reviews" on the Conductor dashboard.
 
 ### CI gate
 
@@ -845,17 +843,11 @@ writes (comments, state moves) are unchanged and run in conductor, not in the
 session.
 
 Linear can rename its tools at any time (it did in December 2026, NEX-381), and
-the session refuses every tool the settings do not name. So conductor compares
-the allowed Linear tools with the server's `tools/list` at startup and every
-hour, with the reviewer's own key (`conductor/src/review/linear_tools.rs`):
-`conductor_review_mcp_tools_problems{problem="missing"|"not_read_only"}`, a
-warning naming each tool, and the alert `ConductorReviewerToolsMissing` after 30
-minutes. A check that fails (10 s timeout) counts
-`conductor_review_mcp_tools_check_failures_total`, leaves the gauge and is tried
-again after 5 minutes, doubling up to an hour; it never stops a review. To fix a rename, update `conductor/deploy/reviewer-settings.json`
-(needs a conductor image release) and `infra/agents/reviewer.md`. Until then the
-reviewer reviews without the issue, and says `Linear issue not read: acceptance
-criteria not checked.` in the review and the verdict.
+the session refuses every tool the settings do not name. The reviewer then
+reviews without the issue and says `Linear issue not read: acceptance criteria
+not checked.` in the review and the verdict. To fix it, update
+`conductor/deploy/reviewer-settings.json` (needs a conductor image release) and
+`infra/agents/reviewer.md`.
 
 The settings also deny reading `/data/home`, `/data/state`, `/data/review/identity`,
 `/proc` and the two GitHub App key mounts (`/etc/conductor/github-app`,
