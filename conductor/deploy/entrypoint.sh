@@ -193,16 +193,6 @@ usable_private_key() {
     || openssl pkey -in "$1" -noout >/dev/null 2>&1
 }
 
-# Deletes the copy of a key an older version wrote on the volume, unless it is
-# the very file in use.
-remove_old_key_copy() {
-  local old="$1" in_use="$2"
-  [[ -e "$old" || -L "$old" ]] || return 0
-  [[ "$old" -ef "$in_use" ]] && return 0
-  rm -f "$old"
-  log "deleted ${old}; the key is read from ${in_use}"
-}
-
 configure_gh() {
   if [[ "$GITHUB_MODE" == "app" ]]; then
     # Mounted read-only from the Secret by the chart: used as it is, never
@@ -211,7 +201,6 @@ configure_gh() {
       || die "GITHUB_APP_PRIVATE_KEY_PATH ('${GITHUB_APP_PRIVATE_KEY_PATH:-}') is not a readable file; the chart mounts the key at /etc/conductor/github-app/private-key.pem"
     usable_private_key "$GITHUB_APP_PRIVATE_KEY_PATH" \
       || die "${GITHUB_APP_PRIVATE_KEY_PATH} is not a usable private key"
-    remove_old_key_copy "$HOME/.config/github-app/private-key.pem" "$GITHUB_APP_PRIVATE_KEY_PATH"
     export GITHUB_APP_PRIVATE_KEY_PATH
 
     # Git calls a credential helper per operation, so the one-hour token
@@ -640,12 +629,6 @@ configure_review_identity() {
         "${dir}/private-key.pem" "${dir}/app.env" "${dir}/token"
   rm -f "${root}/private-key.pem" "${root}/home/private-key.pem"
 
-  local key=""
-  if [[ -n "${CONDUCTOR_REVIEW_KEY_DIR:-}" ]]; then
-    key="${CONDUCTOR_REVIEW_KEY_DIR}/private-key.pem"
-    [[ ! -r "$key" ]] || remove_old_key_copy "$HOME/.config/review-app/private-key.pem" "$key"
-  fi
-
   if ! review_data_dir_is_safe; then
     review_not_ready "${DATA_DIR} is writable by other users without the sticky bit, so the reviewer could replace the agents' directories (the chart's init container runs chmod 1777 on it)"
     return 0
@@ -696,10 +679,11 @@ configure_review_identity() {
     return 0
   fi
 
-  if [[ -z "$key" ]]; then
+  if [[ -z "${CONDUCTOR_REVIEW_KEY_DIR:-}" ]]; then
     review_not_ready "CONDUCTOR_REVIEW_KEY_DIR is not set (the chart mounts the reviewer app's key at /etc/conductor/review-app)"
     return 0
   fi
+  local key="${CONDUCTOR_REVIEW_KEY_DIR}/private-key.pem"
   if [[ ! -r "$key" ]]; then
     review_not_ready "${key} is missing or not readable"
     return 0

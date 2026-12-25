@@ -550,9 +550,8 @@ the `conductor` container only (NEX-371):
 The files are `root:1000`, mode 0440: conductor's uid reads them through its
 group, the reviewer uid 1001 cannot read them (the uid switch drops every
 supplementary group), and nothing in the pod can write them. The mount is the
-only source (NEX-377): the entrypoint validates the files, holds no code that
-writes a key, and deletes the copies older versions kept in
-`$HOME/.config/github-app/` and `$HOME/.config/review-app/`. In app mode a
+only source (NEX-377): the entrypoint validates the files and holds no code that
+writes a key. In app mode a
 missing or unusable author key stops the pod; a missing or unusable review key
 only makes the reviewer identity not ready. Without `CONDUCTOR_GITHUB_MODE=app`,
 an unreadable author key with `GITHUB_TOKEN` set falls back to the token, with a
