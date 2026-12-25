@@ -1574,20 +1574,18 @@ impl<'a> Supervisor<'a> {
     }
 
     /// The newer connection ended while the older one is still open: the older
-    /// one is kept and gets a new replacement.
+    /// one is kept and gets a new replacement after the backoff, also when the
+    /// server asked for a reconnect at once, since nothing is uncovered meanwhile.
     fn lost_beside_another(&mut self, end: SessionEnd, age: Duration) {
         self.retire_at = None;
         for conn in self.conns.iter().filter(|c| !c.closing) {
             conn.link.superseded.store(false, Ordering::Relaxed);
         }
-        let (label, reason, delay) = match end {
-            SessionEnd::Failed(kind, reason) => (kind.label(), reason, self.next_delay()),
-            _ => (
-                "server_close_3000",
-                "closed with 3000".to_string(),
-                Duration::ZERO,
-            ),
+        let (label, reason) = match end {
+            SessionEnd::Failed(kind, reason) => (kind.label(), reason),
+            _ => ("server_close_3000", "closed with 3000".to_string()),
         };
+        let delay = self.next_delay();
         counter!("nordic_live_reconnects_total", "reason" => label).increment(1);
         info!(%reason, ?age, ?delay, "the new MFN connection was lost, keeping the older one");
         self.connect_at = Some(Instant::now() + delay);
@@ -1687,7 +1685,9 @@ impl Listener {
         }
     }
 
-    /// Reads and pings connection `id` until it ends or is retired.
+    /// Reads and pings connection `id` until it ends or is retired. A message
+    /// still waiting for room in the channel is delivered before the connection
+    /// is closed: with another one open no catch-up would bring it back.
     async fn session(
         &self,
         id: u64,
@@ -1707,8 +1707,6 @@ impl Listener {
             end = self.ping(&mut sink, &keepalive, &link) => end,
             _ = link.retire.notified() => SessionEnd::Retired,
         };
-        // A message waiting for room in the channel must still get there: with
-        // another connection open no catch-up would bring it back.
         let handing_over = {
             let mut state = keepalive.state();
             state.stopping = true;

@@ -606,6 +606,29 @@ async fn the_old_connection_is_kept_when_the_new_one_is_lost() {
 }
 
 #[tokio::test]
+async fn new_connections_closed_with_3000_in_the_overlap_back_off() {
+    let mut scripts = vec![Script::Silent];
+    scripts.resize(
+        200,
+        Script::SendThenClose {
+            text: "bye",
+            code: 3000,
+        },
+    );
+    let url = serve(scripts).await;
+    let mut run = start_rotating(&url, ms(100), ms(5000), 1024);
+    assert_eq!(next_event(&mut run).await, ConnEvent::Connected);
+    tokio::time::sleep(ms(500)).await;
+    let mut attempts = 0;
+    while let Ok(event) = run.events.try_recv() {
+        assert_eq!(event, ConnEvent::Rotated);
+        attempts += 1;
+    }
+    assert!((2..10).contains(&attempts), "{attempts} attempts");
+    run.handle.abort();
+}
+
+#[tokio::test]
 async fn a_message_waiting_for_room_survives_the_end_of_the_overlap() {
     let feed = feed(|_| None).await;
     let mut run = start_rotating(&feed.url, ms(200), ms(50), 1);
