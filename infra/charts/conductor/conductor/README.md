@@ -40,6 +40,7 @@ change is needed.
 |---|---|
 | `DATABASE_URL` | The session registry. **conductor exits immediately without it.** |
 | `GITHUB_TOKEN` | contents rw, pull requests rw, issues rw on `lassemand/nexus` |
+| `GITHUB_APP_PRIVATE_KEY` | the author app's private key, mounted as a file ("Tokens and the private key"); the pod does not start without it |
 | `LINEAR_API_KEY` | the Linear MCP server the agent uses to move issues |
 | `GITHUB_WEBHOOK_SECRET` | webhook signature verification |
 | `CONDUCTOR_AUTH_MODE` | `subscription` or `api_key` — the billing choice, made explicit |
@@ -537,13 +538,39 @@ gets an owner costs few Linear reads.
 
 ### Tokens and the private key
 
+Both GitHub App private keys are mounted read-only from `conductor-secret`, in
+the `conductor` container only (NEX-371):
+
+| Vault property | File | Variable |
+|---|---|---|
+| `GITHUB_APP_PRIVATE_KEY` (author app) | `/etc/conductor/github-app/private-key.pem` | `GITHUB_APP_PRIVATE_KEY_PATH` |
+| `REVIEW_GITHUB_APP_PRIVATE_KEY` (Annette, optional) | `/etc/conductor/review-app/private-key.pem` | `CONDUCTOR_REVIEW_KEY_DIR` |
+
+The files are `root:1000`, mode 0440: conductor's uid reads them through its
+group, the reviewer uid 1001 cannot read them (the uid switch drops every
+supplementary group), and nothing in the pod can write them. The entrypoint
+validates them, never writes them, and deletes the copies older versions kept in
+`$HOME/.config/github-app/` and `$HOME/.config/review-app/`. An unusable author
+key stops the pod; a missing or unusable review key only makes the reviewer
+identity not ready. The keys are also still in the container's environment,
+through `envFrom`.
+
+**Rotating a key** is a Vault change. The ExternalSecret refreshes
+`conductor-secret` within an hour and the kubelet then updates the mounted file.
+The credential helper, and with it conductor's minting of review tokens, reads
+the file on every call, so git and reviews use the new key without a restart. A
+restart is needed for the entrypoint's validation, for a review key that was
+missing or unusable when the pod started, and for running author sessions, whose
+`github-mcp-server` is started with the key. Restart the pod after a rotation
+(`kubectl -n conductor rollout restart deploy/conductor`), before deleting the old
+key on GitHub.
+
 Anyone holding Annette's private key can mint a token with every permission the
 app has, so the key never reaches the review session:
 
-- `REVIEW_GITHUB_APP_PRIVATE_KEY` is written by the entrypoint to
-  `$HOME/.config/review-app/private-key.pem` (mode 0600, directory 0700), under
-  conductor's own uid. No copy exists under `/data/review`, and the entrypoint
-  deletes the old `identity/private-key.pem` and `app.env` at startup.
+- Her key is only at the mounted path above. No copy exists under `/data/review`,
+  and the entrypoint deletes the old `identity/private-key.pem` and `app.env` at
+  startup.
 - **The session's token.** Before every review session starts (the checkout
   fetches with it, and again right before the session) conductor mints an
   installation token for the app limited to `contents: read`,
@@ -642,7 +669,7 @@ At every start the entrypoint (`configure_review_identity`) prepares
 
 | Path | What | Reviewer uid |
 |---|---|---|
-| `identity/` | the reviewer's key, its ids, a git config with its own credential cache, an MCP config (GitHub as the reviewer app, Linear with `LINEAR_API_KEY` or the optional `REVIEW_LINEAR_READ_API_KEY`), the Claude settings (`conductor/deploy/reviewer-settings.json` plus the four conductor hooks), `bot-login`, and last `ready` (or `not-ready` with the reason) | read |
+| `identity/` | the session's read-only token, a git config, an MCP config (GitHub as the reviewer app, Linear with `LINEAR_API_KEY` or the optional `REVIEW_LINEAR_READ_API_KEY`), the Claude settings (`conductor/deploy/reviewer-settings.json` plus the four conductor hooks), `bot-login`, and last `ready` (or `not-ready` with the reason) | read |
 | `home/` | its `HOME`: `.claude.json`, the `reviewer` agent, transcripts, a copy of the model login | read and write |
 | `cargo/`, `target/` | its own `CARGO_HOME` and `CARGO_TARGET_DIR` | read and write |
 
@@ -663,7 +690,8 @@ as uid 1000 and the container never runs as root. A review set's tmux pane
 runs `conductor-review-launch claude ...` as uid 1000, which hands over to
 `/usr/local/libexec/conductor-review-switch`, which becomes uid/gid 1001 and
 execs `conductor-review-session` with an allow-listed environment. As 1001 the
-session cannot read the author app's key (`/data/home/.config/github-app`), the
+session cannot read either app's private key (`/etc/conductor/github-app` and
+`/etc/conductor/review-app`, `root:1000`, mode 0440), the
 git credential cache socket, `/data/home/.claude.json` or `~/.claude`
 credentials, a conductor process's `/proc/<pid>/environ`, or the tmux server's;
 and cannot write any author worktree, the author's home, or the identity

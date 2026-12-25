@@ -53,6 +53,21 @@ spec:
         - name: agents
           configMap:
             name: conductor-agents
+        - name: github-app-key
+          secret:
+            secretName: conductor-secret
+            defaultMode: 0440
+            items:
+              - key: GITHUB_APP_PRIVATE_KEY
+                path: private-key.pem
+        - name: review-app-key
+          secret:
+            secretName: conductor-secret
+            optional: true
+            defaultMode: 0440
+            items:
+              - key: REVIEW_GITHUB_APP_PRIVATE_KEY
+                path: private-key.pem
 
       # Review sessions run as uid 1001 (NEX-285). /data is created world-writable
       # by the volume provisioner and without the sticky bit, so that user could
@@ -127,9 +142,7 @@ spec:
             #   No conversation found with session ID: <id>
             # — while the transcript sat in /data/home/.claude/projects, and a
             # fresh attach silently ran with no agent definition and no MCP
-            # servers. The GitHub App credential helper defaults to
-            # $HOME/.config/github-app/private-key.pem and was broken the same
-            # way for any exec'd git operation.
+            # servers.
             #
             # Must agree with ${CONDUCTOR_DATA_DIR:-/data}/home in the
             # entrypoint, like the three paths below.
@@ -202,12 +215,22 @@ spec:
             # needs this set, and conductor keeps reviews off without it.
             - name: CONDUCTOR_REVIEW_IDENTITY_DIR
               value: "/data/review/identity"
+            - name: GITHUB_APP_PRIVATE_KEY_PATH
+              value: "/etc/conductor/github-app/private-key.pem"
+            - name: CONDUCTOR_REVIEW_KEY_DIR
+              value: "/etc/conductor/review-app"
 
           volumeMounts:
             - name: data
               mountPath: /data
             - name: agents
               mountPath: /etc/conductor/agents
+              readOnly: true
+            - name: github-app-key
+              mountPath: /etc/conductor/github-app
+              readOnly: true
+            - name: review-app-key
+              mountPath: /etc/conductor/review-app
               readOnly: true
 
           # The first boot clones the repository and runs the entrypoint's
