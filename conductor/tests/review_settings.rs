@@ -196,22 +196,140 @@ fn no_github_tool_that_can_close_edit_merge_or_push_is_allowed() {
     }
 }
 
+const LINEAR_RULE: &str = "mcp__linear__";
+
+/// Linear tools approved for the reviewer: each only reads.
+const LINEAR_READ_TOOLS: &[&str] = &[
+    "SearchEntities",
+    "RetrieveEntities",
+    "DescribeEntityTypes",
+    "ReadSkillGuide",
+    "ListIssues",
+    "QueryIssueActivity",
+    "ExtractImages",
+    "ViewImage",
+    "ReadFile",
+    "ListDocuments",
+];
+
+/// Linear tools that must be denied by name.
+const LINEAR_WRITE_TOOLS: &[&str] = &[
+    "UpdateIssue",
+    "BulkUpdateIssue",
+    "CreateIssue",
+    "DeleteIssue",
+    "PostComment",
+    "EditComment",
+    "DeleteComment",
+    "ResolveComment",
+    "UpdateAttachment",
+    "DeleteAttachment",
+    "CreateAttachmentFromUpload",
+    "PrepareFileUpload",
+    "CreateFile",
+    "CreateDocument",
+    "UpdateDocument",
+    "DeleteDocument",
+    "SubmitPullRequestReview",
+    "UpdatePullRequest",
+    "MergePullRequest",
+    "EnablePullRequestAutoMerge",
+    "EditPullRequestComment",
+    "DeletePullRequestComment",
+    "RetryPullRequestCheck",
+    "RerunPullRequestReview",
+    "UpdatePullRequestReviewFinding",
+    "PromptCodingSession",
+    "StopCodingSession",
+    "RunAutomation",
+    "CreateAutomation",
+    "UpdateAutomation",
+    "EditAutomation",
+    "DeleteAutomation",
+];
+
+/// Whether `name` has the shape of a Linear tool name: two or more capitalised
+/// words written as one, such as `RetrieveEntities`.
+fn looks_like_a_linear_tool(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.chars().all(|c| c.is_ascii_alphabetic())
+        && name.chars().any(|c| c.is_ascii_lowercase())
+        && name.chars().filter(|c| c.is_ascii_uppercase()).count() > 1
+}
+
 #[test]
 fn no_linear_write_tool_is_allowed() {
+    let rules = rules();
+    for rule in rules.allow.iter().filter(|r| r.contains("linear")) {
+        let name = rule.strip_prefix(LINEAR_RULE).unwrap_or(rule);
+        assert!(
+            LINEAR_READ_TOOLS.contains(&name),
+            "{rule} is not an approved Linear read tool"
+        );
+    }
+    for tool in LINEAR_WRITE_TOOLS {
+        assert!(
+            rules.deny.contains(&format!("{LINEAR_RULE}{tool}")),
+            "{tool} is not denied"
+        );
+    }
+}
+
+#[test]
+fn every_linear_rule_names_one_tool() {
     let rules = rules();
     for rule in rules
         .allow
         .iter()
-        .filter(|r| r.starts_with("mcp__linear__"))
+        .chain(&rules.deny)
+        .filter(|r| r.starts_with("mcp__linear"))
     {
-        let name = rule.trim_start_matches("mcp__linear__");
         assert!(
-            !name.starts_with("save_")
-                && !name.starts_with("delete_")
-                && !name.starts_with("create_"),
-            "{rule} writes to Linear"
+            rule.strip_prefix(LINEAR_RULE)
+                .is_some_and(looks_like_a_linear_tool),
+            "{rule} is a whole server, a wildcard or an old tool name"
         );
     }
+}
+
+#[test]
+fn no_rule_is_both_allowed_and_denied() {
+    let rules = rules();
+    for rule in &rules.allow {
+        assert!(!rules.deny.contains(rule), "{rule} is allowed and denied");
+    }
+}
+
+#[test]
+fn the_mounted_app_keys_are_denied() {
+    let rules = rules();
+    for mount in ["github-app", "review-app"] {
+        let rule = format!("Read(//etc/conductor/{mount}/**)");
+        assert!(rules.deny.contains(&rule), "{rule} is missing");
+    }
+}
+
+#[test]
+fn every_linear_tool_the_instructions_name_is_allowed() {
+    let rules = rules();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../infra/agents/reviewer.md");
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut named = 0;
+    for line in text.lines() {
+        for code in line.split('`').skip(1).step_by(2) {
+            let name = match code.strip_prefix(LINEAR_RULE) {
+                Some(name) => name,
+                None if looks_like_a_linear_tool(code) => code,
+                None => continue,
+            };
+            named += 1;
+            assert!(
+                rules.allow.contains(&format!("{LINEAR_RULE}{name}")),
+                "reviewer.md names {code}, which reviewer-settings.json does not allow"
+            );
+        }
+    }
+    assert!(named > 0, "reviewer.md names no Linear tool");
 }
 
 #[test]

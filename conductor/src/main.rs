@@ -265,6 +265,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 threads,
                 recovery_linear.clone(),
             )?;
+            match reviews
+                .as_ref()
+                .and_then(|_| conductor::review::linear_tools::LinearToolsCheck::from_env())
+            {
+                Some(check) => {
+                    tokio::spawn(check.run());
+                }
+                None => tracing::info!(
+                    "reviews are off or no Linear key is set; the reviewer's Linear tools are not checked"
+                ),
+            }
             match &config.model {
                 Some(model) => tracing::info!("claude model: {model}"),
                 None => {

@@ -25,6 +25,7 @@ pub mod app;
 pub mod ci_gate;
 pub mod cli;
 mod feedback;
+pub mod linear_tools;
 pub mod pr_checks;
 pub mod store;
 pub mod threads;

@@ -369,8 +369,10 @@ ready starts no session (below). Metrics
 `conductor_review_label_identity_fallback_total`,
 `conductor_review_duration_seconds`, `conductor_review_limit_reached_total`,
 `conductor_review_sessions{kind}`, `conductor_review_linear_identity{kind}`,
-`conductor_review_linear_auth_failures_total`; alert
-`ConductorReviewsFailing`; row "Reviews" on the Conductor dashboard.
+`conductor_review_linear_auth_failures_total`,
+`conductor_review_mcp_tools_problems{problem}`,
+`conductor_review_mcp_tools_check_failures_total`; alerts
+`ConductorReviewsFailing` and `ConductorReviewerToolsMissing`; row "Reviews" on the Conductor dashboard.
 
 ### CI gate
 
@@ -820,8 +822,13 @@ settings the way Claude Code's `dontAsk` mode does.
 **4. Linear: the existing key, with the write tools denied.** The reviewer's
 `mcp.json` uses `LINEAR_API_KEY` (the decision recorded on NEX-285: reuse the
 existing write key rather than issue a separate one), or
-`REVIEW_LINEAR_READ_API_KEY` when that optional property is set. The Linear write
-tools (`save_*`, `delete_*`, `create_*`) are not allowed and are denied, but **the
+`REVIEW_LINEAR_READ_API_KEY` when that optional property is set.
+`reviewer-settings.json` allows these Linear tools, one by one and only because
+Linear marks each `readOnlyHint: true`: `SearchEntities`, `RetrieveEntities`,
+`DescribeEntityTypes`, `ReadSkillGuide`, `ListIssues`, `QueryIssueActivity`,
+`ExtractImages`, `ViewImage`, `ReadFile` and `ListDocuments`. Every write tool
+(`UpdateIssue`, `PostComment`, `MergePullRequest`, ...) is denied by name; never
+deny `mcp__linear` as a whole, because deny wins over allow. But **the
 key itself is readable by the review session**, so a prompt injection that runs
 code (through a pull request's `build.rs`, say) could use it with `curl` to write
 to Linear as the author. This is an accepted risk. To close it, create a Linear
@@ -835,6 +842,24 @@ vault kv patch secret/nexus/conductor REVIEW_LINEAR_READ_API_KEY=<read-only key>
 and restart the pod after the ExternalSecret's 1h refresh. Conductor's own review
 writes (comments, state moves) are unchanged and run in conductor, not in the
 session.
+
+Linear can rename its tools at any time (it did in December 2026, NEX-381), and
+the session refuses every tool the settings do not name. So conductor compares
+the allowed Linear tools with the server's `tools/list` at startup and every
+hour, with the reviewer's own key (`conductor/src/review/linear_tools.rs`):
+`conductor_review_mcp_tools_problems{problem="missing"|"not_read_only"}`, a
+warning naming each tool, and the alert `ConductorReviewerToolsMissing` after 30
+minutes. A check that fails (10 s timeout) counts
+`conductor_review_mcp_tools_check_failures_total` and leaves the gauge; it never
+stops a review. To fix a rename, update `conductor/deploy/reviewer-settings.json`
+(needs a conductor image release) and `infra/agents/reviewer.md`. Until then the
+reviewer reviews without the issue, and says `Linear issue not read: acceptance
+criteria not checked.` in the review and the verdict.
+
+The settings also deny reading `/data/home`, `/data/state`, `/data/review/identity`,
+`/proc` and the two GitHub App key mounts (`/etc/conductor/github-app`,
+`/etc/conductor/review-app`). For the keys this is a second guard: their mode and
+group already keep uid 1001 out.
 
 **5. Fail closed.** There is no fallback to the author's credentials any more.
 Every failure in `configure_review_identity` logs `review identity NOT ready:

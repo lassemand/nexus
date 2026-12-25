@@ -618,6 +618,20 @@ groups:
             `scripts/conductor reviews list`, the "Reviews" row on the
             Conductor dashboard and the pod logs.
 
+      - alert: ConductorReviewerToolsMissing
+        expr: sum(conductor_review_mcp_tools_problems{job="conductor"}) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The reviewer is allowed {{ $value }} Linear tools that are gone or no longer read-only"
+          description: >-
+            Linear changed the tools of its MCP server, so the reviewer may not
+            be able to read issues and reviews skip the acceptance criteria.
+            Conductor's log names each tool. Update
+            conductor/deploy/reviewer-settings.json (needs a conductor image
+            release) and infra/agents/reviewer.md.
+
       # Slow deadline, polled: the gauge is read every 5 minutes. A revoked
       # credential still reports a valid date; that is a different alert.
       - alert: ConductorClaudeCredentialExpiring

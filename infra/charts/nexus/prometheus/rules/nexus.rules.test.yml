@@ -1503,6 +1503,28 @@ tests:
               summary: "Automatic reviews are failing"
               description: "At least 3 automatic reviews failed in the last 6 hours (no verdict file, an invalid verdict, a timeout or a Linear write that kept failing). Each failure left a Linear comment with its reason; see `scripts/conductor reviews list`, the \"Reviews\" row on the Conductor dashboard and the pod logs."
 
+  - name: ConductorReviewerToolsMissing fires after 30m with a problem and not without one
+    input_series:
+      - series: 'conductor_review_mcp_tools_problems{job="conductor",problem="missing"}'
+        values: '0x60 2x60'
+      - series: 'conductor_review_mcp_tools_problems{job="conductor",problem="not_read_only"}'
+        values: '0x60 1x60'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: ConductorReviewerToolsMissing
+        exp_alerts: []
+      - eval_time: 85m
+        alertname: ConductorReviewerToolsMissing
+        exp_alerts: []
+      - eval_time: 95m
+        alertname: ConductorReviewerToolsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The reviewer is allowed 3 Linear tools that are gone or no longer read-only"
+              description: "Linear changed the tools of its MCP server, so the reviewer may not be able to read issues and reviews skip the acceptance criteria. Conductor's log names each tool. Update conductor/deploy/reviewer-settings.json (needs a conductor image release) and infra/agents/reviewer.md."
+
   - name: ConductorClaudeCredentialExpiring fires after 1h with 6 days left
     input_series:
       - series: 'conductor_claude_credential_expiry_timestamp_seconds{job="conductor",source="oauth_token"}'
