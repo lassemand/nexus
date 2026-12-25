@@ -850,8 +850,8 @@ hour, with the reviewer's own key (`conductor/src/review/linear_tools.rs`):
 `conductor_review_mcp_tools_problems{problem="missing"|"not_read_only"}`, a
 warning naming each tool, and the alert `ConductorReviewerToolsMissing` after 30
 minutes. A check that fails (10 s timeout) counts
-`conductor_review_mcp_tools_check_failures_total` and leaves the gauge; it never
-stops a review. To fix a rename, update `conductor/deploy/reviewer-settings.json`
+`conductor_review_mcp_tools_check_failures_total`, leaves the gauge and is tried
+again after 5 minutes, doubling up to an hour; it never stops a review. To fix a rename, update `conductor/deploy/reviewer-settings.json`
 (needs a conductor image release) and `infra/agents/reviewer.md`. Until then the
 reviewer reviews without the issue, and says `Linear issue not read: acceptance
 criteria not checked.` in the review and the verdict.

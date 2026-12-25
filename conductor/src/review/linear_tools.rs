@@ -24,6 +24,10 @@ pub const DEFAULT_SETTINGS: &str = "/usr/local/share/conductor/reviewer-settings
 /// How often the tools are checked.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// How soon a failed check is tried again; doubled per failure in a row, up to
+/// [`CHECK_INTERVAL`].
+pub const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+
 /// How long one check may take.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -112,16 +116,23 @@ impl LinearToolsCheck {
         Some(Self::new(LINEAR_MCP_URL, key, settings.into()))
     }
 
-    /// Checks now and then every [`CHECK_INTERVAL`], forever.
+    /// Checks now and then every [`CHECK_INTERVAL`], forever; sooner after a
+    /// failed check ([`RETRY_AFTER`]).
     pub async fn run(mut self) {
+        let mut failures = 0;
         loop {
-            self.check_once().await;
-            tokio::time::sleep(CHECK_INTERVAL).await;
+            failures = if self.check_once().await {
+                0
+            } else {
+                failures + 1
+            };
+            tokio::time::sleep(next_check(failures)).await;
         }
     }
 
-    /// One check. A failed one is counted and leaves the gauge as it was.
-    pub async fn check_once(&mut self) {
+    /// One check, and whether it could be made. A failed one is counted and
+    /// leaves the gauge as it was.
+    pub async fn check_once(&mut self) -> bool {
         let found = tokio::time::timeout(self.timeout, self.problems())
             .await
             .unwrap_or(Err(CheckError::Timeout));
@@ -130,7 +141,7 @@ impl LinearToolsCheck {
             Err(e) => {
                 metrics::counter!(FAILURES_COUNTER).increment(1);
                 tracing::info!(error = %e, "cannot check the reviewer's Linear tools");
-                return;
+                return false;
             }
         };
         for problem in Problem::ALL {
@@ -146,6 +157,7 @@ impl LinearToolsCheck {
             );
         }
         self.known = found;
+        true
     }
 
     async fn problems(&self) -> Result<BTreeSet<(String, Problem)>, CheckError> {
@@ -204,6 +216,16 @@ impl LinearToolsCheck {
         Err(CheckError::Answer(format!(
             "the tool list has more than {MAX_PAGES} pages"
         )))
+    }
+}
+
+/// The wait before the next check, after `failures` failed checks in a row.
+fn next_check(failures: u32) -> Duration {
+    match failures {
+        0 => CHECK_INTERVAL,
+        n => RETRY_AFTER
+            .saturating_mul(2u32.saturating_pow(n - 1))
+            .min(CHECK_INTERVAL),
     }
 }
 
@@ -377,7 +399,7 @@ mod tests {
             tool("WriteIt", false)
         ]))
         .await;
-        rig.check.check_once().await;
+        assert!(rig.check.check_once().await);
         assert_eq!(recorded.gauge(Problem::Missing), Some(0.0));
         assert_eq!(recorded.gauge(Problem::NotReadOnly), Some(0.0));
         assert_eq!(recorded.failures(), 0);
@@ -447,7 +469,7 @@ mod tests {
         ];
         for (n, failure) in failures.into_iter().enumerate() {
             rig.answer(failure).await;
-            rig.check.check_once().await;
+            assert!(!rig.check.check_once().await);
             assert_eq!(recorded.failures(), n as u64 + 1);
             assert_eq!(recorded.gauge(Problem::Missing), Some(1.0));
         }
@@ -456,6 +478,13 @@ mod tests {
             n => Err(format!("{n} warnings")),
         });
         assert!(!logs_contain("lin-secret"));
+    }
+
+    #[test]
+    fn a_failed_check_is_tried_again_sooner_and_backs_off() {
+        let minutes = |failures| next_check(failures).as_secs() / 60;
+        assert_eq!([0, 1, 2, 3, 4, 5].map(minutes), [60, 5, 10, 20, 40, 60]);
+        assert_eq!(minutes(u32::MAX), 60);
     }
 
     #[tokio::test]
