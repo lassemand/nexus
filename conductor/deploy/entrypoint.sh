@@ -590,8 +590,8 @@ check_mcp() {
 #              anyone holding it can mint a token with every permission the app
 #              has. It is read from CONDUCTOR_REVIEW_KEY_DIR, which the chart
 #              mounts read-only from the Secret (root:1000, 0440, so not
-#              readable by the reviewer); without that variable it is written
-#              under conductor's own home, mode 0600.
+#              readable by the reviewer); without that variable the identity
+#              is not ready.
 #   home/      the reviewer's HOME, writable by it
 #   cargo/     its own CARGO_HOME; target/ its own CARGO_TARGET_DIR
 #
