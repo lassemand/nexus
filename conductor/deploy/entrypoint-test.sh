@@ -40,6 +40,13 @@ new_sandbox() {
   export CLAUDE_CODE_VERSION="9.9.9-test"
 }
 
+put_key() {
+  mkdir -p "$(dirname "$1")"
+  rm -f "$1"
+  printf '%s\n' "$2" > "$1"
+  chmod 0444 "$1"
+}
+
 # shellcheck source=conductor/deploy/entrypoint.sh
 CONDUCTOR_ENTRYPOINT_LIB=1 . "${HERE}/entrypoint.sh"
 
@@ -139,22 +146,24 @@ printf '== github mode ==\n'
 (
   new_sandbox; init_layout >/dev/null
   export LINEAR_API_KEY=y ANTHROPIC_API_KEY=a
-  export GITHUB_APP_ID=1 GITHUB_APP_INSTALLATION_ID=2 GITHUB_APP_PRIVATE_KEY=pem
+  put_key "${SANDBOX}/keys/private-key.pem" pem
+  export GITHUB_APP_ID=1 GITHUB_APP_INSTALLATION_ID=2 GITHUB_APP_PRIVATE_KEY_PATH="${SANDBOX}/keys/private-key.pem"
   check_env >/dev/null 2>&1 && ok "app credentials alone are accepted" || bad "app credentials alone are accepted"
   check "and infer app mode" "${GITHUB_MODE:-}" "app"
-  unset GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_PRIVATE_KEY
+  unset GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_PRIVATE_KEY_PATH
   rm -rf "$SANDBOX"
 )
 
 (
   new_sandbox; init_layout >/dev/null
   export LINEAR_API_KEY=y ANTHROPIC_API_KEY=a
-  export GITHUB_TOKEN=x GITHUB_APP_ID=1 GITHUB_APP_INSTALLATION_ID=2 GITHUB_APP_PRIVATE_KEY=pem
+  put_key "${SANDBOX}/keys/private-key.pem" pem
+  export GITHUB_TOKEN=x GITHUB_APP_ID=1 GITHUB_APP_INSTALLATION_ID=2 GITHUB_APP_PRIVATE_KEY_PATH="${SANDBOX}/keys/private-key.pem"
   check_env >/dev/null 2>&1
   # Unlike the model credential, there is no cost difference here — the App is
   # simply better, so preferring it silently is safe rather than presumptuous.
   check "the app wins when both are present" "${GITHUB_MODE:-}" "app"
-  unset GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_PRIVATE_KEY
+  unset GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_PRIVATE_KEY_PATH
   rm -rf "$SANDBOX"
 )
 
@@ -193,10 +202,10 @@ printf '== github mode ==\n'
   new_sandbox; init_layout >/dev/null
   GITHUB_MODE=app
   export GITHUB_APP_ID=1 GITHUB_APP_INSTALLATION_ID=2
-  export GITHUB_APP_PRIVATE_KEY="not a private key at all"
+  export GITHUB_APP_PRIVATE_KEY_PATH="${SANDBOX}/keys/private-key.pem"
+  put_key "$GITHUB_APP_PRIVATE_KEY_PATH" "not a private key at all"
   out="$(configure_gh 2>&1)"; rc=$?
   [[ $rc -ne 0 ]] && ok "a malformed private key is rejected" || bad "a malformed private key is rejected" "$out"
-  unset GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID GITHUB_APP_PRIVATE_KEY
   rm -rf "$SANDBOX"
 )
 
@@ -746,8 +755,8 @@ review_sandbox() {
   export CONDUCTOR_AGENT_DIR="${SANDBOX}/agents"
   export REVIEW_GITHUB_APP_ID=42 REVIEW_GITHUB_APP_INSTALLATION_ID=7 LINEAR_API_KEY=lin-key
   export REVIEW_LINEAR_READ_API_KEY=lin-read-key
-  REVIEW_GITHUB_APP_PRIVATE_KEY="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)"
-  export REVIEW_GITHUB_APP_PRIVATE_KEY
+  export CONDUCTOR_REVIEW_KEY_DIR="${SANDBOX}/keys/review-app"
+  put_key "${CONDUCTOR_REVIEW_KEY_DIR}/private-key.pem" "$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)"
   REVIEW_DIR="${SANDBOX}/review/identity"
 }
 
@@ -766,7 +775,7 @@ not_ready_case() {
 
 (
   review_sandbox
-  unset REVIEW_GITHUB_APP_ID REVIEW_GITHUB_APP_INSTALLATION_ID REVIEW_GITHUB_APP_PRIVATE_KEY
+  unset REVIEW_GITHUB_APP_ID REVIEW_GITHUB_APP_INSTALLATION_ID
   not_ready_case "no reviewer app" "REVIEW_GITHUB_APP_ID"
   rm -rf "$SANDBOX"
 )
@@ -813,7 +822,7 @@ not_ready_case() {
 
 (
   review_sandbox
-  export REVIEW_GITHUB_APP_PRIVATE_KEY="not a key"
+  put_key "${CONDUCTOR_REVIEW_KEY_DIR}/private-key.pem" "not a key"
   not_ready_case "a broken key" "not a usable private key"
   rm -rf "$SANDBOX"
 )
@@ -873,8 +882,6 @@ not_ready_case() {
     "$(jq -r '.mcpServers.github | [.command] + .args | join(" ")' "${dir}/mcp.json")" \
     "/usr/local/bin/conductor-review-github-mcp ${dir}/token stdio --toolsets context,repos,pull_requests,issues"
   [[ ! -e "${dir}/private-key.pem" && ! -e "${dir}/app.env" ]] && ok "the identity holds no private key and no app.env" || bad "the identity holds no private key and no app.env"
-  check "the key is conductor's own, 0600" "$(stat -c %a "$CONDUCTOR_REVIEW_APP_KEY_PATH")" "600"
-  check "in a directory only conductor enters" "$(stat -c %a "$(dirname "$CONDUCTOR_REVIEW_APP_KEY_PATH")")" "700"
   [[ -z "$(grep -rl 'PRIVATE KEY' "${SANDBOX}/review" 2>/dev/null)" ]] && ok "no file under the review root holds a key" || bad "no file under the review root holds a key"
   check "the session's token file is written" "$(cat "${dir}/token")" "ghs_stub"
   check "linear in mcp.json prefers the optional read-only key" \
@@ -910,7 +917,7 @@ not_ready_case() {
   STUB_PERMISSIONS='{"contents":"write","pull_requests":"write"}' configure_review_identity >/dev/null 2>&1
   [[ ! -e "${dir}/ready" ]] && grep -q "more than Contents read" "${dir}/not-ready" \
     && ok "a token with contents write is not ready" || bad "a token with contents write is not ready"
-  export REVIEW_GITHUB_APP_PRIVATE_KEY="not a key"
+  put_key "${CONDUCTOR_REVIEW_KEY_DIR}/private-key.pem" "not a key"
   configure_review_identity >/dev/null 2>&1
   [[ ! -e "${dir}/ready" ]] && ok "a broken key is not ready" || bad "a broken key is not ready"
   CONDUCTOR_REVIEW_IDENTITY_DIR="$dir" bash "${HERE}/review-session.sh" true 2>/dev/null \

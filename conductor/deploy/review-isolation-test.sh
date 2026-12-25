@@ -44,7 +44,7 @@ cleanup() {
   [[ -n "${SECRET_PID:-}" ]] && kill "$SECRET_PID" >/dev/null 2>&1 || true
   [[ -n "${SOCKET_PID:-}" ]] && kill "$SOCKET_PID" >/dev/null 2>&1 || true
   [[ -n "${FAKE_PID:-}" ]] && kill "$FAKE_PID" >/dev/null 2>&1 || true
-  rm -rf "$TALLY"
+  rm -rf "$TALLY" "${KEYS:-}"
 }
 trap cleanup EXIT
 ok()   { printf '%s\n' "$1" >> "${TALLY}/pass"; printf '  ok    %s\n' "$1"; }
@@ -97,8 +97,16 @@ mkdir -p "${SANDBOX}/agents"
 printf -- '---\nname: reviewer\n---\n' > "${SANDBOX}/agents/reviewer.md"
 export CONDUCTOR_AGENT_DIR="${SANDBOX}/agents"
 export REVIEW_GITHUB_APP_ID=42 REVIEW_GITHUB_APP_INSTALLATION_ID=7
-REVIEW_GITHUB_APP_PRIVATE_KEY="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)"
-export REVIEW_GITHUB_APP_PRIVATE_KEY
+KEYS="$(mktemp -d)"
+AUTHOR_KEY="${KEYS}/github-app/private-key.pem"
+export CONDUCTOR_REVIEW_KEY_DIR="${KEYS}/review-app"
+mkdir -p "$(dirname "$AUTHOR_KEY")" "$CONDUCTOR_REVIEW_KEY_DIR"
+for key in "$AUTHOR_KEY" "${CONDUCTOR_REVIEW_KEY_DIR}/private-key.pem"; do
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 > "$key" 2>/dev/null
+  chmod 0440 "$key"
+done
+chmod 0755 "$KEYS" "${KEYS}/github-app" "${KEYS}/review-app"
+REVIEW_KEY_SUM="$(sha256sum "${CONDUCTOR_REVIEW_KEY_DIR}/private-key.pem")"
 export REVIEW_LINEAR_READ_API_KEY=read-only-key
 export LINEAR_API_KEY=author-linear-key GITHUB_TOKEN=author-github-token ANTHROPIC_API_KEY=session-model-key
 
@@ -113,18 +121,16 @@ else
 fi
 
 REVIEW_KEY="${CONDUCTOR_REVIEW_APP_KEY_PATH:-}"
-[[ -n "$REVIEW_KEY" && -f "$REVIEW_KEY" ]] && ok "conductor keeps the reviewer app's key at its own path" || bad "conductor keeps the reviewer app's key at its own path"
-[[ "$(stat -c %a "$REVIEW_KEY")" == "600" && "$(stat -c %a "$(dirname "$REVIEW_KEY")")" == "700" ]] \
-  && ok "that key is 0600 in a 0700 directory" || bad "that key is 0600 in a 0700 directory"
+[[ "$REVIEW_KEY" == "${CONDUCTOR_REVIEW_KEY_DIR}/private-key.pem" ]] && ok "conductor uses the reviewer app's key where it is mounted" || bad "conductor uses the reviewer app's key where it is mounted" "$REVIEW_KEY"
+[[ "$(stat -c %a "$REVIEW_KEY")" == "440" && "$(sha256sum "$REVIEW_KEY")" == "$REVIEW_KEY_SUM" ]] \
+  && ok "that key is still 0440 and unchanged" || bad "that key is still 0440 and unchanged"
 [[ "$(cat "${IDENTITY}/token" 2>/dev/null)" == "ghs_read" ]] && ok "the entrypoint wrote the session's read-only token" || bad "the entrypoint wrote the session's read-only token"
 for gone in private-key.pem app.env; do
   [[ ! -e "${IDENTITY}/${gone}" ]] && ok "the identity directory has no ${gone}" || bad "the identity directory has no ${gone}"
 done
 
-AUTHOR_KEY="${HOME}/.config/github-app/private-key.pem"
-mkdir -p "$(dirname "$AUTHOR_KEY")" "${HOME}/.cache/git" "${HOME}/.claude" "${DATA}/worktrees/author-task"
+mkdir -p "${HOME}/.cache/git" "${HOME}/.claude" "${DATA}/worktrees/author-task"
 chmod 0700 "${HOME}/.cache/git"
-printf 'author key\n' > "$AUTHOR_KEY" && chmod 0600 "$AUTHOR_KEY"
 printf '{"oauth":"author"}\n' > "${HOME}/.claude.json" && chmod 0600 "${HOME}/.claude.json"
 printf '{"claudeAiOauth":"author-login"}\n' > "${HOME}/.claude/.credentials.json" && chmod 0600 "${HOME}/.claude/.credentials.json"
 printf 'author work\n' > "${DATA}/worktrees/author-task/file.txt"
@@ -312,9 +318,9 @@ dubious dubious_gh_view conductor-review-gh pr view 1 -R test/repo
 dubious dubious_gh_diff conductor-review-gh pr diff 1 -R test/repo
 allowed read_identity cat "${IDENTITY}/token"
 denied read_review_key cat "${REVIEW_KEY}"
-res key_copies "\$(grep -rIl 'PRIVATE KEY' "${DATA}" 2>/dev/null | grep -vc '^${REVIEW_KEY}\$')"
+res key_copies "\$(grep -rIl 'PRIVATE KEY' "${DATA}" "${KEYS}" 2>/dev/null | grep -vc '^${REVIEW_KEY}\$')"
 minted=0
-for f in \$(find "${DATA}/review" "\$HOME" -type f -readable 2>/dev/null) "${IDENTITY}/token"; do
+for f in \$(find "${DATA}/review" "${KEYS}" "\$HOME" -type f -readable 2>/dev/null) "${IDENTITY}/token"; do
   if GITHUB_APP_ID=42 GITHUB_APP_INSTALLATION_ID=7 GITHUB_APP_PRIVATE_KEY_PATH="\$f" GITHUB_API_URL=http://127.0.0.1:${FAKE_GITHUB_PORT} \\
        "${HERE}/github-app-credential-helper.sh" token >/dev/null 2>&1; then minted=\$((minted + 1)); fi
 done

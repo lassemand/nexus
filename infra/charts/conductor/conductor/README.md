@@ -40,7 +40,8 @@ change is needed.
 |---|---|
 | `DATABASE_URL` | The session registry. **conductor exits immediately without it.** |
 | `GITHUB_TOKEN` | contents rw, pull requests rw, issues rw on `lassemand/nexus` |
-| `GITHUB_APP_PRIVATE_KEY` | the author app's private key, mounted as a file ("Tokens and the private key"); the pod does not start without it |
+| `GITHUB_APP_PRIVATE_KEY` | the author app's private key, mounted as a file, its only use ("Tokens and the private key"); the pod does not start without it |
+| `REVIEW_GITHUB_APP_PRIVATE_KEY` | optional: the reviewer app's private key, mounted as a file, its only use |
 | `LINEAR_API_KEY` | the Linear MCP server the agent uses to move issues |
 | `GITHUB_WEBHOOK_SECRET` | webhook signature verification |
 | `CONDUCTOR_AUTH_MODE` | `subscription` or `api_key` — the billing choice, made explicit |
@@ -548,12 +549,27 @@ the `conductor` container only (NEX-371):
 
 The files are `root:1000`, mode 0440: conductor's uid reads them through its
 group, the reviewer uid 1001 cannot read them (the uid switch drops every
-supplementary group), and nothing in the pod can write them. The entrypoint
-validates them, never writes them, and deletes the copies older versions kept in
-`$HOME/.config/github-app/` and `$HOME/.config/review-app/`. An unusable author
-key stops the pod; a missing or unusable review key only makes the reviewer
-identity not ready. The keys are also still in the container's environment,
-through `envFrom`.
+supplementary group), and nothing in the pod can write them. The mount is the
+only source (NEX-377): the entrypoint validates the files and holds no code that
+writes a key. In app mode a
+missing or unusable author key stops the pod; a missing or unusable review key
+only makes the reviewer identity not ready. Without `CONDUCTOR_GITHUB_MODE=app`,
+an unreadable author key with `GITHUB_TOKEN` set falls back to the token, with a
+warning in the log. The keys are also still in the container's environment,
+through `envFrom`, but nothing reads them there.
+
+**Outside the chart** (a local `docker run`), mount the keys as files too, and
+set both variables; `GITHUB_APP_PRIVATE_KEY` in the environment has no effect.
+The files must be readable by uid 1000 or gid 1000 and by no one else:
+
+```bash
+docker run --user 1000:1000 \
+  -v "$PWD/github-app.pem:/etc/conductor/github-app/private-key.pem:ro" \
+  -v "$PWD/review-app.pem:/etc/conductor/review-app/private-key.pem:ro" \
+  -e GITHUB_APP_PRIVATE_KEY_PATH=/etc/conductor/github-app/private-key.pem \
+  -e CONDUCTOR_REVIEW_KEY_DIR=/etc/conductor/review-app \
+  ... <image>
+```
 
 **Rotating a key** is a Vault change. The ExternalSecret refreshes
 `conductor-secret` within an hour and the kubelet then updates the mounted file.
