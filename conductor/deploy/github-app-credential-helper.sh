@@ -29,7 +29,7 @@ set -euo pipefail
 
 APP_ID="${GITHUB_APP_ID:-}"
 INSTALLATION_ID="${GITHUB_APP_INSTALLATION_ID:-}"
-KEY_PATH="${GITHUB_APP_PRIVATE_KEY_PATH:-$HOME/.config/github-app/private-key.pem}"
+KEY_PATH="${GITHUB_APP_PRIVATE_KEY_PATH:-}"
 API="${GITHUB_API_URL:-https://api.github.com}"
 
 # `token` mints an installation token and prints GitHub's whole answer
@@ -67,6 +67,10 @@ for required in APP_ID INSTALLATION_ID; do
     exit 1
   fi
 done
+if [[ -z "$KEY_PATH" ]]; then
+  echo "github-app-credential-helper: GITHUB_APP_PRIVATE_KEY_PATH is not set" >&2
+  exit 1
+fi
 if [[ ! -r "$KEY_PATH" ]]; then
   echo "github-app-credential-helper: cannot read ${KEY_PATH}" >&2
   exit 1
