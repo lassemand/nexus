@@ -147,16 +147,25 @@ staleness alert. Dashboard `Chronicle Jobs`; alerts group `nexus.chronicle-jobs`
 `ChronicleJobPartialFailure`, `NordicMarParseErrors`. `ChronicleJobFailed` (Kubernetes Job failed)
 is kept next to `NexusJobLastRunFailed`: only the former sees a job that died before it could push.
 
-### nordic-live: WebSocket keepalive
+### nordic-live: WebSocket connections
 
-The pings on MFN's WebSocket (NEX-376, `chronicle_lib::nordic::live`). Reconnects by reason are
-`nordic_live_reconnects_total{reason="server_close_3000|error|timeout|other"}`.
+The connections to MFN's WebSocket (`chronicle_lib::nordic::live`): the rotation (NEX-379) and the pings
+(NEX-376). See `docs/guides/nordic-companies.md`, "Connection rotation".
 
 | Metric | Meaning |
 |---|---|
+| `nordic_live_connected` | Open connections: 0, 1, or 2 while the next one replaces the current one |
+| `nordic_live_rotations_total{outcome}` | `handed_over`: the next connection was up before the current one ended (about 320 a day). `open_failed`: a rotation's connect attempt failed or timed out (10 s); it is retried while the current connection is up |
+| `nordic_live_uncovered_seconds_total` | Seconds without any open connection, added when a connection comes up again; the time before the first connection after startup is not counted. Exported as a gauge, because the `metrics` crate's counters hold whole numbers and a gap is usually a fraction of a second; it only grows, so use `increase()` as on a counter |
+| `nordic_live_reconnects_total{reason}` | Ended connections and failed connects. `rotated`: ended after its replacement was up, expected. `error`, `timeout`, `other`: a real loss, or a connect that failed while no connection was open. `server_close_3000`: MFN asked for a reconnect |
+| `nordic_live_duplicate_items_total{path}` | Items of registered companies dropped because their news id was seen before, read from the `socket` (normally the second copy in a rotation's overlap) or by the `catch_up` |
 | `nordic_live_pings_sent_total` | Pings sent |
-| `nordic_live_pong_timeouts_total` | Connections dropped because a ping had no pong within 2 intervals; also counted as a `timeout` reconnect |
+| `nordic_live_pong_timeouts_total` | Connections dropped because a ping had no pong within 2 intervals; also counted as a `timeout` reconnect (`rotated` if its replacement was up) |
 | `nordic_live_pong_seconds` | Time from a ping to its pong (buckets 10 ms to 60 s) |
+
+Alerts (group `nexus.nordic-live`): `NordicLiveDisconnected` (`nordic_live_connected == 0` for 10 minutes) and
+`NordicLiveSocketGaps` (in one hour, more than 5 uncovered seconds or more than 6 reconnects with a reason other than
+`rotated`).
 
 ### nordic-live: Finnish and Danish insider transactions
 

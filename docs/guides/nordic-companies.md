@@ -747,8 +747,8 @@ When `KAFKA_BROKERS` is set (it comes from `chronicle-secret`), every new report
 `special.events` within seconds, as the same `SpecialEvent` the poll builds (`events::release_event`, keyed
 `ticker:exchange_mic`), so it leaves "Upcoming reports" straight away. This does not depend on Slack. signal stores an MFN
 item once per `(source, source_id)`, so the poll sending it again later changes nothing; the `nordic-reports` poll stays the
-fallback and covers anything missed while the socket is down (the stream has no replay, and the server closes it every
-300 s with code 3000, which is a fast reconnect). Calendar notices are not published. Its only database write is
+fallback and covers anything missed while the socket is down (the stream has no replay; see *Connection rotation* for how
+a gap is avoided). Calendar notices are not published. Its only database write is
 the Slack claim row in `slack_report_posts`.
 
 ### Company announcements in real time
@@ -776,10 +776,35 @@ socket reader ──► parse + classify ──► Emitter::offer (bounded queue
   `NordicLiveEmitLosingEvents` (any dropped or failed in 15 minutes, for 5). Dropped and failed events are recovered by the
   poll.
 
-### Catch-up after every (re)connect
+### Connection rotation
 
-The WebSocket has no replay, and the server closes it every 300 s, so items published while it is down are never sent.
-After **every** successful connect (the first after startup and each reconnect) a catch-up task reads MFN's HTTP feed of
+MFN is behind Google Cloud's HTTP(S) load balancer, whose backend timeout is the maximum lifetime of a WebSocket: every
+connection is reset **300 s** after it was opened, with or without traffic, and nothing sent on it changes that. The stream
+has no replay, so nordic-live opens the next connection before the current one is cut (NEX-379), and normally at least one is
+always open:
+
+- At `MFN_ROTATE_AFTER` (default `270s`, counted from the upgrade) the next connection is opened, with a 10 s timeout, while
+  the current one keeps reading. Once it is up, both feed the same path; `SeenSet` drops the second copy of an item
+  (`nordic_live_duplicate_items_total{path="socket"}`).
+- The old connection is closed `MFN_ROTATE_OVERLAP` (default `20s`) after the new one is up, unless the load balancer cut it
+  before. It is never closed before the new one is up, and never more than 2 are open.
+- If the new connection cannot be opened, the old one is kept and the attempt repeated with the reconnect backoff. If the new
+  one is lost during the overlap, the old one is kept past the overlap and replaced again.
+- Only when the last open connection ends is there a gap: `MFN connection lost, backing off` (`warn`), reconnect, catch-up.
+  Its length goes to `nordic_live_uncovered_seconds_total`; alert `NordicLiveSocketGaps`.
+- When 3 connections in a row end before `MFN_ROTATE_AFTER` at about the same age (within 10 s, no 3000 close), one `warn`
+  gives that age: MFN's limit became shorter, so lower `MFN_ROTATE_AFTER`. It is never adjusted automatically.
+
+| Setting | Default | Valid (checked at startup) |
+|---|---|---|
+| `MFN_ROTATE_AFTER` | `270s` | `60s` to `280s`, and above `MFN_PING_INTERVAL` |
+| `MFN_ROTATE_OVERLAP` | `20s` | `1s` to `60s` |
+
+### Catch-up after a gap
+
+The WebSocket has no replay, so items published while no connection is open are never sent.
+After every connect that follows a gap (the first after startup, and a reconnect when no other connection was open; not a
+rotation, which leaves none) a catch-up task reads MFN's HTTP feed of
 the same stream, `MFN_FEED_URL` (default `https://mfn.se/all/s/nordic.json`, newest first, `next_url` paging), and closes
 the gap within seconds. The socket never waits for it.
 
@@ -788,7 +813,7 @@ the gap within seconds. The socket never waits for it.
   no row it starts 15 minutes back.
 - **How far:** pages are read until one reaches items older than `watermark - 2 min`, at most 50 pages and never beyond
   24 h (both logged at `warn`; the 22:00 poll covers the rest). Each page has a 10 s timeout and is retried 3 times with
-  backoff (`backon`); if it still fails the run is abandoned until the next reconnect.
+  backoff (`backon`); if it still fails the run is abandoned until the next connect after a gap.
 - **One at a time:** connects that arrive together cause one run; a connect during a run causes a single follow-up run.
 - **Same path:** the items, oldest first, go through exactly the code of a socket item (`Companies::find`, `SeenSet`,
   classification, emission to `special.events`, Slack), so an item the socket delivered is skipped and a company's events
@@ -812,14 +837,14 @@ kubectl --context orbstack -n chronicle logs deploy/nordic-live -f
 - Every 10 minutes: `nordic-live: N items seen, M relevant`. Registered companies are reloaded every 10 minutes.
 - `already ingested by poll`: the item is already in signal's `special_events` (`source = 'mfn'`, `source_id` = the MFN
   news id), checked through `SIGNAL_DATABASE_URL` (read-only). If that lookup fails, the item is logged anyway.
-- Keepalive (NEX-376): the connection is reset after 120 s without traffic, so nordic-live sends a WebSocket ping every
+- Keepalive (NEX-376), per connection: a connection is reset after 120 s without traffic, so nordic-live sends a WebSocket ping every
   `MFN_PING_INTERVAL` (default `30s`; above 0 and below `120s`, checked at startup), the first one interval after
   connecting. A ping that cannot be sent within 5 s ends the session (`reason="error"`). A ping with no pong within 2
   intervals (60 s by default) ends it too (`reason="timeout"`, a `warn` with the time since the last pong,
   `nordic_live_pong_timeouts_total`). 15 minutes without any frame is the second guard.
-- Reconnects: close code 3000 at once (debug log); anything else, an unexpected reset included, is a `warn` and backs off
+- Reconnects when no other connection is open: close code 3000 at once (debug log); anything else, an unexpected reset included, is a `warn` and backs off
   10 ms doubling to 15 s, each wait jittered to 1-2x (so under 30 s; reset after 60 s up).
-- Env: `MFN_WS_URL`, `MFN_PING_INTERVAL`, `DATABASE_URL`, `SIGNAL_DATABASE_URL` (optional), `SLACK_BOT_TOKEN`, `SLACK_CHANNEL` and `SLACK_ANNOUNCEMENTS_CHANNEL` (optional, see
+- Env: `MFN_WS_URL`, `MFN_PING_INTERVAL` (chart `nordicLive.pingInterval`), `MFN_ROTATE_AFTER`, `MFN_ROTATE_OVERLAP`, `DATABASE_URL`, `SIGNAL_DATABASE_URL` (optional), `SLACK_BOT_TOKEN`, `SLACK_CHANNEL` and `SLACK_ANNOUNCEMENTS_CHANNEL` (optional, see
   below), `SLACK_API_URL`, `METRICS_PORT` (9464), `RUST_LOG`, `LOG_FORMAT` (`json` default or `text`).
 
 ### Inderes newsrooms (non-regulatory press releases)

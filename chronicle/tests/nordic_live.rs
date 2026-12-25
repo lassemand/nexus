@@ -8,13 +8,16 @@ use chronicle_lib::nordic::live::{
     describe_metrics, handle_message, Companies, ConnEvent, Disposition, Listener, Received,
     Registered, SeenSet, SignalDb,
 };
+use chronicle_lib::nordic::live_catchup::run_coordinator;
 use chrono::Utc;
 use common::TestDb;
 use futures_util::{SinkExt, StreamExt};
 use metrics_exporter_prometheus::PrometheusBuilder;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
@@ -166,8 +169,11 @@ async fn code_3000_reconnects_at_once_and_other_closes_back_off() {
     assert_eq!(next_text(&mut run).await, "C");
 
     let mut events = vec![];
-    for _ in 0..5 {
-        events.push(next_event(&mut run).await);
+    while events.len() < 5 {
+        match next_event(&mut run).await {
+            ConnEvent::Uncovered(gap) => assert!(gap < Duration::from_secs(1), "{gap:?}"),
+            event => events.push(event),
+        }
     }
     assert_eq!(events[0], ConnEvent::Connected);
     assert_eq!(events[1], ConnEvent::FastReconnect); // 3000: no delay at all
@@ -300,6 +306,387 @@ async fn answered_pings_keep_a_silent_connection_open() {
         "{metrics}"
     );
     run.handle.abort();
+}
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+/// A server like MFN's: every open connection gets every published text, and
+/// each connection ends without a close frame at its age limit. The n-th
+/// connection also sends `new-n` when it opens and `old-n` when the next one
+/// opens, on that connection only.
+struct Feed {
+    url: String,
+    publish: broadcast::Sender<String>,
+    /// While set, a connecting client is dropped before the upgrade.
+    refuse: Arc<AtomicBool>,
+    /// Most connections open at the same time.
+    most_open: Arc<AtomicUsize>,
+    /// The connections the client ended with a close frame.
+    closed_by_client: Arc<Mutex<Vec<usize>>>,
+}
+
+async fn feed(age_limit: impl Fn(usize) -> Option<Duration> + Send + 'static) -> Feed {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (publish, _) = broadcast::channel(1024);
+    let feed = Feed {
+        url,
+        publish: publish.clone(),
+        refuse: Arc::default(),
+        most_open: Arc::default(),
+        closed_by_client: Arc::default(),
+    };
+    let refuse = feed.refuse.clone();
+    let most_open = feed.most_open.clone();
+    let closed = feed.closed_by_client.clone();
+    tokio::spawn(async move {
+        let open = Arc::new(AtomicUsize::new(0));
+        let (opened, _) = watch::channel(0);
+        let mut n = 0;
+        while let Ok((stream, _)) = listener.accept().await {
+            if refuse.load(Ordering::SeqCst) {
+                continue;
+            }
+            let limit = age_limit(n).unwrap_or(ms(60_000));
+            let mut texts = publish.subscribe();
+            let mut newest = opened.subscribe();
+            let (opened, closed, open, most_open) = (
+                opened.clone(),
+                closed.clone(),
+                open.clone(),
+                most_open.clone(),
+            );
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                most_open.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                let cut = tokio::time::sleep(limit);
+                tokio::pin!(cut);
+                ws.send(Message::Text(format!("new-{n}"))).await.unwrap();
+                opened.send_replace(n);
+                let mut said_old = false;
+                loop {
+                    let text = tokio::select! {
+                        _ = &mut cut => break,
+                        text = texts.recv() => text.unwrap(),
+                        _ = newest.wait_for(|newest| *newest > n), if !said_old => {
+                            said_old = true;
+                            format!("old-{n}")
+                        }
+                        frame = ws.next() => match frame {
+                            Some(Ok(Message::Close(_))) => {
+                                closed.lock().unwrap().push(n);
+                                break;
+                            }
+                            Some(Ok(_)) => continue,
+                            _ => break,
+                        }
+                    };
+                    if ws.send(Message::Text(text)).await.is_err() {
+                        break;
+                    }
+                }
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+            n += 1;
+        }
+    });
+    feed
+}
+
+fn start_rotating(url: &str, rotate_after: Duration, overlap: Duration, capacity: usize) -> Run {
+    let (tx, messages) = mpsc::channel(capacity);
+    let (etx, events) = mpsc::unbounded_channel();
+    let mut listener = Listener::new(url, "nordic-live-test");
+    listener.rotate_after = rotate_after;
+    listener.rotate_overlap = overlap;
+    listener.events = Some(etx);
+    let handle = tokio::spawn(async move { listener.run(tx).await });
+    Run {
+        messages,
+        events,
+        handle,
+    }
+}
+
+/// Publishes a numbered text every 10 ms over at least three rotations and
+/// checks that there was no gap and that every text arrived.
+async fn rotates_without_a_gap(feed: &Feed, rotate_after: Duration, overlap: Duration) {
+    let mut run = start_rotating(&feed.url, rotate_after, overlap, 4096);
+    assert_eq!(next_event(&mut run).await, ConnEvent::Connected);
+    let mut published = vec![];
+    let mut rotations = 0;
+    while rotations < 4 {
+        let text = published.len().to_string();
+        feed.publish.send(text.clone()).unwrap();
+        published.push(text);
+        tokio::time::sleep(ms(10)).await;
+        while let Ok(event) = run.events.try_recv() {
+            assert_eq!(event, ConnEvent::Rotated);
+            published.push(format!("new-{rotations}"));
+            published.push(format!("old-{rotations}"));
+            rotations += 1;
+        }
+        assert!(published.len() < 1000, "only {rotations} rotations");
+    }
+    let mut missing: std::collections::HashSet<_> = published.into_iter().collect();
+    while !missing.is_empty() {
+        let text = tokio::time::timeout(ms(2000), run.messages.recv()).await;
+        let Ok(Some(received)) = text else {
+            panic!("never arrived: {missing:?}");
+        };
+        missing.remove(&received.text);
+    }
+    run.handle.abort();
+}
+
+#[tokio::test]
+async fn a_rotation_before_the_cut_leaves_no_gap() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    describe_metrics();
+    let feed = feed(|_| Some(ms(600))).await;
+    rotates_without_a_gap(&feed, ms(300), ms(100)).await;
+
+    assert!(feed
+        .closed_by_client
+        .lock()
+        .unwrap()
+        .starts_with(&[0, 1, 2]));
+    let metrics = handle.render();
+    for line in [
+        "nordic_live_rotations_total{outcome=\"open_failed\"} 0\n",
+        "nordic_live_reconnects_total{reason=\"error\"} 0\n",
+        "nordic_live_uncovered_seconds_total 0\n",
+    ] {
+        assert!(metrics.contains(line), "{line}{metrics}");
+    }
+    for line in [
+        "nordic_live_rotations_total{outcome=\"handed_over\"} 0\n",
+        "nordic_live_reconnects_total{reason=\"rotated\"} 0\n",
+    ] {
+        assert!(!metrics.contains(line), "{line}{metrics}");
+    }
+}
+
+#[tokio::test]
+async fn an_overlap_ended_by_the_cut_leaves_no_gap_and_no_third_connection() {
+    let feed = feed(|_| Some(ms(600))).await;
+    rotates_without_a_gap(&feed, ms(200), ms(5000)).await;
+    assert_eq!(feed.most_open.load(Ordering::SeqCst), 2);
+    assert!(feed.closed_by_client.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_item_on_both_connections_is_published_once() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    describe_metrics();
+    let feed = feed(|_| None).await;
+    let mut run = start_rotating(&feed.url, ms(200), ms(5000), 16);
+    assert_eq!(next_event(&mut run).await, ConnEvent::Connected);
+    assert_eq!(next_event(&mut run).await, ConnEvent::Rotated);
+    feed.publish.send(GOMSPACE.to_string()).unwrap();
+
+    let companies = Companies::new(vec![Registered {
+        ticker: "GOMX".into(),
+        exchange_mic: "FNSE".into(),
+        mfn_slug: "gomspace-group".into(),
+        name: None,
+    }]);
+    let mut seen = SeenSet::new(10);
+    let mut published = 0;
+    let mut copies = 0;
+    while copies < 2 {
+        let text = next_text(&mut run).await;
+        if text != GOMSPACE {
+            continue;
+        }
+        copies += 1;
+        let (_, out) = handle_message(&text, Utc::now(), &companies, &mut seen, None).await;
+        published += out.len();
+    }
+    assert_eq!(published, 1);
+    let metrics = handle.render();
+    for line in [
+        "nordic_live_duplicate_items_total{path=\"socket\"} 1\n",
+        "nordic_live_duplicate_items_total{path=\"catch_up\"} 0\n",
+    ] {
+        assert!(metrics.contains(line), "{line}{metrics}");
+    }
+    run.handle.abort();
+}
+
+#[tokio::test]
+async fn a_failed_rotation_keeps_the_old_connection_until_it_is_cut() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    describe_metrics();
+    let feed = feed(|n| (n == 0).then_some(ms(600))).await;
+    let mut run = start_rotating(&feed.url, ms(200), ms(100), 16);
+    let (to_coordinator, coordinator_events) = mpsc::unbounded_channel();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counted = runs.clone();
+    let coordinator = tokio::spawn(run_coordinator(coordinator_events, move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(())
+    }));
+
+    let first = next_event(&mut run).await;
+    assert_eq!(first, ConnEvent::Connected);
+    to_coordinator.send(first).unwrap();
+    let connected = tokio::time::Instant::now();
+    feed.refuse.store(true, Ordering::SeqCst);
+    let lost = next_event(&mut run).await;
+    assert!(matches!(lost, ConnEvent::Backoff { .. }), "{lost:?}");
+    assert!(connected.elapsed() >= ms(500), "{:?}", connected.elapsed());
+    to_coordinator.send(lost).unwrap();
+    tokio::time::sleep(ms(50)).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    feed.refuse.store(false, Ordering::SeqCst);
+
+    loop {
+        let event = next_event(&mut run).await;
+        to_coordinator.send(event.clone()).unwrap();
+        match event {
+            ConnEvent::Backoff { .. } => {}
+            ConnEvent::Connected => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    let ConnEvent::Uncovered(gap) = next_event(&mut run).await else {
+        panic!("expected the length of the gap");
+    };
+    assert!(gap >= ms(50) && gap < ms(3000), "{gap:?}");
+    drop(to_coordinator);
+    coordinator.await.unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+    let metrics = handle.render();
+    for line in [
+        "nordic_live_rotations_total{outcome=\"open_failed\"} 0\n",
+        "nordic_live_uncovered_seconds_total 0\n",
+    ] {
+        assert!(!metrics.contains(line), "{line}{metrics}");
+    }
+    run.handle.abort();
+}
+
+#[tokio::test]
+async fn the_old_connection_is_kept_when_the_new_one_is_lost() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    describe_metrics();
+    let feed = feed(|n| (n == 1).then_some(ms(30))).await;
+    let mut run = start_rotating(&feed.url, ms(300), ms(100), 16);
+    assert_eq!(next_event(&mut run).await, ConnEvent::Connected);
+    assert_eq!(next_event(&mut run).await, ConnEvent::Rotated);
+    assert!(feed.closed_by_client.lock().unwrap().is_empty());
+    assert_eq!(next_event(&mut run).await, ConnEvent::Rotated);
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(*feed.closed_by_client.lock().unwrap(), [0]);
+
+    let metrics = handle.render();
+    for line in [
+        "nordic_live_reconnects_total{reason=\"error\"} 1\n",
+        "nordic_live_reconnects_total{reason=\"rotated\"} 1\n",
+        "nordic_live_uncovered_seconds_total 0\n",
+        "nordic_live_connected 1\n",
+    ] {
+        assert!(metrics.contains(line), "{line}{metrics}");
+    }
+    run.handle.abort();
+}
+
+#[tokio::test]
+async fn new_connections_closed_with_3000_in_the_overlap_back_off() {
+    let mut scripts = vec![Script::Silent];
+    scripts.resize(
+        200,
+        Script::SendThenClose {
+            text: "bye",
+            code: 3000,
+        },
+    );
+    let url = serve(scripts).await;
+    let mut run = start_rotating(&url, ms(100), ms(5000), 1024);
+    assert_eq!(next_event(&mut run).await, ConnEvent::Connected);
+    tokio::time::sleep(ms(500)).await;
+    let mut attempts = 0;
+    while let Ok(event) = run.events.try_recv() {
+        assert_eq!(event, ConnEvent::Rotated);
+        attempts += 1;
+    }
+    assert!((2..10).contains(&attempts), "{attempts} attempts");
+    run.handle.abort();
+}
+
+#[tokio::test]
+async fn a_message_waiting_for_room_survives_the_end_of_the_overlap() {
+    let feed = feed(|_| None).await;
+    let mut run = start_rotating(&feed.url, ms(200), ms(50), 1);
+    assert_eq!(next_event(&mut run).await, ConnEvent::Connected);
+    feed.publish.send("waiting".to_string()).unwrap();
+    assert_eq!(next_event(&mut run).await, ConnEvent::Rotated);
+    tokio::time::sleep(ms(150)).await;
+    let mut texts = vec![];
+    while texts.len() < 4 {
+        texts.push(next_text(&mut run).await);
+    }
+    texts.sort();
+    assert_eq!(texts, ["new-0", "new-1", "old-0", "waiting"]);
+    run.handle.abort();
+}
+
+#[derive(Clone, Default)]
+struct LogLines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogLines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn cuts_at_the_same_early_age_are_logged_once() {
+    let lines = LogLines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let feed = feed(|_| Some(ms(50))).await;
+    let mut run = start_rotating(&feed.url, ms(400), ms(100), 64);
+    let mut cuts = 0;
+    while cuts < 6 {
+        if matches!(next_event(&mut run).await, ConnEvent::Backoff { .. }) {
+            cuts += 1;
+        }
+    }
+    run.handle.abort();
+    let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    let early: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains("MFN_ROTATE_AFTER"))
+        .collect();
+    assert_eq!(early.len(), 1, "{log}");
+    assert!(
+        early[0].contains("WARN") && early[0].contains("age="),
+        "{log}"
+    );
 }
 
 #[tokio::test]

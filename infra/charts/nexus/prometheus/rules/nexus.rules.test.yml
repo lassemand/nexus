@@ -785,15 +785,73 @@ tests:
               job: nordic-live
             exp_annotations:
               summary: "nordic-live has been disconnected from MFN for 10 minutes"
-              description: "The MFN WebSocket has no replay, so live releases are being missed. The 22:00 nordic-reports poll is the fallback. See the Nordic Live dashboard and the nordic-live pod logs."
+              description: "No MFN WebSocket connection is open; normally 1 is, and 2 during a rotation. The socket has no replay, so releases published now arrive only through the catch-up after the next connect, or the 22:00 nordic-reports poll. See the Nordic Live dashboard and the nordic-live pod logs."
 
-  - name: NordicLiveDisconnected is silent across the normal 300 s reconnect
+  - name: NordicLiveDisconnected is silent across short gaps
     input_series:
       - series: 'nordic_live_connected{job="nordic-live"}'
         values: '1 1 1 0 1 1 1 1 0 1 1 1 1 1 0 1 1 1 1 1 1 1 1 1'
     alert_rule_test:
       - eval_time: 20m
         alertname: NordicLiveDisconnected
+        exp_alerts: []
+
+  # ── NordicLiveSocketGaps: >5 s uncovered or >6 real losses in 1h ──────────
+  - name: NordicLiveSocketGaps fires on uncovered time
+    input_series:
+      - series: 'nordic_live_uncovered_seconds_total{job="nordic-live"}'
+        values: '0+0x60 8+0x90'
+      - series: 'nordic_live_reconnects_total{job="nordic-live",reason="error"}'
+        values: '0+0x60 1+0x90'
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: NordicLiveSocketGaps
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: NordicLiveSocketGaps
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: nordic-live
+            exp_annotations: &socket_gaps
+              summary: "nordic-live loses its MFN connection instead of rotating it"
+              description: "In the last hour nordic-live had no MFN connection for more than 5 seconds, or lost more than 6 connections outside a rotation. Releases published in a gap arrive seconds later, through the catch-up. If the pod logs say MFN ends connections before MFN_ROTATE_AFTER, lower that setting. See the Nordic Live dashboard."
+      - eval_time: 130m
+        alertname: NordicLiveSocketGaps
+        exp_alerts: []
+
+  - name: NordicLiveSocketGaps fires on real losses, summed over reasons
+    input_series:
+      - series: 'nordic_live_uncovered_seconds_total{job="nordic-live"}'
+        values: '0+0.02x120'
+      - series: 'nordic_live_reconnects_total{job="nordic-live",reason="error"}'
+        values: '0+0.1x120'
+      - series: 'nordic_live_reconnects_total{job="nordic-live",reason="timeout"}'
+        values: '0+0.1x120'
+      - series: 'nordic_live_reconnects_total{job="nordic-live",reason="rotated"}'
+        values: '0+0.2x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: NordicLiveSocketGaps
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations: *socket_gaps
+
+  - name: NordicLiveSocketGaps is quiet on 320 rotations a day
+    input_series:
+      - series: 'nordic_live_uncovered_seconds_total{job="nordic-live"}'
+        values: '0+0x1440'
+      - series: 'nordic_live_reconnects_total{job="nordic-live",reason="error"}'
+        values: '0+0x1440'
+      - series: 'nordic_live_reconnects_total{job="nordic-live",reason="rotated"}'
+        values: '0+0.2222x1440'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: NordicLiveSocketGaps
+        exp_alerts: []
+      - eval_time: 24h
+        alertname: NordicLiveSocketGaps
         exp_alerts: []
 
   # ── NordicLiveEmitLosingEvents: any dropped/failed in 15m, for 5m ─────────
