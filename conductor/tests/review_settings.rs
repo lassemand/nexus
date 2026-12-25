@@ -212,42 +212,6 @@ const LINEAR_READ_TOOLS: &[&str] = &[
     "ListDocuments",
 ];
 
-/// Linear tools that must be denied by name.
-const LINEAR_WRITE_TOOLS: &[&str] = &[
-    "UpdateIssue",
-    "BulkUpdateIssue",
-    "CreateIssue",
-    "DeleteIssue",
-    "PostComment",
-    "EditComment",
-    "DeleteComment",
-    "ResolveComment",
-    "UpdateAttachment",
-    "DeleteAttachment",
-    "CreateAttachmentFromUpload",
-    "PrepareFileUpload",
-    "CreateFile",
-    "CreateDocument",
-    "UpdateDocument",
-    "DeleteDocument",
-    "SubmitPullRequestReview",
-    "UpdatePullRequest",
-    "MergePullRequest",
-    "EnablePullRequestAutoMerge",
-    "EditPullRequestComment",
-    "DeletePullRequestComment",
-    "RetryPullRequestCheck",
-    "RerunPullRequestReview",
-    "UpdatePullRequestReviewFinding",
-    "PromptCodingSession",
-    "StopCodingSession",
-    "RunAutomation",
-    "CreateAutomation",
-    "UpdateAutomation",
-    "EditAutomation",
-    "DeleteAutomation",
-];
-
 /// Whether `name` has the shape of a Linear tool name: two or more capitalised
 /// words written as one, such as `RetrieveEntities`.
 fn looks_like_a_linear_tool(name: &str) -> bool {
@@ -265,12 +229,6 @@ fn no_linear_write_tool_is_allowed() {
         assert!(
             LINEAR_READ_TOOLS.contains(&name),
             "{rule} is not an approved Linear read tool"
-        );
-    }
-    for tool in LINEAR_WRITE_TOOLS {
-        assert!(
-            rules.deny.contains(&format!("{LINEAR_RULE}{tool}")),
-            "{tool} is not denied"
         );
     }
 }

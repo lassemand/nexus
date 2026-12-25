@@ -819,16 +819,17 @@ exit code and that a marker file the injected command would have written is
 absent (`conductor/tests/review_wrappers.rs`); `review_settings.rs` evaluates the
 settings the way Claude Code's `dontAsk` mode does.
 
-**4. Linear: the existing key, with the write tools denied.** The reviewer's
+**4. Linear: the existing key, with only read tools allowed.** The reviewer's
 `mcp.json` uses `LINEAR_API_KEY` (the decision recorded on NEX-285: reuse the
 existing write key rather than issue a separate one), or
 `REVIEW_LINEAR_READ_API_KEY` when that optional property is set.
 `reviewer-settings.json` allows these Linear tools, one by one and only because
 Linear marks each `readOnlyHint: true`: `SearchEntities`, `RetrieveEntities`,
 `DescribeEntityTypes`, `ReadSkillGuide`, `ListIssues`, `QueryIssueActivity`,
-`ExtractImages`, `ViewImage`, `ReadFile` and `ListDocuments`. Every write tool
-(`UpdateIssue`, `PostComment`, `MergePullRequest`, ...) is denied by name; never
-deny `mcp__linear` as a whole, because deny wins over allow. But **the
+`ExtractImages`, `ViewImage`, `ReadFile` and `ListDocuments`. The write
+tools (`UpdateIssue`, `PostComment`, `MergePullRequest`, ...) are not listed,
+and `dontAsk` refuses every tool that is not allowed; never deny `mcp__linear`
+as a whole, because deny wins over allow. But **the
 key itself is readable by the review session**, so a prompt injection that runs
 code (through a pull request's `build.rs`, say) could use it with `curl` to write
 to Linear as the author. This is an accepted risk. To close it, create a Linear

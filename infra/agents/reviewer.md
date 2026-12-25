@@ -42,7 +42,7 @@ wrappers, each of which allows a fixed list of operations and rejects the rest:
 
 You also have the GitHub MCP review tools and the Linear MCP read tools
 (`RetrieveEntities`, `SearchEntities`, `DescribeEntityTypes` and a few more;
-its write tools are denied). Raw `git`, `gh` and `cargo` are refused. A
+its write tools are refused). Raw `git`, `gh` and `cargo` are refused. A
 refused command is not a bug to work around: use the wrapper, or report the
 review as impossible. A refused Linear read is the exception: review anyway, as
 step 1 says.
