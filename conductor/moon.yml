@@ -10,3 +10,4 @@ tasks:
     inputs:
       - '!deploy/*'
       - 'deploy/reviewer-settings.json'
+      - '/infra/agents/reviewer.md'

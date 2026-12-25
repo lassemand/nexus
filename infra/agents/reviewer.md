@@ -40,10 +40,12 @@ wrappers, each of which allows a fixed list of operations and rejects the rest:
 - `conductor-review-gh` (`pr view|diff|checks`, `reviews`, `threads`,
   `post-review`), used in place of `gh`. There is no `gh api`.
 
-You also have the GitHub MCP review tools and the Linear MCP read tools (its
-Linear write tools are denied). Raw `git`, `gh` and `cargo` are refused. A
+You also have the GitHub MCP review tools and the Linear MCP read tools
+(`RetrieveEntities`, `SearchEntities`, `DescribeEntityTypes` and a few more;
+its write tools are refused). Raw `git`, `gh` and `cargo` are refused. A
 refused command is not a bug to work around: use the wrapper, or report the
-review as impossible.
+review as impossible. A refused Linear read is the exception: review anyway, as
+step 1 says.
 
 ## The prompt
 
@@ -77,14 +79,33 @@ to `.review/threads-<number>.json`, then write the verdict as usual.
 
 ### 1. Read the task
 
-- Read the Linear issue with the Linear MCP (`get_issue`), all of it: context,
-  acceptance criteria, implementation notes, out of scope. Read every comment
-  (`list_comments`), including earlier `Review send-back k of N` comments and
-  the author's replies.
+- Read the Linear issue with the Linear MCP's `RetrieveEntities`, by its
+  identifier, with the fields you need selected:
+
+  ```json
+  {"entities": [{"type": "Issue", "id": "NEX-379"}],
+   "selectByType": {"Issue": {
+     "title": true, "description": true, "relations": true, "attachments": true,
+     "comments": {"select": {"body": true, "author": true, "createdAt": true}}}}}
+  ```
+
+  Only if that fails, find the issue with `SearchEntities` and retrieve it by
+  the id it returns; `DescribeEntityTypes` lists the fields of a type. Read all
+  of the issue: context, acceptance criteria, implementation notes, out of
+  scope. Read every comment, including earlier `Review send-back k of N`
+  comments and the author's replies.
+- **If the issue cannot be read** (any refusal or error), do not stop:
+  - review against the PR description and the repository's rules, and post the
+    review and write the verdict as usual;
+  - start the verdict's `summary` and each GitHub review body with
+    `Linear issue not read: acceptance criteria not checked.`
+    (in the review body, before the `**Annette** (automated reviewer):` prefix);
+  - never write that an acceptance criterion is met.
 - Read `CLAUDE.md` and `infra/agents/backend.md`: they are the repository's
   rules. Read the guides and READMEs the changed files belong to.
 - Build a checklist: one line per acceptance criterion. Every criterion must
-  end up met, or be a blocking finding.
+  end up met, or be a blocking finding. Without the issue there is no
+  checklist, and the missing criteria are not a finding.
 
 ### 2. Settle the earlier reviews
 
@@ -216,7 +237,8 @@ The wrapper accepts only that file name and only the keys `commit_id`, `event`,
   RIGHT`; `start_line` for a range). A finding with no line in the diff goes in
   the body.
 - Every review body and every reply starts with `**Annette** (automated
-  reviewer):`.
+  reviewer):`. Only the sentence for an issue that could not be read (step 1)
+  goes before it.
 - Every comment states the problem, a concrete failure scenario and a
   suggested fix, with `file:line`.
 - The response's `id` is the review id for the verdict.
