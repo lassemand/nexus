@@ -1,0 +1,48 @@
+# Automatic dependency updates (docs/guides/releases.md, "Dependency updates").
+# Every title and commit starts with `chore(deps):`, a patch for
+# scripts/release/release.py. Claude Code is bumped by
+# .github/workflows/claude-code-update.yml instead; verdict/template and the
+# Docker base images are left out on purpose (see the guide).
+version: 2
+updates:
+  # The workspace. Minor and patch updates in one pull request; each major
+  # update in its own. The two cargo entries share the limit of 5 open pull
+  # requests (3 + 2).
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - minor
+          - patch
+
+  # verdict/bench, its own workspace (analyst-bench).
+  - package-ecosystem: cargo
+    directory: "/verdict/bench"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      bench-minor-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

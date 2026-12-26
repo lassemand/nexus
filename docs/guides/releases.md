@@ -193,6 +193,70 @@ by hand) closes the issue.
 7. The plan failed (moon, a tag, Docker Hub or GitHub): the job log says what
    could not be read. Re-run once it is fixed.
 
+## Dependency updates
+
+What updates itself, and what does not (NEX-370):
+
+- **Cargo** (`.github/dependabot.yml`): weekly, for the workspace (`/`) and
+  `verdict/bench` (its own workspace). Each directory gets one pull request
+  for all minor and patch updates, and one per major update. Open pull
+  requests are capped at 5 for cargo (3 for `/`, 2 for the bench); Dependabot
+  security updates have their own limit.
+- **GitHub Actions** (`.github/dependabot.yml`): weekly, one pull request for
+  all of them, at most 5 open.
+- **Claude Code** (`.github/workflows/claude-code-update.yml`,
+  `scripts/ci/claude-code-update.py`): daily at 06:17 UTC and by hand. When the
+  `stable` channel of `downloads.claude.ai` has a version newer than
+  `CLAUDE_CODE_VERSION` in both Dockerfiles, and its manifest has a checksum for
+  linux-arm64 and linux-x64, it opens `chore(claude-code): bump Claude Code to
+  <version>` on `chore/claude-code-<version>`. It never lowers a version raised
+  by hand to a `latest` release, never opens a second pull request for one
+  version (an open pull request, or a branch that already had one, means it
+  does nothing; a branch left without one, when opening it failed after the
+  push, gets it on the next run), and closes an older open bump with a pointer
+  to the new one. It fails, opening
+  nothing, when the Dockerfiles disagree or a checksum is missing. Dependabot
+  has no ecosystem for a version downloaded with `curl`, hence the workflow.
+- **Not covered:** `verdict/template`, because its crates are vendored into
+  the prep image and a kernel's dependencies change only together with the
+  agent definition. The Docker base images, because they are floating tags
+  (`rust:bookworm`, `debian:bookworm-slim`) with no pinned version to bump.
+  `GITHUB_MCP_VERSION` and `CARGO_CHEF_VERSION` are bumped by hand.
+
+Every title starts with `chore(deps)` or `chore(claude-code)`, so a merge
+releases the images it touches as a patch: a Claude Code bump releases
+`nexus-conductor` and `nexus-analyst-prep`, a cargo bump whatever image holds a
+crate it touches. Nothing merges by itself, and conductor neither reviews these
+pull requests (the author is not allowed) nor owns them (no Linear issue).
+
+**Reviewing a Claude Code bump.** Read the changelog entries the pull request
+lists (every version after the pinned one up to the new one), as in NEX-369, and
+check what we depend on: the conductor hooks (`Stop`, lost turns), `--resume`
+and session ids, the flags the sessions and the prep Jobs pass, the `-p`
+stream-json fields `verdict/prep/common.sh` reads (turns, tokens, model, the
+rate-limit fields), the reviewer settings keys, the agent frontmatter, the MCP
+config and `CLAUDE_CODE_OAUTH_TOKEN`. Adapt a breaking change on the same
+branch, and say in the pull request what changed for us, or "none".
+
+**Operator setup.**
+
+1. Repository settings → Code security: turn on Dependabot alerts and
+   Dependabot security updates. `.github/dependabot.yml` only schedules the
+   version updates.
+2. A GitHub App for the Claude Code workflow, installed on this repository with
+   Contents and Pull requests read and write. Add its client ID as the secret
+   `CLAUDE_CODE_UPDATE_APP_CLIENT_ID` and its private key as
+   `CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY` (Actions secrets). The workflow fails
+   at its first step while either is missing: a pull request opened with the
+   workflow's own `GITHUB_TOKEN` would start no CI. The installation token it
+   mints is limited to `contents: write` and `pull-requests: write`.
+3. After the merge, Insights → Dependency graph → Dependabot shows a "Check for
+   updates" log per entry; a configuration error is reported there.
+
+CI needs no secret: `ci.yml` uses only the run's `GITHUB_TOKEN` (`contents:
+read`, `actions: read`), which a Dependabot pull request also gets, so its
+checks run there as on any pull request.
+
 ## Setup
 
 - The build jobs use the GitHub environment `production`, whose deployment

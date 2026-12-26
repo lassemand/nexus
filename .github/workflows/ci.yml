@@ -147,6 +147,10 @@ jobs:
       - name: Release planner
         run: python3 scripts/release/test_release.py
 
+      # The daily Claude Code bump (claude-code-update.yml), without the network.
+      - name: Claude Code update script
+        run: python3 scripts/ci/test_claude_code_update.py
+
       - name: Charts only use what their pinned image provides
         run: |
           python3 scripts/ci/test_chart_image_compat.py
