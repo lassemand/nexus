@@ -15,6 +15,13 @@ updates:
     open-pull-requests-limit: 3
     commit-message:
       prefix: "chore(deps)"
+    ignore:
+      # From 3, yahoo_finance_api uses reqwest 0.13's default TLS, which adds
+      # rustls's aws-lc-rs provider next to the ring we use everywhere: rustls
+      # then picks no default and TLS clients panic (the signal test
+      # tls_provider_tests guards this). Lift once it lets us choose ring.
+      - dependency-name: "yahoo_finance_api"
+        update-types: ["version-update:semver-major"]
     groups:
       cargo-minor-patch:
         update-types:
