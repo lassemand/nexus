@@ -41,6 +41,11 @@ class Classify(unittest.TestCase):
             "chore(deps): bump tokio from 1.48.0 to 2.0.0",
             "chore(deps): bump the github-actions group with 4 updates",
             "chore(claude-code): bump Claude Code to 2.1.360",
+            "chore(deps): bump moon to 2.6.10",
+            "chore(deps): bump loki from 7.5.0 to 8.0.0 in /infra/charts/nexus/loki",
+            "chore(deps): bump the docker group in /infra with 3 updates",
+            "chore(deps): bump hookdeck/hookdeck-cli from v2.1.1 to v3.1.0 in /infra/charts/conductor/conductor",
+            "chore(deps): bump rust-toolchain from 1.100.1 to 1.101.0",
         ):
             with self.subTest(title=title):
                 c = r.classify(title, "")

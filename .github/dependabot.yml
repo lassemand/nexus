@@ -1,8 +1,8 @@
 # Automatic dependency updates (docs/guides/releases.md, "Dependency updates").
 # Every title and commit starts with `chore(deps):`, a patch for
 # scripts/release/release.py. Claude Code is bumped by
-# .github/workflows/claude-code-update.yml instead; verdict/template and the
-# Docker base images are left out on purpose (see the guide).
+# .github/workflows/claude-code-update.yml instead, and so is moon;
+# verdict/template is left out on purpose (see the guide).
 version: 2
 updates:
   # The workspace. Minor and patch updates in one pull request; each major
@@ -46,3 +46,56 @@ updates:
       github-actions:
         patterns:
           - "*"
+
+  # The charts with a Chart.lock, one pull request per chart dependency.
+  # .github/workflows/helm-revendor.yml adds the new archive to each.
+  - package-ecosystem: helm
+    directories:
+      - "/infra/charts/argocd/argocd-image-updater"
+      - "/infra/charts/nexus/alloy"
+      - "/infra/charts/nexus/external-secrets"
+      - "/infra/charts/nexus/grafana"
+      - "/infra/charts/nexus/kafka"
+      - "/infra/charts/nexus/loki"
+      - "/infra/charts/nexus/postgres-operator"
+      - "/infra/charts/nexus/prometheus"
+      - "/infra/charts/nexus/pushgateway"
+      - "/infra/charts/nexus/tempo"
+      - "/infra/charts/nexus/thanos"
+      - "/infra/charts/nexus/vault"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+
+  # The images on the FROM lines of infra/Dockerfile*.
+  - package-ecosystem: docker
+    directory: "/infra"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      docker:
+        patterns:
+          - "*"
+
+  # The Hookdeck sidecar in values.yaml. Image Updater bumps our own image.
+  - package-ecosystem: docker
+    directory: "/infra/charts/conductor/conductor"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    ignore:
+      - dependency-name: "lmapwns/*"
+
+  - package-ecosystem: rust-toolchain
+    directory: "/"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "chore(deps)"

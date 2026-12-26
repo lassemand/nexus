@@ -195,7 +195,7 @@ by hand) closes the issue.
 
 ## Dependency updates
 
-What updates itself, and what does not (NEX-370):
+What updates itself, and what does not (NEX-370, NEX-382):
 
 - **Cargo** (`.github/dependabot.yml`): weekly, for the workspace (`/`) and
   `verdict/bench` (its own workspace). Each directory gets one pull request
@@ -217,17 +217,74 @@ What updates itself, and what does not (NEX-370):
   to the new one. It fails, opening
   nothing, when the Dockerfiles disagree or a checksum is missing. Dependabot
   has no ecosystem for a version downloaded with `curl`, hence the workflow.
-- **Not covered:** `verdict/template`, because its crates are vendored into
-  the prep image and a kernel's dependencies change only together with the
-  agent definition. The Docker base images, because they are floating tags
-  (`rust:bookworm`, `debian:bookworm-slim`) with no pinned version to bump.
-  `GITHUB_MCP_VERSION` and `CARGO_CHEF_VERSION` are bumped by hand.
+- **moon** (the same workflow and script): the latest release of `moonrepo/moon`
+  against `moon` in `.prototools`, as `chore(deps): bump moon to <version>` on
+  `chore/moon-<version>`, with the same rules. A failure of one tool does not
+  stop the other.
+- **Helm charts** (`.github/dependabot.yml`, `helm`): weekly, the charts under
+  `infra/charts/` with a `Chart.lock`, one pull request per chart dependency, at
+  most 5 open. A new umbrella chart must be added to the entry's `directories`.
+  See "Helm bumps" below: **merging one deploys it**.
+- **Docker images** (`docker` for `/infra`): weekly, one pull request for every
+  `FROM` line of the three Dockerfiles: `rust`, `debian`, `cargo-chef` and
+  `github-mcp-server`. Each is pinned to a version and a digest, so a rebuilt
+  base image is a pull request too. Dependabot reads only `FROM` lines, never
+  `COPY --from=<image>`, so a tool copied out of an image has a named stage of
+  its own. The `cargo-chef` tag `<version>-rust-bookworm` names no Rust version;
+  only its binary is used.
+- **Hookdeck CLI** (`docker` for `/infra/charts/conductor/conductor`): the
+  sidecar image in `values.yaml`. Merging deploys it like a chart bump; check
+  that the CLI still derives the destination name the comment there describes.
+  `lmapwns/*` is ignored, because Image Updater bumps our own images.
+- **Rust toolchain** (`rust-toolchain`): weekly, the exact `channel` in
+  `rust-toolchain.toml`. CI, the Dockerfiles and the agents' checkouts read that
+  file. A merge runs everything and releases all three images. The `rust` base
+  image may lag or lead: the Dockerfiles install the pinned toolchain
+  themselves. Agent sessions fetch a new toolchain, with clippy and rustfmt, on
+  first use until the new conductor image runs; a review uses the toolchain of
+  its image.
+- **Not covered:**
+  - `verdict/template`, because its crates are vendored into the prep image and
+    a kernel's dependencies change only together with the agent definition; the
+    three crates `Dockerfile.analyst-prep` adds for kernels belong to it.
+  - Versions Dependabot has no ecosystem for and that must follow something
+    else: `PROMETHEUS_VERSION` and the promtool sums (follow
+    kube-prometheus-stack, below), the Kafka `version` (follows Strimzi), the
+    Postgres major version (a migration) and the moon Rust plugin in
+    `.moon/toolchains.yml` (follows moon).
+  - ArgoCD itself (`infra/argocd/install/`), applied by hand, and
+    `cargo-nextest` in `ci.yml`, which the update workflow cannot push: its App
+    has no Workflows permission.
+  - `docker-compose.yml`, for local use only.
 
 Every title starts with `chore(deps)` or `chore(claude-code)`, so a merge
 releases the images it touches as a patch: a Claude Code bump releases
 `nexus-conductor` and `nexus-analyst-prep`, a cargo bump whatever image holds a
-crate it touches. Nothing merges by itself, and conductor neither reviews these
-pull requests (the author is not allowed) nor owns them (no Linear issue).
+crate it touches, a Docker bump the images whose Dockerfile it changes. Helm,
+Hookdeck and moon bumps release nothing. Nothing merges by itself, and conductor
+neither reviews these pull requests (the author is not allowed) nor owns them
+(no Linear issue).
+
+**Helm bumps.** ArgoCD deploys every chart from `main`, so **merging a helm bump
+deploys it at once**, to the cluster that runs everything. Before merging, read
+the chart's changelog between the two versions and its CRD changes, and never
+let one merge by itself. ArgoCD deploys the archive committed in `charts/`,
+which Dependabot does not update, so `.github/workflows/helm-revendor.yml` runs
+`helm dependency update` in every chart whose `Chart.lock` the pull request
+changed (`scripts/ci/helm-revendor.sh`) and pushes the new archive to the same
+branch. Until then `infra/argocd:helm-vendored`
+(`scripts/ci/check-helm-vendored.py`) is red. The commit says `[dependabot
+skip]`, so Dependabot may still rebase the branch, which vendors it again.
+Another commit pushed to the branch by hand stops the rebases. By hand:
+`scripts/ci/helm-revendor.sh origin/main` on the branch, then commit.
+A `kube-prometheus-stack` bump that changes Prometheus also needs
+`PROMETHEUS_VERSION` in `infra/charts/nexus/prometheus/moon.yml` and the sums in
+`scripts/ci/promtool.sh`; `infra/charts/nexus/prometheus:rules` fails until then.
+
+**Reviewing a github-mcp-server bump.** Conductor starts it with App flags and
+filters its tools by name (`conductor/deploy/entrypoint.sh`,
+`conductor/deploy/reviewer-settings.json`, `infra/agents/`): check the release
+notes for renamed flags and tools, above all in a major version.
 
 **Reviewing a Claude Code bump.** Read the changelog entries the pull request
 lists (every version after the pinned one up to the new one), as in NEX-369, and
@@ -243,14 +300,18 @@ branch, and say in the pull request what changed for us, or "none".
 1. Repository settings → Code security: turn on Dependabot alerts and
    Dependabot security updates. `.github/dependabot.yml` only schedules the
    version updates.
-2. A GitHub App for the Claude Code workflow, installed on this repository with
+2. A GitHub App for the update workflows, installed on this repository with
    Contents and Pull requests read and write. Add its client ID as the secret
    `CLAUDE_CODE_UPDATE_APP_CLIENT_ID` and its private key as
    `CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY` (Actions secrets). The workflow fails
    at its first step while either is missing: a pull request opened with the
    workflow's own `GITHUB_TOKEN` would start no CI. The installation token it
    mints is limited to `contents: write` and `pull-requests: write`.
-3. After the merge, Insights → Dependency graph → Dependabot shows a "Check for
+3. The same two secrets again under Settings → Secrets and variables →
+   **Dependabot**, for the Helm re-vendor workflow: a run started by a
+   Dependabot pull request sees only Dependabot secrets, and fails at its first
+   step without them.
+4. After the merge, Insights → Dependency graph → Dependabot shows a "Check for
    updates" log per entry; a configuration error is reported there.
 
 CI needs no secret: `ci.yml` uses only the run's `GITHUB_TOKEN` (`contents:

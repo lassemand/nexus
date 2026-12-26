@@ -129,7 +129,9 @@ wasm="verdict/kernels/sample:wasm verdict/kernels/test-kernel:wasm"
 deploy="conductor/deploy:shellcheck conductor/deploy:test"
 prep="verdict/prep:syntax verdict/prep:test"
 promtool="infra/charts/nexus/prometheus:rules"
-argocd="infra/argocd:coverage"
+coverage="infra/argocd:coverage"
+vendored="infra/argocd:helm-vendored"
+charts="$coverage $vendored"
 rust_crates="model alpha chronicle signal insight cli conductor telemetry analyst verdict/sdk verdict/kernels/sample verdict/kernels/test-kernel"
 
 # verdict/bench depends on model only through analyst: deep dependents.
@@ -186,15 +188,19 @@ for global in Cargo.toml rust-toolchain.toml .cargo/config.toml .moon/workspace.
     "$fmt $(crate $rust_crates) $telemetry_extra $bench $template $wasm verdict/prep:test" -- "$global"
 done
 
-check "alert rules: promtool and the ArgoCD chart coverage" "$fmt $promtool $argocd" -- infra/charts/nexus/prometheus/rules/nexus.rules.yml
+check "alert rules: promtool and the chart checks" "$fmt $promtool $charts" -- infra/charts/nexus/prometheus/rules/nexus.rules.yml
 
 check "promtool installer: only the alert rule tests" "$fmt $promtool" -- scripts/ci/promtool.sh
 
-check "chart values: only the ArgoCD chart coverage" "$fmt $argocd" -- infra/charts/signal/signal/values.yaml
+check "chart values: only the chart checks" "$fmt $charts" -- infra/charts/signal/signal/values.yaml
 
-check "ApplicationSet: only the ArgoCD chart coverage" "$fmt $argocd" -- infra/argocd/apps/nexus-appset.yaml
+check "helm dependency bump: only the chart checks" "$fmt $charts" -- infra/charts/nexus/tempo/Chart.lock
 
-check "coverage check script: only the ArgoCD chart coverage" "$fmt $argocd" -- scripts/ci/check-argocd-chart-coverage.py
+check "vendored check script: only that check" "$fmt $vendored" -- scripts/ci/check-helm-vendored.py
+
+check "ApplicationSet: only the ArgoCD chart coverage" "$fmt $coverage" -- infra/argocd/apps/nexus-appset.yaml
+
+check "coverage check script: only the ArgoCD chart coverage" "$fmt $coverage" -- scripts/ci/check-argocd-chart-coverage.py
 
 check "conductor/deploy script: deploy tasks, not conductor's Rust tests" \
   "$fmt $deploy" -- conductor/deploy/entrypoint.sh
@@ -243,7 +249,7 @@ check_git "git diff against main, on GitHub Actions: only fmt" "$copy" "$fmt" \
   MOON_BASE=main CI=true GITHUB_ACTIONS=true GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=main GITHUB_HEAD_REF=docs-change
 
 # When in doubt, everything (`moon ci --force`), never nothing.
-all="$fmt $(crate $rust_crates) $telemetry_extra $bench $template $wasm $deploy $prep $promtool $argocd"
+all="$fmt $(crate $rust_crates) $telemetry_extra $bench $template $wasm $deploy $prep $promtool $charts"
 
 check ".github/workflows/ci.yml: every task" "$all" -- .github/workflows/ci.yml
 
@@ -326,7 +332,7 @@ check_push "push to main touching chronicle: chronicle and its dependents only" 
 green="$(git -C "$copy" rev-parse HEAD)"
 push_commit infra/charts/conductor/conductor/values.yaml > /dev/null
 check_push "push to main, Image Updater values.yaml: only the light chart checks" "$green" "$green" \
-  "$fmt $argocd"
+  "$fmt $charts"
 
 # Two pushes after the last green run, the first one's run dropped (or red):
 # the second covers both, although its `before` is the first.
@@ -334,7 +340,7 @@ green="$(git -C "$copy" rev-parse HEAD)"
 dropped="$(push_commit model/src/lib.rs)"
 push_commit infra/charts/signal/signal/values.yaml > /dev/null
 check_push "push to main after a dropped run: the dropped run's commits too" "$green" "$dropped" \
-  "$fmt $(crate model alpha chronicle signal cli analyst) $bench $argocd"
+  "$fmt $(crate model alpha chronicle signal cli analyst) $bench $charts"
 
 green="$(git -C "$copy" rev-parse HEAD)"
 push_commit Cargo.lock > /dev/null

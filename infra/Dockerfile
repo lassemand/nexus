@@ -1,12 +1,11 @@
 ARG VERSION=0.0.0
-ARG CARGO_CHEF_VERSION=0.1.78
+
+FROM lukemathwalker/cargo-chef:0.1.78-rust-bookworm@sha256:1308c6c67cdc495e5ac02c7d6f650e6a406d152d7b1a15062b5a1d4d708c416c AS cargo-chef
 
 # cargo-chef reads the real workspace to list its members and targets, so no
 # crate has to be named here. chef, planner and builder share one toolchain,
 # which is what lets the cooked dependency layer survive source changes.
-FROM rust:bookworm AS chef
-
-ARG CARGO_CHEF_VERSION
+FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS chef
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
@@ -19,8 +18,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 
 COPY rust-toolchain.toml ./
-RUN rustup toolchain install \
-    && cargo install cargo-chef --locked --version "${CARGO_CHEF_VERSION}"
+RUN rustup toolchain install
+COPY --from=cargo-chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
 
 FROM chef AS planner
 
@@ -46,7 +45,7 @@ RUN sed -i "s/version = \"0\.0\.0\"/version = \"${VERSION}\"/" Cargo.toml \
 # different TLS stack than what the services themselves use.
 RUN cargo install sqlx-cli --version ^0.8 --no-default-features --features rustls,postgres
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

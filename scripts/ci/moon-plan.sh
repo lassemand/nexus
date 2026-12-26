@@ -10,8 +10,8 @@
 #
 # Writes to $GITHUB_OUTPUT (and prints):
 #   heavy=true      something other than the light tasks (root:fmt and
-#                   infra/argocd:coverage, which need only rustfmt and
-#                   python3) runs, so the shard jobs are needed;
+#                   infra/argocd's coverage and helm-vendored, which need
+#                   only rustfmt and python3) runs, so the shard jobs are needed;
 #   shards=[...]    when heavy, the matrix of the `shard` job: the planned
 #                   targets split by scripts/ci/shards.py (scripts/ci/shards.json),
 #                   one entry per shard with a target; `[]` when not heavy;
@@ -100,7 +100,7 @@ fi
 echo "planned:" $main >&2
 
 heavy=false
-grep -qvx -e 'root:fmt' -e 'infra/argocd:coverage' -e '' <<< "$main" && heavy=true
+grep -qvx -e 'root:fmt' -e 'infra/argocd:coverage' -e 'infra/argocd:helm-vendored' -e '' <<< "$main" && heavy=true
 isolation=false
 grep -qx 'conductor/deploy:isolation' <<< "$iso" && isolation=true
 shards='[]'

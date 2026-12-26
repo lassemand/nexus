@@ -810,7 +810,9 @@ outside the worktree, `--upload-pack`, `--receive-pack`, `-c`, `--exec-path`,
 `--no-index`, `--output`, `ext::` remotes and more; clear `CARGO_*` (keeping
 `CARGO_TARGET_DIR`), `RUSTC*`, `RUSTFLAGS`, `GIT_*`, `LD_PRELOAD` and the tokens;
 refuse a worktree with a `.cargo/config` (a pull request controls it, and it can
-name a runner or wrapper); and pin the toolchain to `stable`. Building a pull
+name a runner or wrapper); and pin the toolchain to the one the
+image was built with (`/usr/local/share/conductor/rust-toolchain.toml`), never the
+worktree's `rust-toolchain.toml`. Building a pull
 request still runs its `build.rs` and proc macros: that is inherent to running
 tests, and the uid is what contains it. Tests, one per rejected form, check the
 exit code and that a marker file the injected command would have written is
