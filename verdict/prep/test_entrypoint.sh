@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Tests entrypoint.sh without Docker and without the Claude API: a fake `claude`
 # stands in for the model, a local HTTP server for MFN's feed and for the
-# analyst's upload endpoint. Needs bash, curl, jq, python3 and cargo (with the
-# wasm32-unknown-unknown target) and, unless PREP_CARGO_HOME points at a warm
-# cargo home, network access for the crates.
+# analyst's upload endpoint. Needs bash, curl, jq, python3 and cargo and, unless
+# PREP_CARGO_HOME points at a warm cargo home, network access for the crates.
+# The kernel is built outside the repository, so the toolchain of
+# rust-toolchain.toml is passed on, as the image makes it the default.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -215,10 +216,13 @@ mkdir -p "$tmp/cg-full" "$tmp/cg-nomem" "$tmp/cg-none"
 printf 'usage_usec 812500000\nuser_usec 800000000\nsystem_usec 12500000\n' | tee "$tmp/cg-full/cpu.stat" > "$tmp/cg-nomem/cpu.stat"
 echo 2147483648 > "$tmp/cg-full/memory.peak"
 
+toolchain="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$repo/rust-toolchain.toml")"
+[[ -n "$toolchain" ]] || fail "no channel in rust-toolchain.toml"
+
 run_entrypoint() {
   local mode="$1" work="$tmp/work-$1"
   rm -rf "$tmp/uploads"/*
-  env -i PATH="$PATH" HOME="$tmp/realhome" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+  env -i PATH="$PATH" HOME="$tmp/realhome" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" RUSTUP_TOOLCHAIN="$toolchain" \
     ${CARGO_HOME:+CARGO_HOME="$CARGO_HOME"} ${PREP_CARGO_HOME:+PREP_CARGO_HOME="$PREP_CARGO_HOME"} \
     VERDICT_DIR="$repo/verdict" WORK="$work" AGENT_SRC="$repo/infra/agents/analyst.md" \
     CARGO_CONFIG_SRC="$tmp/none" PREBUILT_TARGET="$tmp/none" \
