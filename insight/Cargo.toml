@@ -23,5 +23,5 @@ telemetry = { path = "../telemetry" }
 metrics = "0.24"
 
 [dev-dependencies]
-metrics-exporter-prometheus = { version = "0.16", default-features = false }
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 tokio = { version = "1", features = ["rt"] }
