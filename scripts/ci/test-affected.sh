@@ -406,6 +406,7 @@ check_release "docs only" "" -- docs/guides/x.md CLAUDE.md
 check_release "crate tests only" "" -- chronicle/tests/smoke_test.rs conductor/tests/x.rs
 check_release "infra/charts only" "" -- infra/charts/signal/signal/values.yaml infra/charts/conductor/conductor/values.yaml
 check_release "infra/agents/backend.md" "" -- infra/agents/backend.md
+check_release "infra/agents/architect.md" "" -- infra/agents/architect.md
 check_release "infra/agents/analyst.md" "analyst-prep" -- infra/agents/analyst.md
 check_release "CI and moon configuration" "" -- .github/workflows/ci.yml .github/workflows/release.yml .moon/tasks/rust.yml .moon/workspace.yml
 check_release "release scripts" "" -- scripts/release/release.py

@@ -63,7 +63,7 @@ So:
 - `verdict/sdk/src` changed: analyst-prep **and nexus** (the analyst binary
   links `verdict-sdk`).
 - `infra/charts/**`, `docs/**`, READMEs, crate tests, `infra/agents/backend.md`
-  (it reaches conductor through a ConfigMap), `cli`, the bench and the sample
+  and `architect.md` (they reach conductor through a ConfigMap), `cli`, the bench and the sample
   kernel: nothing.
 - `.github/**` and `.moon/**` never release anything: moon adds the CI
   workflow and its own configuration to the inputs of every task, so the
@@ -259,24 +259,62 @@ Every title starts with `chore(deps)` or `chore(claude-code)`, so a merge
 releases the images it touches as a patch: a Claude Code bump releases
 `nexus-conductor` and `nexus-analyst-prep`, a cargo bump whatever image holds a
 crate it touches, a Docker bump the images whose Dockerfile it changes. Helm,
-Hookdeck and moon bumps release nothing. Nothing merges by itself, and conductor
-neither reviews these pull requests (the author is not allowed) nor owns them
-(no Linear issue).
+Hookdeck and moon bumps release nothing. Conductor neither reviews these pull
+requests (the author is not allowed) nor owns them (no Linear issue). Claude
+Code, moon, Helm and Hookdeck bumps are always merged by hand; Dependabot's
+other minor and patch updates merge themselves:
+
+**Auto-merge (NEX-385).** When `CI` completes on a pull request,
+`.github/workflows/dependabot-automerge.yml` (`scripts/ci/dependabot-automerge.py`)
+squash-merges it with its title as the commit title, if all of this holds:
+
+- the run succeeded, and `ci-ok` is still green on the head when read again right
+  before the merge;
+- the pull request is open, by `dependabot[bot]`, from a branch of this
+  repository, and its head is the commit CI ran on (GitHub also refuses the merge
+  if the head moves);
+- every commit is Dependabot's own, with a verified signature, or by the GitHub App
+  below. Any other commit, "Update branch" included, means a merge by hand;
+- **every** dependency is a minor or patch update, as Dependabot states it in its
+  commit message, or by the version numbers where it states none (indirect
+  dependencies). One major update in a group stops the whole pull request, which
+  gets one comment per head: `Not auto-merged: major update of <dep>.` Dependabot
+  counts 0.23 to 0.24 as minor, though cargo treats it as breaking;
+- it has no **`no-automerge`** label, the owner's opt-out. `.github/dependabot.yml`
+  sets it on every Helm and Hookdeck bump, because merging one deploys it at once;
+- GitHub says it is mergeable (`mergeable_state` `clean`; re-read for up to 25 s
+  while GitHub has not settled it).
+
+Otherwise it does nothing, and the run's log names the reason. It looks only when a
+CI run completes: after removing `no-automerge`, re-run CI on the pull request
+or merge by hand.
+
+The run **fails** only on an API error or when GitHub refuses the merge; its log has
+GitHub's answer. If `main` moved at that moment, everything is checked again and
+the merge retried, up to 4 attempts. **GitHub Actions updates are expected to fail this
+way**: they edit `.github/workflows/`, which GitHub should refuse from an App token
+without `workflows: write`. Merge them by hand, or give that permission to both the
+App and the token the workflow mints.
+
+The merge is an ordinary push to `main`: CI runs there, and then
+the images it touches are released.
 
 **Helm bumps.** ArgoCD deploys every chart from `main`, so **merging a helm bump
 deploys it at once**, to the cluster that runs everything. Before merging, read
 the chart's changelog between the two versions and its CRD changes, and never
-let one merge by itself. The chart archives are not in git: ArgoCD downloads the
-versions in `Chart.lock` when it renders a chart (`infra/argocd/README.md`,
-"Helm dependencies"), so the pull request is complete as Dependabot opens it.
+let one merge by itself: Dependabot labels it `no-automerge`. The chart archives
+are not in git: ArgoCD downloads the versions in `Chart.lock` when it renders a
+chart (`infra/argocd/README.md`, "Helm dependencies"), so the pull request is
+complete as Dependabot opens it.
 A `kube-prometheus-stack` bump that changes Prometheus also needs
 `PROMETHEUS_VERSION` in `infra/charts/nexus/prometheus/moon.yml` and the sums in
 `scripts/ci/promtool.sh`; `infra/charts/nexus/prometheus:rules` fails until then.
 
-**Reviewing a github-mcp-server bump.** Conductor starts it with App flags and
+**Reviewing a github-mcp-server bump.** Minor and patch updates merge themselves;
+a major one waits for a person. Conductor starts it with App flags and
 filters its tools by name (`conductor/deploy/entrypoint.sh`,
 `conductor/deploy/reviewer-settings.json`, `infra/agents/`): check the release
-notes for renamed flags and tools, above all in a major version.
+notes for renamed flags and tools.
 
 **Reviewing a Claude Code bump.** Read the changelog entries the pull request
 lists (every version after the pinned one up to the new one), as in NEX-369, and
@@ -292,7 +330,7 @@ branch, and say in the pull request what changed for us, or "none".
 1. Repository settings → Code security: turn on Dependabot alerts and
    Dependabot security updates. `.github/dependabot.yml` only schedules the
    version updates.
-2. A GitHub App for the update workflow, installed on this repository with
+2. A GitHub App for the Claude Code workflow and the auto-merge, installed on this repository with
    Contents and Pull requests read and write. Add its client ID as the secret
    `CLAUDE_CODE_UPDATE_APP_CLIENT_ID` and its private key as
    `CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY` (Actions secrets). The workflow fails

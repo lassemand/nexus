@@ -122,7 +122,7 @@ infra/
       argocd-server-service.yaml  # argocd-server as a LoadBalancer, pinned to 192.168.139.11
     root-app.yaml            # Bootstrap: apply once, then ArgoCD self-manages
     README.md                # Bootstrap steps and Kafka CLI reference
-  agents/                    # Claude agent definitions (backend.md, analyst.md); the conductor chart's files/agents is a symlink to it
+  agents/                    # Claude agent definitions (backend.md, analyst.md, architect.md, ...; architect.md turns specs into Linear tasks, unattended in CI with `MODE: unattended`); the conductor chart's files/agents is a symlink to it
   charts/                    # Layout: infra/charts/<namespace>/<chart>/
     nexus/
       kafka/                 # Strimzi operator + Kafka cluster CRs (NodePort 32092 external)
@@ -191,7 +191,10 @@ releases: push a tag, or Actions → Release → Run workflow (bump, force,
 such as analyst-prep today; without it such an image fails closed); locally
 `scripts/release/release.py plan` prints the plan. The
 `production` environment must admit branch `main` (and tag
-`analyst-prep-v*`).
+`analyst-prep-v*`). Dependabot pull requests with only minor and patch
+updates merge themselves once `ci-ok` is green, which releases what they touch
+(`.github/workflows/dependabot-automerge.yml`; label `no-automerge` opts out,
+and Dependabot sets it on Helm and Hookdeck bumps, which deploy on merge).
 
 ### Key addresses
 

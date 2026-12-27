@@ -15,6 +15,13 @@ updates:
     open-pull-requests-limit: 3
     commit-message:
       prefix: "chore(deps)"
+    ignore:
+      # From 3, yahoo_finance_api uses reqwest 0.13's default TLS, which adds
+      # rustls's aws-lc-rs provider next to the ring we use everywhere: rustls
+      # then picks no default and TLS clients panic. Lift once it lets us
+      # choose ring.
+      - dependency-name: "yahoo_finance_api"
+        update-types: ["version-update:semver-major"]
     groups:
       cargo-minor-patch:
         update-types:
@@ -49,6 +56,7 @@ updates:
 
   # The charts with a Chart.lock, one pull request per chart dependency.
   # Merging one deploys it: ArgoCD downloads the version in Chart.lock.
+  # So no-automerge: a person reads the changelog and merges.
   - package-ecosystem: helm
     directories:
       - "/infra/charts/argocd/argocd-image-updater"
@@ -68,6 +76,9 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
+    labels:
+      - "dependencies"
+      - "no-automerge"
 
   # The images with a version on the FROM lines of infra/Dockerfile*:
   # cargo-chef and github-mcp-server. The base images carry none on purpose.
@@ -84,6 +95,7 @@ updates:
           - "*"
 
   # The Hookdeck sidecar in values.yaml. Image Updater bumps our own image.
+  # Merging one deploys it too, hence no-automerge.
   - package-ecosystem: docker
     directory: "/infra/charts/conductor/conductor"
     schedule:
@@ -91,5 +103,8 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "chore(deps)"
+    labels:
+      - "dependencies"
+      - "no-automerge"
     ignore:
       - dependency-name: "lmapwns/*"
