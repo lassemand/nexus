@@ -71,7 +71,7 @@ jobs:
       - name: App token
         id: app
         if: steps.vendor.outputs.changed == 'true'
-        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ secrets.CLAUDE_CODE_UPDATE_APP_CLIENT_ID }}
           private-key: ${{ secrets.CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY }}
