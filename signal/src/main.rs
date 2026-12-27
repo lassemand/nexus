@@ -12,8 +12,6 @@ mod reactions;
 mod reclassify;
 mod reports;
 mod strategy;
-#[cfg(test)]
-mod tls_provider_tests;
 
 use alpha::{CompanyProvider, PolygonSectorProvider, YahooPriceProvider};
 use chrono::DateTime;

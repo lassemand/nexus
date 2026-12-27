@@ -29,4 +29,3 @@ rust_decimal = { version = "1.43.0", default-features = false, features = ["std"
 
 [dev-dependencies]
 telemetry = { path = "../telemetry", features = ["kafka", "testing"] }
-rustls = { version = "0.23", default-features = false, features = ["std"] }

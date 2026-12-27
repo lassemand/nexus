@@ -151,6 +151,13 @@ jobs:
       - name: Claude Code update script
         run: python3 scripts/ci/test_claude_code_update.py
 
+      # yahoo_finance_api 5 (PR 450) added aws-lc-rs next to ring, so rustls
+      # picked no default and TLS clients panicked.
+      - name: rustls gets one crypto provider per crate
+        run: |
+          python3 scripts/ci/test_rustls_providers.py
+          scripts/ci/check-rustls-providers.py
+
       - name: Charts only use what their pinned image provides
         run: |
           python3 scripts/ci/test_chart_image_compat.py

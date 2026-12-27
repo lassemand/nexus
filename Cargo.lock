@@ -4135,7 +4135,6 @@ dependencies = [
  "prost 0.13.5",
  "rdkafka",
  "rust_decimal",
- "rustls",
  "sqlx",
  "telemetry",
  "thiserror 1.0.69",
