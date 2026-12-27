@@ -253,7 +253,8 @@ with the `promtool` of `PROMETHEUS_VERSION` (its `moon.yml`), installed once by
 `scripts/ci/promtool.sh` from the release tarball, checked against a pinned
 SHA-256 and cached in `~/.cache/nexus/promtool` (CI keeps it with
 `actions/cache`). The task fails when `PROMETHEUS_VERSION` is not the
-Prometheus of the vendored kube-prometheus-stack. Run it with
+Prometheus of the kube-prometheus-stack version in the chart's `Chart.lock`,
+read from that version's `values.yaml` on GitHub. Run it with
 `moon run infra/charts/nexus/prometheus:rules`.
 
 ## signal report store

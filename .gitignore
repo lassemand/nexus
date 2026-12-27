@@ -23,6 +23,9 @@ target/release/build/**/out/*.rs
 verdict/corpus/
 verdict/template/target/
 
+# Helm dependency archives: ArgoCD downloads them from Chart.lock (infra/argocd/README.md)
+/infra/charts/*/*/charts/
+
 # moon: local cache and Docker scaffolding (docs/guides/ci.md)
 .moon/cache/
 .moon/docker/

@@ -150,11 +150,13 @@ infra/
 
 ### Images and new crates
 
-`infra/Dockerfile` (nexus) and `infra/Dockerfile.conductor` build with cargo-chef (`ARG CARGO_CHEF_VERSION`, pinned): `cargo chef prepare` reads the real workspace and `cargo chef cook` caches the dependency layer. A new workspace crate or `[[bin]]` needs **no** Dockerfile change; only a binary the nexus runtime stage should ship needs a `COPY --from=builder` line. If that binary is in a crate the image did not ship before, add the crate to `dependsOn` of `infra/release/nexus/moon.yml`, or merges to it will not release the image (`scripts/ci/check-release-projects.py` fails until you do).
+`infra/Dockerfile` (nexus) and `infra/Dockerfile.conductor` build with cargo-chef (copied from its image, stage `cargo-chef`): `cargo chef prepare` reads the real workspace and `cargo chef cook` caches the dependency layer. A new workspace crate or `[[bin]]` needs **no** Dockerfile change; only a binary the nexus runtime stage should ship needs a `COPY --from=builder` line. If that binary is in a crate the image did not ship before, add the crate to `dependsOn` of `infra/release/nexus/moon.yml`, or merges to it will not release the image (`scripts/ci/check-release-projects.py` fails until you do).
+
+The base images (`rust:bookworm`, `debian:bookworm-slim`) and `rust-toolchain.toml` (`stable`) carry no version on purpose. The tools taken from an image (cargo-chef, github-mcp-server) have a version tag; Dependabot bumps them and the Helm charts, never by hand (`docs/guides/releases.md`, "Dependency updates"). A tool taken from an image gets its own `FROM ... AS <stage>`, because Dependabot does not read `COPY --from=<image>`.
 
 ### Adding a new infrastructure component
 
-Drop a Helm chart directory under `infra/charts/<namespace>/<chart>/` containing at minimum `Chart.yaml` and `values.yaml`. The ApplicationSet `nexus-infra-charts` picks it up through its wildcard `infra/charts/*/*` on ArgoCD's next git poll, **without image tracking** — no Application CR and no list to edit. The namespace is derived from the directory path (`infra/charts/<namespace>/`). An application whose image Image Updater should bump also needs its namespace in `nexus-app-charts` (and an `exclude: true` entry in `nexus-infra-charts`) and an `applicationRefs` entry in the `ImageUpdater` CR (`infra/charts/argocd/argocd-image-updater/templates/image-updater-cr.yaml`); never move an existing Application between the two sets (a new owner can delete and recreate it). `scripts/ci/check-argocd-chart-coverage.py` (moon task `infra/argocd:coverage`) fails when a chart folder is deployed by no ApplicationSet or by both, or a generator path matches no folder; see `infra/argocd/README.md`.
+Drop a Helm chart directory under `infra/charts/<namespace>/<chart>/` containing at minimum `Chart.yaml` and `values.yaml`. The ApplicationSet `nexus-infra-charts` picks it up through its wildcard `infra/charts/*/*` on ArgoCD's next git poll, **without image tracking** — no Application CR and no list to edit. The namespace is derived from the directory path (`infra/charts/<namespace>/`). An application whose image Image Updater should bump also needs its namespace in `nexus-app-charts` (and an `exclude: true` entry in `nexus-infra-charts`) and an `applicationRefs` entry in the `ImageUpdater` CR (`infra/charts/argocd/argocd-image-updater/templates/image-updater-cr.yaml`); never move an existing Application between the two sets (a new owner can delete and recreate it). `scripts/ci/check-argocd-chart-coverage.py` (moon task `infra/argocd:coverage`) fails when a chart folder is deployed by no ApplicationSet or by both, or a generator path matches no folder; see `infra/argocd/README.md`. A chart with `dependencies` commits its `Chart.lock`, never the archives in `charts/` (ignored by git; ArgoCD downloads them, `infra/argocd/README.md`, "Helm dependencies"), and is listed under `helm` in `.github/dependabot.yml`; merging a bump deploys it.
 
 Node metrics (`node_*` from node-exporter) describe the OrbStack Linux VM that hosts the cluster, not the Mac mini's macOS.
 
@@ -191,8 +193,9 @@ such as analyst-prep today; without it such an image fails closed); locally
 `production` environment must admit branch `main` (and tag
 `analyst-prep-v*`). Dependabot pull requests with only minor and patch
 updates merge themselves once `ci-ok` is green, which releases what they touch
-(`.github/workflows/dependabot-automerge.yml`; label `no-automerge` opts out);
-a red or major one gets a Backlog ticket in Linear, written by the architect agent
+(`.github/workflows/dependabot-automerge.yml`; label `no-automerge` opts out,
+and Dependabot sets it on Helm and Hookdeck bumps, which deploy on merge). A red
+or major one gets a Backlog ticket in Linear, written by the architect agent
 (`.github/workflows/dependabot-tickets.yml`, `architect-ticket.yml`).
 
 ### Key addresses

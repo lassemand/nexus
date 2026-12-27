@@ -2,8 +2,9 @@ name: Claude Code update
 
 # Opens a pull request that raises CLAUDE_CODE_VERSION in infra/Dockerfile.conductor
 # and infra/Dockerfile.analyst-prep when the `stable` channel of
-# downloads.claude.ai has a newer version (scripts/ci/claude-code-update.py,
-# docs/guides/releases.md, "Dependency updates"). Never lowers the version,
+# downloads.claude.ai has a newer version, and one that raises moon in
+# .prototools when it has a newer release (scripts/ci/claude-code-update.py,
+# docs/guides/releases.md, "Dependency updates"). Never lowers a version,
 # never opens a second pull request for one version, never merges.
 #
 # The pull request is opened with an installation token of a GitHub App, so
@@ -26,7 +27,7 @@ concurrency:
 
 jobs:
   update:
-    name: Bump Claude Code to the stable channel
+    name: Bump Claude Code and moon
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

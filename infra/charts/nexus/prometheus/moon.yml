@@ -7,7 +7,7 @@ tasks:
     inputs:
       - 'rules/**/*'
       - 'test-rules.sh'
-      - 'charts/kube-prometheus-stack-*.tgz'
+      - 'Chart.lock'
       - '/scripts/ci/promtool.sh'
     env:
       # The Prometheus of kube-prometheus-stack; keep in step with the chart

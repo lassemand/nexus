@@ -22,7 +22,7 @@ commands to run.
 | `root` | `moon.yml` at the root | `fmt` (`cargo fmt --all -- --check`), input: every file, so it runs on every change |
 | `verdict/prep` | listed in `.moon/workspace.yml` | `syntax` (`bash -n`), `test` (`test_entrypoint.sh`; also reads `verdict/sdk`, `verdict/template`, `infra/agents/analyst.md`) |
 | `conductor/deploy` | listed | `shellcheck`, `test` (`entrypoint-test.sh`), `isolation` (`review-isolation-test.sh`; needs the switch helper installed with sudo and setcap first, so `moon ci` leaves it out and a separate job runs it; it refuses to start without `REVIEW_ISOLATION_SANDBOX=1`, which only CI and its throwaway container set) |
-| `infra/charts/nexus/prometheus` | listed | `rules` (`test-rules.sh`): `promtool check rules` and `promtool test rules` of the three test files in parallel, with promtool 3.15.0 from `scripts/ci/promtool.sh` (pinned SHA-256, cached; `docs/guides/metrics.md`, "Alert tests"); inputs `rules/**`, `test-rules.sh`, the vendored kube-prometheus-stack, `scripts/ci/promtool.sh` |
+| `infra/charts/nexus/prometheus` | listed | `rules` (`test-rules.sh`): `promtool check rules` and `promtool test rules` of the three test files in parallel, with promtool 3.15.0 from `scripts/ci/promtool.sh` (pinned SHA-256, cached; `docs/guides/metrics.md`, "Alert tests"); inputs `rules/**`, `test-rules.sh`, the chart's `Chart.lock` (its kube-prometheus-stack version, whose `values.yaml` is downloaded), `scripts/ci/promtool.sh` |
 | `release/nexus`, `release/conductor`, `release/analyst-prep` | listed (`infra/release/<image>/`) | `image`: a marker that runs nothing and never in CI; it decides which images a merge releases (`docs/guides/releases.md`) |
 
 Every Cargo package also has `code`, a marker task like `image` (`runInCI:
@@ -371,7 +371,7 @@ crate) still have to be declared by hand.
 | `scripts/ci/check-argocd-chart-coverage.py` (tests: `test_argocd_chart_coverage.py`; moon task `infra/argocd:coverage`) | a chart folder `infra/charts/<ns>/<chart>/` is deployed by no ArgoCD ApplicationSet (and is not on the script's `ALLOWLIST` with a reason) or by both, a generator `directories` entry matches no folder, a generated folder has no `Chart.yaml`, or two folders give the same Application name (`infra/argocd/README.md`) |
 | `scripts/ci/test_ci_range.py` | `ci-range.py` picks the wrong base for a push to main (not the nearest green ancestor; a failed, cancelled, pull request, fork or own run counted), or does not run everything when it should |
 | `scripts/release/test_release.py` | the release planner's version rules, base or ordering are wrong |
-| `scripts/ci/test_claude_code_update.py` | the daily Claude Code bump (`claude-code-update.yml`, `docs/guides/releases.md`, "Dependency updates") would bump wrongly, lower a version, open a second pull request or bump without a checksum |
+| `scripts/ci/test_claude_code_update.py` | the daily Claude Code and moon bumps (`claude-code-update.yml`, `docs/guides/releases.md`, "Dependency updates") would bump wrongly, lower a version, open a second pull request or bump without a checksum |
 
 `test-affected.sh` works in the scratch copy of `stub-workspace.sh`, where the
 moon configuration, `Cargo.toml`s and `Cargo.lock` are real, every other file
