@@ -122,7 +122,7 @@ infra/
       argocd-server-service.yaml  # argocd-server as a LoadBalancer, pinned to 192.168.139.11
     root-app.yaml            # Bootstrap: apply once, then ArgoCD self-manages
     README.md                # Bootstrap steps and Kafka CLI reference
-  agents/                    # Claude agent definitions (backend.md, analyst.md); the conductor chart's files/agents is a symlink to it
+  agents/                    # Claude agent definitions (backend.md, analyst.md, architect.md, ...; architect.md turns specs into Linear tasks, unattended in CI with `MODE: unattended`); the conductor chart's files/agents is a symlink to it
   charts/                    # Layout: infra/charts/<namespace>/<chart>/
     nexus/
       kafka/                 # Strimzi operator + Kafka cluster CRs (NodePort 32092 external)
