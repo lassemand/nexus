@@ -10,7 +10,7 @@ version: 0.2.0
 appVersion: "v0.94.1"
 dependencies:
   - name: kube-prometheus-stack
-    version: "92.10.1"
+    version: 96.11.0
     repository: https://prometheus-community.github.io/helm-charts
   # CRDs are installed from this chart (kube-prometheus-stack runs with
   # crds.enabled: false) so they can carry a per-resource ServerSideApply
