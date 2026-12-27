@@ -63,7 +63,7 @@ So:
 - `verdict/sdk/src` changed: analyst-prep **and nexus** (the analyst binary
   links `verdict-sdk`).
 - `infra/charts/**`, `docs/**`, READMEs, crate tests, `infra/agents/backend.md`
-  (it reaches conductor through a ConfigMap), `cli`, the bench and the sample
+  and `architect.md` (they reach conductor through a ConfigMap), `cli`, the bench and the sample
   kernel: nothing.
 - `.github/**` and `.moon/**` never release anything: moon adds the CI
   workflow and its own configuration to the inputs of every task, so the
