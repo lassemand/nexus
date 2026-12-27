@@ -71,6 +71,7 @@ def problems_in(workspace):
         {p["version"] for p in metadata(workspace, deps=True)["packages"] if p["name"] == "rustls"}
     )
     problems = []
+    seen = 0
     for member in members:
         for version in versions:
             out = cargo(
@@ -94,12 +95,18 @@ def problems_in(workspace):
                     continue
                 sys.exit(f"cargo tree failed for {member} in {workspace}:\n{out.stderr}")
             for found_version, features in parse_tree(out.stdout):
+                seen += 1
                 on = providers(features)
                 if len(on) > 1:
                     problems.append(
                         f"{workspace}: {member} builds rustls {found_version} with "
                         f"{' and '.join(sorted(on))} (features: {', '.join(sorted(features))})"
                     )
+    if versions and not seen:
+        sys.exit(
+            f"{workspace}: rustls is in the lockfile but no crate's `cargo tree` output "
+            "was understood; has cargo's output format changed?"
+        )
     return problems
 
 
