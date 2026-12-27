@@ -266,15 +266,9 @@ neither reviews these pull requests (the author is not allowed) nor owns them
 **Helm bumps.** ArgoCD deploys every chart from `main`, so **merging a helm bump
 deploys it at once**, to the cluster that runs everything. Before merging, read
 the chart's changelog between the two versions and its CRD changes, and never
-let one merge by itself. ArgoCD deploys the archive committed in `charts/`,
-which Dependabot does not update, so `.github/workflows/helm-revendor.yml` runs
-`helm dependency update` in every chart whose `Chart.lock` the pull request
-changed (`scripts/ci/helm-revendor.sh`) and pushes the new archive to the same
-branch. Until then `infra/argocd:helm-vendored`
-(`scripts/ci/check-helm-vendored.py`) is red. The commit says `[dependabot
-skip]`, so Dependabot may still rebase the branch, which vendors it again.
-Another commit pushed to the branch by hand stops the rebases. By hand:
-`scripts/ci/helm-revendor.sh origin/main` on the branch, then commit.
+let one merge by itself. The chart archives are not in git: ArgoCD downloads the
+versions in `Chart.lock` when it renders a chart (`infra/argocd/README.md`,
+"Helm dependencies"), so the pull request is complete as Dependabot opens it.
 A `kube-prometheus-stack` bump that changes Prometheus also needs
 `PROMETHEUS_VERSION` in `infra/charts/nexus/prometheus/moon.yml` and the sums in
 `scripts/ci/promtool.sh`; `infra/charts/nexus/prometheus:rules` fails until then.
@@ -298,18 +292,14 @@ branch, and say in the pull request what changed for us, or "none".
 1. Repository settings → Code security: turn on Dependabot alerts and
    Dependabot security updates. `.github/dependabot.yml` only schedules the
    version updates.
-2. A GitHub App for the update workflows, installed on this repository with
+2. A GitHub App for the update workflow, installed on this repository with
    Contents and Pull requests read and write. Add its client ID as the secret
    `CLAUDE_CODE_UPDATE_APP_CLIENT_ID` and its private key as
    `CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY` (Actions secrets). The workflow fails
    at its first step while either is missing: a pull request opened with the
    workflow's own `GITHUB_TOKEN` would start no CI. The installation token it
    mints is limited to `contents: write` and `pull-requests: write`.
-3. The same two secrets again under Settings → Secrets and variables →
-   **Dependabot**, for the Helm re-vendor workflow: a run started by a
-   Dependabot pull request sees only Dependabot secrets, and fails at its first
-   step without them.
-4. After the merge, Insights → Dependency graph → Dependabot shows a "Check for
+3. After the merge, Insights → Dependency graph → Dependabot shows a "Check for
    updates" log per entry; a configuration error is reported there.
 
 CI needs no secret: `ci.yml` uses only the run's `GITHUB_TOKEN` (`contents:

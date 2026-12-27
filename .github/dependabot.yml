@@ -48,7 +48,7 @@ updates:
           - "*"
 
   # The charts with a Chart.lock, one pull request per chart dependency.
-  # .github/workflows/helm-revendor.yml adds the new archive to each.
+  # Merging one deploys it: ArgoCD downloads the version in Chart.lock.
   - package-ecosystem: helm
     directories:
       - "/infra/charts/argocd/argocd-image-updater"

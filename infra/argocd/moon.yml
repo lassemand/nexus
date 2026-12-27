@@ -2,8 +2,7 @@ $schema: '../../.moon/cache/schemas/project.json'
 
 # The ArgoCD ApplicationSets: every chart folder under infra/charts/<ns>/<chart>/
 # is deployed by exactly one of them (scripts/ci/check-argocd-chart-coverage.py,
-# docs/guides/ci.md). Runs on any change to an ApplicationSet or a chart. Also
-# the vendored dependencies of those charts (scripts/ci/check-helm-vendored.py).
+# docs/guides/ci.md). Runs on any change to an ApplicationSet or a chart.
 tasks:
   coverage:
     description: 'every chart folder is deployed by exactly one ApplicationSet'
@@ -13,15 +12,5 @@ tasks:
       - '/infra/charts/**/*'
       - '/scripts/ci/check-argocd-chart-coverage.py'
       - '/scripts/ci/test_argocd_chart_coverage.py'
-    options:
-      cache: false
-
-  helm-vendored:
-    description: 'every vendored Helm chart archive matches its Chart.lock'
-    script: 'python3 ../../scripts/ci/test_helm_vendored.py && python3 ../../scripts/ci/check-helm-vendored.py ../..'
-    inputs:
-      - '/infra/charts/**/*'
-      - '/scripts/ci/check-helm-vendored.py'
-      - '/scripts/ci/test_helm_vendored.py'
     options:
       cache: false

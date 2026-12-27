@@ -22,7 +22,7 @@ commands to run.
 | `root` | `moon.yml` at the root | `fmt` (`cargo fmt --all -- --check`), input: every file, so it runs on every change |
 | `verdict/prep` | listed in `.moon/workspace.yml` | `syntax` (`bash -n`), `test` (`test_entrypoint.sh`; also reads `verdict/sdk`, `verdict/template`, `infra/agents/analyst.md`) |
 | `conductor/deploy` | listed | `shellcheck`, `test` (`entrypoint-test.sh`), `isolation` (`review-isolation-test.sh`; needs the switch helper installed with sudo and setcap first, so `moon ci` leaves it out and a separate job runs it; it refuses to start without `REVIEW_ISOLATION_SANDBOX=1`, which only CI and its throwaway container set) |
-| `infra/charts/nexus/prometheus` | listed | `rules` (`test-rules.sh`): `promtool check rules` and `promtool test rules` of the three test files in parallel, with promtool 3.15.0 from `scripts/ci/promtool.sh` (pinned SHA-256, cached; `docs/guides/metrics.md`, "Alert tests"); inputs `rules/**`, `test-rules.sh`, the vendored kube-prometheus-stack, `scripts/ci/promtool.sh` |
+| `infra/charts/nexus/prometheus` | listed | `rules` (`test-rules.sh`): `promtool check rules` and `promtool test rules` of the three test files in parallel, with promtool 3.15.0 from `scripts/ci/promtool.sh` (pinned SHA-256, cached; `docs/guides/metrics.md`, "Alert tests"); inputs `rules/**`, `test-rules.sh`, the chart's `Chart.lock` (its kube-prometheus-stack version, whose `values.yaml` is downloaded), `scripts/ci/promtool.sh` |
 | `release/nexus`, `release/conductor`, `release/analyst-prep` | listed (`infra/release/<image>/`) | `image`: a marker that runs nothing and never in CI; it decides which images a merge releases (`docs/guides/releases.md`) |
 
 Every Cargo package also has `code`, a marker task like `image` (`runInCI:
@@ -92,7 +92,7 @@ manual run and every night:
 
 | Job | What it does |
 |---|---|
-| `plan / fmt` | Light (no Postgres, no system packages, no Rust cache). `scripts/ci/ci-range.py` decides the range for every job (`MOON_BASE`, or `MOON_CI_ALL` with the reason; passed on as job outputs, and shown in the summary under "range"). `scripts/ci/moon-plan.sh` lets `moon-ci.sh` choose as the real run will, then runs it in the stubbed copy (`scripts/ci/stub-workspace.sh`, the selection test's copy) and reads moon's report: does anything beyond the light tasks run (`heavy`), does `conductor/deploy:isolation` (`isolation`)? It splits the planned targets into shards (`shards`, below), and says whether the run builds dependencies from scratch (`cold`). The light tasks are `root:fmt`, `infra/argocd:coverage` and `infra/argocd:helm-vendored` (rustfmt and python3 only); when only they run, they run here and no shard starts. Any error means both are true and one shard, `all`, runs what `moon-ci.sh` chooses. |
+| `plan / fmt` | Light (no Postgres, no system packages, no Rust cache). `scripts/ci/ci-range.py` decides the range for every job (`MOON_BASE`, or `MOON_CI_ALL` with the reason; passed on as job outputs, and shown in the summary under "range"). `scripts/ci/moon-plan.sh` lets `moon-ci.sh` choose as the real run will, then runs it in the stubbed copy (`scripts/ci/stub-workspace.sh`, the selection test's copy) and reads moon's report: does anything beyond the light tasks run (`heavy`), does `conductor/deploy:isolation` (`isolation`)? It splits the planned targets into shards (`shards`, below), and says whether the run builds dependencies from scratch (`cold`). The light tasks are `root:fmt` and `infra/argocd:coverage` (rustfmt and python3 only); when only they run, they run here and no shard starts. Any error means both are true and one shard, `all`, runs what `moon-ci.sh` chooses. |
 | `moon config checks` | `check-moon-graph.py`, `check-cross-crate-inputs.py`, `shards.py check`, `test-affected.sh` (which also proves each case's targets land in exactly one shard), `test_ci_range.py`, the release and chart checks. |
 | `moon ci (<shard>)` | When `heavy`, one job per shard with a target, in parallel: Postgres and the system packages when the shard needs them, the toolchain, `Swatinem/rust-cache` with the shard's own key, then `scripts/ci/moon-ci.sh <the shard's targets>` with the plan's range. |
 | `review session isolation` | When `isolation`: builds and installs the uid-switch helper (sudo, setcap), then `MOON_CI_IGNORE_CI_CHECKS=1 scripts/ci/moon-ci.sh conductor/deploy:isolation`. |
@@ -252,9 +252,8 @@ summaries, when:
   affect what every task does, or what the cache holds.
 
 An Image Updater commit (one `infra/charts/<ns>/<chart>/values.yaml`) runs only
-the light tasks (`root:fmt`, `infra/argocd:coverage` and
-`infra/argocd:helm-vendored`) in the `plan / fmt` job, plus the always-run
-`moon config checks`; `moon ci` is skipped.
+the light tasks, `root:fmt` and `infra/argocd:coverage`, in the `plan / fmt`
+job, plus the always-run `moon config checks`; `moon ci` is skipped.
 
 The selection checks (`check-moon-graph.py`, `check-cross-crate-inputs.py`,
 `test-affected.sh`) prove that affected selection is complete; the nightly
@@ -370,7 +369,6 @@ crate) still have to be declared by hand.
 | `scripts/ci/check-release-projects.py` | a Dockerfile copies a binary or a file that its release project does not cover (`docs/guides/releases.md`) |
 | `scripts/ci/check-chart-image-compat.py` (tests: `test_chart_image_compat.py`) | a chart template under `infra/charts/` refers to an absolute path (`/usr/local/bin`, `/usr/local/libexec`, `/usr/local/share`, `/app`) that the image the chart **pins** does not provide (see "Chart and image: two steps") |
 | `scripts/ci/check-argocd-chart-coverage.py` (tests: `test_argocd_chart_coverage.py`; moon task `infra/argocd:coverage`) | a chart folder `infra/charts/<ns>/<chart>/` is deployed by no ArgoCD ApplicationSet (and is not on the script's `ALLOWLIST` with a reason) or by both, a generator `directories` entry matches no folder, a generated folder has no `Chart.yaml`, or two folders give the same Application name (`infra/argocd/README.md`) |
-| `scripts/ci/check-helm-vendored.py` (tests: `test_helm_vendored.py`; moon task `infra/argocd:helm-vendored`) | a chart's `charts/*.tgz` do not match its `Chart.lock`: a dependency without an archive of its name and version, an archive that is not in the lock, or one vendored twice (read from the `Chart.yaml` in the archive, not its file name). On a Dependabot pull request `helm-revendor.yml` fixes it (`docs/guides/releases.md`, "Dependency updates") |
 | `scripts/ci/test_ci_range.py` | `ci-range.py` picks the wrong base for a push to main (not the nearest green ancestor; a failed, cancelled, pull request, fork or own run counted), or does not run everything when it should |
 | `scripts/release/test_release.py` | the release planner's version rules, base or ordering are wrong |
 | `scripts/ci/test_claude_code_update.py` | the daily Claude Code and moon bumps (`claude-code-update.yml`, `docs/guides/releases.md`, "Dependency updates") would bump wrongly, lower a version, open a second pull request or bump without a checksum |
@@ -379,10 +377,10 @@ crate) still have to be declared by hand.
 moon configuration, `Cargo.toml`s and `Cargo.lock` are real, every other file
 is empty, and `cargo`, `docker` and `shellcheck` are stubs, so it builds
 nothing (about 10 s). CI runs all of these in the `moon config checks` job, except
-`infra/argocd:coverage` and `infra/argocd:helm-vendored`, moon tasks that
-`moon ci` runs when a chart, their script or (coverage) an ApplicationSet
-changes; `stub-workspace.sh` keeps `infra/argocd/apps/` and the charts'
-`Chart.yaml`, `Chart.lock` and archives real so they run there too.
+`infra/argocd:coverage`, a moon task (inputs `infra/argocd/**` and
+`infra/charts/**`) that `moon ci` runs when an ApplicationSet, a chart or the
+script changes; `stub-workspace.sh` keeps `infra/argocd/apps/` real so it runs
+there too.
 Update its expected sets when a project or a dependency changes on purpose.
 
 ## Chart and image: two steps

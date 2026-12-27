@@ -114,13 +114,19 @@ Application name.
 
 ## Helm dependencies
 
-The umbrella charts (`postgres-operator`, `kafka`, `vault`) vendor their upstream
-Helm chart dependencies directly in git under each chart's `charts/` directory.
-ArgoCD renders them from the repo with no outbound Helm registry calls — no
-`argocd repo add` or repo Secret required.
+The umbrella charts (those with `dependencies` in `Chart.yaml`) commit only
+`Chart.yaml` and `Chart.lock`. The archives in `charts/` are ignored by git:
+ArgoCD runs `helm dependency build` when they are missing and downloads exactly
+the versions in `Chart.lock`. The repositories are public `https` ones, so no
+`argocd repo add` or repo Secret is required, but the repo-server must reach
+them: while one is down its chart cannot be rendered or synced, and what already
+runs keeps running. `helm dependency build` also fails when `Chart.lock` does
+not match `Chart.yaml`, so always commit both.
 
-To upgrade a dependency, run `helm dependency update infra/charts/<ns>/<chart>/`
-and commit the updated `Chart.lock` and `charts/*.tgz`.
+Dependabot opens a pull request per new version (`docs/guides/releases.md`,
+"Helm bumps"). By hand: change the version in `Chart.yaml`, run
+`helm dependency update infra/charts/<ns>/<chart>/` and commit `Chart.yaml` and
+`Chart.lock`. To render a chart locally, run `helm dependency build` on it first.
 
 ---
 
