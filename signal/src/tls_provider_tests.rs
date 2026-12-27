@@ -1,4 +1,5 @@
 #[test]
+#[allow(deprecated)]
 fn rustls_picks_exactly_one_crypto_provider_from_its_features() {
     let built = std::panic::catch_unwind(rustls::ClientConfig::builder);
     assert!(
