@@ -325,8 +325,8 @@ class RestGitHub:
             return self._call(method, path, token, payload)
         except urllib.error.HTTPError as e:
             raise AutomergeError(f"GitHub {method} {path} answered {e.code}: {e.read()[:500]!r}") from e
-        except urllib.error.URLError as e:
-            raise AutomergeError(f"GitHub {method} {path} failed: {e.reason}") from e
+        except OSError as e:
+            raise AutomergeError(f"GitHub {method} {path} failed: {e}") from e
 
     def _pages(self, path: str) -> list[dict]:
         out: list[dict] = []
@@ -365,8 +365,8 @@ class RestGitHub:
             if e.code == 409:
                 raise HeadMoved() from e
             raise AutomergeError(f"GitHub refused to merge #{number} ({e.code}): {e.read()[:500]!r}") from e
-        except urllib.error.URLError as e:
-            raise AutomergeError(f"merging #{number} failed: {e.reason}") from e
+        except OSError as e:
+            raise AutomergeError(f"merging #{number} failed: {e}") from e
 
 
 def append(variable: str, text: str) -> None:

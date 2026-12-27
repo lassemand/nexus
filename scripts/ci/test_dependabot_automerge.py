@@ -305,6 +305,13 @@ class Rest(unittest.TestCase):
             with self.assertRaisesRegex(d.AutomergeError, "why"):
                 self.merge(code)
 
+    def test_a_timeout_fails_with_a_message(self):
+        with mock.patch.object(d.urllib.request, "urlopen", side_effect=TimeoutError("timed out")):
+            gh = d.RestGitHub(REPO, "read", "app")
+            for call in (lambda: gh.pull(7), lambda: gh.merge(7, SHA, "t")):
+                with self.assertRaisesRegex(d.AutomergeError, "timed out"):
+                    call()
+
     def test_the_merge_is_a_squash_of_the_checked_head_with_the_app_token(self):
         response = mock.MagicMock()
         response.__enter__.return_value.read.return_value = b"{}"
