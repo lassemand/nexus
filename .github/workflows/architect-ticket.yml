@@ -1,0 +1,140 @@
+name: Architect ticket
+
+# Files one Linear ticket with the architect agent (infra/agents/architect.md,
+# "Unattended mode (CI)"): Claude Code runs headless with only the Linear MCP
+# server and read-only file tools on a checkout of main. Called by
+# dependabot-tickets.yml; docs/guides/releases.md, "Dependency updates".
+# scripts/ci/architect-ticket.py holds every rule that is not left to the model:
+# finding an open ticket by its marker, the prompt, the check of every tool call,
+# and the check of the result.
+#
+# Accepted risk, prompt injection: the agent reads logs, diffs and pull request
+# text written by others, in a job that holds a Linear key with workspace write
+# and a Claude token. Bounded by: no shell, no web and no GitHub write token; a
+# hook that allows one write, either one new Backlog issue with fixed fields or
+# one comment on the ticket that is open already, so text alone cannot start a
+# coding agent through Todo or a session: label; files only from the checkout, so
+# the agent cannot read the key. What is left: a misleading ticket, and Linear
+# text copied into the public log of this run. The same kind of risk as the
+# reviewer's Linear key (infra/charts/conductor/conductor/README.md).
+
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: dependabot-ci-failed, dependabot-major or release-failed
+        type: string
+        required: true
+      dedupe_key:
+        description: One open ticket per key; a later run with the same key comments on it
+        type: string
+        required: true
+      title_hint:
+        type: string
+        required: true
+      run_url:
+        type: string
+        required: true
+      pr_number:
+        type: string
+        default: ""
+      labels:
+        description: Linear labels, comma separated; they must exist
+        type: string
+        default: ""
+      context_file:
+        description: Name of an artifact of this run; each of its files is a block of untrusted text in the prompt
+        type: string
+        required: true
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: false
+      LINEAR_API_KEY:
+        required: false
+    outputs:
+      issue:
+        description: The ticket, NEX-<n>
+        value: ${{ jobs.ticket.outputs.issue }}
+
+permissions:
+  contents: read
+
+jobs:
+  ticket:
+    name: File a Linear ticket
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: architect-ticket-${{ inputs.dedupe_key }}
+      cancel-in-progress: false
+    outputs:
+      issue: ${{ steps.verify.outputs.issue }}
+    env:
+      WORK_DIR: ${{ github.workspace }}/../ticket
+      CONTEXT_DIR: ${{ github.workspace }}/../ticket-context
+    steps:
+      - name: Both secrets are set
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+        run: |
+          missing=0
+          for name in CLAUDE_CODE_OAUTH_TOKEN LINEAR_API_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::The Actions secret $name is missing, so no ticket was filed."
+              echo "No ticket was filed: the Actions secret \`$name\` is missing." >> "$GITHUB_STEP_SUMMARY"
+              missing=1
+            else
+              echo "::add-mask::${!name}"
+            fi
+          done
+          exit "$missing"
+
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Download the context
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.context_file }}
+          path: ${{ env.CONTEXT_DIR }}
+
+      - name: Install Claude Code
+        run: |
+          version="$(sed -n 's/^ARG CLAUDE_CODE_VERSION=//p' infra/Dockerfile.conductor | head -n 1)"
+          base="https://downloads.claude.ai/claude-code-releases/${version:?no CLAUDE_CODE_VERSION in infra/Dockerfile.conductor}"
+          checksum="$(curl -fsSL --retry 3 "$base/manifest.json" | jq -er '.platforms["linux-x64"].checksum')"
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 "$base/linux-x64/claude" -o "$RUNNER_TEMP/bin/claude"
+          echo "$checksum  $RUNNER_TEMP/bin/claude" | sha256sum -c -
+          chmod 0755 "$RUNNER_TEMP/bin/claude"
+
+      - name: Look for an open ticket and write the prompt
+        id: prepare
+        env:
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          KIND: ${{ inputs.kind }}
+          DEDUPE_KEY: ${{ inputs.dedupe_key }}
+          TITLE_HINT: ${{ inputs.title_hint }}
+          RUN_URL: ${{ inputs.run_url }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          LABELS: ${{ inputs.labels }}
+          CHECKOUT: ${{ github.workspace }}
+        run: python3 scripts/ci/architect-ticket.py prepare
+
+      - name: Run the architect agent
+        id: claude
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: bash scripts/ci/architect-ticket-run.sh
+
+      - name: Check the ticket
+        id: verify
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        env:
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          CLAUDE_STATUS: ${{ steps.claude.outputs.status }}
+        run: python3 scripts/ci/architect-ticket.py verify

@@ -264,6 +264,35 @@ App and the token the workflow mints.
 The merge is an ordinary push to `main`: CI runs there, and then
 the images it touches are released.
 
+**Tickets (NEX-386).** A Dependabot pull request that will not merge itself gets a
+Linear ticket. When `CI` completes on one, `.github/workflows/dependabot-tickets.yml`
+(`scripts/ci/dependabot-tickets.py`) decides:
+
+- CI failed: a ticket with the root cause, from the failed jobs' logs;
+- CI passed and any dependency is a major update: a ticket that reviews the breaking
+  changes;
+- anything else (a green minor or patch update, a cancelled run, an older head):
+  nothing.
+
+The architect agent (`infra/agents/architect.md`, "Unattended mode (CI)") writes it
+through the reusable workflow `.github/workflows/architect-ticket.yml`, usually within
+10 minutes of `ci-ok`. It goes to **Backlog** in team `NEX`, assigned to `Backend`,
+labelled `dependabot`, without a `session:` label. Nothing works on it until you
+move it to Todo.
+
+There is one open ticket per pull request, found again by the line
+`<!-- architect-ticket:dependabot-pr-<n> -->` in its description: leave that line in
+when you edit the ticket. Later runs, on a rerun, a rebase or a new head, comment on
+it. Merging or closing the pull request adds a comment too, and never changes the
+ticket's state. A ticket that is Done or Canceled does not count as open, so the next
+red run files a new one. The label `no-automerge` has no effect on tickets.
+
+It needs two **Actions** secrets, `CLAUDE_CODE_OAUTH_TOKEN` (from `claude
+setup-token`, never an API key) and `LINEAR_API_KEY`. If one is missing or Linear is
+down, no ticket is filed and the run of `Dependabot tickets` is red; that is never a
+check on the pull request, and re-running it files the ticket. **To turn it off**,
+disable the workflow `Dependabot tickets` in the Actions tab.
+
 **Reviewing a Claude Code bump.** Read the changelog entries the pull request
 lists (every version after the pinned one up to the new one), as in NEX-369, and
 check what we depend on: the conductor hooks (`Stop`, lost turns), `--resume`

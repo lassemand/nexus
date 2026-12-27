@@ -164,6 +164,17 @@ jobs:
             python3 scripts/ci/test_dependabot_automerge.py
           fi
 
+      - name: Architect ticket scripts (if changed)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git diff --quiet "$BASE" HEAD -- 'scripts/ci/*architect*ticket*' 'scripts/ci/*dependabot*'; then
+            echo "not changed since $BASE, skipped"
+          else
+            python3 scripts/ci/test_architect_ticket.py
+            python3 scripts/ci/test_dependabot_tickets.py
+          fi
+
       - name: Charts only use what their pinned image provides
         run: |
           python3 scripts/ci/test_chart_image_compat.py

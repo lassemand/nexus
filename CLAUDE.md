@@ -191,7 +191,9 @@ such as analyst-prep today; without it such an image fails closed); locally
 `production` environment must admit branch `main` (and tag
 `analyst-prep-v*`). Dependabot pull requests with only minor and patch
 updates merge themselves once `ci-ok` is green, which releases what they touch
-(`.github/workflows/dependabot-automerge.yml`; label `no-automerge` opts out).
+(`.github/workflows/dependabot-automerge.yml`; label `no-automerge` opts out);
+a red or major one gets a Backlog ticket in Linear, written by the architect agent
+(`.github/workflows/dependabot-tickets.yml`, `architect-ticket.yml`).
 
 ### Key addresses
 
