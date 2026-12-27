@@ -189,7 +189,9 @@ releases: push a tag, or Actions → Release → Run workflow (bump, force,
 such as analyst-prep today; without it such an image fails closed); locally
 `scripts/release/release.py plan` prints the plan. The
 `production` environment must admit branch `main` (and tag
-`analyst-prep-v*`).
+`analyst-prep-v*`). Dependabot pull requests with only minor and patch
+updates merge themselves once `ci-ok` is green, which releases what they touch
+(`.github/workflows/dependabot-automerge.yml`; label `no-automerge` opts out).
 
 ### Key addresses
 

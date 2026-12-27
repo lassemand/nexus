@@ -151,6 +151,19 @@ jobs:
       - name: Claude Code update script
         run: python3 scripts/ci/test_claude_code_update.py
 
+      # The merge of Dependabot's minor and patch updates (dependabot-automerge.yml).
+      # Only when the script or its test changed; also when there is no base to
+      # compare with (the nightly and manual runs).
+      - name: Dependabot auto-merge script (if changed)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git diff --quiet "$BASE" HEAD -- 'scripts/ci/*dependabot*automerge*'; then
+            echo "not changed since $BASE, skipped"
+          else
+            python3 scripts/ci/test_dependabot_automerge.py
+          fi
+
       - name: Charts only use what their pinned image provides
         run: |
           python3 scripts/ci/test_chart_image_compat.py
