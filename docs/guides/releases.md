@@ -226,8 +226,34 @@ What updates itself, and what does not (NEX-370):
 Every title starts with `chore(deps)` or `chore(claude-code)`, so a merge
 releases the images it touches as a patch: a Claude Code bump releases
 `nexus-conductor` and `nexus-analyst-prep`, a cargo bump whatever image holds a
-crate it touches. Nothing merges by itself, and conductor neither reviews these
-pull requests (the author is not allowed) nor owns them (no Linear issue).
+crate it touches. Conductor neither reviews these pull requests (the author is
+not allowed) nor owns them (no Linear issue). A Claude Code bump is always merged
+by hand; Dependabot's minor and patch updates merge themselves:
+
+**Auto-merge (NEX-385).** When `CI` completes on a pull request,
+`.github/workflows/dependabot-automerge.yml` (`scripts/ci/dependabot-automerge.py`)
+squash-merges it with its title as the commit title, if all of this holds:
+
+- the run succeeded, and `ci-ok` is still green on the head when read again right
+  before the merge;
+- the pull request is open, by `dependabot[bot]`, from a branch of this
+  repository, and its head is the commit CI ran on (GitHub also refuses the merge
+  if the head moves);
+- every commit is Dependabot's own, with a verified signature, or by the GitHub App
+  below. Any other commit, "Update branch" included, means a merge by hand;
+- **every** dependency is a minor or patch update, as Dependabot states it in its
+  commit message, or by the version numbers where it states none (indirect
+  dependencies). One major update in a group stops the whole pull request, which
+  gets one comment per head: `Not auto-merged: major update of <dep>.` Dependabot
+  counts 0.23 to 0.24 as minor, though cargo treats it as breaking;
+- it has no **`no-automerge`** label, the owner's opt-out;
+- GitHub says it is mergeable (`mergeable_state` `clean`; re-read for up to 25 s
+  while GitHub has not settled it).
+
+Otherwise it does nothing, and the run's log names the reason. It looks only when a
+CI run completes: after removing `no-automerge`, re-run CI on the pull request
+or merge by hand. The merge is an ordinary push to `main`: CI runs there, and then
+the images it touches are released.
 
 **Reviewing a Claude Code bump.** Read the changelog entries the pull request
 lists (every version after the pinned one up to the new one), as in NEX-369, and
@@ -243,7 +269,7 @@ branch, and say in the pull request what changed for us, or "none".
 1. Repository settings → Code security: turn on Dependabot alerts and
    Dependabot security updates. `.github/dependabot.yml` only schedules the
    version updates.
-2. A GitHub App for the Claude Code workflow, installed on this repository with
+2. A GitHub App for the Claude Code workflow and the auto-merge, installed on this repository with
    Contents and Pull requests read and write. Add its client ID as the secret
    `CLAUDE_CODE_UPDATE_APP_CLIENT_ID` and its private key as
    `CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY` (Actions secrets). The workflow fails
