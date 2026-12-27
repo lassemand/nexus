@@ -50,6 +50,8 @@ LAST_LINES = 150
 MAX_ERROR_LINES = 100
 MAX_LINE = 500
 MAX_JOBS = 5
+MAX_LOG_BYTES = 22_000
+MAX_LOGS_BYTES = 55_000
 
 STAMP = re.compile(r"^\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z ?")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -97,9 +99,21 @@ def instant(text: str) -> datetime:
     return datetime.fromisoformat(text[:19])
 
 
-def trim_log(log: str, steps: list[dict]) -> str:
-    """Every distinct error line of the log, then the last lines of the failing steps
-    (of the whole log when no step's time is known). Step times are whole seconds, so
+def fit(lines: list[str], limit: int) -> list[str]:
+    """The last of the lines that fit in `limit` bytes together."""
+    kept: list[str] = []
+    for line in reversed(lines):
+        limit -= len(line.encode()) + 1
+        if limit < 0:
+            break
+        kept.insert(0, line)
+    return kept
+
+
+def trim_log(log: str, steps: list[dict], limit: int = MAX_LOG_BYTES) -> str:
+    """The last lines of the failing steps (of the whole log when no step's time is
+    known), then every other distinct error line, in about `limit` bytes. The end of the
+    step gets two thirds, and is cut from its start: the root cause is usually last. Step times are whole seconds, so
     the next steps can fall in the same one: the text ends at the step's `##[error]`."""
     windows = [(instant(s["started_at"]), instant(s["completed_at"]) + timedelta(seconds=1))
                for s in steps if s.get("started_at") and s.get("completed_at")]
@@ -121,12 +135,11 @@ def trim_log(log: str, steps: list[dict]) -> str:
     shown = set(tail)
     errors = list(dict.fromkeys(TASK_PREFIX.sub("", text).strip() for i, (_, text) in enumerate(lines)
                                 if i not in shown and ERROR.search(text) and not PASSED.search(text)))
-    out = []
-    if errors:
-        out.append(f"== other error lines of the log ({len(errors)}, the first {min(len(errors), MAX_ERROR_LINES)})")
-        out += errors[:MAX_ERROR_LINES]
-    out.append(f"== last {len(tail)} lines of the failing step")
-    out += [lines[i][1] for i in tail]
+    last = fit([lines[i][1] for i in tail], limit * 2 // 3)
+    out = [f"== last {len(last)} lines of the failing step", *last]
+    first = fit(errors[:MAX_ERROR_LINES][::-1], limit // 3)[::-1]
+    if first:
+        out += [f"== other error lines of the log ({len(errors)}, the first {len(first)})", *first]
     return "\n".join(out) + "\n"
 
 
@@ -143,10 +156,11 @@ def write_context(ticket: Ticket, run: dict, gh, folder: Path) -> None:
             steps = ", ".join(s["name"] for s in failing_steps(j)) or "unknown"
             listed.append(f"{j['name']} ({j['conclusion']}): {j['html_url']}\n  failing step: {steps}")
         (folder / "2-failed-checks.txt").write_text("\n".join(listed or ["no failed job found"]) + "\n", encoding="utf-8")
+        limit = min(MAX_LOG_BYTES, MAX_LOGS_BYTES // max(1, min(len(jobs), MAX_JOBS)))
         for n, j in enumerate(jobs[:MAX_JOBS], start=1):
             name = re.sub(r"[^A-Za-z0-9-]+", "-", j["name"]).strip("-")
             try:
-                text = trim_log(gh.job_log(j["id"]), failing_steps(j))
+                text = trim_log(gh.job_log(j["id"]), failing_steps(j), limit)
             except automerge.AutomergeError as e:
                 text = f"the log could not be read: {e}\n"
             (folder / f"3-log-{n}-{name}.txt").write_text(text, encoding="utf-8")

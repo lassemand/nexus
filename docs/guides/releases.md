@@ -264,7 +264,7 @@ App and the token the workflow mints.
 The merge is an ordinary push to `main`: CI runs there, and then
 the images it touches are released.
 
-**Tickets (NEX-386).** A Dependabot pull request that will not merge itself gets a
+**Tickets (NEX-386).** A Dependabot pull request with red CI or a major update gets a
 Linear ticket. When `CI` completes on one, `.github/workflows/dependabot-tickets.yml`
 (`scripts/ci/dependabot-tickets.py`) decides:
 
@@ -273,6 +273,10 @@ Linear ticket. When `CI` completes on one, `.github/workflows/dependabot-tickets
   changes;
 - anything else (a green minor or patch update, a cancelled run, an older head):
   nothing.
+
+**Not covered:** a green pull request that auto-merge leaves alone for another reason
+(an update type nobody can tell, a commit by someone else, a refused merge) gets no
+ticket. The log of `Dependabot auto-merge` names the reason.
 
 The architect agent (`infra/agents/architect.md`, "Unattended mode (CI)") writes it
 through the reusable workflow `.github/workflows/architect-ticket.yml`, usually within

@@ -143,7 +143,13 @@ class TrimLog(unittest.TestCase):
         self.assertNotIn("\x1b", text)
         for absent in ("setup", "an_error_is_retried", "next step", "line 100\n"):
             self.assertNotIn(absent, text)
-        self.assertTrue(text.endswith("line 299\n##[error]Process completed with exit code 1.\n"))
+        self.assertIn("line 299\n##[error]Process completed with exit code 1.\n== other error lines", text)
+
+    def test_a_small_limit_keeps_the_end_of_the_step(self):
+        log = [f"2026-01-01T00:01:02.0Z error {n} " + "x" * 400 for n in range(400)] + ["2026-01-01T00:01:03.0Z root cause"]
+        text = t.trim_log("\n".join(log), self.STEP, 9_000)
+        self.assertIn("root cause\n== other error lines of the log (251, the first 7)\nerror 0 ", text)
+        self.assertLess(len(text.encode()), 9_200)
 
     def test_without_step_times_the_end_of_the_whole_log(self):
         self.assertIn("last words", t.trim_log("a\nlast words", []))

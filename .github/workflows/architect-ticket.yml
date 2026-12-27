@@ -13,8 +13,8 @@ name: Architect ticket
 # and a Claude token. Bounded by: no shell, no web and no GitHub write token; a
 # hook that allows one write, either one new Backlog issue with fixed fields or
 # one comment on the ticket that is open already, so text alone cannot start a
-# coding agent through Todo or a session: label; files only from the checkout, so
-# the agent cannot read the key. What is left: a misleading ticket, and Linear
+# coding agent through Todo or a session: label; files only from the checkout,
+# and the file with the key is deleted before the first tool runs. What is left: a misleading ticket, and Linear
 # text copied into the public log of this run. The same kind of risk as the
 # reviewer's Linear key (infra/charts/conductor/conductor/README.md).
 
