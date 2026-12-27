@@ -236,13 +236,6 @@ What updates itself, and what does not (NEX-370, NEX-382):
   sidecar image in `values.yaml`. Merging deploys it like a chart bump; check
   that the CLI still derives the destination name the comment there describes.
   `lmapwns/*` is ignored, because Image Updater bumps our own images.
-- **Rust toolchain** (`rust-toolchain`): weekly, the exact `channel` in
-  `rust-toolchain.toml`. CI, the Dockerfiles and the agents' checkouts read that
-  file. A merge runs everything and releases all three images. The `rust` base
-  image may lag or lead: the Dockerfiles install the pinned toolchain
-  themselves. Agent sessions fetch a new toolchain, with clippy and rustfmt, on
-  first use until the new conductor image runs; a review uses the toolchain of
-  its image.
 - **Not covered:**
   - `verdict/template`, because its crates are vendored into the prep image and
     a kernel's dependencies change only together with the agent definition; the
@@ -252,6 +245,9 @@ What updates itself, and what does not (NEX-370, NEX-382):
     kube-prometheus-stack, below), the Kafka `version` (follows Strimzi), the
     Postgres major version (a migration) and the moon Rust plugin in
     `.moon/toolchains.yml` (follows moon).
+  - The Rust toolchain: `rust-toolchain.toml` follows `stable` on purpose, so there
+    is no version to bump. CI and the image builds install the newest stable; a
+    new release can turn CI red without a commit (a new clippy lint).
   - ArgoCD itself (`infra/argocd/install/`), applied by hand, and
     `cargo-nextest` in `ci.yml`, which the update workflow cannot push: its App
     has no Workflows permission.

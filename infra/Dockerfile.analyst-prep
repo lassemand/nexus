@@ -97,9 +97,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl jq tini \
     && rm -rf /var/lib/apt/lists/*
 
-# The toolchain the repository selects (rust-toolchain.toml: channel, components
-# and the wasm32-unknown-unknown target), minimal profile: a kernel needs rustc,
-# cargo and the target, not rustdoc. It must be the toolchain rustup selects
+# The toolchain the repository selects (rust-toolchain.toml: channel and the
+# wasm32-unknown-unknown target), minimal profile: a kernel needs rustc, cargo
+# and the target, not clippy or rustdoc. It must be the toolchain rustup selects
 # by default, because /work/kernel has no rust-toolchain.toml of its own.
 COPY rust-toolchain.toml /opt/toolchain/rust-toolchain.toml
 RUN set -eux; \

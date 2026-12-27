@@ -19,11 +19,6 @@ impl Sandbox {
         fs::write(s.identity().join("gitconfig"), "[user]\n\tname = t\n").unwrap();
         fs::write(s.identity().join("token"), "tok\n").unwrap();
         fs::create_dir_all(s.worktree().join(".review")).unwrap();
-        fs::write(
-            s.toolchain_file(),
-            "[toolchain]\nchannel = \"1.2.3\"\ncomponents = [\"clippy\"]\n",
-        )
-        .unwrap();
         s.script(
             "fake-real",
             "#!/bin/sh\necho \"$@\" > \"$MARKER\"\nenv > \"$MARKER.env\"\n",
@@ -51,10 +46,6 @@ impl Sandbox {
         self.path().join("marker")
     }
 
-    fn toolchain_file(&self) -> PathBuf {
-        self.path().join("rust-toolchain.toml")
-    }
-
     fn script(&self, name: &str, body: &str) {
         let p = self.path().join(name);
         fs::write(&p, body).unwrap();
@@ -75,7 +66,6 @@ impl Sandbox {
             .env("CONDUCTOR_REVIEW_REAL_GIT", &fake)
             .env("CONDUCTOR_REVIEW_REAL_CARGO", &fake)
             .env("CONDUCTOR_REVIEW_REAL_GH", &fake)
-            .env("CONDUCTOR_REVIEW_TOOLCHAIN_FILE", self.toolchain_file())
             .env(
                 "GITHUB_APP_CREDENTIAL_HELPER",
                 self.path().join("fake-helper"),
@@ -318,33 +308,6 @@ fn cargo_drops_environment_overrides_but_keeps_the_target_dir() {
     ] {
         assert!(!env.contains(gone), "{gone} survived: {env}");
     }
-}
-
-#[test]
-fn cargo_uses_the_images_toolchain_never_the_worktrees() {
-    let sb = Sandbox::new();
-    fs::write(
-        sb.worktree().join("rust-toolchain.toml"),
-        "[toolchain]\npath = \"/tmp/x\"\n",
-    )
-    .unwrap();
-    let out = sb.run(
-        "conductor-review-cargo",
-        &["check"],
-        &[("RUSTUP_TOOLCHAIN", "nightly")],
-    );
-    assert!(out.status.success());
-    let env = fs::read_to_string(format!("{}.env", sb.marker().display())).unwrap();
-    assert!(env.contains("RUSTUP_TOOLCHAIN=1.2.3\n"), "{env}");
-}
-
-#[test]
-fn cargo_refuses_to_run_without_the_images_toolchain() {
-    assert_rejected_with(
-        "conductor-review-cargo",
-        &["check"],
-        &[("CONDUCTOR_REVIEW_TOOLCHAIN_FILE", "/nonexistent")],
-    );
 }
 
 #[test]

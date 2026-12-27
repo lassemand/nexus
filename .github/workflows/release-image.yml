@@ -68,7 +68,7 @@ jobs:
           fetch-tags: true
 
       - name: Install Rust toolchain
-        run: rustup toolchain install --profile minimal
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install moon
         uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5

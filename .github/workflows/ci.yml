@@ -31,7 +31,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 0
   # Used by #[sqlx::test] to locate the test Postgres instance.
   DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
   # chronicle's integration tests (tests/common::TestDb, smoke_test) create their
@@ -63,7 +62,10 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        run: rustup toolchain install --profile minimal
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+          targets: wasm32-unknown-unknown
 
       - name: Install moon
         uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
@@ -115,7 +117,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust toolchain
-        run: rustup toolchain install --profile minimal
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Install moon
         uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
@@ -207,7 +209,10 @@ jobs:
             tmux
 
       - name: Install Rust toolchain
-        run: rustup toolchain install --profile minimal
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: ${{ matrix.rust && 'rustfmt, clippy' || 'rustfmt' }}
+          targets: ${{ matrix.rust && 'wasm32-unknown-unknown' || '' }}
 
       # moon runs cargo per crate, which builds dependencies in other feature
       # sets than `cargo test --all` did, so the cache has its own prefix, and

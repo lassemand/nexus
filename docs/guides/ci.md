@@ -253,7 +253,8 @@ summaries, when:
 
 An Image Updater commit (one `infra/charts/<ns>/<chart>/values.yaml`) runs only
 the light tasks (`root:fmt`, `infra/argocd:coverage` and
-`infra/argocd:helm-vendored`) in the `plan / fmt` job, plus the always-run `moon config checks`; `moon ci` is skipped.
+`infra/argocd:helm-vendored`) in the `plan / fmt` job, plus the always-run
+`moon config checks`; `moon ci` is skipped.
 
 The selection checks (`check-moon-graph.py`, `check-cross-crate-inputs.py`,
 `test-affected.sh`) prove that affected selection is complete; the nightly
@@ -274,9 +275,10 @@ store a partial cache.
 
 The key holds the rustc version, `Cargo.lock`, the job and the shard, and rust-cache never
 overwrites an exact key hit. A `Cargo.lock` change runs everything on its
-merge, which saves a complete cache under the new key at once. The same goes for a new
-rustc, which only comes with a change of `rust-toolchain.toml` (the toolchain
-step installs what that file pins). Workspace crates are not cached.
+merge, which saves a complete cache under the new key at once. A new stable
+rustc (the toolchain step installs `stable`) changes the key without a commit;
+until the nightly run saves a new one, pull requests restore the previous key
+by prefix and build what changed. Workspace crates are not cached.
 
 **No `paths:` filter.** Conductor's CI gate (`conductor/src/review/ci_gate.rs`)
 treats a pull request with no check runs as pending and waits up to 2 h for
