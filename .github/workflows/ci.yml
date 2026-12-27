@@ -156,6 +156,9 @@ jobs:
           python3 scripts/ci/test_chart_image_compat.py
           scripts/ci/check-chart-image-compat.py
 
+      - name: Agent link script
+        run: scripts/dev/test-link-agents.sh
+
   # One job per shard of the plan (scripts/ci/shards.json, docs/guides/ci.md,
   # "Shards"), each with only the affected targets of its projects. A shard
   # with no target is not in the matrix and does not start.
