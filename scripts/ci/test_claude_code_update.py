@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,9 +24,9 @@ sys.modules["claude_code_update"] = u
 spec.loader.exec_module(u)
 
 CONDUCTOR = """FROM rust:bookworm AS chef
-ARG CARGO_CHEF_VERSION=0.1.73
+ARG OTHER_VERSION=0.1.73
 ARG CLAUDE_CODE_VERSION={version}
-ARG GITHUB_MCP_VERSION=1.2.3
+ARG ANOTHER_VERSION=1.2.3
 FROM debian:bookworm-slim
 ARG CLAUDE_CODE_VERSION
 ENV CLAUDE_CODE_VERSION=${{CLAUDE_CODE_VERSION}}
@@ -169,7 +170,7 @@ class Run(Base):
         self.assertEqual(self.pins(), ("2.1.360", "2.1.360"))
         conductor = (self.root / "infra/Dockerfile.conductor").read_text()
         self.assertIn("ARG CLAUDE_CODE_VERSION\nENV CLAUDE_CODE_VERSION=${CLAUDE_CODE_VERSION}", conductor)
-        self.assertIn("ARG GITHUB_MCP_VERSION=1.2.3", conductor)
+        self.assertIn("ARG ANOTHER_VERSION=1.2.3", conductor)
         self.assertEqual(self.git.pushed, [("chore/claude-code-2.1.360", list(u.DOCKERFILES),
                                             "chore(claude-code): bump Claude Code to 2.1.360")])
         [(branch, title, body)] = self.github.created
@@ -286,10 +287,97 @@ class Run(Base):
         self.assertEqual(self.github.closed, [])
 
 
-class RealDockerfiles(unittest.TestCase):
-    def test_the_repository_pins_one_version(self):
-        root = HERE.parents[1]
-        self.assertIsNotNone(u.pinned_version(root))
+def moon_release(tag: str, assets=u.MOON_ASSETS) -> dict:
+    return {u.MOON_LATEST_URL: json.dumps({"tag_name": tag, "assets": [{"name": a} for a in assets]})}
+
+
+class MoonRun(Base):
+    PROTOTOOLS = 'moon = "2.6.5"\nnode = "20.0.0"\n'
+
+    def setUp(self):
+        super().setUp()
+        self.file = self.root / u.PROTOTOOLS
+        self.file.write_text(self.PROTOTOOLS)
+
+    def go(self, http, git=None, github=None, dry_run=False):
+        self.git = git or FakeGit()
+        self.github = github or FakeGitHub()
+        return u.run(self.root, http, self.git, self.github, dry_run=dry_run, tool=u.Moon())
+
+    def assert_no_moon_bump(self):
+        self.assertEqual(self.file.read_text(), self.PROTOTOOLS)
+        self.assertEqual((self.git.pushed, self.github.created, self.github.closed), ([], [], []))
+
+    def test_newer_release_bumps_only_moon_and_closes_only_moon_pulls(self):
+        pulls = [u.OpenPull(7, "chore/moon-2.6.9", "u7"), u.OpenPull(8, "chore/claude-code-2.1.356", "u8")]
+        out = self.go(FakeHttp(moon_release("v2.6.10")), github=FakeGitHub(pulls))
+        self.assertEqual(out.action, "opened")
+        self.assertEqual(self.file.read_text(), 'moon = "2.6.10"\nnode = "20.0.0"\n')
+        title = "chore(deps): bump moon to 2.6.10"
+        self.assertEqual(self.git.pushed, [("chore/moon-2.6.10", [u.PROTOTOOLS], title)])
+        self.assertEqual([t for _, t, _ in self.github.created], [title])
+        self.assertEqual([n for n, _ in self.github.closed], [7])
+
+    def test_same_or_older_release_changes_nothing(self):
+        for tag in ("v2.6.5", "v2.5.9"):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.go(FakeHttp(moon_release(tag))).action, "none")
+                self.assert_no_moon_bump()
+
+    def test_a_version_that_had_a_pull_is_a_no_op(self):
+        branch = "chore/moon-2.6.10"
+        out = self.go(FakeHttp(moon_release("v2.6.10")), git=FakeGit({branch}), github=FakeGitHub(past={branch}))
+        self.assertEqual(out.action, "exists")
+        self.assert_no_moon_bump()
+
+    def test_incomplete_or_odd_release_fails_without_a_pull(self):
+        for pages in (moon_release("v2.6.10", u.MOON_ASSETS[:1]), moon_release("nightly"), {},
+                      {u.MOON_LATEST_URL: "<html>"}, {u.MOON_LATEST_URL: "[]"}):
+            with self.subTest(pages=pages):
+                with self.assertRaises(u.UpdateError):
+                    self.go(FakeHttp(pages))
+                self.assert_no_moon_bump()
+
+    def test_one_failing_tool_does_not_stop_the_other(self):
+        pages = moon_release("v2.6.10")
+        git, github = FakeGit(), FakeGitHub()
+        messages, errors = u.run_all(self.root, FakeHttp(pages), git, github)
+        self.assertEqual([b for b, _, _ in github.created], ["chore/moon-2.6.10"])
+        self.assertEqual(len(messages), 1)
+        [error] = errors
+        self.assertTrue(error.startswith("Claude Code: "))
+
+
+class TwoBranchesFromOneCheckout(unittest.TestCase):
+    def test_the_second_bump_does_not_hold_the_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, work = Path(tmp, "origin.git"), Path(tmp, "work")
+
+            def git(*args):
+                return subprocess.run(["git", "-C", str(work), *args], check=True, capture_output=True, text=True).stdout
+
+            subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+            git("config", "user.name", "t")
+            git("config", "user.email", "t@example.invalid")
+            git("remote", "add", "origin", str(origin))
+            for name in ("a", "b"):
+                (work / name).write_text("1\n")
+            git("add", ".")
+            git("commit", "-q", "-m", "base")
+            cli = u.CliGit(work)
+            for name in ("a", "b"):
+                (work / name).write_text("2\n")
+                cli.commit_and_push(f"bump-{name}", [name], f"bump {name}")
+            for name in ("a", "b"):
+                self.assertTrue(cli.remote_branch_exists(f"bump-{name}"))
+                self.assertEqual(git("diff", "--name-only", "main", f"origin/bump-{name}").split(), [name])
+
+
+class RealPins(unittest.TestCase):
+    def test_the_repository_pins_one_version_of_each_tool(self):
+        for tool in u.TOOLS:
+            self.assertIsNotNone(tool.pinned(HERE.parents[1]))
 
 
 if __name__ == "__main__":

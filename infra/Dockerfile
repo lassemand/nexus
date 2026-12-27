@@ -1,12 +1,11 @@
 ARG VERSION=0.0.0
-ARG CARGO_CHEF_VERSION=0.1.78
+
+FROM lukemathwalker/cargo-chef:0.1.78-rust-bookworm AS cargo-chef
 
 # cargo-chef reads the real workspace to list its members and targets, so no
 # crate has to be named here. chef, planner and builder share one toolchain,
 # which is what lets the cooked dependency layer survive source changes.
 FROM rust:bookworm AS chef
-
-ARG CARGO_CHEF_VERSION
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
@@ -19,8 +18,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 
 COPY rust-toolchain.toml ./
-RUN rustup toolchain install \
-    && cargo install cargo-chef --locked --version "${CARGO_CHEF_VERSION}"
+RUN rustup toolchain install
+COPY --from=cargo-chef /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
 
 FROM chef AS planner
 

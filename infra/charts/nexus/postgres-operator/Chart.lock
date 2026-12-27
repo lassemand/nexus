@@ -2,5 +2,5 @@ dependencies:
 - name: postgres-operator
   repository: https://opensource.zalando.com/postgres-operator/charts/postgres-operator
   version: 1.15.1
-digest: sha256:936e3c999baf804b8f0b6c650f85f1e339cafeaef16717838df4b2ff3724b270
-generated: "2026-05-24T13:24:19.457113+02:00"
+digest: sha256:147e6d95f703a6f805010ff6708e456a6c4d1eedb9b877503133445f7097790a
+generated: "2026-12-27T19:12:38.554800627Z"
