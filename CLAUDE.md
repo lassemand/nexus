@@ -152,7 +152,7 @@ infra/
 
 `infra/Dockerfile` (nexus) and `infra/Dockerfile.conductor` build with cargo-chef (copied from its image, stage `cargo-chef`): `cargo chef prepare` reads the real workspace and `cargo chef cook` caches the dependency layer. A new workspace crate or `[[bin]]` needs **no** Dockerfile change; only a binary the nexus runtime stage should ship needs a `COPY --from=builder` line. If that binary is in a crate the image did not ship before, add the crate to `dependsOn` of `infra/release/nexus/moon.yml`, or merges to it will not release the image (`scripts/ci/check-release-projects.py` fails until you do).
 
-Every `FROM` is pinned to a version and a digest (`rust-toolchain.toml` follows `stable` on purpose); Dependabot bumps them and the Helm charts, never by hand (`docs/guides/releases.md`, "Dependency updates"). A tool taken from an image gets its own `FROM ... AS <stage>`, because Dependabot does not read `COPY --from=<image>`.
+The base images (`rust:bookworm`, `debian:bookworm-slim`) and `rust-toolchain.toml` (`stable`) carry no version on purpose. The tools taken from an image (cargo-chef, github-mcp-server) have a version tag; Dependabot bumps them and the Helm charts, never by hand (`docs/guides/releases.md`, "Dependency updates"). A tool taken from an image gets its own `FROM ... AS <stage>`, because Dependabot does not read `COPY --from=<image>`.
 
 ### Adding a new infrastructure component
 

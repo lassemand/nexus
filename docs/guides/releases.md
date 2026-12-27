@@ -225,10 +225,9 @@ What updates itself, and what does not (NEX-370, NEX-382):
   `infra/charts/` with a `Chart.lock`, one pull request per chart dependency, at
   most 5 open. A new umbrella chart must be added to the entry's `directories`.
   See "Helm bumps" below: **merging one deploys it**.
-- **Docker images** (`docker` for `/infra`): weekly, one pull request for every
-  `FROM` line of the three Dockerfiles: `rust`, `debian`, `cargo-chef` and
-  `github-mcp-server`. Each is pinned to a version and a digest, so a rebuilt
-  base image is a pull request too. Dependabot reads only `FROM` lines, never
+- **Docker images** (`docker` for `/infra`): weekly, one pull request for the
+  tools taken from an image, `cargo-chef` and `github-mcp-server`, each on a
+  version tag. Dependabot reads only `FROM` lines, never
   `COPY --from=<image>`, so a tool copied out of an image has a named stage of
   its own. The `cargo-chef` tag `<version>-rust-bookworm` names no Rust version;
   only its binary is used.
@@ -248,6 +247,9 @@ What updates itself, and what does not (NEX-370, NEX-382):
   - The Rust toolchain: `rust-toolchain.toml` follows `stable` on purpose, so there
     is no version to bump. CI and the image builds install the newest stable; a
     new release can turn CI red without a commit (a new clippy lint).
+  - The base images `rust:bookworm` and `debian:bookworm-slim`: they carry no
+    version on purpose, so a build uses the newest one. A new Debian release is a
+    change by hand.
   - ArgoCD itself (`infra/argocd/install/`), applied by hand, and
     `cargo-nextest` in `ci.yml`, which the update workflow cannot push: its App
     has no Workflows permission.

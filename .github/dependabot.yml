@@ -69,7 +69,8 @@ updates:
     commit-message:
       prefix: "chore(deps)"
 
-  # The images on the FROM lines of infra/Dockerfile*.
+  # The images with a version on the FROM lines of infra/Dockerfile*:
+  # cargo-chef and github-mcp-server. The base images carry none on purpose.
   - package-ecosystem: docker
     directory: "/infra"
     schedule:

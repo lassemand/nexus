@@ -14,13 +14,13 @@ ARG VERSION=0.0.0
 # below stops the CLI changing underneath it at runtime.
 ARG CLAUDE_CODE_VERSION=2.1.355
 
-FROM lukemathwalker/cargo-chef:0.1.78-rust-bookworm@sha256:1308c6c67cdc495e5ac02c7d6f650e6a406d152d7b1a15062b5a1d4d708c416c AS cargo-chef
+FROM lukemathwalker/cargo-chef:0.1.78-rust-bookworm AS cargo-chef
 
 # github-mcp-server, so the agent reaches GitHub through the same App the
 # developer's Mac uses rather than a bearer token against the hosted endpoint.
 # An App needs no long-lived secret: the server mints short installation
 # tokens itself from the private key.
-FROM ghcr.io/github/github-mcp-server:v1.12.2@sha256:508a0857ec762b1ab1cece29193345b501fab1dd9d1228a7b617062954cecac6 AS github-mcp-server
+FROM ghcr.io/github/github-mcp-server:v1.12.2 AS github-mcp-server
 
 # ── builder ──────────────────────────────────────────────────────────────────
 #
@@ -28,7 +28,7 @@ FROM ghcr.io/github/github-mcp-server:v1.12.2@sha256:508a0857ec762b1ab1cece29193
 # crate has to be named here. chef, planner and builder share one toolchain,
 # which is what lets the cooked dependency layer survive source changes.
 
-FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS chef
+FROM rust:bookworm AS chef
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
@@ -73,7 +73,7 @@ RUN sed -i "s/version = \"0\.0\.0\"/version = \"${VERSION}\"/" Cargo.toml \
 # volume, so anything written there at build time is hidden. Fetching the
 # versioned binary directly is both reproducible and a single file.
 
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS claude
+FROM debian:bookworm-slim AS claude
 
 ARG CLAUDE_CODE_VERSION
 ARG TARGETARCH
@@ -98,7 +98,7 @@ RUN set -eux; \
 
 # ── runtime ──────────────────────────────────────────────────────────────────
 
-FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS runtime
+FROM rust:bookworm AS runtime
 
 ARG CLAUDE_CODE_VERSION
 

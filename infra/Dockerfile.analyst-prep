@@ -39,7 +39,7 @@ ARG CLAUDE_CODE_VERSION=2.1.355
 # volume, so anything written there at build time is hidden. Fetching the
 # versioned binary directly is both reproducible and a single file.
 
-FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS claude
+FROM debian:bookworm-slim AS claude
 
 ARG CLAUDE_CODE_VERSION
 ARG TARGETARCH
@@ -69,7 +69,7 @@ RUN set -eux; \
 # they are vendored too, with the default features; the template's own
 # Cargo.lock keeps every version it already pins.
 
-FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS vendor
+FROM rust:bookworm AS vendor
 
 WORKDIR /opt/vendor-src
 COPY rust-toolchain.toml /opt/toolchain/rust-toolchain.toml
@@ -86,7 +86,7 @@ RUN set -eux; \
 
 # ── runtime ──────────────────────────────────────────────────────────────────
 
-FROM rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS runtime
+FROM rust:bookworm AS runtime
 
 ARG CLAUDE_CODE_VERSION
 
