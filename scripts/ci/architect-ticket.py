@@ -262,19 +262,20 @@ def prepare(env: dict, linear: Linear) -> dict:
 
 
 def path_problem(tool: str, given: dict, checkout: Path) -> Optional[str]:
-    """Grep and Glob expand `~` and trim spaces themselves, after this check: such a path
-    is refused, never interpreted."""
+    """Grep and Glob expand `~` and strip spaces and U+FEFF themselves, after this check. So
+    only characters that nothing rewrites are allowed, enough for every file of the repository."""
     for key in ("file_path", "path"):
         if given.get(key) is not None:
-            if re.search(r"^\s|\s$|[~$]", str(given[key])):
-                return f"{key} must be a plain path in the checkout, without ~, $ or outer spaces"
-            target = (checkout / str(given[key])).resolve()
+            value = str(given[key])
+            if not re.fullmatch(r"[A-Za-z0-9_./@+-]+", value):
+                return f"{key} may hold only letters, digits and _ . / @ + -"
+            target = (checkout / value).resolve()
             if target != checkout and checkout not in target.parents:
-                return f"{given[key]} is outside the checkout"
-    patterns = [given.get("glob")] + ([given.get("pattern")] if tool == "Glob" else [])
-    for pattern in patterns:
-        if pattern and (str(pattern).strip().startswith("/") or "~" in str(pattern) or ".." in str(pattern)):
-            return "a file pattern must stay inside the checkout"
+                return f"{value} is outside the checkout"
+    for pattern in [given.get("glob")] + ([given.get("pattern")] if tool == "Glob" else []):
+        if pattern is not None and (not re.fullmatch(r"[A-Za-z0-9_./@+*?{},\[\]!-]+", str(pattern))
+                                    or re.search(r"(^|[{,!])/|\.\.", str(pattern))):
+            return "a file pattern must be relative to the checkout, without .. , spaces or unusual characters"
     return None
 
 

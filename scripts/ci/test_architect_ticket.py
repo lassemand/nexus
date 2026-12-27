@@ -180,16 +180,21 @@ class Guard(Case):
                             ("Bash", {"command": "id"}), ("mcp__linear__UpdateIssue", {}), ("WebFetch", {})):
             with self.subTest(tool=tool, given=given):
                 self.assertIsNotNone(self.call(tool, given))
-        for path in ("~/work/ticket", " ~/work/ticket", "~", "~root/x", "$HOME/ticket", "${HOME}/ticket", " /etc"):
+        for path in ("~/work/ticket", " ~/work/ticket", "~", "~root/x", "$HOME/ticket", "${HOME}/ticket", " /etc", "\ufeff/etc",
+                     "\ufeff/proc/self/environ", "\u00a0/etc", "\u200b/etc", "/etc\ufeff", "\x00/etc", "/etc\n", ""):
             for tool, given in (("Read", {"file_path": path}), ("Grep", {"pattern": "Bearer", "path": path}),
                                 ("Glob", {"pattern": "*", "path": path})):
                 with self.subTest(tool=tool, path=path):
                     self.assertIsNotNone(self.call(tool, given))
-        for pattern in ("~/ticket/*", " ~/ticket/*", " /etc/*", "{~/ticket,x}/*"):
+        for pattern in ("~/ticket/*", " ~/ticket/*", " /etc/*", "{~/ticket,x}/*", "\ufeff/etc/*", "\u00a0/etc/*", "{/etc,x}/*", "{x,/etc}/*", "!/etc/*"):
             with self.subTest(pattern=pattern):
                 self.assertIsNotNone(self.call("Glob", {"pattern": pattern}))
+                self.assertIsNotNone(self.call("Grep", {"pattern": "x", "glob": pattern}))
         for tool, given in (("Read", {"file_path": str(self.checkout / "Cargo.toml")}), ("Grep", {"pattern": "/a/../b"}),
-                            ("Glob", {"pattern": "**/*.rs"}), ("mcp__linear__ListIssues", {})):
+                            ("Glob", {"pattern": "**/*.rs"}),
+                            ("Glob", {"pattern": "**/*.{toml,lock}", "path": "infra/charts"}),
+                            ("Grep", {"pattern": "~ \ufeff any text", "path": ".", "glob": "!target/**"}),
+                            ("Read", {"file_path": ".github/workflows/ci.yml", "limit": 5}), ("mcp__linear__ListIssues", {})):
             with self.subTest(tool=tool, given=given):
                 self.assertIsNone(self.call(tool, given))
 
