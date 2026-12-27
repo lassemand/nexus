@@ -118,7 +118,7 @@ class FakeGitHub:
         self.checks = [{"status": "completed", "conclusion": "success"}]
         self.posted: list[str] = []
         self.merged: list[tuple] = []
-        self.refuse: Exception | None = None
+        self.refuse: list[Exception] = []
         self.reads = 0
 
     def pull(self, number):
@@ -145,7 +145,7 @@ class FakeGitHub:
 
     def merge(self, number, sha, title):
         if self.refuse:
-            raise self.refuse
+            raise self.refuse.pop(0)
         self.merged.append((number, sha, title))
 
 
@@ -202,6 +202,28 @@ class Merges(Base):
         self.assertMerges(FakeGitHub(states=["unknown", "unknown", "clean"]))
         self.assertEqual(self.slept, [5, 5])
 
+    def test_main_moved_during_the_merge(self):
+        gh = FakeGitHub()
+        gh.refuse = [d.BaseMoved("405"), d.BaseMoved("405")]
+        self.assertMerges(gh)
+        self.assertEqual(self.slept, [5, 5])
+        self.assertEqual(len(self.summaries), 1)
+
+    def test_main_keeps_moving(self):
+        gh = FakeGitHub()
+        gh.refuse = [d.BaseMoved("405") for _ in range(9)]
+        with self.assertRaises(d.AutomergeError):
+            self.go(gh)
+        self.assertEqual(len(gh.refuse), 9 - d.MERGE_ATTEMPTS)
+        self.assertEqual(gh.merged, [])
+
+    def test_another_refusal_is_not_retried(self):
+        gh = FakeGitHub()
+        gh.refuse = [d.AutomergeError("403"), d.AutomergeError("403")]
+        with self.assertRaises(d.AutomergeError):
+            self.go(gh)
+        self.assertEqual(len(gh.refuse), 1)
+
 
 class Skips(Base):
     def test_major_comments_once_per_head(self):
@@ -253,8 +275,15 @@ class Skips(Base):
 
     def test_head_moved_at_the_merge(self):
         gh = FakeGitHub()
-        gh.refuse = d.HeadMoved()
+        gh.refuse = [d.HeadMoved()]
         self.assertSkips(gh, "the head moved")
+
+    def test_main_moved_and_now_it_conflicts(self):
+        gh = FakeGitHub(states=["clean", "dirty"])
+        gh.refuse = [d.BaseMoved("405")]
+        self.assertFalse(self.go(gh))
+        self.assertEqual(gh.merged, [])
+        self.assertIn("mergeable_state is dirty", self.log)
 
     def test_no_open_pull_request(self):
         self.assertSkips(FakeGitHub(state="closed"), "no open pull request", ci_run(pull_requests=[]))
@@ -293,8 +322,8 @@ class Skips(Base):
 
 
 class Rest(unittest.TestCase):
-    def merge(self, code: int):
-        error = urllib.error.HTTPError("u", code, "m", None, io.BytesIO(b"why"))
+    def merge(self, code: int, body: bytes = b"why"):
+        error = urllib.error.HTTPError("u", code, "m", None, io.BytesIO(body))
         with mock.patch.object(d.urllib.request, "urlopen", side_effect=error):
             d.RestGitHub(REPO, "read", "app").merge(7, SHA, "t")
 
@@ -302,8 +331,13 @@ class Rest(unittest.TestCase):
         with self.assertRaises(d.HeadMoved):
             self.merge(409)
         for code in (403, 405):
-            with self.assertRaisesRegex(d.AutomergeError, "why"):
+            with self.assertRaisesRegex(d.AutomergeError, "why") as refused:
                 self.merge(code)
+            self.assertNotIsInstance(refused.exception, d.BaseMoved)
+
+    def test_a_moved_base_is_told_apart(self):
+        with self.assertRaises(d.BaseMoved):
+            self.merge(405, b'{"message":"Base branch was modified. Review and try the merge again."}')
 
     def test_a_timeout_fails_with_a_message(self):
         with mock.patch.object(d.urllib.request, "urlopen", side_effect=TimeoutError("timed out")):

@@ -21,8 +21,10 @@ A pull request is merged (squash, its title as the commit title) only when:
 - `ci-ok` is successful on the head, read again right before the merge.
 
 Anything else is a skip: one log line with the reason, exit 0. A major update
-also gets one comment per head. An API error, or GitHub refusing the merge for
-any reason but a moved head, exits 1.
+also gets one comment per head. When `main` moved during the merge (another
+pull request merged at the same moment), everything is checked again and the
+merge retried, a few times. An API error, or GitHub refusing the merge for any
+reason but a moved head, exits 1.
 
 The update types come from the `updated-dependencies` block Dependabot writes at
 the end of its commit message. An indirect dependency (a security update) has no
@@ -54,6 +56,8 @@ OPT_OUT_LABEL = "no-automerge"
 CHECK = "ci-ok"
 REREADS = 5
 BACKOFF_SECONDS = 5
+MERGE_ATTEMPTS = 4
+BASE_MOVED = "Base branch was modified"
 UNSETTLED = ("unknown", "unstable")
 MAJOR, MINOR, PATCH, UNKNOWN = "major", "minor", "patch", "unknown"
 
@@ -71,6 +75,10 @@ class AutomergeError(Exception):
 
 class HeadMoved(Exception):
     """GitHub refused the merge because the head is no longer the checked one."""
+
+
+class BaseMoved(AutomergeError):
+    """GitHub refused the merge because `main` moved meanwhile; worth another try."""
 
 
 @dataclass(frozen=True)
@@ -289,7 +297,21 @@ def summary(decision: Decision) -> str:
 
 def run_merge(run: dict, repo: str, app_bot: str, gh: GitHub, write_summary: Callable[[str], None],
               sleep: Callable[[float], None] = time.sleep) -> bool:
-    """Decides, then merges or comments. Returns whether it merged."""
+    """Decides, then merges or comments; again from the start when `main` moved
+    during the merge. Returns whether it merged."""
+    for attempt in range(1, MERGE_ATTEMPTS + 1):
+        try:
+            return merge_once(run, repo, app_bot, gh, write_summary, sleep)
+        except BaseMoved:
+            if attempt == MERGE_ATTEMPTS:
+                raise
+            print(f"main moved during the merge; checking again (attempt {attempt + 1} of {MERGE_ATTEMPTS}).")
+            sleep(BACKOFF_SECONDS)
+    raise AssertionError("unreachable")
+
+
+def merge_once(run: dict, repo: str, app_bot: str, gh: GitHub, write_summary: Callable[[str], None],
+               sleep: Callable[[float], None]) -> bool:
     decision = decide(run, repo, app_bot, gh, sleep)
     name = f"#{decision.pull['number']}" if decision.pull else "this run"
     if not decision.merge:
@@ -364,7 +386,9 @@ class RestGitHub:
         except urllib.error.HTTPError as e:
             if e.code == 409:
                 raise HeadMoved() from e
-            raise AutomergeError(f"GitHub refused to merge #{number} ({e.code}): {e.read()[:500]!r}") from e
+            answer = e.read()[:500].decode(errors="replace")
+            error = BaseMoved if e.code == 405 and BASE_MOVED in answer else AutomergeError
+            raise error(f"GitHub refused to merge #{number} ({e.code}): {answer}") from e
         except OSError as e:
             raise AutomergeError(f"merging #{number} failed: {e}") from e
 

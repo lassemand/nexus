@@ -252,7 +252,16 @@ squash-merges it with its title as the commit title, if all of this holds:
 
 Otherwise it does nothing, and the run's log names the reason. It looks only when a
 CI run completes: after removing `no-automerge`, re-run CI on the pull request
-or merge by hand. The merge is an ordinary push to `main`: CI runs there, and then
+or merge by hand.
+
+The run **fails** only on an API error or when GitHub refuses the merge; its log has
+GitHub's answer. If `main` moved at that moment, everything is checked again and
+the merge retried, up to 4 attempts. **GitHub Actions updates are expected to fail this
+way**: they edit `.github/workflows/`, which GitHub should refuse from an App token
+without `workflows: write`. Merge them by hand, or give that permission to both the
+App and the token the workflow mints.
+
+The merge is an ordinary push to `main`: CI runs there, and then
 the images it touches are released.
 
 **Reviewing a Claude Code bump.** Read the changelog entries the pull request
