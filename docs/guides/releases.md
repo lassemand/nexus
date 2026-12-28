@@ -202,6 +202,14 @@ What updates itself, and what does not (NEX-370, NEX-382):
   for all minor and patch updates, and one per major update. Open pull
   requests are capped at 5 for cargo (3 for `/`, 2 for the bench); Dependabot
   security updates have their own limit.
+  - The group **`metrics`** of `/` holds `metrics` and `metrics-*`, majors
+    included. `metrics-exporter-prometheus` must be built on the `metrics` version
+    our crates record with: with two versions in `Cargo.lock`, `alpha` and `insight` do not
+    compile and `/metrics` is empty (PR #465). Its pull request does not update
+    `verdict/bench/Cargo.lock`; run `cargo update -w` in `verdict/bench` on the branch.
+  - `scripts/ci/check-single-version.py` (job `moon config checks`) fails when a
+    `Cargo.lock` holds more than one version of a crate in its list
+    `SINGLE_VERSION`, today only `metrics`. Add another crate there.
 - **GitHub Actions** (`.github/dependabot.yml`): weekly, one pull request for
   all of them, at most 5 open.
 - **Claude Code** (`.github/workflows/claude-code-update.yml`,
