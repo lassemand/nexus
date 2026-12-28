@@ -375,6 +375,15 @@ class AppUpdates(Base):
         self.assertMerges(claude_code())
         self.assertIn("| Claude Code | 2.1.355 | 2.1.360 | patch |", self.summaries[0])
 
+    def test_a_skipped_smoke_of_a_manual_run_beside_the_real_one(self):
+        skipped = [{"status": "completed", "conclusion": "skipped"}]
+        gh = claude_code()
+        gh.smoke = skipped + GREEN
+        self.assertMerges(gh)
+        gh = claude_code()
+        gh.smoke = skipped + [{"status": "completed", "conclusion": "failure"}]
+        self.assertSkips(gh, "image smoke on the head is failure")
+
     def test_claude_code_without_a_green_smoke(self):
         for smoke, reason in (([], "image smoke has not run on the head"),
                               ([{"status": "completed", "conclusion": "failure"}], "image smoke on the head is failure"),

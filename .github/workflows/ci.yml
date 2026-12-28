@@ -84,7 +84,7 @@ jobs:
         run: scripts/ci/moon-plan.sh
 
       # Whether the pull request changes the Claude Code version either image
-      # pins; then `image smoke` builds both.
+      # pins, or the actions that build them; then `image smoke` builds both.
       - name: Claude Code version
         id: claude_code
         if: github.event_name == 'pull_request'
@@ -95,6 +95,7 @@ jobs:
           new="$(pins HEAD)"
           changed=false
           [[ "$old" == "$new" ]] || changed=true
+          git diff --quiet "$base" HEAD -- .github/actions || changed=true
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
 
       - name: moon ci (light tasks only)
@@ -396,7 +397,7 @@ jobs:
         run: python3 scripts/ci/moon-summary.py "review session isolation" conductor/deploy:isolation
 
   # Builds the two images that hold Claude Code, when a pull request changes its
-  # version, and runs the release's smoke checks on them: the same actions as
+  # version or .github/actions, and runs the release's smoke checks on them: the same actions as
   # release-conductor.yml and release-analyst-prep.yml, without a secret and
   # publishing nothing (docs/guides/ci.md, "Image smoke").
   image-build:

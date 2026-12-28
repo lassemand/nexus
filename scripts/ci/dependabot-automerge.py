@@ -282,9 +282,12 @@ def app_commits_problem(commits: list[dict], expected: int, app_bot: str) -> Opt
 
 
 def check_problem(checks: list[dict], name: str = CHECK) -> Optional[str]:
+    """Every run of the check must have succeeded. A skipped one counts only when no
+    other exists: a manual CI run on the same head skips `image smoke`."""
     if not checks:
         return f"{name} has not run on the head"
-    for c in checks:
+    ran = [c for c in checks if c.get("conclusion") != "skipped"]
+    for c in ran or checks:
         if c.get("status") != "completed" or c.get("conclusion") != "success":
             return f"{name} on the head is {c.get('conclusion') or c.get('status')}"
     return None

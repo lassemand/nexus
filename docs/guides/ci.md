@@ -96,7 +96,7 @@ manual run and every night:
 | `moon config checks` | `check-moon-graph.py`, `check-cross-crate-inputs.py`, `shards.py check`, `test-affected.sh` (which also proves each case's targets land in exactly one shard), `test_ci_range.py`, the release and chart checks. |
 | `moon ci (<shard>)` | When `heavy`, one job per shard with a target, in parallel: Postgres and the system packages when the shard needs them, the toolchain, `Swatinem/rust-cache` with the shard's own key, then `scripts/ci/moon-ci.sh <the shard's targets>` with the plan's range. |
 | `review session isolation` | When `isolation`: builds and installs the uid-switch helper (sudo, setcap), then `MOON_CI_IGNORE_CI_CHECKS=1 scripts/ci/moon-ci.sh conductor/deploy:isolation`. |
-| `image build (<image>)`, `image smoke` | Only on a pull request that changes `CLAUDE_CODE_VERSION`: see "Image smoke" below. Skipped otherwise. |
+| `image build (<image>)`, `image smoke` | Only on a pull request that changes `CLAUDE_CODE_VERSION` or `.github/actions/**`: see "Image smoke" below. Skipped otherwise. |
 | `ci-ok` | `needs:` all of the above, `if: always()`; passes only when each is `success` or `skipped` (one failed or cancelled shard fails the matrix job, and so `ci-ok`). The one check to look at, and the one to require in the `main` ruleset. Its summary has the timing table (below). |
 
 - **Pull request:** `MOON_BASE=origin/<base branch>` (checkout with
@@ -179,7 +179,7 @@ builds every dependency from scratch and is exempt (`cold`, a notice instead).
 
 The release builds `nexus-conductor` and `nexus-analyst-prep` and checks them
 before it publishes them, but that is after the merge. A pull request that
-changes `CLAUDE_CODE_VERSION` in either Dockerfile (step `Claude Code version`
+changes `CLAUDE_CODE_VERSION` in either Dockerfile, or the actions below (step `Claude Code version`
 of `plan`, against the merge base) therefore builds both for arm64 in the jobs
 `image build (conductor)` and `image build (analyst-prep)`, and runs the
 release's checks on them: the version `claude --version` prints, the toolchain,
