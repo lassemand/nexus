@@ -1,6 +1,6 @@
 image:
   repository: "lmapwns/nexus"
-  tag: "0.43.11"
+  tag: "0.43.12"
 replicaCount: 1
 service:
   enabled: true
