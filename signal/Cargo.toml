@@ -13,7 +13,7 @@ alpha = { path = "../alpha" }
 telemetry = { path = "../telemetry", features = ["kafka"] }
 metrics = "0.25"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-rdkafka = { version = "0.36", features = ["cmake-build", "tokio"] }
+rdkafka = { version = "0.40", features = ["cmake-build", "tokio"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "chrono"] }
 prost = "0.13"
 chrono = { version = "0.4", features = ["serde"] }
