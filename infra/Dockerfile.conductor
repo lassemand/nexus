@@ -12,7 +12,7 @@
 ARG VERSION=0.0.0
 # Pinned, never floating: the image is the version record, and DISABLE_AUTOUPDATER
 # below stops the CLI changing underneath it at runtime.
-ARG CLAUDE_CODE_VERSION=2.1.355
+ARG CLAUDE_CODE_VERSION=2.1.358
 
 FROM lukemathwalker/cargo-chef:0.1.78-rust-bookworm AS cargo-chef
 
