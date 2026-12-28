@@ -209,7 +209,13 @@ What updates itself, and what does not (NEX-370, NEX-382):
     `verdict/bench/Cargo.lock`; run `cargo update -w` in `verdict/bench` on the branch.
   - `scripts/ci/check-single-version.py` (job `moon config checks`) fails when a
     `Cargo.lock` holds more than one version of a crate in its list
-    `SINGLE_VERSION`, today only `metrics`. Add another crate there.
+    `SINGLE_VERSION`, today only `metrics`. Add another crate there. It also
+    fails when a `Cargo.lock` holds any crate of its list `FORBIDDEN`, today
+    `aws-lc-rs`: the images build the workspace in one `cargo build`, so a
+    crate that turns on rustls' `aws_lc_rs` gives every binary two crypto
+    providers next to `ring`, and the analyst's kube client panics at startup
+    (NEX-392, slack-morphism 2.36). Use the dependency's `ring` feature instead
+    (chronicle: `slack-morphism` with `hyper-base` and `rustls-native-certs-ring`).
 - **GitHub Actions** (`.github/dependabot.yml`): weekly, one pull request for
   all of them, at most 5 open.
 - **Claude Code** (`.github/workflows/claude-code-update.yml`,

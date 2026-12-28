@@ -33,5 +33,27 @@ class SingleVersion(unittest.TestCase):
         self.assertEqual(single.problems(SPLIT.replace('"metrics"', '"rand"')), [])
 
 
+# The entry 1befb69 (slack-morphism 2.36) added to Cargo.lock.
+AWS_LC = """version = 4
+
+[[package]]
+name = "aws-lc-rs"
+version = "1.20.0"
+
+[[package]]
+name = "ring"
+version = "0.17.14"
+"""
+
+
+class Forbidden(unittest.TestCase):
+    def test_aws_lc_rs_fails_and_names_its_version(self):
+        [problem] = single.problems(AWS_LC)
+        self.assertIn("aws-lc-rs 1.20.0 must not be a dependency", problem)
+
+    def test_ring_alone_passes(self):
+        self.assertEqual(single.problems(AWS_LC.replace('"aws-lc-rs"', '"aws-lc-sys"')), [])
+
+
 if __name__ == "__main__":
     unittest.main()
