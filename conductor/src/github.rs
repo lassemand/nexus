@@ -1,6 +1,6 @@
 //! GitHub webhook payloads, signature verification and comment filtering.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
