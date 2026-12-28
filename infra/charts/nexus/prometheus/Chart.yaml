@@ -7,7 +7,7 @@ description: >-
   is deployed separately (infra/charts/nexus/grafana).
 type: application
 version: 0.2.0
-appVersion: "v0.94.1"
+appVersion: "v0.96.0"
 dependencies:
   - name: kube-prometheus-stack
     version: 96.11.1

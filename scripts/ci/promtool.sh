@@ -4,7 +4,7 @@
 # (infra/charts/nexus/prometheus/test-rules.sh); docs/guides/metrics.md,
 # "Alert tests".
 #
-#   scripts/ci/promtool.sh <version>      e.g. 3.15.0
+#   scripts/ci/promtool.sh <version>      e.g. 3.17.0
 #
 # The tarball is checked against the SHA-256 pinned below before promtool is
 # taken out of it; a version or platform without a pinned sum fails. promtool
@@ -20,10 +20,10 @@ version="${1:?usage: scripts/ci/promtool.sh <version>}"
 
 pinned_sum() {
   case "$1" in
-    3.15.0/linux-amd64) echo 2a542df32eac02ee17b9d844fb2aa1de00dafa5476579ba8a3ba862e9d572ea0 ;;
-    3.15.0/linux-arm64) echo f1f90ec08e849d494ca66c611470afc50192f0355f1a61c33f2cbde02d067823 ;;
-    3.15.0/darwin-amd64) echo 2d79e744c2d7e505db936fbc898e05abc74fcb6e437c25befd26e9c9f00aa58b ;;
-    3.15.0/darwin-arm64) echo 920df4d17e78b3b0175af144eb318b0c74d1cf7b1d1251b326966f0e81977260 ;;
+    3.17.0/linux-amd64) echo 9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427 ;;
+    3.17.0/linux-arm64) echo 149efa3659ecb9b656f49ed1c3f6527e5d069730a0f7f54e072afa8f2377ae04 ;;
+    3.17.0/darwin-amd64) echo 4828ff9547ed628178fb21aa53f7325669cb131eeca77fda502e38b806578948 ;;
+    3.17.0/darwin-arm64) echo 9b104a44c145964e774e03a846a81a7021afc2647410a8d486119ca72e8523df ;;
     *) return 1 ;;
   esac
 }
