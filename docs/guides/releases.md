@@ -260,17 +260,17 @@ releases the images it touches as a patch: a Claude Code bump releases
 `nexus-conductor` and `nexus-analyst-prep`, a cargo bump whatever image holds a
 crate it touches, a Docker bump the images whose Dockerfile it changes. Helm,
 Hookdeck and moon bumps release nothing. Conductor neither reviews these pull
-requests (the author is not allowed) nor owns them (no Linear issue). Claude
-Code, moon, Helm and Hookdeck bumps are always merged by hand; Dependabot's
-other minor and patch updates merge themselves:
+requests (the author is not allowed) nor owns them (no Linear issue). Helm and
+Hookdeck bumps and every major update are merged by hand; the other minor and
+patch updates, Claude Code's and moon's included, merge themselves:
 
-**Auto-merge (NEX-385).** When `CI` completes on a pull request,
+**Auto-merge (NEX-385, NEX-389).** When `CI` completes on a pull request,
 `.github/workflows/dependabot-automerge.yml` (`scripts/ci/dependabot-automerge.py`)
 squash-merges it with its title as the commit title, if all of this holds:
 
 - the run succeeded, and `ci-ok` is still green on the head when read again right
   before the merge;
-- the pull request is open, by `dependabot[bot]`, from a branch of this
+- the pull request is open, by `dependabot[bot]` or the update App (below), from a branch of this
   repository, and its head is the commit CI ran on (GitHub also refuses the merge
   if the head moves);
 - every commit is Dependabot's own, with a verified signature, or by the GitHub App
@@ -284,6 +284,29 @@ squash-merges it with its title as the commit title, if all of this holds:
   sets it on every Helm and Hookdeck bump, because merging one deploys it at once;
 - GitHub says it is mergeable (`mergeable_state` `clean`; re-read for up to 25 s
   while GitHub has not settled it).
+
+**Claude Code and moon** come from the update App, with no Dependabot commit message to
+read, so these rules replace the ones on commits and dependencies:
+
+- the author is the App's bot. Its login is read from the App each time (the
+  `app-slug` of `actions/create-github-app-token`), so renaming the App breaks nothing;
+- the branch is `chore/moon-<x.y.z>` or `chore/claude-code-<x.y.z>`, and every commit
+  is authored and committed by that bot. The App's commits are not signed, so an
+  author can be forged; what decides is the next rule;
+- the pull request changes exactly `.prototools`, or exactly the two Dockerfiles,
+  and each file is the one it started from with only the version replaced by the
+  branch's. A fix pushed to the branch therefore means a merge by hand;
+- that version is a minor or patch update, by its numbers. A downgrade is refused,
+  and a major gets the same comment as above;
+- for Claude Code, the check `image smoke` is green on the head: both images were
+  built with the new version and passed the release's smoke checks (`docs/guides/ci.md`,
+  "Image smoke"). `ci-ok` needs it too.
+
+**Merging a Claude Code bump restarts conductor**: the release of `nexus-conductor`
+replaces its pod, and an interrupted turn is resumed afterwards. It also releases
+`nexus-analyst-prep`, which the next preparation Job uses. The owner accepts both for
+minor and patch updates; `no-automerge` on the pull request holds one back. A moon
+bump releases nothing.
 
 Otherwise it does nothing, and the run's log names the reason. It looks only when a
 CI run completes: after removing `no-automerge`, re-run CI on the pull request

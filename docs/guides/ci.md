@@ -96,15 +96,22 @@ manual run and every night:
 | `moon config checks` | `check-moon-graph.py`, `check-cross-crate-inputs.py`, `shards.py check`, `test-affected.sh` (which also proves each case's targets land in exactly one shard), `test_ci_range.py`, the release and chart checks. |
 | `moon ci (<shard>)` | When `heavy`, one job per shard with a target, in parallel: Postgres and the system packages when the shard needs them, the toolchain, `Swatinem/rust-cache` with the shard's own key, then `scripts/ci/moon-ci.sh <the shard's targets>` with the plan's range. |
 | `review session isolation` | When `isolation`: builds and installs the uid-switch helper (sudo, setcap), then `MOON_CI_IGNORE_CI_CHECKS=1 scripts/ci/moon-ci.sh conductor/deploy:isolation`. |
+| `image build (<image>)`, `image smoke` | Only on a pull request that changes `CLAUDE_CODE_VERSION`: see "Image smoke" below. Skipped otherwise. |
 | `ci-ok` | `needs:` all of the above, `if: always()`; passes only when each is `success` or `skipped` (one failed or cancelled shard fails the matrix job, and so `ci-ok`). The one check to look at, and the one to require in the `main` ruleset. Its summary has the timing table (below). |
 
 - **Pull request:** `MOON_BASE=origin/<base branch>` (checkout with
   `fetch-depth: 0`), so only the affected tasks run, with deep dependents.
+  Every task when it changes a run-everything file of the workflow
+  (`FULL_RUN_FILES` in `ci-range.py`, listed below), so a bump of moon in
+  `.prototools` runs every task with the new moon. For `Cargo.lock` this adds
+  little: it was already an input of every Rust task. What it adds are the
+  shell, chart and isolation tasks.
 - **Push to main:** only the tasks affected since the last successful main
   run (next section).
 - **Every task** (`MOON_CI_ALL`, `moon ci --force`): a manual run
   (`workflow_dispatch`), the nightly run (`schedule`, 02:00 UTC, on main), and
-  a push to main that changes a run-everything file or whose range is unknown.
+  a pull request or push to main that changes a run-everything file or whose
+  range is unknown.
 - **A full run of a pull request:** Actions → CI → "Run workflow" on the PR's
   branch (`workflow_dispatch`). Its check runs land on the same commit, so
   conductor's CI gate sees them.
@@ -167,6 +174,28 @@ container counts, until `moon ci` starts) and slowest task, and the run's wall t
 annotation naming the slowest shard and task; it never fails the run. A run
 that changes `Cargo.lock`, `rust-toolchain.toml` or `.cargo/config.toml`
 builds every dependency from scratch and is exempt (`cold`, a notice instead).
+
+## Image smoke
+
+The release builds `nexus-conductor` and `nexus-analyst-prep` and checks them
+before it publishes them, but that is after the merge. A pull request that
+changes `CLAUDE_CODE_VERSION` in either Dockerfile (step `Claude Code version`
+of `plan`, against the merge base) therefore builds both for arm64 in the jobs
+`image build (conductor)` and `image build (analyst-prep)`, and runs the
+release's checks on them: the version `claude --version` prints, the toolchain,
+conductor, the review session's boundary, and `verdict/prep/smoke.sh`.
+
+- Build and checks are the composite actions `.github/actions/conductor-image`
+  and `.github/actions/analyst-prep-image`, which the two release workflows use
+  as well, then push. The release workflows themselves cannot be called from a pull
+  request: they use the `production` environment, the Docker Hub secrets and
+  `issues: write`.
+- The jobs have no secret, publish nothing, and read the release's build
+  cache without writing to it.
+- The check **`image smoke`** is green when both passed. `ci-ok` needs it, so
+  conductor's gate and the auto-merge (`docs/guides/releases.md`) wait for it. On
+  any other pull request it is skipped, which counts as passing.
+- Such a run takes longer than the 5-minute target above, because of the images.
 
 ## Tests with nextest
 
@@ -249,7 +278,8 @@ summaries, when:
 - the range touches a run-everything file of the workflow: `Cargo.lock`,
   `rust-toolchain`, `rust-toolchain.toml`, `.prototools`, `.moon/**`,
   `.github/workflows/**` (`FULL_RUN_FILES` in `ci-range.py`). A change there can
-  affect what every task does, or what the cache holds.
+  affect what every task does, or what the cache holds. The same files make a
+  pull request run every task.
 
 An Image Updater commit (one `infra/charts/<ns>/<chart>/values.yaml`) runs only
 the light tasks, `root:fmt` and `infra/argocd:coverage`, in the `plan / fmt`
