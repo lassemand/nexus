@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,11 +40,6 @@ fn errno(e: nix::errno::Errno) -> std::io::Error {
     std::io::Error::from_raw_os_error(e as i32)
 }
 
-fn owned(fd: RawFd) -> OwnedFd {
-    // SAFETY: `fd` was just returned by a successful open and nothing else owns it.
-    unsafe { OwnedFd::from_raw_fd(fd) }
-}
-
 fn dir_flags() -> OFlag {
     OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
 }
@@ -53,9 +48,7 @@ fn dir_flags() -> OFlag {
 /// component is one. For directories only the author can change.
 pub fn open_dir(path: &Path) -> std::io::Result<OwnedFd> {
     let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
-    nix::fcntl::open(path, flags, Mode::empty())
-        .map(owned)
-        .map_err(errno)
+    nix::fcntl::open(path, flags, Mode::empty()).map_err(errno)
 }
 
 /// Opens an absolute `path` one component at a time from `/`, each with
@@ -63,14 +56,10 @@ pub fn open_dir(path: &Path) -> std::io::Result<OwnedFd> {
 /// descriptor on the directory itself. Later work relative to that descriptor
 /// cannot be redirected by renaming or replacing the path.
 pub fn open_dir_nofollow(path: &Path) -> std::io::Result<OwnedFd> {
-    let mut fd = nix::fcntl::open("/", dir_flags(), Mode::empty())
-        .map(owned)
-        .map_err(errno)?;
+    let mut fd = nix::fcntl::open("/", dir_flags(), Mode::empty()).map_err(errno)?;
     for part in path.components() {
         if let Component::Normal(name) = part {
-            let next = nix::fcntl::openat(Some(fd.as_raw_fd()), name, dir_flags(), Mode::empty())
-                .map(owned)
-                .map_err(errno)?;
+            let next = nix::fcntl::openat(&fd, name, dir_flags(), Mode::empty()).map_err(errno)?;
             fd = next;
         }
     }
@@ -79,8 +68,8 @@ pub fn open_dir_nofollow(path: &Path) -> std::io::Result<OwnedFd> {
 
 fn read_in(dir: &OwnedFd, name: &str) -> Option<Vec<u8>> {
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-    let fd = nix::fcntl::openat(Some(dir.as_raw_fd()), name, flags, Mode::empty()).ok()?;
-    let mut file = fs::File::from(owned(fd));
+    let fd = nix::fcntl::openat(dir, name, flags, Mode::empty()).ok()?;
+    let mut file = fs::File::from(fd);
     if !file.metadata().ok()?.file_type().is_file() {
         return None;
     }
@@ -108,32 +97,17 @@ pub fn write_atomic(
     let tmp = unique_tmp(name);
     let flags =
         OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let fd = nix::fcntl::openat(
-        Some(dir.as_raw_fd()),
-        tmp.as_str(),
-        flags,
-        Mode::from_bits_truncate(0o600),
-    )
-    .map_err(errno)?;
-    let mut f = fs::File::from(owned(fd));
+    let fd = nix::fcntl::openat(dir, tmp.as_str(), flags, Mode::from_bits_truncate(0o600))
+        .map_err(errno)?;
+    let mut f = fs::File::from(fd);
     let result = (|| {
         f.write_all(contents)?;
         f.set_permissions(fs::Permissions::from_mode(mode))?;
         f.sync_all()?;
-        nix::fcntl::renameat(
-            Some(dir.as_raw_fd()),
-            tmp.as_str(),
-            Some(dir.as_raw_fd()),
-            name,
-        )
-        .map_err(errno)
+        nix::fcntl::renameat(dir, tmp.as_str(), dir, name).map_err(errno)
     })();
     if result.is_err() {
-        let _ = nix::unistd::unlinkat(
-            Some(dir.as_raw_fd()),
-            tmp.as_str(),
-            nix::unistd::UnlinkatFlags::NoRemoveDir,
-        );
+        let _ = nix::unistd::unlinkat(dir, tmp.as_str(), nix::unistd::UnlinkatFlags::NoRemoveDir);
     }
     result.map(|()| true)
 }
