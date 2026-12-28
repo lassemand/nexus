@@ -71,6 +71,14 @@ spec:
       images:
         - alias: nexus
           imageName: lmapwns/nexus
+          # NEX-392: 0.43.10 to 0.43.12 panic at startup (two rustls crypto
+          # providers). Skipped so the analyst stays on 0.43.9 until the fixed
+          # release, which is then picked up as usual. Remove once it runs.
+          commonUpdateSettings:
+            ignoreTags:
+              - "0.43.10"
+              - "0.43.11"
+              - "0.43.12"
           manifestTargets:
             helm:
               name: image.repository
