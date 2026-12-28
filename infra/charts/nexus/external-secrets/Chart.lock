@@ -1,6 +1,6 @@
 dependencies:
 - name: external-secrets
   repository: https://charts.external-secrets.io
-  version: 0.16.2
-digest: sha256:d80bbca5c0406a3f822520d47b510579d80fdfeae88bd2b014e0f839fe8d2b65
-generated: "2026-12-28T18:04:56.343973759Z"
+  version: 3.0.0
+digest: sha256:a89aad1da868af9752d2d1076244f3d2f1ac6b5c1b531c79c7e5ee86d82ac105
+generated: "2026-12-28T18:25:34.701858782Z"
