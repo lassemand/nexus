@@ -925,12 +925,15 @@ tests:
     input_series:
       - series: 'nordic_live_release_latency_seconds_bucket{job="nordic-live",le="30"}'
         values: '0+0x60'
+      # 1 of every 21 releases within 60 s, 20 in (60, 300]: p95 is
+      # 60 + (0.95 * 21 - 1) / 20 * 240 = 287.4 s, clear of a whole second, so
+      # every platform's float rounding gives the same 4m 47s.
       - series: 'nordic_live_release_latency_seconds_bucket{job="nordic-live",le="60"}'
-        values: '0+0x60'
+        values: '0+1x60'
       - series: 'nordic_live_release_latency_seconds_bucket{job="nordic-live",le="300"}'
-        values: '0+1x60'
+        values: '0+21x60'
       - series: 'nordic_live_release_latency_seconds_bucket{job="nordic-live",le="+Inf"}'
-        values: '0+1x60'
+        values: '0+21x60'
       - series: 'nordic_live_items_total{job="nordic-live",relevance="relevant"}'
         values: '0+1x60'
     alert_rule_test:
@@ -939,8 +942,6 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: info
-            # p95 is 60 + 0.95 * 240 = 288 s; Prometheus 3.17's interpolation
-            # gives 287.99..., which humanizeDuration truncates to 4m 47s.
             exp_annotations:
               summary: "nordic-live releases arrive more than 60 s after publication (p95)"
               description: "The 95th percentile of receive time minus MFN publish_date has been 4m 47s over 30 minutes. MFN may be delaying the stream, or clocks are skewed."
