@@ -14,13 +14,13 @@ ARG VERSION=0.0.0
 # below stops the CLI changing underneath it at runtime.
 ARG CLAUDE_CODE_VERSION=2.1.355
 
-FROM lukemathwalker/cargo-chef:0.1.78-rust-bookworm AS cargo-chef
+FROM lukemathwalker/cargo-chef:0.1.79-rust-bookworm AS cargo-chef
 
 # github-mcp-server, so the agent reaches GitHub through the same App the
 # developer's Mac uses rather than a bearer token against the hosted endpoint.
 # An App needs no long-lived secret: the server mints short installation
 # tokens itself from the private key.
-FROM ghcr.io/github/github-mcp-server:v1.12.2 AS github-mcp-server
+FROM ghcr.io/github/github-mcp-server:v2.4.2 AS github-mcp-server
 
 # ── builder ──────────────────────────────────────────────────────────────────
 #
