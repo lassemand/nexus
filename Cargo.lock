@@ -639,7 +639,7 @@ dependencies = [
  "chrono",
  "clap",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "metrics",
  "nix",
  "reqwest 0.12.28",
