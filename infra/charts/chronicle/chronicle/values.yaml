@@ -1,6 +1,6 @@
 image:
   repository: "lmapwns/nexus"
-  tag: "0.43.15"
+  tag: "0.43.16"
 schedules:
   chronicle: "0 6 * * *"
   market: "0 22 * * 1-5"
