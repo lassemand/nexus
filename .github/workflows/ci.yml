@@ -130,6 +130,11 @@ jobs:
       - name: Cross-crate reads are declared inputs
         run: scripts/ci/check-cross-crate-inputs.py
 
+      - name: One version of the crates that must have one
+        run: |
+          python3 scripts/ci/test_check_single_version.py
+          scripts/ci/check-single-version.py
+
       - name: Every CI project is in exactly one shard
         run: python3 scripts/ci/shards.py check
 

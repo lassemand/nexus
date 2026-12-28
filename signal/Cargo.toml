@@ -11,7 +11,7 @@ path = "src/main.rs"
 model = { path = "../model", features = ["postgres"] }
 alpha = { path = "../alpha" }
 telemetry = { path = "../telemetry", features = ["kafka"] }
-metrics = "0.24"
+metrics = "0.25"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 rdkafka = { version = "0.36", features = ["cmake-build", "tokio"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "postgres", "chrono"] }
