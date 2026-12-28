@@ -769,14 +769,14 @@ impl InsiderSink for KafkaInsiderSink {
         if headers.count() > 0 {
             record = record.headers(headers);
         }
-        let (partition, offset) = self
+        let delivery = self
             .producer
             .send(record, Duration::from_secs(10))
             .await
             .map_err(|(e, _)| anyhow::anyhow!("publishing insider transaction {key}: {e}"))?;
         let span = Span::current();
-        span.record("messaging.kafka.partition", i64::from(partition));
-        span.record("messaging.kafka.offset", offset);
+        span.record("messaging.kafka.partition", i64::from(delivery.partition));
+        span.record("messaging.kafka.offset", delivery.offset);
         Ok(())
     }
 
