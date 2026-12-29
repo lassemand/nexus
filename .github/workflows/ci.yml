@@ -2,8 +2,8 @@ name: CI
 
 # A pull request runs only the tasks its changes can affect; a push to main
 # only the tasks affected since the last successful main run; a manual run, the
-# nightly run and a push that changes a run-everything file run every task
-# (scripts/ci/ci-range.py). Selection is moon's (docs/guides/ci.md). There is
+# nightly run and a pull request or push that changes a run-everything file run
+# every task (scripts/ci/ci-range.py). Selection is moon's (docs/guides/ci.md). There is
 # no `paths:` filter on purpose: conductor's CI gate needs finished check runs
 # on every pull request, and `ci-ok` always gives one.
 
@@ -55,6 +55,7 @@ jobs:
       started: ${{ steps.plan.outputs.started }}
       base: ${{ steps.range.outputs.base }}
       all: ${{ steps.range.outputs.all }}
+      claude_code: ${{ steps.claude_code.outputs.changed }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -82,6 +83,21 @@ jobs:
         id: plan
         run: scripts/ci/moon-plan.sh
 
+      # Whether the pull request changes the Claude Code version either image
+      # pins, or the actions that build them; then `image smoke` builds both.
+      - name: Claude Code version
+        id: claude_code
+        if: github.event_name == 'pull_request'
+        run: |
+          pins() { for f in infra/Dockerfile.conductor infra/Dockerfile.analyst-prep; do git show "$1:$f" | grep '^ARG CLAUDE_CODE_VERSION='; done; }
+          base="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"
+          old="$(pins "$base")"
+          new="$(pins HEAD)"
+          changed=false
+          [[ "$old" == "$new" ]] || changed=true
+          git diff --quiet "$base" HEAD -- .github/actions || changed=true
+          echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
+
       - name: moon ci (light tasks only)
         if: steps.plan.outputs.heavy == 'false'
         run: scripts/ci/moon-ci.sh
@@ -104,7 +120,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # The moon setup's own checks: graph against cargo metadata, declared
-  # cross-crate inputs, the selection test and the range of a push to main
+  # cross-crate inputs, the selection test and the range of a run
   # (docs/guides/ci.md), and the
   # release projects and planner (docs/guides/releases.md).
   moon-config:
@@ -130,13 +146,18 @@ jobs:
       - name: Cross-crate reads are declared inputs
         run: scripts/ci/check-cross-crate-inputs.py
 
+      - name: One version of the crates that must have one
+        run: |
+          python3 scripts/ci/test_check_single_version.py
+          scripts/ci/check-single-version.py
+
       - name: Every CI project is in exactly one shard
         run: python3 scripts/ci/shards.py check
 
       - name: Affected selection
         run: bash scripts/ci/test-affected.sh
 
-      - name: Range of a push to main
+      - name: Range of a pull request and of a push to main
         run: python3 scripts/ci/test_ci_range.py
 
       # The automatic release (docs/guides/releases.md): the release projects
@@ -151,34 +172,29 @@ jobs:
       - name: Claude Code update script
         run: python3 scripts/ci/test_claude_code_update.py
 
-      # The merge of Dependabot's minor and patch updates (dependabot-automerge.yml).
-      # Only when the script or its test changed; also when there is no base to
-      # compare with (the nightly and manual runs).
+      # The merge of minor and patch updates (dependabot-automerge.yml). Only
+      # when the script, its test or the update script it reads the pins with
+      # changed; also when there is no base to compare with (the nightly and
+      # manual runs).
       - name: Dependabot auto-merge script (if changed)
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if git diff --quiet "$BASE" HEAD -- 'scripts/ci/*dependabot*automerge*'; then
+          if git diff --quiet "$BASE" HEAD -- 'scripts/ci/*dependabot*automerge*' scripts/ci/claude-code-update.py; then
             echo "not changed since $BASE, skipped"
           else
             python3 scripts/ci/test_dependabot_automerge.py
-          fi
-
-      - name: Architect ticket scripts (if changed)
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          if git diff --quiet "$BASE" HEAD -- 'scripts/ci/*architect*ticket*' 'scripts/ci/*dependabot*'; then
-            echo "not changed since $BASE, skipped"
-          else
-            python3 scripts/ci/test_architect_ticket.py
-            python3 scripts/ci/test_dependabot_tickets.py
           fi
 
       - name: Charts only use what their pinned image provides
         run: |
           python3 scripts/ci/test_chart_image_compat.py
           scripts/ci/check-chart-image-compat.py
+
+      - name: External Secrets apiVersions are served by the pinned chart
+        run: |
+          python3 scripts/ci/test_eso_api_versions.py
+          scripts/ci/check-eso-api-versions.py
 
   # One job per shard of the plan (scripts/ci/shards.json, docs/guides/ci.md,
   # "Shards"), each with only the affected targets of its projects. A shard
@@ -274,7 +290,7 @@ jobs:
       # prebuilt, checksum-verified binary, not built from source.
       - name: Install cargo-nextest
         if: matrix.rust
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-nextest@0.9.152
 
@@ -390,11 +406,64 @@ jobs:
         if: always()
         run: python3 scripts/ci/moon-summary.py "review session isolation" conductor/deploy:isolation
 
+  # Builds the two images that hold Claude Code, when a pull request changes its
+  # version or .github/actions, and runs the release's smoke checks on them: the same actions as
+  # release-conductor.yml and release-analyst-prep.yml, without a secret and
+  # publishing nothing (docs/guides/ci.md, "Image smoke").
+  image-build:
+    name: image build (${{ matrix.image }})
+    needs: plan
+    if: needs.plan.outputs.claude_code == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [conductor, analyst-prep]
+    steps:
+      # Full history: the prep image's agent version is read from git log.
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: conductor
+        if: matrix.image == 'conductor'
+        uses: ./.github/actions/conductor-image
+        with:
+          version: 0.0.0-smoke
+          save-cache: 'false'
+
+      - name: analyst-prep
+        if: matrix.image == 'analyst-prep'
+        uses: ./.github/actions/analyst-prep-image
+        with:
+          version: 0.0.0-smoke
+          save-cache: 'false'
+
+  # One check for both, which dependabot-automerge.py also reads by this name.
+  image-smoke:
+    name: image smoke
+    needs: [plan, image-build]
+    if: ${{ !cancelled() && needs.plan.outputs.claude_code == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Both images built and passed their smoke checks
+        env:
+          RESULT: ${{ needs.image-build.result }}
+        run: |
+          echo "image builds: $RESULT"
+          [[ "$RESULT" == success ]]
+
   # The one result to look at (and to require, if main gets branch
   # protection): succeeds only when every job above succeeded or was skipped.
   ci-ok:
     name: ci-ok
-    needs: [plan, moon-config, shard, review-isolation]
+    needs: [plan, moon-config, shard, review-isolation, image-build, image-smoke]
     if: always()
     runs-on: ubuntu-latest
     steps:

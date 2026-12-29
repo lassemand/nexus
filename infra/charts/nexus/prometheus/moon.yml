@@ -13,6 +13,6 @@ tasks:
       # The Prometheus of kube-prometheus-stack; keep in step with the chart
       # (test-rules.sh fails when they differ) and pin its sums in
       # scripts/ci/promtool.sh.
-      PROMETHEUS_VERSION: '3.15.0'
+      PROMETHEUS_VERSION: '3.17.0'
     options:
       cache: false

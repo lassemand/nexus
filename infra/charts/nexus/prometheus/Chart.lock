@@ -1,9 +1,9 @@
 dependencies:
 - name: kube-prometheus-stack
   repository: https://prometheus-community.github.io/helm-charts
-  version: 92.10.1
+  version: 96.11.1
 - name: prometheus-operator-crds
   repository: https://prometheus-community.github.io/helm-charts
-  version: 32.0.1
-digest: sha256:cb3ad388fd3a61b1caedddac142b80c8ac7b24953a36baf946cf75d5890443f9
-generated: "2026-10-17T18:05:27.56240009Z"
+  version: 34.0.0
+digest: sha256:f981ebd77d3e9020f4d43b013df765fe4300cede736fd8d4166f094eb798eddf
+generated: "2026-12-28T19:00:27.29346224Z"

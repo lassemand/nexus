@@ -23,6 +23,14 @@ updates:
       - dependency-name: "yahoo_finance_api"
         update-types: ["version-update:semver-major"]
     groups:
+      # metrics-exporter-prometheus and our crates must share one version of
+      # metrics, so they move together, majors included: alone, the exporter
+      # records nothing (PR #465; scripts/ci/check-single-version.py). First,
+      # because a dependency goes into the first group that matches.
+      metrics:
+        patterns:
+          - "metrics"
+          - "metrics-*"
       cargo-minor-patch:
         update-types:
           - minor
@@ -42,8 +50,11 @@ updates:
           - minor
           - patch
 
+  # "/" is .github/workflows; the composite actions are named by their folders.
   - package-ecosystem: github-actions
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

@@ -11,7 +11,8 @@
 # MOON_BASE and MOON_CI_ALL come, in CI, from scripts/ci/ci-range.py: a pull
 # request's base branch, a push to main's last green main commit, or
 # MOON_CI_ALL=<reason>, which runs every task (a manual run, the nightly run,
-# a push that changes a run-everything file or whose range is unknown). When
+# a pull request or a push that changes a run-everything file, a range that is
+# unknown). When
 # in doubt, every task runs too (`moon ci --force`), never none:
 #   * the base or head cannot be resolved, or has no merge base (a shallow
 #     clone, a missing fetch);

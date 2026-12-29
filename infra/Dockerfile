@@ -1,6 +1,6 @@
 ARG VERSION=0.0.0
 
-FROM lukemathwalker/cargo-chef:0.1.78-rust-bookworm AS cargo-chef
+FROM lukemathwalker/cargo-chef:0.1.79-rust-bookworm AS cargo-chef
 
 # cargo-chef reads the real workspace to list its members and targets, so no
 # crate has to be named here. chef, planner and builder share one toolchain,

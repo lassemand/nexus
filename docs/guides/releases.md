@@ -202,6 +202,20 @@ What updates itself, and what does not (NEX-370, NEX-382):
   for all minor and patch updates, and one per major update. Open pull
   requests are capped at 5 for cargo (3 for `/`, 2 for the bench); Dependabot
   security updates have their own limit.
+  - The group **`metrics`** of `/` holds `metrics` and `metrics-*`, majors
+    included. `metrics-exporter-prometheus` must be built on the `metrics` version
+    our crates record with: with two versions in `Cargo.lock`, `alpha` and `insight` do not
+    compile and `/metrics` is empty (PR #465). Its pull request does not update
+    `verdict/bench/Cargo.lock`; run `cargo update -w` in `verdict/bench` on the branch.
+  - `scripts/ci/check-single-version.py` (job `moon config checks`) fails when a
+    `Cargo.lock` holds more than one version of a crate in its list
+    `SINGLE_VERSION`, today only `metrics`. Add another crate there. It also
+    fails when a `Cargo.lock` holds any crate of its list `FORBIDDEN`, today
+    `aws-lc-rs`: the images build the workspace in one `cargo build`, so a
+    crate that turns on rustls' `aws_lc_rs` gives every binary two crypto
+    providers next to `ring`, and the analyst's kube client panics at startup
+    (NEX-392, slack-morphism 2.36). Use the dependency's `ring` feature instead
+    (chronicle: `slack-morphism` with `hyper-base` and `rustls-native-certs-ring`).
 - **GitHub Actions** (`.github/dependabot.yml`): weekly, one pull request for
   all of them, at most 5 open.
 - **Claude Code** (`.github/workflows/claude-code-update.yml`,
@@ -260,17 +274,17 @@ releases the images it touches as a patch: a Claude Code bump releases
 `nexus-conductor` and `nexus-analyst-prep`, a cargo bump whatever image holds a
 crate it touches, a Docker bump the images whose Dockerfile it changes. Helm,
 Hookdeck and moon bumps release nothing. Conductor neither reviews these pull
-requests (the author is not allowed) nor owns them (no Linear issue). Claude
-Code, moon, Helm and Hookdeck bumps are always merged by hand; Dependabot's
-other minor and patch updates merge themselves:
+requests (the author is not allowed) nor owns them (no Linear issue). Helm and
+Hookdeck bumps and every major update are merged by hand; the other minor and
+patch updates, Claude Code's and moon's included, merge themselves:
 
-**Auto-merge (NEX-385).** When `CI` completes on a pull request,
+**Auto-merge (NEX-385, NEX-389).** When `CI` completes on a pull request,
 `.github/workflows/dependabot-automerge.yml` (`scripts/ci/dependabot-automerge.py`)
 squash-merges it with its title as the commit title, if all of this holds:
 
 - the run succeeded, and `ci-ok` is still green on the head when read again right
   before the merge;
-- the pull request is open, by `dependabot[bot]`, from a branch of this
+- the pull request is open, by `dependabot[bot]` or the update App (below), from a branch of this
   repository, and its head is the commit CI ran on (GitHub also refuses the merge
   if the head moves);
 - every commit is Dependabot's own, with a verified signature, or by the GitHub App
@@ -285,6 +299,29 @@ squash-merges it with its title as the commit title, if all of this holds:
 - GitHub says it is mergeable (`mergeable_state` `clean`; re-read for up to 25 s
   while GitHub has not settled it).
 
+**Claude Code and moon** come from the update App, with no Dependabot commit message to
+read, so these rules replace the ones on commits and dependencies:
+
+- the author is the App's bot. Its login is read from the App each time (the
+  `app-slug` of `actions/create-github-app-token`), so renaming the App breaks nothing;
+- the branch is `chore/moon-<x.y.z>` or `chore/claude-code-<x.y.z>`, and every commit
+  is authored and committed by that bot. The App's commits are not signed, so an
+  author can be forged; what decides is the next rule;
+- the pull request changes exactly `.prototools`, or exactly the two Dockerfiles,
+  and each file is the one it started from with only the version replaced by the
+  branch's. A fix pushed to the branch therefore means a merge by hand;
+- that version is a minor or patch update, by its numbers. A downgrade is refused,
+  and a major gets the same comment as above;
+- for Claude Code, the check `image smoke` is green on the head: both images were
+  built with the new version and passed the release's smoke checks (`docs/guides/ci.md`,
+  "Image smoke"). `ci-ok` needs it too.
+
+**Merging a Claude Code bump restarts conductor**: the release of `nexus-conductor`
+replaces its pod, and an interrupted turn is resumed afterwards. It also releases
+`nexus-analyst-prep`, which the next preparation Job uses. The owner accepts both for
+minor and patch updates; `no-automerge` on the pull request holds one back. A moon
+bump releases nothing.
+
 Otherwise it does nothing, and the run's log names the reason. It looks only when a
 CI run completes: after removing `no-automerge`, re-run CI on the pull request
 or merge by hand.
@@ -298,40 +335,6 @@ App and the token the workflow mints.
 
 The merge is an ordinary push to `main`: CI runs there, and then
 the images it touches are released.
-
-**Tickets (NEX-386).** A Dependabot pull request with red CI or a major update gets a
-Linear ticket. When `CI` completes on one, `.github/workflows/dependabot-tickets.yml`
-(`scripts/ci/dependabot-tickets.py`) decides:
-
-- CI failed: a ticket with the root cause, from the failed jobs' logs;
-- CI passed and any dependency is a major update: a ticket that reviews the breaking
-  changes;
-- anything else (a green minor or patch update, a cancelled run, an older head):
-  nothing.
-
-**Not covered:** a green pull request that auto-merge leaves alone for another reason
-(the label `no-automerge`, as on every Helm bump; an update type nobody can tell; a
-commit by someone else; a refused merge) gets no ticket. The log of `Dependabot
-auto-merge` names the reason.
-
-The architect agent (`infra/agents/architect.md`, "Unattended mode (CI)") writes it
-through the reusable workflow `.github/workflows/architect-ticket.yml`, usually within
-10 minutes of `ci-ok`. It goes to **Backlog** in team `NEX`, assigned to `Backend`,
-labelled `dependabot`, without a `session:` label. Nothing works on it until you
-move it to Todo.
-
-There is one open ticket per pull request, found again by the line
-`<!-- architect-ticket:dependabot-pr-<n> -->` in its description: leave that line in
-when you edit the ticket. Later runs, on a rerun, a rebase or a new head, comment on
-it. Merging or closing the pull request adds a comment too, and never changes the
-ticket's state. A ticket that is Done or Canceled does not count as open, so the next
-red run files a new one. The label `no-automerge` has no effect on tickets.
-
-It needs two **Actions** secrets, `CLAUDE_CODE_OAUTH_TOKEN` (from `claude
-setup-token`, never an API key) and `LINEAR_API_KEY`. If one is missing or Linear is
-down, no ticket is filed and the run of `Dependabot tickets` is red; that is never a
-check on the pull request, and re-running it files the ticket. **To turn it off**,
-disable the workflow `Dependabot tickets` in the Actions tab.
 
 **Helm bumps.** ArgoCD deploys every chart from `main`, so **merging a helm bump
 deploys it at once**, to the cluster that runs everything. Before merging, read

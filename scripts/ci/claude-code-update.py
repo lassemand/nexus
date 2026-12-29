@@ -208,6 +208,14 @@ def versions_between(http: Http, old: Version, new: Version) -> Optional[list[Ve
     return sorted(found, reverse=True)
 
 
+def merge_note(old: Version, new: Version, green: str) -> str:
+    """How the pull request gets merged (scripts/ci/dependabot-automerge.py)."""
+    if new.major != old.major:
+        return "This is a major update: it is not merged automatically. Merge it by hand."
+    return (f"This is a minor or patch update: it merges itself once {green}. To stop that, add the label "
+            "`no-automerge`; a commit by anyone else also stops it, and it is then merged by hand.")
+
+
 def pull_body(old: Version, new: Version, between: Optional[list[Version]]) -> str:
     if between is None:
         listed = f"The changelog could not be read; check every version after {old} up to {new} by hand."
@@ -220,7 +228,9 @@ Raises the pinned Claude Code from {old} to {new}, the version on the `stable` c
 `infra/Dockerfile.conductor` and `infra/Dockerfile.analyst-prep`. Opened by
 `.github/workflows/claude-code-update.yml`; the release has a checksum for {" and ".join(PLATFORMS)}.
 
-Merging releases `nexus-conductor` and `nexus-analyst-prep` (patch).
+Merging releases `nexus-conductor` and `nexus-analyst-prep` (patch) and restarts conductor.
+
+{merge_note(old, new, "CI is green, `image smoke` included")}
 
 ## Versions in between
 [Changelog]({CHANGELOG_PAGE}), the entries after {old} up to {new}:
@@ -228,12 +238,12 @@ Merging releases `nexus-conductor` and `nexus-analyst-prep` (patch).
 {listed}
 
 ## Review
-Read every entry above, as in NEX-369, and check what we use: the conductor hooks (`Stop`, lost
+What to look for in the entries above, as in NEX-369, is what we use: the conductor hooks (`Stop`, lost
 turns), `--resume` and session ids, `--model`/`--agent`/`--permission-mode dontAsk`/`--max-turns`/
 `--max-budget-usd`/`--no-session-persistence`/`--allowedTools`, the `-p` stream-json fields
 `verdict/prep/common.sh` reads (turns, tokens, model, the rate-limit fields), the reviewer settings
 keys, the agent frontmatter, the MCP config and `CLAUDE_CODE_OAUTH_TOKEN`. Adapt any breaking
-change on this branch, then merge by hand (`docs/guides/releases.md`, "Dependency updates").
+change on this branch (`docs/guides/releases.md`, "Dependency updates").
 
 ## Database changes
 None
@@ -242,7 +252,7 @@ None
 None
 
 ## Testing
-CI. The image builds run on release.
+CI. `image smoke` builds both images with {new} and runs the release's smoke checks on them.
 """
 
 
@@ -336,8 +346,10 @@ class Moon:
 Raises moon from {old} to {new}, its latest release, in `.prototools`. Opened by
 `.github/workflows/claude-code-update.yml`. Merging releases nothing: no image holds moon.
 
+{merge_note(old, new, "CI is green")}
+
 ## Review
-Read the [releases](https://github.com/moonrepo/moon/releases) after {old} up to {new}. CI runs
+The changes are the [releases](https://github.com/moonrepo/moon/releases) after {old} up to {new}. CI runs
 every task with the new version, and `moon config checks` proves the affected selection, which our
 scripts depend on (`docs/guides/ci.md`). `.moon/toolchains.yml` pins the Rust plugin apart from
 moon: raise it on this branch if the release asks for a newer one.

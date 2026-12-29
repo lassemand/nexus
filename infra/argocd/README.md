@@ -549,7 +549,7 @@ format; the chart loads it into the `PrometheusRule`). Unit tests for them are i
 `rules/nexus.rules.1h.test.yml` (one file per evaluation step; which file a test
 goes into: docs/guides/metrics.md, "Alert tests"), and CI (the moon task
 `infra/charts/nexus/prometheus:rules`, docs/guides/ci.md) runs them on every
-change under that directory with promtool 3.15.0, the Prometheus version
+change under that directory with promtool 3.17.0, the Prometheus version
 kube-prometheus-stack deploys.
 
 Run them locally through moon, which installs that promtool once

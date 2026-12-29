@@ -1,0 +1,96 @@
+name: Build and smoke-check nexus-analyst-prep
+description: Builds infra/Dockerfile.analyst-prep for arm64, loads it as nexus-analyst-prep:candidate and runs its smoke checks. Publishes nothing.
+
+# Used by the release (release-analyst-prep.yml, which then pushes what was checked)
+# and by the job `image smoke` of ci.yml on a pull request that changes the
+# pinned Claude Code, so both run the same checks (docs/guides/ci.md, "Image
+# smoke"). It uses no secret. The checkout needs the full
+# history: the agent version is read from git log.
+
+inputs:
+  version:
+    description: The image's version, x.y.z
+    required: true
+  save-cache:
+    description: Whether to write the build cache ("true"), which a pull request does not
+    default: "true"
+
+outputs:
+  claude-version:
+    description: The pinned Claude Code version
+    value: ${{ steps.claude.outputs.version }}
+  agent-version:
+    description: The analyst's agent version (scripts/release/analyst-agent-version.sh)
+    value: ${{ steps.agent.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read pinned Claude Code version
+      id: claude
+      shell: bash
+      run: |
+        # Single source of truth is the Dockerfile's default, so a local
+        # build and a released build pin the same CLI.
+        version="$(sed -n 's/^ARG CLAUDE_CODE_VERSION=\(.*\)$/\1/p' infra/Dockerfile.analyst-prep | head -1)"
+        if [[ -z "$version" ]]; then
+          echo "could not read CLAUDE_CODE_VERSION from infra/Dockerfile.analyst-prep" >&2
+          exit 1
+        fi
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+        echo "Pinning Claude Code ${version}"
+
+    # The agent definition the image's kernels are written from (NEX-365):
+    # the newest commit that touched infra/agents/analyst.md,
+    # verdict/prep/PROMPT.md, verdict/template or verdict/sdk, so a release
+    # for the profile or order-limit scripts keeps the same agent_version.
+    - name: Compute agent version
+      id: agent
+      shell: bash
+      run: |
+        version="$(bash scripts/release/analyst-agent-version.sh)"
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+        echo "Agent version ${version}"
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
+      with:
+        platforms: linux/arm64
+
+    # Built and loaded locally first, so the smoke checks below decide
+    # whether it is fit to publish.
+    - name: Build image
+      uses: docker/build-push-action@v7
+      with:
+        context: .
+        file: infra/Dockerfile.analyst-prep
+        platforms: linux/arm64
+        build-args: |
+          VERSION=${{ inputs.version }}
+          CLAUDE_CODE_VERSION=${{ steps.claude.outputs.version }}
+          AGENT_VERSION=${{ steps.agent.outputs.version }}
+        load: true
+        push: false
+        tags: nexus-analyst-prep:candidate
+        cache-from: type=gha,scope=analyst-prep
+        cache-to: ${{ inputs.save-cache == 'true' && 'type=gha,mode=max,scope=analyst-prep' || '' }}
+
+    # Run the way the Job runs it (see the Job spec in analyst's launcher):
+    # non-root, read-only root filesystem, /work and /tmp writable. The checks
+    # are in verdict/prep/smoke.sh: claude --version is the pinned one, the
+    # template builds offline for wasm32 from the vendored crates, and the
+    # analyst guide reaches the model as the system prompt of `--agent
+    # analyst` (verified with a dummy API key, so nothing is spent).
+    - name: Smoke-check the image
+      env:
+        EXPECTED_CLAUDE: ${{ steps.claude.outputs.version }}
+        EXPECTED_AGENT_VERSION: ${{ steps.agent.outputs.version }}
+      shell: bash
+      run: |
+        docker run --rm --read-only --user 1000:1000 \
+          --tmpfs /work:rw,exec,uid=1000,gid=1000,size=4g \
+          --tmpfs /tmp:rw,exec,uid=1000,gid=1000,size=1g \
+          -e EXPECTED_CLAUDE="$EXPECTED_CLAUDE" \
+          -e EXPECTED_AGENT_VERSION="$EXPECTED_AGENT_VERSION" \
+          --entrypoint /verdict/prep/smoke.sh \
+          nexus-analyst-prep:candidate

@@ -192,11 +192,12 @@ such as analyst-prep today; without it such an image fails closed); locally
 `scripts/release/release.py plan` prints the plan. The
 `production` environment must admit branch `main` (and tag
 `analyst-prep-v*`). Dependabot pull requests with only minor and patch
-updates merge themselves once `ci-ok` is green, which releases what they touch
+updates, and the update App's minor and patch bumps of moon and Claude Code,
+merge themselves once `ci-ok` is green, which releases what they touch
 (`.github/workflows/dependabot-automerge.yml`; label `no-automerge` opts out,
-and Dependabot sets it on Helm and Hookdeck bumps, which deploy on merge). A red
-or major one gets a Backlog ticket in Linear, written by the architect agent
-(`.github/workflows/dependabot-tickets.yml`, `architect-ticket.yml`).
+and Dependabot sets it on Helm and Hookdeck bumps, which deploy on merge). A
+pull request that changes `CLAUDE_CODE_VERSION` first builds and smoke-checks
+both images (check `image smoke`, `docs/guides/ci.md`).
 
 ### Key addresses
 

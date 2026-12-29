@@ -76,11 +76,40 @@ class CiRangeTest(unittest.TestCase):
             "CI_RANGE_RUNS_FILE": runs_file,
         }
 
+    def pull_request(self, *files, on_main=()):
+        """The decision for a pull request of `files`, on GitHub's merge commit
+        with a main that meanwhile got `on_main`."""
+        path = self.repo.path
+        self.repo.commit("a")
+        sh(path, "git", "checkout", "-q", "-B", "pr")
+        self.repo.commit(*files)
+        sh(path, "git", "checkout", "-q", "main")
+        if on_main:
+            self.repo.commit(*on_main)
+        sh(path, "git", "update-ref", "refs/remotes/origin/main", "main")
+        sh(path, "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "-q", "--no-ff", "-m", "m", "pr")
+        head = sh(path, "git", "rev-parse", "HEAD")
+        decision = ci_range.decide({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main", "GITHUB_SHA": head})
+        sh(path, "git", "reset", "-q", "--hard", "origin/main")
+        return decision
+
     def test_pull_request_compares_with_its_base_branch(self):
-        self.assertEqual(
-            ci_range.decide({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main"}),
-            ("origin/main", None, ""),
-        )
+        self.assertEqual(self.pull_request("signal/src/b.rs", "verdict/bench/Cargo.lock"), ("origin/main", None, ""))
+
+    def test_pull_request_with_a_run_everything_file_runs_everything(self):
+        for path in ("Cargo.lock", "rust-toolchain.toml", ".prototools", ".moon/workspace.yml", ".github/workflows/ci.yml"):
+            with self.subTest(path=path):
+                self.assertEqual(self.pull_request("docs/x.md", path),
+                                 (None, f"the pull request changes {path}, a run-everything file", ""))
+
+    def test_a_run_everything_file_changed_only_on_main_does_not_count(self):
+        self.assertEqual(self.pull_request("docs/x.md", on_main=[".prototools"]), ("origin/main", None, ""))
+
+    def test_pull_request_without_a_merge_base_runs_everything(self):
+        self.repo.commit("a")
+        base, reason, _ = ci_range.decide({"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main"})
+        self.assertIsNone(base)
+        self.assertIn("no merge base", reason)
 
     def test_manual_and_nightly_runs_run_everything(self):
         for event in ("workflow_dispatch", "schedule"):
