@@ -41,7 +41,7 @@ tracing = "0.1"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 verdict-sdk = { path = "../verdict/sdk" }
-wasmtime = { version = "50", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [dev-dependencies]
 telemetry = { path = "../telemetry", features = ["kafka", "testing"] }
