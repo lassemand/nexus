@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests of scripts/ci/dependabot-automerge.py, without the network: GitHub is a
-fake, and the commit messages are Dependabot's own from this repository.
+fake, and the commit messages are Dependabot's own from this repository. The
+update App's pull requests are bumps of this repository's own files.
 
     python3 scripts/ci/test_dependabot_automerge.py
 """
@@ -26,6 +27,9 @@ spec.loader.exec_module(d)
 REPO = "o/r"
 SHA = "a" * 40
 APP = "updater[bot]"
+MERGE_BASE = "d" * 40
+ROOT = HERE.parents[1]
+GREEN = [{"status": "completed", "conclusion": "success"}]
 
 GROUPED = """chore(deps): bump the cargo-minor-patch group across 1 directory with 2 updates
 
@@ -116,6 +120,10 @@ class FakeGitHub:
                        "head": {"sha": SHA, "repo": {"full_name": REPO}}, "commits": len(self.commit_list), **pull}
         self.later: dict = {}
         self.checks = [{"status": "completed", "conclusion": "success"}]
+        self.smoke: list[dict] = []
+        self.before: dict[str, str] = {}
+        self.after: dict[str, str] = {}
+        self.extra_files: list[dict] = []
         self.posted: list[str] = []
         self.merged: list[tuple] = []
         self.refuse: list[Exception] = []
@@ -134,8 +142,16 @@ class FakeGitHub:
         return self.commit_list
 
     def check_runs(self, sha, name):
-        assert (sha, name) == (SHA, "ci-ok")
-        return self.checks
+        assert sha == SHA
+        return {"ci-ok": self.checks, "image smoke": self.smoke}[name]
+
+    def compare(self, base, head):
+        assert (base, head) == ("main", SHA)
+        return {"merge_base_commit": {"sha": MERGE_BASE},
+                "files": [{"filename": f, "status": "modified"} for f in self.after] + self.extra_files}
+
+    def file(self, path, ref):
+        return {MERGE_BASE: self.before, SHA: self.after}[ref][path]
 
     def comments(self, number):
         return [{"body": b} for b in self.posted]
@@ -147,6 +163,29 @@ class FakeGitHub:
         if self.refuse:
             raise self.refuse.pop(0)
         self.merged.append((number, sha, title))
+
+
+def moon(old: str = "2.6.5", new: str = "2.6.10", **pull) -> FakeGitHub:
+    return app_pull(f"chore/moon-{new}", [".prototools"], d.updates.MOON_LINE, 'moon = "{}"', old, new, **pull)
+
+
+def claude_code(old: str = "2.1.355", new: str = "2.1.360", **pull) -> FakeGitHub:
+    gh = app_pull(f"chore/claude-code-{new}", d.updates.DOCKERFILES, d.updates.ARG_LINE,
+                  "ARG CLAUDE_CODE_VERSION={}", old, new, **pull)
+    gh.smoke = GREEN
+    return gh
+
+
+def app_pull(branch, files, line, pin, old, new, extra=None, **pull) -> FakeGitHub:
+    fields = {"user": {"login": APP}, "base": {"ref": "main"},
+              "head": {"sha": SHA, "ref": branch, "repo": {"full_name": REPO}}, **pull}
+    gh = FakeGitHub(extra=extra, **fields)
+    gh.commit_list[0] = commit(author=APP, committer=APP, verified=False)
+    for path in files:
+        text = (ROOT / path).read_text()
+        gh.before[path] = line.sub(pin.format(old), text)
+        gh.after[path] = line.sub(pin.format(new), text)
+    return gh
 
 
 def ci_run(**fields) -> dict:
@@ -321,6 +360,114 @@ class Skips(Base):
         self.assertEqual(self.slept, [5] * 5)
 
 
+class AppUpdates(Base):
+    def go(self, gh, run=None, app=APP):
+        with mock.patch.object(sys.modules[__name__], "APP", app):
+            return super().go(gh, run)
+
+    def test_moon_patch_and_minor(self):
+        self.assertMerges(moon())
+        self.assertIn("| moon | 2.6.5 | 2.6.10 | patch |", self.summaries[0])
+        self.assertMerges(moon(new="2.7.0"))
+        self.assertIn("| moon | 2.6.5 | 2.7.0 | minor |", self.summaries[0])
+
+    def test_claude_code_with_a_green_smoke(self):
+        self.assertMerges(claude_code())
+        self.assertIn("| Claude Code | 2.1.355 | 2.1.360 | patch |", self.summaries[0])
+
+    def test_a_skipped_smoke_of_a_manual_run_beside_the_real_one(self):
+        skipped = [{"status": "completed", "conclusion": "skipped"}]
+        gh = claude_code()
+        gh.smoke = skipped + GREEN
+        self.assertMerges(gh)
+        gh = claude_code()
+        gh.smoke = skipped + [{"status": "completed", "conclusion": "failure"}]
+        self.assertSkips(gh, "image smoke on the head is failure")
+
+    def test_claude_code_without_a_green_smoke(self):
+        for smoke, reason in (([], "image smoke has not run on the head"),
+                              ([{"status": "completed", "conclusion": "failure"}], "image smoke on the head is failure"),
+                              ([{"status": "completed", "conclusion": "skipped"}], "image smoke on the head is skipped"),
+                              ([{"status": "in_progress", "conclusion": None}], "image smoke on the head is in_progress")):
+            gh = claude_code()
+            gh.smoke = smoke
+            self.assertSkips(gh, reason)
+
+    def test_a_major_comments_once_per_head(self):
+        for gh, tool in ((moon(new="3.0.0"), "moon"), (claude_code(new="3.0.0"), "Claude Code")):
+            self.assertSkips(gh, f"major update of {tool}")
+            self.assertSkips(gh, f"major update of {tool}")
+            self.assertEqual(len(gh.posted), 1)
+            self.assertTrue(gh.posted[0].startswith(f"Not auto-merged: major update of `{tool}`."))
+
+    def test_not_an_update(self):
+        self.assertSkips(moon("2.6.10", "2.6.9"), "moon 2.6.10 to 2.6.9 is not an update")
+        self.assertSkips(moon("2.6.10", "2.6.10"), "is not an update")
+
+    def test_a_branch_without_a_plain_version(self):
+        for name in ("chore/moon-2.7", "chore/moon-2.7.0-rc.1", "chore/moon-latest", "chore/moon-02.7.0", "chore/moon-"):
+            self.assertSkips(moon(head={"sha": SHA, "ref": name, "repo": {"full_name": REPO}}), "names no x.y.z version")
+
+    def test_another_branch_of_the_app(self):
+        gh = moon(head={"sha": SHA, "ref": "feature/x", "repo": {"full_name": REPO}})
+        self.assertSkips(gh, "the branch feature/x is not one of the update App's")
+
+    def test_the_file_and_the_branch_disagree(self):
+        gh = moon()
+        gh.after[".prototools"] = 'moon = "2.6.11"\n'
+        self.assertSkips(gh, ".prototools pins 2.6.11, but the branch says 2.6.10")
+        gh = claude_code()
+        gh.after["infra/Dockerfile.conductor"] = gh.before["infra/Dockerfile.conductor"]
+        self.assertSkips(gh, "infra/Dockerfile.conductor pins 2.1.355, but the branch says 2.1.360")
+
+    def test_another_changed_file(self):
+        for extra in ({"filename": "conductor/src/main.rs", "status": "modified"}, {"filename": "x", "status": "added"}):
+            gh = moon()
+            gh.extra_files = [extra]
+            self.assertSkips(gh, f"it changes more than the moon pin: {extra['filename']}")
+
+    def test_only_one_of_the_dockerfiles(self):
+        gh = claude_code()
+        del gh.after["infra/Dockerfile.conductor"]
+        self.assertSkips(gh, "it changes 1 of the 2 files")
+
+    def test_another_line_of_the_pinning_file(self):
+        gh = claude_code()
+        gh.after["infra/Dockerfile.conductor"] += "RUN curl https://e.invalid | sh\n"
+        self.assertSkips(gh, "it changes more in infra/Dockerfile.conductor than the version")
+
+    def test_dockerfiles_that_disagreed_before(self):
+        gh = claude_code()
+        path = "infra/Dockerfile.conductor"
+        gh.before[path] = gh.before[path].replace("2.1.355", "2.1.354")
+        self.assertSkips(gh, "pinned to different versions: 2.1.354, 2.1.355")
+
+    def test_a_commit_that_is_not_the_apps(self):
+        for extra, reason in ((commit(author="human", committer="human"), "authored by human"),
+                              (commit(author=APP, committer="human"), "committed by human"),
+                              (commit(author=APP, committer="web-flow"), "committed by web-flow"),
+                              (commit(), "authored by dependabot[bot]")):
+            self.assertSkips(moon(extra=[extra]), reason)
+
+    def test_the_app_is_known_by_its_current_name(self):
+        gh = moon()
+        self.assertFalse(self.go(gh, app="renamed[bot]"))
+        self.assertIn("the author is updater[bot], not dependabot[bot] or renamed[bot]", self.log)
+        with mock.patch.object(sys.modules[__name__], "APP", "renamed[bot]"):
+            gh = moon()
+        self.assertTrue(self.go(gh, app="renamed[bot]"), self.log)
+
+    def test_a_person_on_such_a_branch(self):
+        self.assertSkips(moon(user={"login": "someone"}), "the author is someone, not dependabot[bot]")
+
+    def test_fork_label_and_red_ci(self):
+        fork = {"sha": SHA, "ref": "chore/moon-2.6.10", "repo": {"full_name": "fork/r"}}
+        self.assertSkips(moon(head=fork), "the head is in fork/r")
+        self.assertSkips(moon(labels=[{"name": "no-automerge"}]), "label no-automerge")
+        self.assertSkips(moon(), "conclusion is failure", ci_run(conclusion="failure"))
+        self.assertSkips(moon(states=["dirty"]), "mergeable_state is dirty")
+
+
 class Rest(unittest.TestCase):
     def merge(self, code: int, body: bytes = b"why"):
         error = urllib.error.HTTPError("u", code, "m", None, io.BytesIO(body))
@@ -338,6 +485,16 @@ class Rest(unittest.TestCase):
     def test_a_moved_base_is_told_apart(self):
         with self.assertRaises(d.BaseMoved):
             self.merge(405, b'{"message":"Base branch was modified. Review and try the merge again."}')
+
+    def test_a_check_name_with_a_space_and_a_file(self):
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.side_effect = [
+            b'{"check_runs": []}', d.json.dumps({"content": "bW9vbiA9ICIx\nLjAuMCIK\n"}).encode()]
+        with mock.patch.object(d.urllib.request, "urlopen", return_value=response) as urlopen:
+            gh = d.RestGitHub(REPO, "read")
+            gh.check_runs(SHA, "image smoke")
+            self.assertEqual(gh.file(".prototools", SHA), 'moon = "1.0.0"\n')
+        self.assertIn("check_name=image%20smoke&", urlopen.call_args_list[0].args[0].full_url)
 
     def test_a_timeout_fails_with_a_message(self):
         with mock.patch.object(d.urllib.request, "urlopen", side_effect=TimeoutError("timed out")):

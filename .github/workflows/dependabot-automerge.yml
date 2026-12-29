@@ -1,7 +1,8 @@
 name: Dependabot auto-merge
 
-# Merges a Dependabot pull request of only minor and patch updates once CI is
-# green on its head (scripts/ci/dependabot-automerge.py has every rule;
+# Merges a pull request of only minor and patch updates, by Dependabot or by the
+# update App (moon and Claude Code, claude-code-update.yml), once CI is green on
+# its head, `image smoke` included (scripts/ci/dependabot-automerge.py has every rule;
 # docs/guides/releases.md, "Dependency updates"). The merge starts CI on main
 # and then release-auto.yml, so it is an unattended release.
 #
@@ -10,7 +11,8 @@ name: Dependabot auto-merge
 #
 # The merge uses an installation token of the GitHub App of
 # claude-code-update.yml: a merge with GITHUB_TOKEN would start no workflow.
-# The token is minted only for a Dependabot pull request.
+# The token is minted only for an update's pull request; it also tells the App's
+# current name (`app-slug`), which is how its own pull requests are recognised.
 
 on:
   workflow_run:
@@ -39,7 +41,7 @@ jobs:
           sparse-checkout: scripts/ci
           persist-credentials: false
 
-      - name: Is it a green Dependabot pull request
+      - name: Is it a green update
         id: precheck
         env:
           GITHUB_TOKEN: ${{ github.token }}

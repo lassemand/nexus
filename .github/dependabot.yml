@@ -50,8 +50,11 @@ updates:
           - minor
           - patch
 
+  # "/" is .github/workflows; the composite actions are named by their folders.
   - package-ecosystem: github-actions
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

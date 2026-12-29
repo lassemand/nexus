@@ -179,6 +179,8 @@ class Run(Base):
         self.assertIn(u.CHANGELOG_PAGE, body)
         self.assertIn("- 2.1.360\n- 2.1.358\n- 2.1.356", body)
         self.assertNotIn("- 2.1.355", body)
+        self.assertIn("merges itself once CI is green, `image smoke` included", body)
+        self.assertNotIn("Merge it by hand", body)
 
     def test_equal_stable_changes_nothing(self):
         out = self.go(FakeHttp(release_pages("2.1.355")))
@@ -378,6 +380,16 @@ class RealPins(unittest.TestCase):
     def test_the_repository_pins_one_version_of_each_tool(self):
         for tool in u.TOOLS:
             self.assertIsNotNone(tool.pinned(HERE.parents[1]))
+
+
+class MergeNote(unittest.TestCase):
+    def test_only_a_major_is_merged_by_hand(self):
+        old = u.Version(2, 6, 10)
+        for tool in u.TOOLS:
+            for new, by_hand in ((u.Version(2, 6, 11), False), (u.Version(2, 7, 0), False), (u.Version(3, 0, 0), True)):
+                body = tool.body(FakeHttp({}), old, new)
+                self.assertEqual("Merge it by hand" in body, by_hand, (tool.name, new))
+                self.assertEqual("merges itself" in body, not by_hand, (tool.name, new))
 
 
 if __name__ == "__main__":

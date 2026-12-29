@@ -346,6 +346,13 @@ green="$(git -C "$copy" rev-parse HEAD)"
 push_commit .prototools > /dev/null
 check_push "push to main touching .prototools: every task" "$green" "$green" "$all"
 
+# A pull request with the same file: ci-range.py, then moon-ci.sh.
+git -C "$copy" update-ref refs/remotes/origin/main "$green"
+mapfile -t pr_vars < <(cd "$copy" && env -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY -u GITHUB_SHA \
+  GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=main python3 scripts/ci/ci-range.py)
+check_git "pull request touching .prototools: every task" "$copy" "$all" "${pr_vars[@]}"
+git -C "$copy" update-ref -d refs/remotes/origin/main
+
 push_commit docs/guides/y.md > /dev/null
 check_push "push to main without a green run in its history: every task" "$(printf 'f%.0s' {1..40})" "$green" "$all"
 git -C "$copy" checkout -q docs-change

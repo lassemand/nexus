@@ -9,7 +9,10 @@ Prints, and appends to $GITHUB_OUTPUT and $GITHUB_ENV:
 and writes the decision to $GITHUB_STEP_SUMMARY. docs/guides/ci.md, "What a
 push to main runs".
 
-  pull_request       MOON_BASE=origin/<base branch>.
+  pull_request       MOON_BASE=origin/<base branch>. Everything when the pull
+                     request changes a run-everything file (FULL_RUN_FILES),
+                     so a bump of moon is tested by the tasks it runs, or when
+                     its changes cannot be read.
   workflow_dispatch  everything.
   schedule           everything (the nightly full run).
   push to main       MOON_BASE=<the commit of the last successful CI run on
@@ -102,6 +105,30 @@ def last_green(runs, env, head):
     return (best[1], best[2]) if best else (None, None)
 
 
+def full_run_change(base, head):
+    """The first run-everything file changed between two commits, or None; raises
+    ValueError when git cannot tell."""
+    diff = git("diff", "--name-only", "--no-renames", base, head)
+    if diff.returncode != 0:
+        raise ValueError(f"git diff {base[:12]}..{head[:12]} failed")
+    return next((path for path in diff.stdout.splitlines() if full_run_file(path)), None)
+
+
+def pull_request(env, head):
+    """(base, reason, note) for a pull request, against its merge base with the base branch."""
+    base = f"origin/{env.get('GITHUB_BASE_REF') or 'main'}"
+    merge_base = git("merge-base", base, head)
+    if merge_base.returncode != 0:
+        return None, f"no merge base of {base} and the pull request", ""
+    try:
+        path = full_run_change(merge_base.stdout.strip(), head)
+    except ValueError as e:
+        return None, str(e), ""
+    if path:
+        return None, f"the pull request changes {path}, a run-everything file", ""
+    return base, None, ""
+
+
 def push_to_main(env, head):
     """(base, reason, note) for a push to main; reason set means everything."""
     before = ""
@@ -122,12 +149,12 @@ def push_to_main(env, head):
     note = f"last successful main CI run: [#{run.get('run_number')}]({run.get('html_url')}) ({run.get('event')}) on `{sha[:12]}`"
     if before and before != sha:
         note += f"; the push's own `before` is `{before[:12]}`"
-    diff = git("diff", "--name-only", "--no-renames", sha, head)
-    if diff.returncode != 0:
-        return None, f"git diff {sha[:12]}..{head[:12]} failed", note
-    for path in diff.stdout.splitlines():
-        if full_run_file(path):
-            return None, f"the push changes {path}, a run-everything file", note
+    try:
+        path = full_run_change(sha, head)
+    except ValueError as e:
+        return None, str(e), note
+    if path:
+        return None, f"the push changes {path}, a run-everything file", note
     return sha, None, note
 
 
@@ -135,7 +162,7 @@ def decide(env):
     event = env.get("GITHUB_EVENT_NAME", "")
     head = env.get("GITHUB_SHA") or "HEAD"
     if event == "pull_request":
-        return f"origin/{env.get('GITHUB_BASE_REF', 'main')}", None, ""
+        return pull_request(env, head)
     if event == "workflow_dispatch":
         return None, "manual run (workflow_dispatch)", ""
     if event == "schedule":
