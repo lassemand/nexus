@@ -667,6 +667,21 @@ groups:
             check that it exists and holds claudeAiOauth.refreshTokenExpiresAt.
             The pod log has the reason ("Claude credential expiry unknown").
 
+      # A ticket that was not written is otherwise silent: nobody hears that
+      # an update is stuck (NEX-386). The counter is registered at 0 at start,
+      # so the first failure is an increase.
+      - alert: ConductorArchitectFailing
+        expr: increase(conductor_architect_jobs_total{job="conductor",outcome="failed"}[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Conductor could not file the ticket for a {{ $labels.kind }} job"
+          description: >-
+            An architect job failed after its last attempt: no ticket was filed,
+            or what was written is not as it should be. See `scripts/conductor
+            architect list` for the pull request and the reason, and the
+            "Architect" row on the Conductor dashboard.
+
       # The nightly cargo cache sweep (NEX-324, conductor chart README "Disk")
       # pushes conductor_cache_sweep_last_success_timestamp per container to
       # the Pushgateway (jobs conductor-cache-sweep-author and -review). Fires

@@ -72,7 +72,7 @@ CONDUCTOR_ENTRYPOINT_LIB=1 . "${HERE}/entrypoint.sh"
 set +e
 
 [[ "$(stat -c %u "${DATA}/review/checkouts" 2>/dev/null)" == "$REVIEWER_UID" && "$(stat -c %u "${DATA}/review" 2>/dev/null)" == "$AGENT_UID" ]] || {
-  echo "setup error: ${DATA}/review must be owned by uid ${AGENT_UID} (0755) and ${DATA}/review/checkouts by uid ${REVIEWER_UID} (0755), as the chart's init container makes them" >&2
+  echo "setup error: ${DATA}/review must be owned by uid ${AGENT_UID} (0750, group reviewer) and ${DATA}/review/checkouts by uid ${REVIEWER_UID} (0755), as the chart's init container makes them" >&2
   exit 2
 }
 

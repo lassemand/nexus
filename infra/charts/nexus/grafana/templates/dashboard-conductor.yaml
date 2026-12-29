@@ -1510,6 +1510,147 @@ data:
             }
           ],
           "description": "What happened to a queued resume: resumed = Linear said the issue is still In Progress or Todo and it was delivered; dropped_issue_moved = the issue is Done, Canceled, In Review or moved elsewhere; linear_error = Linear could not be read, the resume stays queued and is checked again; limit = lost CONDUCTOR_LOST_RESUME_MAX times in a row, not restarted (likely out of memory)."
+        },
+        {
+          "id": 37,
+          "type": "row",
+          "title": "Architect",
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 102,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "id": 38,
+          "type": "timeseries",
+          "title": "Architect jobs by outcome (per hour)",
+          "gridPos": {
+            "x": 0,
+            "y": 103,
+            "w": 8,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (kind, outcome) (increase(conductor_architect_jobs_total{job=\"conductor\"}[1h]))",
+              "legendFormat": "{{ "{{" }}kind{{ "}}" }} {{ "{{" }}outcome{{ "}}" }}"
+            }
+          ],
+          "description": "Jobs that write a Linear ticket for a Dependabot pull request (NEX-386). created = a new ticket; commented = a comment on the open one; failed = no ticket after every attempt, or not as it should be (ConductorArchitectFailing); rate_limited = Claude's usage limit, the job waits. Empty while CONDUCTOR_ARCHITECT_ENABLED is false."
+        },
+        {
+          "id": 39,
+          "type": "timeseries",
+          "title": "Architect queue depth",
+          "gridPos": {
+            "x": 8,
+            "y": 103,
+            "w": 8,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "max(conductor_architect_queue_depth{job=\"conductor\"})",
+              "legendFormat": "jobs"
+            }
+          ],
+          "description": "Queued and running architect jobs. `scripts/conductor architect list` shows them."
+        },
+        {
+          "id": 40,
+          "type": "timeseries",
+          "title": "Architect session time",
+          "gridPos": {
+            "x": 16,
+            "y": 103,
+            "w": 8,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s"
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "max(conductor_architect_job_seconds{job=\"conductor\",quantile=\"0.5\"})",
+              "legendFormat": "p50"
+            },
+            {
+              "refId": "B",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "max(conductor_architect_job_seconds{job=\"conductor\",quantile=\"0.95\"})",
+              "legendFormat": "p95"
+            }
+          ],
+          "description": "Wall time of one attempt: collecting the context, the session and the check in Linear. A session is ended at CONDUCTOR_ARCHITECT_TIMEOUT (20 m)."
         }
       ]
     }

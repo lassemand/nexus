@@ -752,7 +752,8 @@ reclaims it).
   belong to 1001 with umask 022: only 1001 can write them, the author uid can
   read them (it needs only `.review/verdict.json`), and the only world-writable
   directory in the path is the sticky `/data` that the chart already needs.
-  `/data/review` is the author's (0755) and `/data/review/checkouts` is 1001's
+  `/data/review` is the author's (0750, group reviewer, so the architect uid
+  cannot enter it) and `/data/review/checkouts` is 1001's
   (0755); the root `data-sticky-bit` init container creates both with
   `conductor/deploy/data-init.sh` (the author uid cannot make a directory 1001
   owns). It has only CHOWN and FOWNER, no DAC_OVERRIDE, so the script hands
@@ -913,6 +914,75 @@ one warning is logged at startup, and
 fails (renewal fails or a 401), the write is retried with backoff and counted
 in `conductor_review_linear_auth_failures_total`; it never switches to
 `LINEAR_API_KEY` mid-flight.
+
+## Architect tickets
+
+Conductor files a Linear ticket when a Dependabot pull request is stuck
+(NEX-386). One short Claude Code session per job, agent `architect`
+(`infra/agents/architect.md`, "Unattended mode"), writes it. Code:
+`conductor/src/architect/`.
+
+**Trigger.** When every check run on the head of an open Dependabot pull
+request from this repository has completed, seen through `check_suite` /
+`check_run` or the CI poll, like every other pull request's CI result:
+
+| Checks on the head | Job kind |
+|---|---|
+| Any `failure`, `timed_out`, `cancelled` or `action_required` | `dependabot-ci-failed` |
+| All green, and a dependency is a major update | `dependabot-major` |
+| All green, minor and patch only | none (it merges itself, `docs/guides/releases.md`) |
+
+One ticket per pull request (`dependabot-pr-<n>`), found again by the line
+`<!-- architect-ticket:dependabot-pr-<n> -->` at the end of its description.
+There is at most one job per head and kind, so a rerun does nothing; a new head
+that needs a ticket gets a comment on the open one. When the pull request is
+merged or closed conductor comments `PR #<n> merged` or `PR #<n> closed` on it,
+without a session and without changing its state. A Dependabot pull request a
+set already works on is that set's, as any other. A ticket is expected within
+about 10 minutes of the last check; a missed webhook is picked up within
+`CONDUCTOR_CI_POLL_INTERVAL`.
+
+The ticket goes to Backlog in team `NEX`, assigned to `Backend`, with the label
+`dependabot` (create it in Linear; a missing label is left out) and never a
+`session:` label. After the session conductor checks in Linear that exactly one
+open ticket carries the marker and puts a new one's state, assignee and labels
+right. A job is tried three times (again after 2 and 10 minutes), then `failed`:
+alert `ConductorArchitectFailing`. Claude's usage limit puts the job back
+without using an attempt and pauses the queue.
+
+`scripts/conductor architect list` shows the queue, each job's ticket and why
+one failed. Metrics are in `docs/guides/metrics.md`; dashboard "Conductor", row
+"Architect".
+
+**Settings.** Off by default.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONDUCTOR_ARCHITECT_ENABLED` | `false` | Turns the jobs on. Needs reviews on (they watch the pull requests), `LINEAR_API_KEY`, the GitHub App and `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` (no credentials-file mode). |
+| `CONDUCTOR_MAX_ARCHITECT_SESSIONS` | `1` | Sessions at once, apart from every other limit. |
+| `CONDUCTOR_ARCHITECT_TIMEOUT` | `20m` | Longest session. |
+| `CONDUCTOR_ARCHITECT_MODEL` | `opus` | Model; turns are capped at 30. |
+
+**Isolation.** The session reads logs, diffs and release notes that others
+wrote, so it can do very little:
+
+- Its own uid, 1002 `architect`, reached only through
+  `conductor-architect-switch` (file capabilities, like the reviewer's). It
+  cannot read the author's home, either GitHub App key, `/data/review` (mode
+  0750, group reviewer) or any process environment but its own.
+- No shell, no write tool, no GitHub token, `--permission-mode dontAsk`. It
+  reads a copy of `main` without `.git` and the job's context, which conductor
+  collects with the author app. It has Linear's read tools, `CreateIssue` and
+  `PostComment`.
+- `conductor architect guard` runs before every tool call and allows one Linear
+  write: creating the ticket with exactly the decided team, state, assignee and
+  labels, or commenting on the open one, never both.
+- Fresh conversation per job, no worktree, never a session set.
+
+**Accepted risk.** The session's environment holds `LINEAR_API_KEY` and the
+Claude credential. Nothing it is allowed to run can send them anywhere but
+Linear and Anthropic, but the key is not limited to the one ticket by Linear
+itself, only by the settings and the guard.
 
 ## Enabling webhook intake
 
