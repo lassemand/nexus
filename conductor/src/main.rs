@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use conductor::{
-    dispatcher::{DispatchArgs, Dispatcher},
+    architect::{
+        cli::ArchitectCommand, session::SwitchSession, Architect, ArchitectArgs, ArchitectConfig,
+    },
+    dispatcher::{DispatchArgs, DispatchConfig, Dispatcher},
     github::watched_users_from_env,
     github_api::{GithubRest, GithubToken},
     hooks,
@@ -44,6 +47,9 @@ enum Command {
 
         #[command(flatten)]
         dispatch: DispatchArgs,
+
+        #[command(flatten)]
+        architect: ArchitectArgs,
     },
 
     /// Inspect and control the sessions `serve` is running.
@@ -56,6 +62,12 @@ enum Command {
     Reviews {
         #[command(subcommand)]
         command: ReviewsCommand,
+    },
+
+    /// Show the queue of architect jobs, which file Linear tickets.
+    Architect {
+        #[command(subcommand)]
+        command: ArchitectCommand,
     },
 
     /// Forward a Claude Code hook payload (read from stdin) to `conductor serve`.
@@ -88,6 +100,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .init();
         run_hook().await;
         return Ok(());
+    }
+
+    if let Command::Architect {
+        command: ArchitectCommand::Guard,
+    } = cli.command
+    {
+        std::process::exit(conductor::architect::guard::run());
     }
 
     let _tracing = match &cli.command {
@@ -144,7 +163,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(code);
         }
 
-        Command::Serve { bind, dispatch } => {
+        Command::Architect {
+            command: ArchitectCommand::Guard,
+        } => unreachable!("handled above"),
+        Command::Architect {
+            command: ArchitectCommand::List { json, limit },
+        } => {
+            let registry = Registry::from_env(Arc::new(SystemClock)).await?;
+            let mut out = std::io::stdout();
+            conductor::architect::cli::list(json, limit, registry.pool(), &mut out).await?;
+            out.flush()?;
+            Ok(())
+        }
+
+        Command::Serve {
+            bind,
+            dispatch,
+            architect,
+        } => {
             // Own port: 8788 receives external webhooks, so /metrics must not live there.
             // Metrics must not take conductor down: a port that cannot bind is only logged.
             if let Err(e) = telemetry::serve("conductor", 9464).await {
@@ -258,12 +294,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ));
                 }
             }
+            let shutting_down = Arc::new(AtomicBool::new(false));
+            let architect = build_architect(
+                architect,
+                &config,
+                github.clone(),
+                registry.pool().clone(),
+                Arc::clone(&shutting_down),
+            )?;
             let reviews = review_deps(
                 &config.review,
                 github.clone(),
                 reviewer_labels,
                 threads,
                 recovery_linear.clone(),
+                architect.clone(),
             )?;
             match &config.model {
                 Some(model) => tracing::info!("claude model: {model}"),
@@ -286,7 +331,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Cloned before the move below: the resolver reads branch ownership
             // from the same registry the dispatcher writes to.
             let resolver_registry = registry.clone();
-            let shutting_down = Arc::new(AtomicBool::new(false));
             let runtime: Arc<dyn SessionRuntime> = Arc::new(TmuxRuntime::from_env());
             let review_bot_login = config.review.bot_login.clone();
             let review_label = config.review.label.clone();
@@ -328,6 +372,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             tokio::spawn(Arc::clone(&dispatcher).run_ingest(rx));
             tokio::spawn(Arc::clone(&dispatcher).run_scheduler());
+            if let Some(architect) = architect {
+                tokio::spawn(architect.run());
+            }
 
             let state = AppState {
                 sink: Arc::new(sink),
@@ -364,6 +411,7 @@ fn review_deps(
     reviewer_labels: Option<ReviewerLabels>,
     threads: Option<Arc<dyn conductor::review::threads::ThreadsApi>>,
     notices: Option<Arc<dyn conductor::review::ReviewLinear>>,
+    architect: Option<Arc<Architect>>,
 ) -> Result<Option<ReviewDeps>, Box<dyn std::error::Error>> {
     if !config.enabled {
         tracing::info!("CONDUCTOR_REVIEW_ENABLED is false; automatic and manual reviews are off");
@@ -407,7 +455,71 @@ fn review_deps(
         reviewer_labels,
         threads,
         notices,
+        architect,
     }))
+}
+
+/// Builds the architect jobs, or `None` when they are off or cannot work.
+/// They hang on the pull request checks reviews read, so they need reviews on.
+fn build_architect(
+    args: ArchitectArgs,
+    config: &DispatchConfig,
+    github: Option<Arc<GithubRest>>,
+    pool: sqlx::PgPool,
+    shutting_down: Arc<AtomicBool>,
+) -> Result<Option<Arc<Architect>>, Box<dyn std::error::Error>> {
+    if !args.architect_enabled {
+        tracing::info!("CONDUCTOR_ARCHITECT_ENABLED is false; no architect tickets");
+        return Ok(None);
+    }
+    let api_key = std::env::var("LINEAR_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty());
+    let (true, Some(api_key), Some(github), Some(repo)) = (
+        config.review.enabled,
+        api_key,
+        github,
+        config.review.repo.clone(),
+    ) else {
+        tracing::error!(
+            "architect tickets need reviews on, LINEAR_API_KEY, GitHub credentials and a GitHub \
+             `origin`; they are off"
+        );
+        return Ok(None);
+    };
+    let linear = LinearGraphql::new(api_key, std::env::var("CONDUCTOR_LINEAR_API_URL").ok())?;
+    let session = SwitchSession {
+        switch: args.architect_switch,
+        uid: args.architect_uid,
+        review_root: config
+            .review_launch
+            .as_ref()
+            .and_then(|l| l.identity_dir.parent())
+            .map_or_else(|| "/data/review".into(), std::path::Path::to_path_buf),
+        model: args.architect_model,
+        max_turns: conductor::architect::MAX_TURNS,
+        timeout: args.architect_timeout,
+    };
+    tracing::info!(
+        model = %session.model,
+        max_sessions = args.max_architect_sessions,
+        timeout_secs = session.timeout.as_secs(),
+        "architect tickets configured"
+    );
+    Ok(Some(Arc::new(Architect::new(
+        ArchitectConfig {
+            repo,
+            repo_root: config.repo_root.clone(),
+            jobs_dir: args.architect_jobs,
+            max_sessions: usize::from(args.max_architect_sessions),
+            search_wait: std::time::Duration::from_secs(3),
+        },
+        pool,
+        github,
+        Arc::new(linear),
+        Arc::new(session),
+        shutting_down,
+    ))))
 }
 
 /// The Linear client lost-turn recovery reads issues and posts its comments

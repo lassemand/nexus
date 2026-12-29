@@ -847,6 +847,22 @@ esac
         reviewer_labels: Option<conductor::review::ReviewerLabels>,
         threads: Option<Arc<dyn conductor::review::threads::ThreadsApi>>,
     ) -> (Arc<Dispatcher>, DispatchSink) {
+        self.start_with_deps(conductor::review::ReviewDeps {
+            config: self.config.review.clone(),
+            linear: linear.clone(),
+            github,
+            reviewer_labels,
+            threads,
+            notices: Some(linear),
+            architect: None,
+        })
+    }
+
+    /// Like [`Harness::start_with_reviews`], with these dependencies.
+    pub fn start_with_deps(
+        &self,
+        deps: conductor::review::ReviewDeps,
+    ) -> (Arc<Dispatcher>, DispatchSink) {
         let (dispatcher, sink, rx) = Dispatcher::new_with_reviews(
             self.registry.clone(),
             self.config.clone(),
@@ -854,14 +870,7 @@ esac
             Arc::clone(&self.shutting_down),
             None,
             self.fake.clone(),
-            Some(conductor::review::ReviewDeps {
-                config: self.config.review.clone(),
-                linear: linear.clone(),
-                github,
-                reviewer_labels,
-                threads,
-                notices: Some(linear),
-            }),
+            Some(deps),
         );
         self.fake.attach_hooks(dispatcher.hook_state());
         tokio::spawn(Arc::clone(&dispatcher).run_ingest(rx));

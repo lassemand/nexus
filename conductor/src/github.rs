@@ -298,6 +298,10 @@ pub struct PullRequestEventPayload {
 #[derive(Debug, Deserialize)]
 pub struct PullRequestHead {
     pub head: Option<PullRequestHeadSha>,
+    /// Who opened the pull request.
+    pub user: Option<GithubUser>,
+    /// Whether it was merged; set on `closed`.
+    pub merged: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -343,6 +347,30 @@ pub fn pr_ready(payload: &PullRequestEventPayload) -> Option<PrReady> {
         repo: payload.repository.as_ref()?.full_name.clone(),
         pr_number: payload.number?,
         head_sha: payload.pull_request.as_ref()?.head.as_ref()?.sha.clone(),
+    })
+}
+
+/// A pull request by Dependabot that was merged or closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependabotClosed {
+    pub repo: String,
+    pub pr_number: u64,
+    pub merged: bool,
+}
+
+/// Reduces a `pull_request` event to a Dependabot pull request that was
+/// merged or closed, or `None` for any other author or action.
+pub fn dependabot_closed(payload: &PullRequestEventPayload) -> Option<DependabotClosed> {
+    let pr = payload.pull_request.as_ref()?;
+    if payload.action.as_deref() != Some("closed")
+        || pr.user.as_ref()?.login != crate::architect::dependabot::DEPENDABOT
+    {
+        return None;
+    }
+    Some(DependabotClosed {
+        repo: payload.repository.as_ref()?.full_name.clone(),
+        pr_number: payload.number?,
+        merged: pr.merged.unwrap_or(false),
     })
 }
 
@@ -754,6 +782,33 @@ mod tests {
             "pull_request": { "head": { "sha": "abc" } }
         }))
         .expect("valid payload")
+    }
+
+    #[test]
+    fn only_dependabots_closed_pull_requests_are_reduced() {
+        let event = |action: &str, login: &str, merged: bool| -> PullRequestEventPayload {
+            serde_json::from_value(json!({
+                "action": action, "number": 7,
+                "pull_request": { "head": { "sha": "def" }, "user": { "login": login }, "merged": merged },
+                "repository": { "full_name": "o/r" }
+            }))
+            .unwrap()
+        };
+        for merged in [true, false] {
+            assert_eq!(
+                dependabot_closed(&event("closed", "dependabot[bot]", merged)),
+                Some(DependabotClosed {
+                    repo: "o/r".into(),
+                    pr_number: 7,
+                    merged
+                })
+            );
+        }
+        assert_eq!(dependabot_closed(&event("closed", "someone", true)), None);
+        assert_eq!(
+            dependabot_closed(&event("opened", "dependabot[bot]", false)),
+            None
+        );
     }
 
     #[test]

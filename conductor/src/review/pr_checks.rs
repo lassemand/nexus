@@ -31,12 +31,18 @@
 //! after [`UNOWNED_NOTICE_AFTER`] its open issue gets one Linear comment, once
 //! per pull request. An unowned head is looked up through Linear again only
 //! every [`UNOWNED_RECHECK`]; the branch lookup runs at every poll.
+//!
+//! A pull request by Dependabot has no issue and usually no set. Without an
+//! owning set its finished checks go to [`crate::architect`], which files a
+//! ticket when one is needed; it is never counted `no_owner`. Once a set works
+//! on its branch, that set is woken like any other owner.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use super::ci_gate::{classify, closed_state, CheckRun, CommitChecks, IN_PROGRESS_STATE};
 use super::{issue_key_from_pr, store, PullRequest, ReviewIssue, Reviews};
+use crate::architect::{is_dependabot, Noted};
 use crate::registry::{issue_group_key, GroupKey};
 use crate::resolve::owning_set;
 use crate::InboundEvent;
@@ -102,6 +108,8 @@ pub enum PrChecksOutcome {
     Ignored,
     /// Linear could not be read or written; the poll tries again.
     LinearError,
+    /// A Dependabot pull request without an owning set got an architect job.
+    ArchitectQueued,
     /// Nothing to do yet: checks unfinished, or the database could not be read.
     Idle,
 }
@@ -120,6 +128,7 @@ impl PrChecksOutcome {
             PrChecksOutcome::GithubError => "github_error",
             PrChecksOutcome::Ignored => "ignored",
             PrChecksOutcome::LinearError => "linear_error",
+            PrChecksOutcome::ArchitectQueued => "architect_queued",
             PrChecksOutcome::Idle => return None,
         })
     }
@@ -230,6 +239,7 @@ impl Reviews {
                     | PrChecksOutcome::WokenPassed
                     | PrChecksOutcome::NotPromotable
                     | PrChecksOutcome::LinearError
+                    | PrChecksOutcome::ArchitectQueued
             ) {
                 count(outcome);
             }
@@ -255,6 +265,10 @@ impl Reviews {
             if !head.eq_ignore_ascii_case(base) {
                 return PrChecksOutcome::Ignored;
             }
+        }
+        let dependabot = is_dependabot(pr);
+        if dependabot && owning_set(&self.registry, &pr.head_ref).await.is_none() {
+            return self.check_dependabot(pr).await;
         }
         let pool = self.registry.pool();
         let prior = match store::head_action(pool, &pr.repo, pr.number, &pr.head_sha).await {
@@ -287,6 +301,9 @@ impl Reviews {
         }
         let (set, issue) = match self.resolve_owner(pr).await {
             Ok(found) => found,
+            Err(OwnerMiss::NoSet(_) | OwnerMiss::NoIssue) if dependabot => {
+                return self.check_dependabot(pr).await;
+            }
             Err(OwnerMiss::NoSet(issue)) => {
                 self.note_unowned(pr, issue.as_deref()).await;
                 return PrChecksOutcome::NoOwner;
@@ -377,6 +394,26 @@ impl Reviews {
                 .await
             }
             CommitChecks::Green => self.promote_ready(pr, &issue, &runs, prior).await,
+        }
+    }
+
+    /// Hands the finished checks of a Dependabot pull request that no set
+    /// owns to the architect. It is never counted or noted as unowned.
+    async fn check_dependabot(&self, pr: &PullRequest) -> PrChecksOutcome {
+        let Some(architect) = &self.architect else {
+            return PrChecksOutcome::Idle;
+        };
+        let runs = match self.github.check_runs(&pr.repo, &pr.head_sha).await {
+            Ok(runs) => runs,
+            Err(e) => {
+                tracing::warn!(repo = %pr.repo, pr = pr.number, error = %e, "cannot read the check runs");
+                return PrChecksOutcome::GithubError;
+            }
+        };
+        match architect.on_checks(pr, &runs).await {
+            Noted::Queued => PrChecksOutcome::ArchitectQueued,
+            Noted::Nothing => PrChecksOutcome::Idle,
+            Noted::Unread => PrChecksOutcome::GithubError,
         }
     }
 

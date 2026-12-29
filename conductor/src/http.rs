@@ -321,6 +321,19 @@ async fn handle_github(
                 );
                 return StatusCode::OK;
             }
+            if let Some(closed) = crate::github::dependabot_closed(&payload) {
+                metrics::counter!("conductor_webhooks_total", "source" => "github", "outcome" => "accepted").increment(1);
+                submit(
+                    &state.sink,
+                    InboundEvent::DependabotPrClosed {
+                        repo: closed.repo,
+                        pr_number: closed.pr_number,
+                        merged: closed.merged,
+                        delivery_id: delivery,
+                    },
+                );
+                return StatusCode::OK;
+            }
             let command = review_label(
                 &payload,
                 &state.watched_github_users,
