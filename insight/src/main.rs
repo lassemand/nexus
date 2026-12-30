@@ -2,16 +2,23 @@ mod analyst;
 mod gunzip;
 mod kernels;
 mod metrics;
+mod params;
 mod profiles;
 mod test_runs;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use clap::Parser;
 use rmcp::{
-    handler::server::tool::ToolCallContext, model::*, service::RequestContext, tool,
-    Error as McpError, RoleServer, ServerHandler,
+    handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
+    model::*,
+    service::RequestContext,
+    tool, tool_router,
+    transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    },
+    ErrorData as McpError, RoleServer, ServerHandler,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{
@@ -49,21 +56,21 @@ fn parse_since_arg(since: Option<String>) -> Result<Option<DateTime<Utc>>, McpEr
         .map_err(|message| McpError::invalid_params(message, None))
 }
 
-#[derive(Clone)]
 struct InsightServer {
     pool: PgPool,
     analyst: Option<PgPool>,
-    _session: Arc<SessionGuard>,
+    /// Set by `initialize`: rmcp also builds a server for each sessionless request.
+    session: OnceLock<SessionGuard>,
 }
 
-#[tool(tool_box)]
+#[tool_router]
 impl InsightServer {
     #[tool(description = "Fetch all trade results. Optionally filter by ticker symbol.")]
     async fn fetch_trade_results(
         &self,
-        #[tool(param)]
-        #[schemars(description = "Optional ticker symbol to filter by, e.g. AAPL")]
-        ticker: Option<String>,
+        Parameters(params::FetchTradeResultsParams { ticker }): Parameters<
+            params::FetchTradeResultsParams,
+        >,
     ) -> Result<CallToolResult, McpError> {
         observe("fetch_trade_results", self.fetch_trade_results_body(ticker)).await
     }
@@ -73,9 +80,9 @@ impl InsightServer {
     )]
     async fn summarise_trade_results(
         &self,
-        #[tool(param)]
-        #[schemars(description = "Optional ticker symbol to filter by")]
-        ticker: Option<String>,
+        Parameters(params::SummariseTradeResultsParams { ticker }): Parameters<
+            params::SummariseTradeResultsParams,
+        >,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "summarise_trade_results",
@@ -89,23 +96,13 @@ impl InsightServer {
     )]
     async fn fetch_analyst_trades(
         &self,
-        #[tool(param)]
-        #[schemars(description = "Optional ticker to filter by")]
-        ticker: Option<String>,
-        #[tool(param)]
-        #[schemars(description = "Optional decision: buy, no_buy, abstain or skipped_no_kernel")]
-        decision: Option<String>,
-        #[tool(param)]
-        #[schemars(
-            description = "Optional lower bound on the release time, RFC 3339 or YYYY-MM-DD"
-        )]
-        since: Option<String>,
-        #[tool(param)]
-        #[schemars(description = "Include shadow trades (default true)")]
-        include_shadow: Option<bool>,
-        #[tool(param)]
-        #[schemars(description = "Maximum number of trades (default 200, at most 1000)")]
-        limit: Option<i64>,
+        Parameters(params::FetchAnalystTradesParams {
+            ticker,
+            decision,
+            since,
+            include_shadow,
+            limit,
+        }): Parameters<params::FetchAnalystTradesParams>,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "fetch_analyst_trades",
@@ -119,14 +116,9 @@ impl InsightServer {
     )]
     async fn summarise_analyst_trades(
         &self,
-        #[tool(param)]
-        #[schemars(
-            description = "Optional lower bound on the release time, RFC 3339 or YYYY-MM-DD"
-        )]
-        since: Option<String>,
-        #[tool(param)]
-        #[schemars(description = "Optional ticker to filter by")]
-        ticker: Option<String>,
+        Parameters(params::SummariseAnalystTradesParams { since, ticker }): Parameters<
+            params::SummariseAnalystTradesParams,
+        >,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "summarise_analyst_trades",
@@ -136,36 +128,21 @@ impl InsightServer {
     }
 }
 
+#[tool_router(router = kernel_tool_router)]
 impl InsightServer {
     #[tool(
         description = concat!("List the analyst's kernels, newest first: target (ticker, MIC, fiscal period, expected date), version, status (candidate, accepted, rejected, superseded, spent), created and accepted times, the prep image, the preparation run's outcome, cpu_seconds, wall_seconds, turns, wasm_bytes, the declared metric keys, each metric's role (primary, secondary, context) and why (how a deviation from the expectation moves the share price), test_run_id (set only for a test kernel) and code_available (false once the analyst has cleared the code, 30 days after a kernel is finished). ", glossary!())
     )]
     async fn list_analyst_kernels(
         &self,
-        #[tool(param)]
-        #[schemars(description = "Optional ticker to filter by")]
-        ticker: Option<String>,
-        #[tool(param)]
-        #[schemars(description = "Optional exchange MIC to filter by, e.g. XSTO")]
-        mic: Option<String>,
-        #[tool(param)]
-        #[schemars(
-            description = "Optional lower bound on the kernel's creation time, RFC 3339 or YYYY-MM-DD"
-        )]
-        since: Option<String>,
-        #[tool(param)]
-        #[schemars(
-            description = "Optional status: candidate, accepted, rejected, superseded or spent"
-        )]
-        status: Option<String>,
-        #[tool(param)]
-        #[schemars(description = "Maximum number of kernels (default 50, at most 100)")]
-        limit: Option<i64>,
-        #[tool(param)]
-        #[schemars(
-            description = "Include the kernels of emulated test runs (default false: live kernels only)"
-        )]
-        include_tests: Option<bool>,
+        Parameters(params::ListAnalystKernelsParams {
+            ticker,
+            mic,
+            since,
+            status,
+            limit,
+            include_tests,
+        }): Parameters<params::ListAnalystKernelsParams>,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "list_analyst_kernels",
@@ -179,20 +156,12 @@ impl InsightServer {
     )]
     async fn get_analyst_kernel(
         &self,
-        #[tool(param)]
-        #[schemars(description = "The kernel id, from list_analyst_kernels")]
-        kernel_id: i64,
-        #[tool(param)]
-        #[schemars(description = "Include the Rust source and tests (default false)")]
-        include_source: Option<bool>,
-        #[tool(param)]
-        #[schemars(description = "Include the Claude transcript of the run (default false)")]
-        include_transcript: Option<bool>,
-        #[tool(param)]
-        #[schemars(
-            description = "Allow the kernel of an emulated test run (default false: a test kernel is then not found)"
-        )]
-        include_tests: Option<bool>,
+        Parameters(params::GetAnalystKernelParams {
+            kernel_id,
+            include_source,
+            include_transcript,
+            include_tests,
+        }): Parameters<params::GetAnalystKernelParams>,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "get_analyst_kernel",
@@ -211,14 +180,10 @@ impl InsightServer {
     )]
     async fn get_analyst_kernel_results(
         &self,
-        #[tool(param)]
-        #[schemars(description = "The kernel id, from list_analyst_kernels")]
-        kernel_id: i64,
-        #[tool(param)]
-        #[schemars(
-            description = "Allow the kernel of an emulated test run (default false: a test kernel is then not found)"
-        )]
-        include_tests: Option<bool>,
+        Parameters(params::GetAnalystKernelResultsParams {
+            kernel_id,
+            include_tests,
+        }): Parameters<params::GetAnalystKernelResultsParams>,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "get_analyst_kernel_results",
@@ -232,17 +197,11 @@ impl InsightServer {
     )]
     async fn list_analyst_tests(
         &self,
-        #[tool(param)]
-        #[schemars(description = "Optional ticker to filter by")]
-        ticker: Option<String>,
-        #[tool(param)]
-        #[schemars(
-            description = "Optional lower bound on the run's start time, RFC 3339 or YYYY-MM-DD"
-        )]
-        since: Option<String>,
-        #[tool(param)]
-        #[schemars(description = "Maximum number of runs (default 50, at most 100)")]
-        limit: Option<i64>,
+        Parameters(params::ListAnalystTestsParams {
+            ticker,
+            since,
+            limit,
+        }): Parameters<params::ListAnalystTestsParams>,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "list_analyst_tests",
@@ -256,9 +215,9 @@ impl InsightServer {
     )]
     async fn get_analyst_test(
         &self,
-        #[tool(param)]
-        #[schemars(description = "The test run id, from list_analyst_tests")]
-        test_id: i64,
+        Parameters(params::GetAnalystTestParams { test_id }): Parameters<
+            params::GetAnalystTestParams,
+        >,
     ) -> Result<CallToolResult, McpError> {
         observe("get_analyst_test", self.get_analyst_test_body(test_id)).await
     }
@@ -268,24 +227,12 @@ impl InsightServer {
     )]
     async fn get_company_profile(
         &self,
-        #[tool(param)]
-        #[schemars(description = "The company's ticker")]
-        ticker: String,
-        #[tool(param)]
-        #[schemars(
-            description = "The exchange MIC, e.g. XSTO; optional when the ticker is registered on one exchange"
-        )]
-        mic: Option<String>,
-        #[tool(param)]
-        #[schemars(
-            description = "Optional point in time, RFC 3339 or YYYY-MM-DD (UTC midnight): the profile as known then"
-        )]
-        as_of: Option<String>,
-        #[tool(param)]
-        #[schemars(
-            description = "Optional list of sections to return, e.g. [\"classification\", \"guidance\", \"upcoming_events\"]; default all"
-        )]
-        sections: Option<Vec<String>>,
+        Parameters(params::GetCompanyProfileParams {
+            ticker,
+            mic,
+            as_of,
+            sections,
+        }): Parameters<params::GetCompanyProfileParams>,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "get_company_profile",
@@ -299,9 +246,9 @@ impl InsightServer {
     )]
     async fn list_company_profiles(
         &self,
-        #[tool(param)]
-        #[schemars(description = "Only companies whose profile is stale (default false)")]
-        stale_only: Option<bool>,
+        Parameters(params::ListCompanyProfilesParams { stale_only }): Parameters<
+            params::ListCompanyProfilesParams,
+        >,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "list_company_profiles",
@@ -315,19 +262,9 @@ impl InsightServer {
     )]
     async fn profile_changes(
         &self,
-        #[tool(param)]
-        #[schemars(description = "The company's ticker")]
-        ticker: String,
-        #[tool(param)]
-        #[schemars(
-            description = "The exchange MIC; optional when the ticker is registered on one exchange"
-        )]
-        mic: Option<String>,
-        #[tool(param)]
-        #[schemars(
-            description = "Lower bound on when the fact was stored, RFC 3339 or YYYY-MM-DD"
-        )]
-        since: String,
+        Parameters(params::ProfileChangesParams { ticker, mic, since }): Parameters<
+            params::ProfileChangesParams,
+        >,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "profile_changes",
@@ -341,17 +278,11 @@ impl InsightServer {
     )]
     async fn find_companies(
         &self,
-        #[tool(param)]
-        #[schemars(description = "GICS sector, e.g. Industrials")]
-        gics_sector: Option<String>,
-        #[tool(param)]
-        #[schemars(description = "GICS industry, e.g. Machinery")]
-        gics_industry: Option<String>,
-        #[tool(param)]
-        #[schemars(
-            description = "A company (ticker, TICKER:MIC or name) that the found companies list as a competitor"
-        )]
-        competitor_of: Option<String>,
+        Parameters(params::FindCompaniesParams {
+            gics_sector,
+            gics_industry,
+            competitor_of,
+        }): Parameters<params::FindCompaniesParams>,
     ) -> Result<CallToolResult, McpError> {
         observe(
             "find_companies",
@@ -359,25 +290,21 @@ impl InsightServer {
         )
         .await
     }
-
-    rmcp::tool_box!(InsightServer {
-        list_analyst_kernels,
-        get_analyst_kernel,
-        get_analyst_kernel_results,
-        list_analyst_tests,
-        get_analyst_test,
-        get_company_profile,
-        list_company_profiles,
-        profile_changes,
-        find_companies
-    } kernel_tool_box);
 }
 
 impl InsightServer {
+    fn new(pool: PgPool, analyst: Option<PgPool>) -> Self {
+        Self {
+            pool,
+            analyst,
+            session: OnceLock::new(),
+        }
+    }
+
     fn visible_tools(&self) -> Vec<Tool> {
-        let mut tools = Self::tool_box().list();
+        let mut tools = Self::tool_router().list_all();
         if self.analyst.is_some() {
-            tools.extend(Self::kernel_tool_box().list());
+            tools.extend(Self::kernel_tool_router().list_all());
         }
         tools
     }
@@ -612,7 +539,7 @@ fn json_output<T: Serialize>(value: &T, rows: usize) -> Result<ToolOutput, McpEr
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
     Ok(ToolOutput {
-        result: CallToolResult::success(vec![Content::text(json)]),
+        result: CallToolResult::success(vec![ContentBlock::text(json)]),
         rows,
     })
 }
@@ -643,7 +570,7 @@ impl InsightServer {
         let json = serde_json::to_string_pretty(&trades)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(ToolOutput {
-            result: CallToolResult::success(vec![Content::text(json)]),
+            result: CallToolResult::success(vec![ContentBlock::text(json)]),
             rows: trades.len(),
         })
     }
@@ -663,7 +590,7 @@ impl InsightServer {
         let json = serde_json::to_string_pretty(&summary)
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         Ok(ToolOutput {
-            result: CallToolResult::success(vec![Content::text(json)]),
+            result: CallToolResult::success(vec![ContentBlock::text(json)]),
             rows: summary["counts"].as_array().map_or(0, Vec::len),
         })
     }
@@ -696,7 +623,7 @@ impl InsightServer {
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         Ok(ToolOutput {
-            result: CallToolResult::success(vec![Content::text(json)]),
+            result: CallToolResult::success(vec![ContentBlock::text(json)]),
             rows: results.len(),
         })
     }
@@ -773,55 +700,55 @@ impl InsightServer {
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
         Ok(ToolOutput {
-            result: CallToolResult::success(vec![Content::text(json)]),
+            result: CallToolResult::success(vec![ContentBlock::text(json)]),
             rows: rows.len(),
         })
     }
 }
 
 impl ServerHandler for InsightServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            protocol_version: ProtocolVersion::V_2024_11_05,
-            capabilities: ServerCapabilities::builder().enable_tools().build(),
-            server_info: Implementation {
-                name: "nexus-insight".into(),
-                version: "0.1.0".into(),
-            },
-            instructions: Some(
-                "Provides access to backtested trade results from the Nexus Alpha pipeline.".into(),
-            ),
-        }
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("nexus-insight", "0.1.0"))
+            .with_instructions(
+                "Provides access to backtested trade results from the Nexus Alpha pipeline.",
+            )
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let result = self.negotiate_initialize(&request)?;
+        self.session.get_or_init(SessionGuard::open);
+        Ok(result)
     }
 
     async fn list_tools(
         &self,
-        _: PaginatedRequestParam,
+        _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult {
-            next_cursor: None,
-            tools: self.visible_tools(),
-        })
+        Ok(ListToolsResult::with_all_items(self.visible_tools()))
     }
 
     async fn call_tool(
         &self,
-        request: CallToolRequestParam,
+        request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        let kernel_tool = Self::kernel_tool_box()
-            .map
-            .contains_key(request.name.as_ref());
-        let context = ToolCallContext::new(self, request, context);
-        if kernel_tool {
-            if self.analyst.is_none() {
-                return Err(McpError::invalid_params("tool not found", None));
-            }
-            Self::kernel_tool_box().call(context).await
+    ) -> Result<CallToolResponse, McpError> {
+        let kernel_tools = Self::kernel_tool_router();
+        let router: ToolRouter<Self> = if kernel_tools.has_route(&request.name) {
+            self.analyst_pool()?;
+            kernel_tools
         } else {
-            Self::tool_box().call(context).await
-        }
+            Self::tool_router()
+        };
+        router
+            .call(ToolCallContext::new(self, request, context))
+            .await
     }
 }
 
@@ -838,6 +765,15 @@ struct Args {
     #[arg(long, env = "PORT", default_value = "8080")]
     port: u16,
 
+    /// Hosts (`host` or `host:port`, comma-separated) a request's `Host` and `Origin` may name; any
+    /// other is refused (DNS rebinding protection).
+    #[arg(
+        long,
+        env = "MCP_ALLOWED_HOSTS",
+        default_value = "localhost,127.0.0.1,insight.insight.svc.cluster.local"
+    )]
+    mcp_allowed_hosts: String,
+
     #[arg(long, env = "METRICS_PORT", default_value = "9464")]
     metrics_port: u16,
 }
@@ -850,6 +786,49 @@ fn analyst_pool(url: &str) -> anyhow::Result<PgPool> {
     Ok(PgPoolOptions::new()
         .max_connections(3)
         .connect_lazy_with(options))
+}
+
+/// Splits `MCP_ALLOWED_HOSTS`. An empty list is an error, because rmcp reads it as "allow any host".
+fn parse_allowed_hosts(value: &str) -> anyhow::Result<Vec<String>> {
+    let hosts: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .collect();
+    anyhow::ensure!(!hosts.is_empty(), "MCP_ALLOWED_HOSTS names no host");
+    Ok(hosts)
+}
+
+/// The browser origins that may call the server: the allowed hosts over HTTP or HTTPS, on the
+/// host's port if it names one, else on any port.
+fn allowed_origins(hosts: &[String]) -> Vec<String> {
+    hosts
+        .iter()
+        .flat_map(|host| {
+            let has_port = host
+                .rsplit_once(':')
+                .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+            let port = if has_port { "" } else { ":*" };
+            ["http", "https"].map(|scheme| format!("{scheme}://{host}{port}"))
+        })
+        .collect()
+}
+
+/// The HTTP app: Streamable HTTP at `/mcp`, with `Host` and `Origin` validation against `hosts`.
+///
+/// Sessions are stateful, and rmcp closes one that is idle for its `SessionConfig::keep_alive`
+/// (5 minutes); an open stream or an unanswered request keeps it alive.
+fn mcp_app(pool: PgPool, analyst: Option<PgPool>, hosts: Vec<String>) -> axum::Router {
+    let config = StreamableHttpServerConfig::default()
+        .with_allowed_origins(allowed_origins(&hosts))
+        .with_allowed_hosts(hosts);
+    let service = StreamableHttpService::new(
+        move || Ok(InsightServer::new(pool.clone(), analyst.clone())),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+    axum::Router::new().route_service("/mcp", service)
 }
 
 #[tokio::main]
@@ -873,6 +852,8 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
+    let hosts = parse_allowed_hosts(&args.mcp_allowed_hosts)?;
+
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect(&args.database_url)
@@ -886,17 +867,10 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(kernel_tools = analyst.is_some(), "analyst database");
 
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], args.port));
-    tracing::info!(%addr, "insight MCP server listening");
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, ?hosts, "insight MCP server listening on /mcp");
 
-    rmcp::transport::SseServer::serve(addr)
-        .await?
-        .with_service(move || InsightServer {
-            pool: pool.clone(),
-            analyst: analyst.clone(),
-            _session: SessionGuard::open(),
-        })
-        .cancelled()
-        .await;
+    axum::serve(listener, mcp_app(pool, analyst, hosts)).await?;
 
     Ok(())
 }
@@ -921,11 +895,10 @@ mod tests {
         let lazy = |url: &str| {
             PgPoolOptions::new().connect_lazy_with(url.parse::<PgConnectOptions>().expect("url"))
         };
-        InsightServer {
-            pool: lazy("postgres://u:p@localhost/signal"),
-            analyst: analyst.then(|| lazy("postgres://u:p@localhost/analyst")),
-            _session: SessionGuard::open(),
-        }
+        InsightServer::new(
+            lazy("postgres://u:p@localhost/signal"),
+            analyst.then(|| lazy("postgres://u:p@localhost/analyst")),
+        )
     }
 
     fn names(server: &InsightServer) -> Vec<String> {
@@ -972,7 +945,7 @@ mod tests {
     #[tokio::test]
     async fn kernel_tool_descriptions_explain_the_terms() {
         for tool in kernel_tools() {
-            let description = tool.description.to_string();
+            let description = tool.description.clone().expect("a description");
             assert!(
                 description.contains("A kernel is a small Rust program"),
                 "{}",
@@ -986,7 +959,7 @@ mod tests {
     async fn test_tool_descriptions_say_the_results_are_emulated() {
         for tool in kernel_tools() {
             if tool.name.contains("analyst_test") {
-                let description = tool.description.to_string();
+                let description = tool.description.clone().expect("a description");
                 assert!(
                     description.contains("EMULATE THE PAST")
                         || description.contains("Emulated results"),
@@ -1000,11 +973,224 @@ mod tests {
     }
 
     fn kernel_tools() -> Vec<Tool> {
-        InsightServer::kernel_tool_box().list()
+        InsightServer::kernel_tool_router().list_all()
     }
 
     #[test]
     fn the_analyst_pool_is_lazy_and_rejects_a_bad_url() {
         assert!(analyst_pool("not a url").is_err());
+    }
+
+    const TEST_HOSTS: &str = "localhost,127.0.0.1";
+
+    struct Client {
+        http: reqwest::Client,
+        url: String,
+        session: Option<String>,
+    }
+
+    impl Client {
+        async fn start(pool: PgPool, analyst: Option<PgPool>) -> Self {
+            let hosts = parse_allowed_hosts(TEST_HOSTS).expect("hosts");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a free port");
+            let addr = listener.local_addr().expect("an address");
+            tokio::spawn(async move {
+                axum::serve(listener, mcp_app(pool, analyst, hosts))
+                    .await
+                    .expect("the server runs");
+            });
+            Self {
+                http: reqwest::Client::new(),
+                url: format!("http://{addr}/mcp"),
+                session: None,
+            }
+        }
+
+        fn post(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
+            let request = self
+                .http
+                .post(&self.url)
+                .header("Accept", "application/json, text/event-stream")
+                .json(body);
+            match &self.session {
+                Some(session) => request.header("Mcp-Session-Id", session),
+                None => request,
+            }
+        }
+
+        async fn initialize(&mut self) -> serde_json::Value {
+            let response = self
+                .post(&initialize_request())
+                .send()
+                .await
+                .expect("a response");
+            assert_eq!(response.status(), 200);
+            self.session = Some(
+                response.headers()["mcp-session-id"]
+                    .to_str()
+                    .expect("a session id")
+                    .to_owned(),
+            );
+            let result = rpc_message(&response.text().await.expect("a body"));
+            let initialized =
+                serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            let accepted = self.post(&initialized).send().await.expect("a response");
+            assert_eq!(accepted.status(), 202);
+            result
+        }
+
+        async fn request(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
+            let body =
+                serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params});
+            let response = self.post(&body).send().await.expect("a response");
+            assert_eq!(response.status(), 200);
+            rpc_message(&response.text().await.expect("a body"))
+        }
+    }
+
+    fn initialize_request() -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1"}
+            }
+        })
+    }
+
+    fn rpc_message(sse: &str) -> serde_json::Value {
+        sse.lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .find_map(|data| serde_json::from_str(data.trim()).ok())
+            .unwrap_or_else(|| panic!("no JSON-RPC message in {sse:?}"))
+    }
+
+    #[sqlx::test(migrations = "../signal/migrations")]
+    async fn streamable_http_lists_every_tool_and_calls_one(pool: PgPool) {
+        sqlx::query(
+            "INSERT INTO trade_results (ticker, earnings_date, buy_date, sell_date, buy_price, sell_price, pnl, pnl_pct, currency) \
+             VALUES ('AAPL', '2026-01-29', '2026-01-28', '2026-01-30', 100, 110, 10, 10, 'USD'), \
+                    ('MSFT', '2026-01-28', '2026-01-27', '2026-01-29', 100, 90, -10, -10, 'USD')",
+        )
+        .execute(&pool)
+        .await
+        .expect("rows are inserted");
+        let mut client = Client::start(pool.clone(), Some(pool)).await;
+
+        let initialized = client.initialize().await;
+        assert_eq!(initialized["result"]["serverInfo"]["name"], "nexus-insight");
+        assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
+
+        let listed = client.request("tools/list", serde_json::json!({})).await;
+        let mut names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a name"))
+            .collect();
+        names.sort_unstable();
+        let mut expected = vec![
+            "fetch_trade_results",
+            "summarise_trade_results",
+            "fetch_analyst_trades",
+            "summarise_analyst_trades",
+        ];
+        expected.extend(KERNEL_TOOLS);
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+
+        let called = client
+            .request(
+                "tools/call",
+                serde_json::json!({"name": "fetch_trade_results", "arguments": {"ticker": "AAPL"}}),
+            )
+            .await;
+        let text = called["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no text in {called}"));
+        let rows: serde_json::Value = serde_json::from_str(text).expect("JSON");
+        assert_eq!(rows.as_array().map(Vec::len), Some(1));
+        assert_eq!(rows[0]["ticker"], "AAPL");
+        assert_eq!(rows[0]["pnl"], 10.0);
+    }
+
+    #[tokio::test]
+    async fn a_host_or_origin_outside_the_allowed_hosts_is_refused() {
+        let client = Client::start(server(false).pool, None).await;
+        let status = |header: &'static str, value: &'static str| {
+            let request = client.post(&initialize_request()).header(header, value);
+            async move { request.send().await.expect("a response").status() }
+        };
+        assert_eq!(status("Host", "evil.example").await, 403);
+        assert_eq!(status("Host", "evil.example:8080").await, 403);
+        assert_eq!(status("Origin", "http://evil.example").await, 403);
+        assert_eq!(status("Origin", "null").await, 403);
+        assert_eq!(status("Host", "localhost:8080").await, 200);
+        assert_eq!(status("Origin", "http://localhost:3000").await, 200);
+    }
+
+    #[tokio::test]
+    async fn sessions_are_counted_from_initialize_until_they_end() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = ::metrics::set_default_local_recorder(&recorder);
+        let mut client = Client::start(server(false).pool, None).await;
+
+        client.initialize().await;
+        client.request("tools/list", serde_json::json!({})).await;
+        let text = handle.render();
+        assert!(text.contains("insight_sse_sessions 1"), "{text}");
+        assert!(text.contains("insight_sse_connections_total 1"), "{text}");
+
+        let session = client.session.take().expect("a session");
+        let ended = client
+            .http
+            .delete(&client.url)
+            .header("Mcp-Session-Id", session)
+            .send()
+            .await
+            .expect("a response");
+        assert!(ended.status().is_success(), "{}", ended.status());
+        for _ in 0..200 {
+            if handle.render().contains("insight_sse_sessions 0") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the session is still counted: {}", handle.render());
+    }
+
+    #[test]
+    fn idle_sessions_time_out() {
+        let keep_alive = LocalSessionManager::default().session_config.keep_alive;
+        assert_eq!(keep_alive, Some(std::time::Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn allowed_hosts_are_split_and_never_empty() {
+        assert_eq!(
+            parse_allowed_hosts(" localhost, 10.0.0.1:8080 ,").expect("hosts"),
+            ["localhost", "10.0.0.1:8080"]
+        );
+        assert!(parse_allowed_hosts(" , ").is_err());
+    }
+
+    #[test]
+    fn allowed_origins_follow_the_hosts_ports() {
+        let hosts = ["localhost".to_owned(), "10.0.0.1:8080".to_owned()];
+        assert_eq!(
+            allowed_origins(&hosts),
+            [
+                "http://localhost:*",
+                "https://localhost:*",
+                "http://10.0.0.1:8080",
+                "https://10.0.0.1:8080"
+            ]
+        );
     }
 }

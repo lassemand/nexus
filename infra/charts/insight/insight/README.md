@@ -2,6 +2,17 @@
 
 Deployment of the `insight` MCP server.
 
+## Transport
+
+`insight` serves MCP over Streamable HTTP at `/mcp` on `PORT` (8080), without authentication; clients use
+`"type": "http"` and `http://<address>:8080/mcp`. There is no SSE endpoint. Sessions are stateful and closed after 5
+minutes without a request or an open stream.
+
+A request whose `Host` or `Origin` names a host outside `MCP_ALLOWED_HOSTS` gets 403 (DNS rebinding protection).
+The variable is a comma-separated list of `host` (any port) or `host:port`; the default is
+`localhost,127.0.0.1,insight.insight.svc.cluster.local`, and an empty list stops the service at startup. The Service's
+MetalLB address must be on the list for clients on the local network; it can change when the VM restarts.
+
 ## Analyst database role
 
 `ANALYST_DATABASE_URL` is a read-only connection to the `analyst` database. Create the role once (as a
