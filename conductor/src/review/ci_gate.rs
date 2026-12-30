@@ -115,6 +115,26 @@ pub fn failed_comment(failed: &[FailedCheck]) -> String {
     lines.join("\n")
 }
 
+/// The Linear comment for an issue in review whose pull request's new head went
+/// red, with a link to each failed run's log.
+pub fn red_in_review_comment(
+    repo: &str,
+    pr: u64,
+    head_sha: &str,
+    failed: &[(String, String)],
+) -> String {
+    let short: String = head_sha.chars().take(7).collect();
+    let mut lines = vec![format!(
+        "CI failed on {repo} PR {pr} at {short}; moved back to {IN_PROGRESS_STATE} until it passes. Failed checks:"
+    )];
+    lines.extend(
+        failed
+            .iter()
+            .map(|(name, url)| format!("- [{name}]({url})")),
+    );
+    lines.join("\n")
+}
+
 /// The Linear comment when the wait for CI ran out.
 pub fn timeout_comment(unfinished: &[(String, u64)], waited: std::time::Duration) -> String {
     let list = unfinished
@@ -642,6 +662,20 @@ mod tests {
             url: "https://github.com/o/r/runs/1".into(),
         }]);
         assert!(body.contains("[build](https://github.com/o/r/runs/1)"));
+    }
+
+    #[test]
+    fn the_red_in_review_comment_names_the_head_and_links_each_log() {
+        assert_eq!(
+            red_in_review_comment(
+                "o/r",
+                7,
+                "02b3e0e1234567",
+                &[("build".into(), "https://github.com/o/r/runs/1".into())]
+            ),
+            "CI failed on o/r PR 7 at 02b3e0e; moved back to In Progress until it passes. \
+             Failed checks:\n- [build](https://github.com/o/r/runs/1)"
+        );
     }
 
     #[test]
