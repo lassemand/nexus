@@ -40,11 +40,11 @@ use crate::linear_api::LinearApiError;
 use crate::review::ci_gate::{classify, CheckRun, CommitChecks};
 use crate::review::{parse_duration, PullRequest};
 use dependabot::DEPENDABOT;
-use github::{ArchitectGithub, PullDetail};
-use linear::{ArchitectLinear, Setup, Ticket};
-use prompt::{IssueRef, Plan};
+use github::{pages, text, ArchitectGithub};
+use linear::{nodes, ArchitectLinear, Setup};
+use prompt::Plan;
 use session::{ArchitectSession, Outcome};
-use store::{Job, NewJob};
+use store::Job;
 
 /// Attempts per job: the first and two retries.
 pub const MAX_ATTEMPTS: i32 = 3;
@@ -92,16 +92,22 @@ impl Kind {
         }
     }
 
-    /// The kind of this name.
-    pub fn parse(name: &str) -> Option<Kind> {
-        Kind::ALL.into_iter().find(|k| k.as_str() == name)
-    }
-
     /// The labels of a ticket of this kind.
     fn labels(self) -> &'static [&'static str] {
         match self {
             Kind::DependabotCiFailed | Kind::DependabotMajor => &["dependabot"],
         }
+    }
+}
+
+impl TryFrom<String> for Kind {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        Kind::ALL
+            .into_iter()
+            .find(|k| k.as_str() == name)
+            .ok_or_else(|| format!("unknown job kind {name:?}"))
     }
 }
 
@@ -271,7 +277,8 @@ impl Architect {
             if self.settled.lock().is_ok_and(|map| settled(&map)) {
                 return Noted::Nothing;
             }
-            match self.github.commits(&pr.repo, pr.number).await {
+            let path = format!("/repos/{}/pulls/{}/commits", pr.repo, pr.number);
+            match pages(self.github.as_ref(), &path).await {
                 Ok(commits) => dependabot::updates(&commits),
                 Err(e) => {
                     tracing::warn!(repo = %pr.repo, pr = pr.number, error = %e, "cannot read what the pull request updates");
@@ -286,14 +293,8 @@ impl Architect {
             }
             return Noted::Nothing;
         };
-        let job = NewJob {
-            dedupe_key: dependabot_key(pr.number),
-            kind,
-            subject: pr.head_sha.clone(),
-            repo: pr.repo.clone(),
-            pr_number: pr.number,
-        };
-        match store::enqueue(&self.pool, &job, Utc::now()).await {
+        let key = dependabot_key(pr.number);
+        match store::enqueue(&self.pool, &key, kind, pr, Utc::now()).await {
             Ok(true) => {
                 tracing::info!(repo = %pr.repo, pr = pr.number, head = %pr.head_sha, kind = kind.as_str(), "architect job queued");
                 self.wake.notify_one();
@@ -360,9 +361,9 @@ impl Architect {
         let marker = prompt::marker_for(key).map_err(LinearApiError::Malformed)?;
         let found = self.linear.tickets(&marker).await?;
         for ticket in &found {
-            self.linear.comment(&ticket.id, body).await?;
+            self.linear.comment(text(&ticket["id"]), body).await?;
         }
-        Ok(found.into_iter().map(|t| t.identifier).collect())
+        Ok(found.iter().map(|t| name(t).to_string()).collect())
     }
 
     /// Runs the queue until shutdown.
@@ -447,8 +448,8 @@ impl Architect {
         let end = self.attempt(&job).await;
         metrics::histogram!("conductor_architect_job_seconds")
             .record(started.elapsed().as_secs_f64());
-        let closed = match self.github.pull(&job.repo, job.pr_number).await {
-            Ok(pull) if !pull.open => Some(pull.merged),
+        let closed = match self.pull(&job).await {
+            Ok(pull) if !is_open(&pull) => Some(pull["merged"] == true),
             _ => None,
         };
         let end = match (end, closed) {
@@ -511,16 +512,24 @@ impl Architect {
         }
     }
 
+    async fn pull(&self, job: &Job) -> Result<Value, crate::github_api::GithubApiError> {
+        let path = format!("/repos/{}/pulls/{}", job.repo, job.pr_number);
+        self.github.json(&path).await
+    }
+
     async fn attempt(&self, job: &Job) -> End {
-        let pull = match self.github.pull(&job.repo, job.pr_number).await {
+        let pull = match self.pull(job).await {
             Ok(pull) => pull,
             Err(e) => return End::Retry(format!("the pull request could not be read: {e}")),
         };
-        if !pull.open {
+        if !is_open(&pull) {
             return End::Moot("the pull request was closed".into());
         }
-        if !pull.head_sha.eq_ignore_ascii_case(&job.subject) {
-            return End::Moot(format!("the pull request moved on to {}", pull.head_sha));
+        let Some(head) = pull["head"]["sha"].as_str() else {
+            return End::Retry("GitHub named no head commit".into());
+        };
+        if !head.eq_ignore_ascii_case(&job.subject) {
+            return End::Moot(format!("the pull request moved on to {head}"));
         }
         let marker = match prompt::marker_for(&job.dedupe_key) {
             Ok(marker) => marker,
@@ -566,11 +575,12 @@ impl Architect {
 
     /// Whether an earlier attempt at this very job created the ticket and
     /// ended before that was recorded.
-    async fn is_ours(&self, job: &Job, ticket: &Ticket) -> bool {
-        if job.attempts <= 1 || ticket.created_at < job.created_at {
+    async fn is_ours(&self, job: &Job, ticket: &Value) -> bool {
+        let created = text(&ticket["createdAt"]).parse::<DateTime<Utc>>();
+        if job.attempts <= 1 || created.map_or(true, |at| at < job.created_at) {
             return false;
         }
-        match store::ticket_recorded(&self.pool, &ticket.identifier).await {
+        match store::ticket_recorded(&self.pool, name(ticket)).await {
             Ok(recorded) => !recorded,
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the recorded tickets");
@@ -585,9 +595,9 @@ impl Architect {
     async fn prepare(
         &self,
         job: &Job,
-        pull: &PullDetail,
+        pull: &Value,
         marker: &str,
-        open: Option<&Ticket>,
+        open: Option<&Value>,
         setup: &Setup,
         dir: &Path,
     ) -> Result<(), String> {
@@ -598,16 +608,10 @@ impl Architect {
             kind: job.kind,
             marker: marker.to_string(),
             pr_number: job.pr_number,
-            pr_url: pull.url.clone(),
+            pr_url: text(&pull["html_url"]).to_string(),
             head_sha: job.subject.clone(),
-            issue: open.map(|t| IssueRef {
-                id: t.id.clone(),
-                identifier: t.identifier.clone(),
-            }),
-            team_id: setup.team_id.clone(),
-            state_id: setup.state_id.clone(),
-            assignee_id: setup.assignee_id.clone(),
-            labels: setup.labels.clone(),
+            issue: open.cloned(),
+            setup: setup.clone(),
             checkout: dir.join("repo").display().to_string(),
             context: dir.join("context").display().to_string(),
         };
@@ -616,8 +620,8 @@ impl Architect {
             tokio::fs::create_dir_all(dir.join("context")).await?;
             tokio::fs::create_dir(dir.join("repo")).await?;
             tokio::fs::write(dir.join("plan.json"), serde_json::to_vec(&plan)?).await?;
-            let text = prompt::prompt_for(&plan, &pull.title, &blocks);
-            tokio::fs::write(dir.join("prompt.md"), text).await?;
+            let prompt = prompt::prompt_for(&plan, text(&pull["title"]), &blocks);
+            tokio::fs::write(dir.join("prompt.md"), prompt).await?;
             for block in &blocks {
                 let name = prompt::safe_name(&block.name).replace(' ', "-");
                 let mut text = prompt::neutral(&block.text).into_bytes();
@@ -663,7 +667,7 @@ impl Architect {
     async fn judge(
         &self,
         marker: &str,
-        open: Option<&Ticket>,
+        open: Option<&Value>,
         setup: &Setup,
         outcome: &Outcome,
     ) -> End {
@@ -678,15 +682,15 @@ impl Architect {
             if !outcome.written {
                 return End::Retry(format!(
                     "the session did not comment on {}; {how}",
-                    ticket.identifier
+                    name(ticket)
                 ));
             }
             return match self.linear.tickets(marker).await {
                 Ok(found) if found.len() > 1 => End::Failed(several(marker, &found)),
-                Ok(_) => End::Commented(ticket.identifier.clone()),
+                Ok(_) => End::Commented(name(ticket).to_string()),
                 Err(e) => {
                     tracing::warn!(error = %e, "the ticket could not be checked after the comment");
-                    End::Commented(ticket.identifier.clone())
+                    End::Commented(name(ticket).to_string())
                 }
             };
         }
@@ -700,7 +704,7 @@ impl Architect {
                 Ok(found) if found.len() > 1 => return End::Failed(several(marker, &found)),
                 Ok(found) => {
                     if !outcome.healthy() {
-                        tracing::warn!(issue = %found[0].identifier, "the ticket was written, but {how}");
+                        tracing::warn!(issue = %name(&found[0]), "the ticket was written, but {how}");
                     }
                     return self.finish_created(&found[0], setup).await;
                 }
@@ -715,16 +719,19 @@ impl Architect {
 
     /// Puts a new ticket right where it is not as decided. The guard should
     /// have seen to that already.
-    async fn finish_created(&self, ticket: &Ticket, setup: &Setup) -> End {
+    async fn finish_created(&self, ticket: &Value, setup: &Setup) -> End {
         let mut fields = Map::new();
-        if ticket.state_type != "backlog" {
+        if ticket["state"]["type"] != "backlog" {
             fields.insert("stateId".into(), json!(setup.state_id));
         }
-        if ticket.assignee_id.as_deref() != Some(&setup.assignee_id) {
+        if ticket["assignee"]["id"] != setup.assignee_id.as_str() {
             fields.insert("assigneeId".into(), json!(setup.assignee_id));
         }
-        let mut wanted: Vec<_> = setup.labels.iter().map(|l| l.id.as_str()).collect();
-        let mut has: Vec<_> = ticket.label_ids.iter().map(String::as_str).collect();
+        let ids = |labels: &[Value]| -> Vec<String> {
+            labels.iter().map(|l| text(&l["id"]).to_string()).collect()
+        };
+        let mut wanted = ids(&setup.labels);
+        let mut has = ids(nodes(&ticket["labels"]));
         wanted.sort_unstable();
         has.sort_unstable();
         if wanted != has {
@@ -732,21 +739,34 @@ impl Architect {
         }
         if !fields.is_empty() {
             let wrong: Vec<_> = fields.keys().cloned().collect();
-            tracing::warn!(issue = %ticket.identifier, ?wrong, state = %ticket.state_name, "the ticket was created with the wrong fields; correcting them");
-            if let Err(e) = self.linear.update(&ticket.id, Value::Object(fields)).await {
+            tracing::warn!(issue = %name(ticket), ?wrong, state = %text(&ticket["state"]["name"]), "the ticket was created with the wrong fields; correcting them");
+            if let Err(e) = self
+                .linear
+                .update(text(&ticket["id"]), Value::Object(fields))
+                .await
+            {
                 return End::Retry(format!(
                     "{} was created with the wrong {} and could not be corrected: {e}",
-                    ticket.identifier,
+                    name(ticket),
                     wrong.join(", ")
                 ));
             }
         }
-        End::Created(ticket.identifier.clone())
+        End::Created(name(ticket).to_string())
     }
 }
 
-fn several(marker: &str, found: &[Ticket]) -> String {
-    let names: Vec<_> = found.iter().map(|t| t.identifier.as_str()).collect();
+/// A ticket's identifier, such as `NEX-1`.
+fn name(ticket: &Value) -> &str {
+    text(&ticket["identifier"])
+}
+
+fn is_open(pull: &Value) -> bool {
+    pull["state"] == "open" && pull["merged"] != true
+}
+
+fn several(marker: &str, found: &[Value]) -> String {
+    let names: Vec<_> = found.iter().map(name).collect();
     format!("several open tickets carry {marker}: {}", names.join(", "))
 }
 

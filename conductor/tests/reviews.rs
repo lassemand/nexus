@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{git, linear_event, Harness};
-use conductor::architect::github::{ArchitectGithub, ChangedFile, CommitInfo, PullDetail, Step};
-use conductor::architect::linear::{ArchitectLinear, Setup as TicketSetup, Ticket};
+use conductor::architect::github::ArchitectGithub;
+use conductor::architect::linear::{ArchitectLinear, Setup as TicketSetup};
 use conductor::architect::session::{ArchitectSession, Outcome};
 use conductor::architect::{Architect, ArchitectConfig};
 use conductor::dispatcher::{ensure_review_checkout, remove_review_checkout};
@@ -3199,19 +3199,10 @@ struct ArchitectFakes {
 
 #[async_trait::async_trait]
 impl ArchitectGithub for ArchitectFakes {
-    async fn pull(&self, _: &str, _: u64) -> Result<PullDetail, GithubApiError> {
+    async fn json(&self, _: &str) -> Result<serde_json::Value, GithubApiError> {
         Err(GithubApiError::Status(404))
     }
-    async fn commits(&self, _: &str, _: u64) -> Result<Vec<CommitInfo>, GithubApiError> {
-        Ok(vec![])
-    }
-    async fn files(&self, _: &str, _: u64) -> Result<Vec<ChangedFile>, GithubApiError> {
-        Ok(vec![])
-    }
     async fn checks(&self, _: &str, _: &str) -> Result<Vec<CheckRun>, GithubApiError> {
-        Ok(vec![])
-    }
-    async fn job_steps(&self, _: &str, _: u64) -> Result<Vec<Step>, GithubApiError> {
         Ok(vec![])
     }
     async fn job_log(&self, _: &str, _: u64) -> Result<String, GithubApiError> {
@@ -3221,17 +3212,10 @@ impl ArchitectGithub for ArchitectFakes {
 
 #[async_trait::async_trait]
 impl ArchitectLinear for ArchitectFakes {
-    async fn tickets(&self, _: &str) -> Result<Vec<Ticket>, LinearApiError> {
-        Ok(vec![Ticket {
-            id: "ticket".into(),
-            identifier: "NEX-9".into(),
-            url: String::new(),
-            created_at: chrono::Utc::now(),
-            state_type: "backlog".into(),
-            state_name: "Backlog".into(),
-            assignee_id: None,
-            label_ids: vec![],
-        }])
+    async fn tickets(&self, _: &str) -> Result<Vec<serde_json::Value>, LinearApiError> {
+        Ok(vec![
+            serde_json::json!({ "id": "ticket", "identifier": "NEX-9" }),
+        ])
     }
     async fn setup(&self, _: &[&str]) -> Result<TicketSetup, LinearApiError> {
         Err(LinearApiError::Status(503))

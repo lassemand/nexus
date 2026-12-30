@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use super::guard::{COMMENT, CREATE};
 
@@ -21,7 +20,7 @@ use super::guard::{COMMENT, CREATE};
 const GRACE: Duration = Duration::from_secs(90);
 
 /// Most of the session's stderr kept for the log.
-const MAX_STDERR: u64 = 4_000;
+const MAX_STDERR: usize = 4_000;
 
 /// What a session's output stream says it did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -68,72 +67,58 @@ impl Outcome {
     }
 }
 
-/// Reads Claude Code's `stream-json` output line by line.
-#[derive(Debug, Default)]
-pub struct StreamReader {
-    outcome: Outcome,
-    writes: HashSet<String>,
-    limit_seen: bool,
-}
-
-impl StreamReader {
-    /// Takes in one line; anything that is not a JSON object is skipped.
-    pub fn line(&mut self, line: &str) {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return;
-        };
+/// What Claude Code's `stream-json` output says, for a session that ended with
+/// `status`. A limit counts only when the session failed: Claude Code retries
+/// a passing one itself.
+pub fn read_output(output: &str, status: Option<i32>, stderr: String) -> Outcome {
+    let mut outcome = Outcome {
+        status,
+        stderr,
+        ..Outcome::default()
+    };
+    let (mut writes, mut limit_seen) = (HashSet::new(), false);
+    for value in output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
         let content = value["message"]["content"].as_array();
+        let parts = content.into_iter().flatten();
         match value["type"].as_str() {
             Some("assistant") => {
-                self.limit_seen |=
-                    value["error"] == "rate_limit" || value["api_error_status"] == 429;
-                for part in content.into_iter().flatten() {
-                    let name = part["name"].as_str().unwrap_or_default();
-                    if let (true, Some(id)) =
-                        (matches!(name, CREATE | COMMENT), part["id"].as_str())
-                    {
-                        self.writes.insert(id.to_string());
+                limit_seen |= value["error"] == "rate_limit" || value["api_error_status"] == 429;
+                for part in parts {
+                    if matches!(part["name"].as_str(), Some(CREATE | COMMENT)) {
+                        writes.extend(part["id"].as_str().map(str::to_string));
                     }
                 }
             }
             Some("user") => {
-                for part in content.into_iter().flatten() {
-                    let id = part["tool_use_id"].as_str().unwrap_or_default();
-                    if part["type"] == "tool_result"
+                outcome.written |= parts.into_iter().any(|part| {
+                    part["type"] == "tool_result"
                         && part["is_error"] != true
-                        && self.writes.contains(id)
-                    {
-                        self.outcome.written = true;
-                    }
-                }
+                        && writes.contains(part["tool_use_id"].as_str().unwrap_or_default())
+                });
             }
             Some("rate_limit_event") => {
                 let info = &value["rate_limit_info"];
-                self.limit_seen |= info["status"] == "rejected";
+                limit_seen |= info["status"] == "rejected";
                 if let Some(at) = info["resetsAt"].as_f64().filter(|at| *at > 0.0) {
                     let secs = if at > 1e11 { at / 1000.0 } else { at };
-                    self.outcome.resets_at = DateTime::from_timestamp(secs as i64, 0);
+                    outcome.resets_at = DateTime::from_timestamp(secs as i64, 0);
                 }
             }
             Some("result") => {
-                self.limit_seen |= value["api_error_status"] == 429;
-                self.outcome.subtype = value["subtype"].as_str().map(str::to_string);
-                self.outcome.is_error = value["is_error"] == true;
-                self.outcome.turns = value["num_turns"].as_u64();
-                self.outcome.text = value["result"].as_str().unwrap_or_default().to_string();
+                limit_seen |= value["api_error_status"] == 429;
+                outcome.subtype = value["subtype"].as_str().map(str::to_string);
+                outcome.is_error = value["is_error"] == true;
+                outcome.turns = value["num_turns"].as_u64();
+                outcome.text = value["result"].as_str().unwrap_or_default().to_string();
             }
             _ => {}
         }
     }
-
-    /// The outcome, once the session has ended with `status`. A limit counts
-    /// only when the session failed: Claude Code retries a passing one itself.
-    pub fn finish(mut self, status: Option<i32>, stderr: String) -> Outcome {
-        self.outcome.status = status;
-        self.outcome.stderr = stderr;
-        self.outcome.rate_limited = self.limit_seen && (status != Some(0) || self.outcome.is_error);
-        self.outcome
-    }
+    outcome.rate_limited = limit_seen && (status != Some(0) || outcome.is_error);
+    outcome
 }
 
 /// Starts sessions. Tests replace it.
@@ -198,46 +183,24 @@ impl ArchitectSession for SwitchSession {
     }
 
     async fn run(&self, job: &str) -> std::io::Result<Outcome> {
-        let mut child = tokio::process::Command::new(&self.switch)
+        let session = tokio::process::Command::new(&self.switch)
             .arg(job)
             .arg(self.timeout.as_secs().to_string())
             .arg(self.max_turns.to_string())
             .arg(&self.model)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let errors = tokio::spawn(async move {
-            let mut kept = Vec::new();
-            if let Some(mut stderr) = stderr {
-                let _ = (&mut stderr).take(MAX_STDERR).read_to_end(&mut kept).await;
-                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-            }
-            String::from_utf8_lossy(&kept).into_owned()
-        });
-        let mut reader = StreamReader::default();
-        let ended = tokio::time::timeout(self.timeout + GRACE, async {
-            if let Some(stdout) = stdout {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Some(line) = lines.next_line().await? {
-                    reader.line(&line);
-                }
-            }
-            child.wait().await
-        })
-        .await;
-        match ended {
-            Ok(status) => {
-                let status = status?;
-                Ok(reader.finish(status.code(), errors.await.unwrap_or_default()))
-            }
-            Err(_) => {
-                errors.abort();
-                Ok(reader.finish(None, "it did not end at its timeout".into()))
-            }
-        }
+            .output();
+        let Ok(out) = tokio::time::timeout(self.timeout + GRACE, session).await else {
+            let why = "it did not end at its timeout".into();
+            return Ok(read_output("", None, why));
+        };
+        let out = out?;
+        let from = out.stderr.len().saturating_sub(MAX_STDERR);
+        Ok(read_output(
+            &String::from_utf8_lossy(&out.stdout),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr[from..]).into_owned(),
+        ))
     }
 }
 
@@ -247,12 +210,8 @@ mod tests {
     use serde_json::json;
 
     fn read(lines: &[Value], status: i32) -> Outcome {
-        let mut reader = StreamReader::default();
-        reader.line("not json");
-        for line in lines {
-            reader.line(&line.to_string());
-        }
-        reader.finish(Some(status), String::new())
+        let output: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        read_output(&format!("not json\n{output}"), Some(status), String::new())
     }
 
     fn call(name: &str, id: &str) -> Value {

@@ -4,9 +4,10 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 
 use super::dependabot::{self, Dependency};
-use super::github::{ArchitectGithub, ChangedFile, PullDetail, Step};
+use super::github::{pages, text, ArchitectGithub};
 use super::store::Job;
 use super::Kind;
 use crate::github_api::GithubApiError;
@@ -125,13 +126,14 @@ fn fitting<'a>(lines: impl Iterator<Item = &'a str>, limit: usize) -> usize {
 /// The end of the step gets two thirds and is cut from its start, because the
 /// root cause is usually last. Step times are whole seconds, so the next steps
 /// can fall in the same one: the text ends at the step's `##[error]`.
-pub fn trim_log(log: &str, steps: &[&Step], limit: usize) -> String {
+pub fn trim_log(log: &str, steps: &[&Value], limit: usize) -> String {
     let windows: Vec<_> = steps
         .iter()
         .filter_map(|s| {
+            let at = |key: &str| text(&s[key]).parse::<DateTime<Utc>>().ok();
             Some((
-                s.started_at?,
-                s.completed_at? + chrono::Duration::seconds(2),
+                at("started_at")?,
+                at("completed_at")? + chrono::Duration::seconds(2),
             ))
         })
         .collect();
@@ -211,19 +213,23 @@ fn dependency_list(updates: &[Dependency]) -> String {
 }
 
 /// The diff, manifests before lock files.
-fn diff(mut files: Vec<ChangedFile>) -> String {
-    files.sort_by_key(|f| (f.filename.ends_with(".lock"), f.filename.clone()));
+fn diff(mut files: Vec<Value>) -> String {
+    let order = |f: &Value| {
+        let name = text(&f["filename"]).to_string();
+        (name.ends_with(".lock"), name)
+    };
+    files.sort_by_key(order);
     files
         .iter()
         .map(|f| {
             format!(
                 "--- {} ({}, +{} -{})\n{}\n",
-                f.filename,
-                f.status,
-                f.additions,
-                f.deletions,
-                f.patch
-                    .as_deref()
+                text(&f["filename"]),
+                text(&f["status"]),
+                f["additions"],
+                f["deletions"],
+                f["patch"]
+                    .as_str()
                     .unwrap_or("[GitHub gives no patch: too large or binary]")
             )
         })
@@ -261,18 +267,21 @@ async fn failures(github: &dyn ArchitectGithub, job: &Job) -> Result<Vec<Block>,
         let Some(id) = actions_job_id(url, &job.repo) else {
             continue;
         };
-        let steps = github.job_steps(&job.repo, id).await.unwrap_or_default();
-        let failing: Vec<&Step> = steps
-            .iter()
+        let path = format!("/repos/{}/actions/jobs/{id}", job.repo);
+        let steps = github.json(&path).await.unwrap_or_default();
+        let failing: Vec<&Value> = steps["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .filter(|s| {
                 matches!(
-                    s.conclusion.as_deref(),
-                    Some("failure" | "timed_out" | "cancelled")
+                    text(&s["conclusion"]),
+                    "failure" | "timed_out" | "cancelled"
                 )
             })
             .collect();
         for step in &failing {
-            list += &format!("  failing step: {}\n", step.name);
+            list += &format!("  failing step: {}\n", text(&step["name"]));
         }
         let text = match github.job_log(&job.repo, id).await {
             Ok(log) => trim_log(&log, &failing, limit),
@@ -292,23 +301,28 @@ async fn failures(github: &dyn ArchitectGithub, job: &Job) -> Result<Vec<Block>,
 pub async fn collect(
     github: &dyn ArchitectGithub,
     job: &Job,
-    pull: &PullDetail,
+    pull: &Value,
 ) -> Result<Vec<Block>, GithubApiError> {
-    let commits = github.commits(&job.repo, job.pr_number).await?;
-    let files = github.files(&job.repo, job.pr_number).await?;
+    let path = format!("/repos/{}/pulls/{}", job.repo, job.pr_number);
+    let commits = pages(github, &format!("{path}/commits")).await?;
+    let files = pages(github, &format!("{path}/files")).await?;
     let mut out = vec![block(
         "1-dependencies.txt",
         dependency_list(&dependabot::updates(&commits)),
     )];
-    let text = format!("Title: {}\n\n{}\n", pull.title, pull.body);
+    let about = format!(
+        "Title: {}\n\n{}\n",
+        text(&pull["title"]),
+        text(&pull["body"])
+    );
     match job.kind {
         Kind::DependabotCiFailed => {
             out.append(&mut failures(github, job).await?);
             out.push(block("4-diff.txt", diff(files)));
-            out.push(block("5-pull-request.txt", text));
+            out.push(block("5-pull-request.txt", about));
         }
         Kind::DependabotMajor => {
-            out.push(block("4-pull-request.txt", text));
+            out.push(block("4-pull-request.txt", about));
             out.push(block("5-diff.txt", diff(files)));
         }
     }
@@ -320,14 +334,11 @@ mod tests {
     use super::*;
     use crate::architect::testing::{job, FakeGithub};
 
-    fn step() -> Step {
-        let at = |s: &str| Some(s.parse().expect("an instant"));
-        Step {
-            name: "test".into(),
-            conclusion: Some("failure".into()),
-            started_at: at("2026-01-01T00:01:00Z"),
-            completed_at: at("2026-01-01T00:02:00Z"),
-        }
+    fn step() -> Value {
+        serde_json::json!({
+            "started_at": "2026-01-01T00:01:00Z",
+            "completed_at": "2026-01-01T00:02:00Z",
+        })
     }
 
     #[test]
@@ -396,7 +407,7 @@ mod tests {
 
     async fn names(github: &FakeGithub, kind: Kind) -> Vec<Block> {
         let job = job(kind);
-        let pull = github.pull(&job.repo, job.pr_number).await.unwrap();
+        let pull = github.pull.lock().unwrap().clone();
         collect(github, &job, &pull).await.unwrap()
     }
 

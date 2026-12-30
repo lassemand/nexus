@@ -2,11 +2,11 @@
 //! finding it by its marker, the ids it is created with, putting its fields
 //! right and commenting on it.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::prompt::LabelRef;
-use crate::linear_api::{LinearApiError, LinearGraphql};
+use super::github::text;
+use crate::linear_api::{LinearApiError, LinearReviewApi};
 
 /// Key of the team tickets are created in.
 pub const TEAM_KEY: &str = "NEX";
@@ -33,53 +33,22 @@ issueLabels(first: 50, filter: { name: { in: $labels } }) { nodes { id name team
 const UPDATE_MUTATION: &str = "mutation FixTicket($id: String!, $input: IssueUpdateInput!) { \
 issueUpdate(id: $id, input: $input) { success } }";
 
-const COMMENT_MUTATION: &str = "mutation TicketNote($issue: String!, $body: String!) { \
-commentCreate(input: { issueId: $issue, body: $body }) { success } }";
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-struct Nodes<T> {
-    nodes: Vec<T>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct Id {
-    id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct State {
-    #[serde(rename = "type")]
-    state_type: String,
-    name: String,
-}
-
-/// An open ticket.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ticket {
-    pub id: String,
-    pub identifier: String,
-    pub url: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub state_type: String,
-    pub state_name: String,
-    pub assignee_id: Option<String>,
-    pub label_ids: Vec<String>,
-}
-
 /// The ids a ticket is created with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Setup {
     pub team_id: String,
     pub state_id: String,
     pub assignee_id: String,
-    pub labels: Vec<LabelRef>,
+    /// Each label as `{"id", "name"}`.
+    pub labels: Vec<Value>,
 }
 
-/// The Linear calls of an architect job.
+/// The Linear calls of an architect job. A ticket is Linear's issue node:
+/// `id identifier createdAt state { type name } assignee { id } labels`.
 #[async_trait::async_trait]
 pub trait ArchitectLinear: Send + Sync {
     /// The open issues whose description carries the marker.
-    async fn tickets(&self, marker: &str) -> Result<Vec<Ticket>, LinearApiError>;
+    async fn tickets(&self, marker: &str) -> Result<Vec<Value>, LinearApiError>;
     /// The team, state, assignee and labels of a new ticket. A label Linear
     /// does not have is left out.
     async fn setup(&self, labels: &[&str]) -> Result<Setup, LinearApiError>;
@@ -89,13 +58,14 @@ pub trait ArchitectLinear: Send + Sync {
     async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError>;
 }
 
-impl LinearGraphql {
-    async fn ask<T: for<'de> Deserialize<'de>>(
-        &self,
-        query: &str,
-        variables: Value,
-    ) -> Result<T, LinearApiError> {
-        let envelope = self.post(query, variables).await?;
+/// The `nodes` of a connection.
+pub(super) fn nodes(connection: &Value) -> &[Value] {
+    connection["nodes"].as_array().map_or(&[], Vec::as_slice)
+}
+
+impl LinearReviewApi {
+    async fn data(&self, query: &str, variables: Value) -> Result<Value, LinearApiError> {
+        let envelope = self.reader.post::<Value>(query, variables).await?;
         if let Some(errors) = envelope.errors.filter(|e| !e.is_empty()) {
             return Err(LinearApiError::GraphQl(Value::Array(errors).to_string()));
         }
@@ -103,121 +73,43 @@ impl LinearGraphql {
             .data
             .ok_or_else(|| LinearApiError::Malformed("missing data".into()))
     }
-
-    async fn write(
-        &self,
-        query: &str,
-        variables: Value,
-        field: &str,
-    ) -> Result<(), LinearApiError> {
-        let data: Value = self.ask(query, variables).await?;
-        match data[field]["success"].as_bool() {
-            Some(true) => Ok(()),
-            Some(false) => Err(LinearApiError::Unsuccessful),
-            None => Err(LinearApiError::Malformed(format!("no {field}.success"))),
-        }
-    }
 }
 
 #[async_trait::async_trait]
-impl ArchitectLinear for LinearGraphql {
-    async fn tickets(&self, marker: &str) -> Result<Vec<Ticket>, LinearApiError> {
-        #[derive(Deserialize)]
-        struct Data {
-            issues: Nodes<Node>,
-        }
-        #[derive(Deserialize)]
-        struct Node {
-            id: String,
-            identifier: String,
-            url: String,
-            #[serde(rename = "createdAt")]
-            created_at: chrono::DateTime<chrono::Utc>,
-            state: State,
-            assignee: Option<Id>,
-            labels: Nodes<Id>,
-        }
-        let data: Data = self
-            .ask(
-                SEARCH_QUERY,
-                json!({ "marker": marker, "team": TEAM_KEY,
-                        "closed": ["completed", "canceled", "duplicate"] }),
-            )
-            .await?;
-        Ok(data
-            .issues
-            .nodes
-            .into_iter()
-            .map(|n| Ticket {
-                id: n.id,
-                identifier: n.identifier,
-                url: n.url,
-                created_at: n.created_at,
-                state_type: n.state.state_type,
-                state_name: n.state.name,
-                assignee_id: n.assignee.map(|a| a.id),
-                label_ids: n.labels.nodes.into_iter().map(|l| l.id).collect(),
-            })
-            .collect())
+impl ArchitectLinear for LinearReviewApi {
+    async fn tickets(&self, marker: &str) -> Result<Vec<Value>, LinearApiError> {
+        let variables = json!({ "marker": marker, "team": TEAM_KEY,
+                                "closed": ["completed", "canceled", "duplicate"] });
+        let data = self.data(SEARCH_QUERY, variables).await?;
+        data["issues"]["nodes"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| LinearApiError::Malformed("no issues".into()))
     }
 
     async fn setup(&self, labels: &[&str]) -> Result<Setup, LinearApiError> {
-        #[derive(Deserialize)]
-        struct Data {
-            teams: Nodes<Team>,
-            users: Nodes<Id>,
-            #[serde(rename = "issueLabels")]
-            labels: Nodes<Label>,
-        }
-        #[derive(Deserialize)]
-        struct Team {
-            id: String,
-            states: Nodes<Id>,
-        }
-        #[derive(Deserialize)]
-        struct Label {
-            id: String,
-            name: String,
-            team: Option<Key>,
-        }
-        #[derive(Deserialize)]
-        struct Key {
-            key: String,
-        }
-        let data: Data = self
-            .ask(
-                SETUP_QUERY,
-                json!({ "team": TEAM_KEY, "state": STATE, "assignee": ASSIGNEE, "labels": labels }),
-            )
-            .await?;
-        let team = data
-            .teams
-            .nodes
-            .into_iter()
-            .next()
+        let variables =
+            json!({ "team": TEAM_KEY, "state": STATE, "assignee": ASSIGNEE, "labels": labels });
+        let data = self.data(SETUP_QUERY, variables).await?;
+        let team = nodes(&data["teams"])
+            .first()
             .ok_or_else(|| LinearApiError::Malformed(format!("no team {TEAM_KEY}")))?;
-        let state = team
-            .states
-            .nodes
-            .into_iter()
-            .next()
+        let state = nodes(&team["states"])
+            .first()
             .ok_or_else(|| LinearApiError::NoSuchState(STATE.to_string()))?;
-        let [assignee] = &data.users.nodes[..] else {
+        let [assignee] = nodes(&data["users"]) else {
             return Err(LinearApiError::Malformed(format!(
                 "{} active users are named {ASSIGNEE}, not one",
-                data.users.nodes.len()
+                nodes(&data["users"]).len()
             )));
         };
         let mut found = Vec::new();
         for name in labels {
-            let label = data.labels.nodes.iter().find(|l| {
-                l.name == *name && l.team.as_ref().is_none_or(|team| team.key == TEAM_KEY)
+            let label = nodes(&data["issueLabels"]).iter().find(|l| {
+                l["name"] == *name && (l["team"].is_null() || l["team"]["key"] == TEAM_KEY)
             });
             match label {
-                Some(label) => found.push(LabelRef {
-                    id: label.id.clone(),
-                    name: label.name.clone(),
-                }),
+                Some(label) => found.push(json!({ "id": label["id"], "name": label["name"] })),
                 None => tracing::warn!(
                     label = name,
                     "Linear has no such label; the ticket is filed without it"
@@ -225,45 +117,46 @@ impl ArchitectLinear for LinearGraphql {
             }
         }
         Ok(Setup {
-            team_id: team.id,
-            state_id: state.id,
-            assignee_id: assignee.id.clone(),
+            team_id: text(&team["id"]).into(),
+            state_id: text(&state["id"]).into(),
+            assignee_id: text(&assignee["id"]).into(),
             labels: found,
         })
     }
 
     async fn update(&self, issue_id: &str, fields: Value) -> Result<(), LinearApiError> {
-        self.write(
-            UPDATE_MUTATION,
-            json!({ "id": issue_id, "input": fields }),
-            "issueUpdate",
-        )
-        .await
+        self.writer
+            .mutate(
+                UPDATE_MUTATION,
+                json!({ "id": issue_id, "input": fields }),
+                "issueUpdate",
+            )
+            .await
     }
 
     async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError> {
-        self.write(
-            COMMENT_MUTATION,
-            json!({ "issue": issue_id, "body": body }),
-            "commentCreate",
-        )
-        .await
+        self.writer.comment(issue_id, body).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linear_api::{LinearGraphql, LinearIdentity, LinearWriter};
     use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    async fn client(data: Value) -> (MockServer, LinearGraphql) {
+    async fn client(data: Value) -> (MockServer, LinearReviewApi) {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": data })))
             .mount(&server)
             .await;
-        let client = LinearGraphql::new("k", Some(server.uri())).unwrap();
+        let url = Some(server.uri());
+        let client = LinearReviewApi::new(
+            LinearGraphql::new("k", url.clone()).unwrap(),
+            LinearWriter::new(LinearIdentity::ApiKey("k".into()), url).unwrap(),
+        );
         (server, client)
     }
 
@@ -285,7 +178,7 @@ mod tests {
             .setup(&["dependabot", "shared", "nope"])
             .await
             .unwrap();
-        let ids: Vec<_> = setup.labels.iter().map(|l| l.id.as_str()).collect();
+        let ids: Vec<_> = setup.labels.iter().map(|l| text(&l["id"])).collect();
         assert_eq!(ids, ["l-dep", "l-all"]);
         assert_eq!(
             (setup.team_id.as_str(), setup.state_id.as_str()),
@@ -308,22 +201,10 @@ mod tests {
             "state": {"type": "backlog", "name": "Backlog"}, "assignee": null, "labels": {"nodes": [{"id": "l"}]}}]}}))
         .await;
         let found = linear.tickets("<!-- m -->").await.unwrap();
-        assert_eq!(found[0].identifier, "NEX-1");
-        assert_eq!(found[0].label_ids, ["l"]);
+        assert_eq!(found[0]["identifier"], "NEX-1");
         let sent: Value =
             serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!(sent["variables"]["marker"], "<!-- m -->");
         assert_eq!(sent["variables"]["team"], "NEX");
-    }
-
-    #[tokio::test]
-    async fn a_refused_write_is_an_error() {
-        let (_server, linear) = client(json!({"commentCreate": {"success": false}})).await;
-        assert!(matches!(
-            linear.comment("i", "x").await,
-            Err(LinearApiError::Unsuccessful)
-        ));
-        let (_server, linear) = client(json!({"commentCreate": {"success": true}})).await;
-        linear.comment("i", "x").await.unwrap();
     }
 }

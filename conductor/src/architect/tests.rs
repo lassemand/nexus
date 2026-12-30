@@ -187,9 +187,9 @@ async fn the_first_red_head_creates_a_ticket_and_the_next_comments_on_it(pool: P
     assert!(s.linear.updates.lock().unwrap().is_empty());
     assert!(s.session.prompts.lock().unwrap()[0].contains("error: boom"));
 
-    s.github.pull.lock().unwrap().head_sha = "def".into();
+    s.github.pull.lock().unwrap()["head"]["sha"] = json!("def");
     s.session.does(|plan| {
-        assert_eq!(plan.issue.as_ref().unwrap().identifier, "NEX-1");
+        assert_eq!(plan.issue.as_ref().unwrap()["identifier"], "NEX-1");
         done()
     });
     assert_eq!(s.note("def").await, Noted::Queued);
@@ -209,12 +209,11 @@ async fn wrong_fields_are_corrected_and_a_late_ticket_is_found(pool: PgPool) {
     let linear = s.linear.clone();
     s.session.does(move |_| {
         *linear.lag.lock().unwrap() = 2;
-        linear.open.lock().unwrap().push(Ticket {
-            state_type: "unstarted".into(),
-            assignee_id: None,
-            label_ids: vec!["l-dep".into(), "l-session".into()],
-            ..ticket(1)
-        });
+        let mut wrong = ticket(1);
+        wrong["state"]["type"] = json!("unstarted");
+        wrong["assignee"] = Value::Null;
+        wrong["labels"]["nodes"] = json!([{ "id": "l-dep" }, { "id": "l-session" }]);
+        linear.open.lock().unwrap().push(wrong);
         done()
     });
     s.note("abc").await;

@@ -600,7 +600,7 @@ impl LinearWriter {
         .await
     }
 
-    async fn mutate(
+    pub(crate) async fn mutate(
         &self,
         query: &str,
         variables: Value,
@@ -685,8 +685,8 @@ impl LinearWriter {
 /// [`ReviewLinear`] over Linear's API: reads with `LINEAR_API_KEY`, writes
 /// through a [`LinearWriter`].
 pub struct LinearReviewApi {
-    reader: LinearGraphql,
-    writer: LinearWriter,
+    pub(crate) reader: LinearGraphql,
+    pub(crate) writer: LinearWriter,
     /// State id per team and state name; workflow states almost never change.
     states: Mutex<HashMap<(String, String), String>>,
 }
