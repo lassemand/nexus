@@ -3977,6 +3977,7 @@ async fn one_dependency_review_per_head(pool: PgPool) {
     assert_eq!(dependency_prompts(&s.h).len(), 1);
 
     git(&s.h.repo, &["commit", "--allow-empty", "-m", "rebased"]);
+    git(&s.h.repo, &["push", "origin", "HEAD:main"]);
     let next = git(&s.h.repo, &["rev-parse", "HEAD"]).trim().to_string();
     s.github.set_head(DEP_PR, &next);
     s.github.pr_comments.lock().unwrap().push(decision(&next));
@@ -3997,6 +3998,7 @@ async fn a_newer_head_replaces_a_running_dependency_review(pool: PgPool) {
     assert!(wait_until(|| dependency_prompts(&s.h).len() == 1).await);
 
     git(&s.h.repo, &["commit", "--allow-empty", "-m", "rebased"]);
+    git(&s.h.repo, &["push", "origin", "HEAD:main"]);
     let next = git(&s.h.repo, &["rev-parse", "HEAD"]).trim().to_string();
     s.github.set_head(DEP_PR, &next);
     s.github.pr_comments.lock().unwrap().push(decision(&next));
