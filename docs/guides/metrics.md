@@ -533,6 +533,20 @@ Dashboard "Conductor": panel "Pull request CI results (per hour)".
 
 Dashboard "Conductor": panels "Review feedback to the author (per hour)" and "Review label calls on the author app (per hour)".
 
+## conductor architect jobs
+
+Jobs that write a Linear ticket for a Dependabot pull request (NEX-386,
+conductor chart README, "Architect tickets").
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `conductor_architect_jobs_total` | `kind` = `dependabot-ci-failed`, `dependabot-major`; `outcome` | `created`: a new ticket. `commented`: a comment on the open one. `failed`: the last attempt failed, or what was written is not as it should be. `rate_limited`: Claude's usage limit, the job waits. Registered at 0 at start. |
+| `conductor_architect_queue_depth` | none | Jobs queued or running. |
+| `conductor_architect_job_seconds` | none | Summary: one attempt, context, session and check. |
+
+Alert `ConductorArchitectFailing`: a job ended `failed` in the last hour.
+Dashboard "Conductor", row "Architect".
+
 ## Cluster pieces
 
 | Piece | Where |

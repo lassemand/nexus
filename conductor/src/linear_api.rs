@@ -135,9 +135,9 @@ impl std::fmt::Debug for LinearGraphql {
 }
 
 #[derive(Deserialize)]
-struct Envelope<T> {
-    data: Option<T>,
-    errors: Option<Vec<Value>>,
+pub(crate) struct Envelope<T> {
+    pub(crate) data: Option<T>,
+    pub(crate) errors: Option<Vec<Value>>,
 }
 
 #[derive(Deserialize)]
@@ -230,7 +230,7 @@ impl LinearGraphql {
     }
 
     /// Posts one GraphQL request and returns the parsed envelope.
-    async fn post<T: for<'de> Deserialize<'de>>(
+    pub(crate) async fn post<T: for<'de> Deserialize<'de>>(
         &self,
         query: &str,
         variables: Value,

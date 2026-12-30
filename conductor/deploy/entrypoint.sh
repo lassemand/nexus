@@ -623,7 +623,14 @@ configure_review_identity() {
   local agent_src="${CONDUCTOR_AGENT_DIR:-/etc/conductor/agents}/reviewer.md"
 
   mkdir -p "$root" "$dir" "$rhome" "${root}/cargo" "${root}/target"
-  chmod 0755 "$root" "$dir"
+  chmod 0755 "$dir"
+  # Closed to everyone but the agent and the reviewer once the init container
+  # has given it the reviewer's group.
+  if [[ "$(stat -c %g "$root")" == "$REVIEW_UID" ]]; then
+    chmod 0750 "$root"
+  else
+    chmod 0755 "$root"
+  fi
   chmod 0777 "$rhome" "${root}/cargo" "${root}/target"
   rm -f "${dir}/ready" "${dir}/bot-login" "${dir}/not-ready" \
         "${dir}/private-key.pem" "${dir}/app.env" "${dir}/token"

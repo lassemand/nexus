@@ -1,13 +1,16 @@
 $schema: '../.moon/cache/schemas/project.json'
 
 # conductor/deploy is its own project (shell scripts). The Rust tests read
-# deploy/reviewer-settings.json and run the wrappers in deploy/review-bin/.
+# deploy/reviewer-settings.json and architect-settings.json and run the wrappers
+# in deploy/review-bin/.
 tasks:
   lint:
     inputs:
       - '!deploy/**/*'
+      - 'deploy/architect-settings.json'
   test:
     inputs:
       - '!deploy/*'
       - 'deploy/reviewer-settings.json'
+      - 'deploy/architect-settings.json'
       - '/infra/agents/reviewer.md'

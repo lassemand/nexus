@@ -11,6 +11,7 @@
 //! of those sessions.
 
 pub mod agents;
+pub mod architect;
 pub mod cache_sweep;
 pub mod closing;
 pub mod credential;
@@ -87,6 +88,14 @@ pub enum InboundEvent {
         repo: String,
         pr_number: u64,
         head_sha: String,
+        delivery_id: Option<String>,
+    },
+    /// A pull request Dependabot opened was merged or closed: its open
+    /// architect ticket is told.
+    DependabotPrClosed {
+        repo: String,
+        pr_number: u64,
+        merged: bool,
         delivery_id: Option<String>,
     },
     /// Every check on a pull request's head finished and at least one failed.
@@ -249,6 +258,14 @@ impl EventSink for LogSink {
                 delivery_id,
             } => {
                 tracing::info!(%repo, pr_number, %head_sha, delivery_id = ?delivery_id, "github pull request ready for review");
+            }
+            InboundEvent::DependabotPrClosed {
+                repo,
+                pr_number,
+                merged,
+                delivery_id,
+            } => {
+                tracing::info!(%repo, pr_number, merged, delivery_id = ?delivery_id, "dependabot pull request closed");
             }
             InboundEvent::PrChecksFailed {
                 repo, pr_number, ..

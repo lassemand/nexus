@@ -10,6 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{git, linear_event, Harness};
+use conductor::architect::github::{ArchitectGithub, ChangedFile, CommitInfo, PullDetail, Step};
+use conductor::architect::linear::{ArchitectLinear, Setup as TicketSetup, Ticket};
+use conductor::architect::session::{ArchitectSession, Outcome};
+use conductor::architect::{Architect, ArchitectConfig};
 use conductor::dispatcher::{ensure_review_checkout, remove_review_checkout};
 use conductor::github::ReviewCommand;
 use conductor::github_api::GithubApiError;
@@ -3185,4 +3189,192 @@ async fn labels_fall_back_to_the_author_app_while_the_identity_is_not_ready(pool
         vec![(316, "needs-human".to_string())]
     );
     assert!(annette.removed.lock().unwrap().is_empty());
+}
+
+/// The architect's side of GitHub and Linear for pull request #316, with a
+/// session that must not start: only the queue is under test here.
+struct ArchitectFakes {
+    commented: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl ArchitectGithub for ArchitectFakes {
+    async fn pull(&self, _: &str, _: u64) -> Result<PullDetail, GithubApiError> {
+        Err(GithubApiError::Status(404))
+    }
+    async fn commits(&self, _: &str, _: u64) -> Result<Vec<CommitInfo>, GithubApiError> {
+        Ok(vec![])
+    }
+    async fn files(&self, _: &str, _: u64) -> Result<Vec<ChangedFile>, GithubApiError> {
+        Ok(vec![])
+    }
+    async fn checks(&self, _: &str, _: &str) -> Result<Vec<CheckRun>, GithubApiError> {
+        Ok(vec![])
+    }
+    async fn job_steps(&self, _: &str, _: u64) -> Result<Vec<Step>, GithubApiError> {
+        Ok(vec![])
+    }
+    async fn job_log(&self, _: &str, _: u64) -> Result<String, GithubApiError> {
+        Err(GithubApiError::Status(404))
+    }
+}
+
+#[async_trait::async_trait]
+impl ArchitectLinear for ArchitectFakes {
+    async fn tickets(&self, _: &str) -> Result<Vec<Ticket>, LinearApiError> {
+        Ok(vec![Ticket {
+            id: "ticket".into(),
+            identifier: "NEX-9".into(),
+            url: String::new(),
+            created_at: chrono::Utc::now(),
+            state_type: "backlog".into(),
+            state_name: "Backlog".into(),
+            assignee_id: None,
+            label_ids: vec![],
+        }])
+    }
+    async fn setup(&self, _: &[&str]) -> Result<TicketSetup, LinearApiError> {
+        Err(LinearApiError::Status(503))
+    }
+    async fn update(&self, _: &str, _: serde_json::Value) -> Result<(), LinearApiError> {
+        Err(LinearApiError::Status(503))
+    }
+    async fn comment(&self, _: &str, body: &str) -> Result<(), LinearApiError> {
+        self.commented.lock().unwrap().push(body.into());
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ArchitectSession for ArchitectFakes {
+    async fn ready(&self) -> Result<(), String> {
+        Err("no session in this test".into())
+    }
+    async fn run(&self, _: &str) -> std::io::Result<Outcome> {
+        Err(std::io::Error::other("no session in this test"))
+    }
+}
+
+/// Starts conductor with an architect whose queue is not run, and #316 as a
+/// pull request by Dependabot.
+fn start_with_architect(
+    s: &Setup,
+) -> (
+    Arc<conductor::dispatcher::Dispatcher>,
+    conductor::dispatcher::DispatchSink,
+    Arc<ArchitectFakes>,
+) {
+    {
+        let mut prs = s.github.prs.lock().unwrap();
+        let pr = prs.get_mut(&316).unwrap();
+        pr.author = "dependabot[bot]".into();
+        pr.head_ref = DEPENDABOT_BRANCH.into();
+    }
+    let fakes = Arc::new(ArchitectFakes {
+        commented: Mutex::default(),
+    });
+    let architect = Architect::new(
+        ArchitectConfig {
+            repo: REPO.into(),
+            repo_root: s.h.repo.clone(),
+            jobs_dir: s.h.repo.join("jobs"),
+            max_sessions: 1,
+            search_wait: Duration::from_millis(1),
+        },
+        s.h.pool.clone(),
+        fakes.clone(),
+        fakes.clone(),
+        fakes.clone(),
+        Arc::default(),
+    );
+    let (d, sink) = s.h.start_with_deps(conductor::review::ReviewDeps {
+        config: s.h.config.review.clone(),
+        linear: s.linear.clone(),
+        github: s.github.clone(),
+        reviewer_labels: None,
+        threads: None,
+        notices: Some(s.linear.clone()),
+        architect: Some(Arc::new(architect)),
+    });
+    (d, sink, fakes)
+}
+
+const DEPENDABOT_BRANCH: &str = "dependabot/cargo/a-2.0.0";
+
+async fn architect_jobs(s: &Setup) -> Vec<conductor::architect::store::Job> {
+    conductor::architect::store::list(&s.h.pool, 100)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_red_dependabot_pr_queues_one_architect_job_and_is_never_unowned(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.github.set_ci(Ci::Failed);
+    let (_d, sink, _) = start_with_architect(&s);
+
+    sink.submit(pr_checks_done("c1", &s.sha, &[316]));
+    assert!(wait_until_async(|| async { !architect_jobs(&s).await.is_empty() }).await);
+    sink.submit(pr_checks_done("c2", &s.sha, &[316]));
+    settle().await;
+    let jobs = architect_jobs(&s).await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].subject, s.sha);
+    assert_eq!(unowned_row(&s).await, None);
+    assert_eq!(head_action(&s, &s.sha).await, None);
+
+    let next = "b".repeat(40);
+    s.github.set_head(316, &next);
+    sink.submit(pr_checks_done("c3", &next, &[316]));
+    assert!(wait_until_async(|| async { architect_jobs(&s).await.len() == 2 }).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_poll_covers_dependabot_prs_too(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.repo = Some(REPO.into());
+    let s = setup(h);
+    s.github.set_ci(Ci::Failed);
+    let _running = start_with_architect(&s);
+    assert!(wait_until_async(|| async { architect_jobs(&s).await.len() == 1 }).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_dependabot_pr_a_set_works_on_wakes_that_set(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let (_d, sink, _) = start_with_architect(&s);
+    let mut txn = s.h.registry.begin().await.unwrap();
+    txn.session_for_dispatch(&agent_set()).await.unwrap();
+    txn.record_branch(&agent_set(), DEPENDABOT_BRANCH)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    s.linear.attached.lock().unwrap().insert(
+        format!("https://github.com/{REPO}/pull/316"),
+        "NEX-1".into(),
+    );
+    entered_state(&s, &sink, "In Progress", "e1").await;
+    s.github.set_ci(Ci::Failed);
+
+    sink.submit(pr_checks_done("c1", &s.sha, &[316]));
+    assert!(wait_until(|| agent_prompts(&s.h, "pr_checks_failed").len() == 1).await);
+    assert!(architect_jobs(&s).await.is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_closed_dependabot_pr_is_told_on_its_ticket_once(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let (_d, sink, fakes) = start_with_architect(&s);
+    for _ in 0..2 {
+        sink.submit(InboundEvent::DependabotPrClosed {
+            repo: REPO.into(),
+            pr_number: 316,
+            merged: true,
+            delivery_id: Some("x1".into()),
+        });
+    }
+    let commented = || fakes.commented.lock().unwrap().clone();
+    assert!(wait_until(|| !commented().is_empty()).await);
+    settle().await;
+    assert_eq!(commented(), ["PR #316 merged"]);
 }

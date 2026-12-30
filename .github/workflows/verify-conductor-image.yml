@@ -96,7 +96,8 @@ jobs:
           }
           init_data
           init_data
-          [[ "$(stat -c '%u:%a' "$data/review")" == "1000:755" ]]
+          [[ "$(stat -c '%u:%g:%a' "$data/review")" == "1000:1001:750" ]]
+          [[ "$(stat -c '%u:%a' "$data/architect/home")" == "1002:700" ]]
           [[ "$(stat -c '%u:%a' "$data/review/checkouts")" == "1001:755" ]]
           sudo rm -rf "$data/review"
           sudo install -d -o 1000 -g 1000 -m 0755 "$data/review"

@@ -150,6 +150,7 @@ pub fn group_key_for(event: &InboundEvent) -> GroupKey {
         | InboundEvent::GithubChecksCompleted { .. }
         | InboundEvent::GithubPrPushed { .. }
         | InboundEvent::GithubPrReady { .. }
+        | InboundEvent::DependabotPrClosed { .. }
         | InboundEvent::PrChecksFailed { .. }
         | InboundEvent::PrChecksPassed { .. }
         | InboundEvent::ReviewFeedback { .. }
@@ -1635,6 +1636,7 @@ impl RegistryTxn<'_> {
                     | InboundEvent::GithubChecksCompleted { .. }
                     | InboundEvent::GithubPrPushed { .. }
                     | InboundEvent::GithubPrReady { .. }
+                    | InboundEvent::DependabotPrClosed { .. }
                     | InboundEvent::PrChecksFailed { .. }
                     | InboundEvent::PrChecksPassed { .. }
                     | InboundEvent::ReviewFeedback { .. }

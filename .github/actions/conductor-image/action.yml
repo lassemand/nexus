@@ -102,13 +102,13 @@ runs:
           done
           echo "clippy and rustfmt present for the stable toolchain"
         '
-        run gh --version | head -1
+        run gh --version | sed -n 1p
         run protoc --version
         run git --version
 
         echo "--- conductor itself ---"
-        run conductor --help | head -5
-        run conductor sessions --help | head -5
+        run conductor --help | sed -n 1,5p
+        run conductor sessions --help | sed -n 1,5p
 
         echo "--- cargo registry must be writable by uid 1000, or every agent build fails ---"
         run bash -lc 'test -w "$CARGO_HOME" || { echo "CARGO_HOME not writable"; exit 1; }'
@@ -134,7 +134,8 @@ runs:
         }
         init_data
         init_data
-        [[ "$(stat -c '%u:%a' "$data/review")" == "1000:755" ]]
+        [[ "$(stat -c '%u:%g:%a' "$data/review")" == "1000:1001:750" ]]
+        [[ "$(stat -c '%u:%a' "$data/architect/home")" == "1002:700" ]]
         [[ "$(stat -c '%u:%a' "$data/review/checkouts")" == "1001:755" ]]
         sudo rm -rf "$data/review"
         sudo install -d -o 1000 -g 1000 -m 0755 "$data/review"

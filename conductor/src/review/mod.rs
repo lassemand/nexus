@@ -452,6 +452,8 @@ pub struct ReviewDeps {
     /// Posts conductor's own notices (an unowned pull request) as
     /// `LINEAR_API_KEY`, never the reviewer; `None` posts none.
     pub notices: Option<Arc<dyn ReviewLinear>>,
+    /// Files tickets for Dependabot pull requests; `None` files none.
+    pub architect: Option<Arc<crate::architect::Architect>>,
 }
 
 /// Why a review-flow label call must use the author app: `None` when the
@@ -867,6 +869,7 @@ pub struct Reviews {
     reviewer_labels: Option<ReviewerLabels>,
     threads: Option<Arc<dyn threads::ThreadsApi>>,
     notices: Option<Arc<dyn ReviewLinear>>,
+    architect: Option<Arc<crate::architect::Architect>>,
     registry: Registry,
     runtime: Arc<dyn SessionRuntime>,
     repo_root: PathBuf,
@@ -903,6 +906,7 @@ impl Reviews {
             reviewer_labels: deps.reviewer_labels,
             threads: deps.threads,
             notices: deps.notices,
+            architect: deps.architect,
             registry,
             runtime,
             repo_root,
@@ -950,6 +954,19 @@ impl Reviews {
             } => {
                 self.on_pr_ready(&repo, pr_number, &head_sha, delivery_id)
                     .await
+            }
+            InboundEvent::DependabotPrClosed {
+                repo,
+                pr_number,
+                merged,
+                delivery_id,
+            } => {
+                let Some(architect) = &self.architect else {
+                    return;
+                };
+                if self.first_delivery(delivery_id.as_deref()).await {
+                    architect.on_closed(&repo, pr_number, merged).await;
+                }
             }
             InboundEvent::GithubPrPushed {
                 repo,

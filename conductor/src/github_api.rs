@@ -242,11 +242,22 @@ impl GithubRest {
         })
     }
 
-    async fn send(
+    pub(crate) async fn send(
         &self,
         method: reqwest::Method,
         path: &str,
         body: Option<serde_json::Value>,
+    ) -> Result<reqwest::Response, GithubApiError> {
+        self.send_within(method, path, body, None).await
+    }
+
+    /// As [`GithubRest::send`], with a timeout for this request alone.
+    pub(crate) async fn send_within(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+        timeout: Option<Duration>,
     ) -> Result<reqwest::Response, GithubApiError> {
         let token = self.token.get().await?;
         let mut request = self
@@ -257,13 +268,16 @@ impl GithubRest {
         if let Some(body) = body {
             request = request.json(&body);
         }
+        if let Some(timeout) = timeout {
+            request = request.timeout(timeout);
+        }
         request.send().await.map_err(|e| {
             metrics::counter!("conductor_github_api_errors_total").increment(1);
             GithubApiError::Network(e.without_url().to_string())
         })
     }
 
-    fn check(response: &reqwest::Response, allow: &[u16]) -> Result<(), GithubApiError> {
+    pub(crate) fn check(response: &reqwest::Response, allow: &[u16]) -> Result<(), GithubApiError> {
         let status = response.status().as_u16();
         if response.status().is_success() || allow.contains(&status) {
             return Ok(());

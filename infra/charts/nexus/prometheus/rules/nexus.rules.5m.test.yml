@@ -456,6 +456,32 @@ tests:
         alertname: AnalystQuoteFallbackUsed
         exp_alerts: []
 
+  # ── ConductorArchitectFailing: a failed architect job in the last hour ──
+  - name: ConductorArchitectFailing fires for a failed job and only then
+    input_series:
+      - series: 'conductor_architect_jobs_total{job="conductor",kind="dependabot-major",outcome="failed"}'
+        values: '0x12 1x24'
+      - series: 'conductor_architect_jobs_total{job="conductor",kind="dependabot-major",outcome="created"}'
+        values: '0x2 1x34'
+    alert_rule_test:
+      - eval_time: 55m
+        alertname: ConductorArchitectFailing
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: ConductorArchitectFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: conductor
+              kind: dependabot-major
+              outcome: failed
+            exp_annotations:
+              summary: "Conductor could not file the ticket for a dependabot-major job"
+              description: "An architect job failed after its last attempt: no ticket was filed, or what was written is not as it should be. See `scripts/conductor architect list` for the pull request and the reason, and the \"Architect\" row on the Conductor dashboard."
+      - eval_time: 2h30m
+        alertname: ConductorArchitectFailing
+        exp_alerts: []
+
   # ── ConductorCacheSweepStale: 3 days without a success, for 5m ──────────
   # The CronJob and the last success are at t=0. The tests start at 69h
   # (start_timestamp), when nothing has changed since t=0, so only the hours

@@ -333,6 +333,13 @@ way**: they edit `.github/workflows/`, which GitHub should refuse from an App to
 without `workflows: write`. Merge them by hand, or give that permission to both the
 App and the token the workflow mints.
 
+**Tickets (NEX-386).** For a Dependabot pull request that does not merge itself
+because a check failed, or because it holds a major update and is green, conductor
+files one Linear ticket in Backlog and comments on it as the pull request changes
+(conductor chart README, "Architect tickets"). It files none for the other reasons
+a pull request can stay open: a commit by someone else, `no-automerge` on a minor
+or patch update, or a merge GitHub refused. Look for those in the pull request list.
+
 The merge is an ordinary push to `main`: CI runs there, and then
 the images it touches are released.
 

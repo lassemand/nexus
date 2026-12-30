@@ -1,0 +1,36 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "allow": [
+      "Read",
+      "Grep",
+      "Glob",
+      "mcp__linear__SearchEntities",
+      "mcp__linear__RetrieveEntities",
+      "mcp__linear__DescribeEntityTypes",
+      "mcp__linear__ListIssues",
+      "mcp__linear__QueryIssueActivity",
+      "mcp__linear__CreateIssue",
+      "mcp__linear__PostComment"
+    ],
+    "deny": ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Task", "Agent"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "timeout": 30, "command": "/usr/local/bin/conductor architect guard || exit 2" }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "mcp__linear__.*",
+        "hooks": [
+          { "type": "command", "timeout": 30, "command": "/usr/local/bin/conductor architect guard || exit 2" }
+        ]
+      }
+    ]
+  }
+}

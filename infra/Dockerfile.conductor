@@ -164,6 +164,13 @@ RUN groupadd --gid 1001 reviewer \
     && useradd --uid 1001 --gid 1001 --no-create-home --home-dir /data/review/home \
        --shell /usr/sbin/nologin reviewer
 
+# uid/gid 1002, the architect (NEX-386): the one-shot sessions that write
+# Linear tickets from failure logs. Its home is /data/architect/home, made by
+# the chart's init container.
+RUN groupadd --gid 1002 architect \
+    && useradd --uid 1002 --gid 1002 --no-create-home --home-dir /data/architect/home \
+       --shell /usr/sbin/nologin architect
+
 # The rust image keeps its toolchain and registry under /usr/local, root-owned.
 # `cargo build` as uid 1000 writes to CARGO_HOME, so this has to be writable by
 # the agent — otherwise every agent build fails on a read-only registry. Done
@@ -232,6 +239,22 @@ RUN set -eux; \
     chmod 0750 /usr/local/libexec/conductor-review-switch; \
     setcap cap_setuid,cap_setgid+ep /usr/local/libexec/conductor-review-switch; \
     getcap /usr/local/libexec/conductor-review-switch | grep -Eq 'cap_setgid,cap_setuid(=|\+)ep'
+
+# The architect's session (NEX-386): its own uid switch, the same way, which
+# can only become uid/gid 1002; the session script; and the root-owned settings
+# and MCP config it runs Claude Code with.
+COPY conductor/deploy/architect-session.sh /usr/local/bin/conductor-architect-session
+COPY conductor/deploy/architect-settings.json conductor/deploy/architect-mcp.json /usr/local/share/conductor/
+COPY conductor/deploy/architect-switch.c /tmp/architect-switch.c
+RUN set -eux; \
+    chmod 0755 /usr/local/bin/conductor-architect-session; \
+    chmod 0644 /usr/local/share/conductor/architect-settings.json /usr/local/share/conductor/architect-mcp.json; \
+    gcc -O2 -Wall -Wextra -Werror -o /usr/local/libexec/conductor-architect-switch /tmp/architect-switch.c; \
+    rm /tmp/architect-switch.c; \
+    chown root:agent /usr/local/libexec/conductor-architect-switch; \
+    chmod 0750 /usr/local/libexec/conductor-architect-switch; \
+    setcap cap_setuid,cap_setgid+ep /usr/local/libexec/conductor-architect-switch; \
+    getcap /usr/local/libexec/conductor-architect-switch | grep -Eq 'cap_setgid,cap_setuid(=|\+)ep'
 
 # The version is fixed by the image, so the CLI must not replace itself.
 ENV DISABLE_AUTOUPDATER=1

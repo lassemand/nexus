@@ -897,6 +897,9 @@ fn summarise(queued: &QueuedEvent) -> String {
         InboundEvent::GithubPrReady {
             repo, pr_number, ..
         } => format!("{received}  github ready for review {repo}#{pr_number}"),
+        InboundEvent::DependabotPrClosed {
+            repo, pr_number, ..
+        } => format!("{received}  dependabot pull request closed {repo}#{pr_number}"),
         InboundEvent::PrChecksFailed {
             repo, pr_number, ..
         } => format!("{received}  checks failed {repo}#{pr_number}"),
