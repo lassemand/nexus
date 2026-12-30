@@ -2,6 +2,9 @@ image:
   repository: "lmapwns/nexus"
   tag: "0.43.20"
 replicaCount: 1
+# Hosts (comma-separated, `host` or `host:port`) a request's Host and Origin may name; any other gets 403.
+# 192.168.139.16 is the Service's MetalLB address, which can change when the VM restarts.
+mcpAllowedHosts: "localhost,127.0.0.1,insight.insight.svc.cluster.local,192.168.139.16"
 service:
   enabled: true
   type: LoadBalancer
