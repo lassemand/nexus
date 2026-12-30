@@ -954,11 +954,14 @@ without using an attempt and pauses the queue.
 one failed. Metrics are in `docs/guides/metrics.md`; dashboard "Conductor", row
 "Architect".
 
-**Settings.** Off by default.
+**Settings.** Always on. It needs reviews on (they watch the pull requests),
+`LINEAR_API_KEY`, the GitHub App and `CLAUDE_CODE_OAUTH_TOKEN` or
+`ANTHROPIC_API_KEY` (no credentials-file mode). Without one of the first three
+conductor logs an error at start and files nothing; without a model credential
+each job fails.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CONDUCTOR_ARCHITECT_ENABLED` | `false` | Turns the jobs on. Needs reviews on (they watch the pull requests), `LINEAR_API_KEY`, the GitHub App and `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` (no credentials-file mode). |
 | `CONDUCTOR_MAX_ARCHITECT_SESSIONS` | `1` | Sessions at once, apart from every other limit. |
 | `CONDUCTOR_ARCHITECT_TIMEOUT` | `20m` | Longest session. |
 | `CONDUCTOR_ARCHITECT_MODEL` | `opus` | Model; turns are capped at 30. |

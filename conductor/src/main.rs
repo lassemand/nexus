@@ -459,7 +459,7 @@ fn review_deps(
     }))
 }
 
-/// Builds the architect jobs, or `None` when they are off or cannot work.
+/// Builds the architect jobs, or `None` when they cannot work here.
 /// They hang on the pull request checks reviews read, so they need reviews on.
 fn build_architect(
     args: ArchitectArgs,
@@ -468,10 +468,6 @@ fn build_architect(
     pool: sqlx::PgPool,
     shutting_down: Arc<AtomicBool>,
 ) -> Result<Option<Arc<Architect>>, Box<dyn std::error::Error>> {
-    if !args.architect_enabled {
-        tracing::info!("CONDUCTOR_ARCHITECT_ENABLED is false; no architect tickets");
-        return Ok(None);
-    }
     let api_key = std::env::var("LINEAR_API_KEY")
         .ok()
         .filter(|k| !k.is_empty());

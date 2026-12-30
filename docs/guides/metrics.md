@@ -536,8 +536,7 @@ Dashboard "Conductor": panels "Review feedback to the author (per hour)" and "Re
 ## conductor architect jobs
 
 Jobs that write a Linear ticket for a Dependabot pull request (NEX-386,
-conductor chart README, "Architect tickets"). Present only with
-`CONDUCTOR_ARCHITECT_ENABLED=true`.
+conductor chart README, "Architect tickets").
 
 | Metric | Labels | Meaning |
 |---|---|---|

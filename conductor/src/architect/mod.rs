@@ -108,10 +108,6 @@ impl Kind {
 /// Command line and environment of the architect jobs.
 #[derive(Debug, Clone, clap::Args)]
 pub struct ArchitectArgs {
-    /// Files Linear tickets for Dependabot pull requests. Off by default.
-    #[arg(long, env = "CONDUCTOR_ARCHITECT_ENABLED", default_value_t = false, action = clap::ArgAction::Set)]
-    pub architect_enabled: bool,
-
     /// Concurrent architect sessions, counted apart from every other limit.
     #[arg(long, env = "CONDUCTOR_MAX_ARCHITECT_SESSIONS", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
     pub max_architect_sessions: u16,
