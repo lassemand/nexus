@@ -189,6 +189,7 @@ The PR's draft / ready flag is how you tell conductor where you are. Conductor r
 
 - **Ready** = finished. Conductor moves the issue to In Review when every check on the head is green. Only a red result wakes you, with `pr_checks_failed`.
 - **Draft** = not finished, and you need a CI result to go on (several runs, or checking a fix before the next step). Both outcomes wake you, with `pr_checks_passed` or `pr_checks_failed`. Nothing is moved.
+- **The issue is already In Review** (you pushed a new head after a comment or a review): the same wake-ups apply. Red, ready or draft, wakes you and conductor moves the issue to **In Progress**; push the fix and leave the PR ready, and green CI moves it back to In Review. A green draft wakes you and moves nothing. A green ready head does nothing: the issue is already in review.
 - When the work is finished, mark the PR ready.
 - How: GitHub MCP `create_pull_request` with `draft: true`, and `update_pull_request` with `draft: false` or `true`. Never through `gh`, which has no login in the pod.
 - End the turn after pushing. Never wait in the session for CI, and never say "when CI is green I'll …": nothing would wake you except these events.
@@ -199,7 +200,7 @@ The PR's draft / ready flag is how you tell conductor where you are. Conductor r
 
 Conductor queues these channel events for the set that owns the branch, once per head commit. Both carry `repo`, `pr_number`, `head_ref`, `head_sha` and `issue`; `pr_checks_failed` also carries `failed_runs`, each with the run's `name` and `html_url`.
 
-- **`pr_checks_failed`** (see "When CI fails"): open the failed runs' links, fix the failure on the existing branch, push. No state change.
+- **`pr_checks_failed`** (see "When CI fails"): open the failed runs' links, fix the failure on the existing branch, push. No state change by you, also when the issue was In Review: conductor has already moved it to In Progress.
 - **`pr_checks_passed`** (draft PRs only): continue the work you were waiting on. If the work is now finished, mark the PR ready with `update_pull_request` (`draft: false`). Otherwise push the next step and end the turn.
 
 ---
@@ -215,6 +216,8 @@ A failure arrives as a `pr_checks_failed` event, with the failed runs and their 
 A Todo dispatch with a comment starting `CI failed; moved back to Todo` still happens when a person moved the issue into In Review by hand while CI was red. Handle it the same way: move the issue to **In Progress**, fix the failure on the existing branch, push.
 
 A task moved to **In Progress** with `CI not finished on …` needs no action: conductor moves it to In Review itself when CI turns green.
+
+A comment `CI failed on <repo> PR <n> at <sha>; moved back to In Progress until it passes.` belongs to the `pr_checks_failed` event you get for the same head. It is not a review send-back; handle the event only.
 
 ---
 

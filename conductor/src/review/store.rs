@@ -536,9 +536,9 @@ pub async fn clear_unowned(pool: &PgPool, repo: &str, pr_number: u64) -> Result<
 }
 
 /// Changes a head's recorded action to `to` unless it is already `to`.
-/// Returns whether a row changed.
-pub async fn retarget_head(
-    pool: &PgPool,
+/// Returns whether a row changed. Takes a pool or a transaction's connection.
+pub async fn retarget_head<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
     repo: &str,
     pr_number: u64,
     head_sha: &str,
@@ -554,7 +554,7 @@ pub async fn retarget_head(
     .bind(head_sha.to_ascii_lowercase())
     .bind(to)
     .bind(now)
-    .execute(pool)
+    .execute(executor)
     .await?
     .rows_affected()
         > 0)

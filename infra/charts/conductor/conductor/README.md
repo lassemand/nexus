@@ -441,6 +441,7 @@ Who changes an issue's state:
 | Todo / In Progress -> In Review | **Conductor** | The PR is ready for review and its head is green. |
 | In Review -> Todo | Conductor | A review send-back. |
 | In Review -> Todo / In Progress | Conductor | The CI gate bounces a move into In Review that a human made by hand on a red or pending PR. |
+| In Review -> In Progress | Conductor | A new head of its PR went red (NEX-397). Not a send-back. |
 | In Review -> Done | Merge (human) | Unchanged. |
 | Any -> Canceled, any move by hand | Human | A hand move into In Review still goes through the CI gate. |
 
@@ -490,7 +491,23 @@ gets an owner costs few Linear reads.
 - **Draft PR, green:** the owning set is queued one `pr_checks_passed`; nothing
   is moved.
 - **Red, ready or draft:** the owning set is queued one `pr_checks_failed`; the
-  state is left alone.
+  state is left alone, unless the issue is in In Review (next point).
+- **Issue in In Review (NEX-397):** only a head whose latest check run completed
+  after the issue entered In Review counts (`issue_state_entered`, as for
+  promotable below); an older head belongs to the CI gate and is `ignored`.
+  - Red, ready or draft: conductor moves the issue to In Progress, queues one
+    `pr_checks_failed` and comments `CI failed on <repo> PR <n> at <short sha>;
+    moved back to In Progress until it passes.` with the failed runs and their
+    links. The move comes first: if Linear refuses it, nothing is queued or
+    recorded (`linear_error`) and the next poll tries again; if queuing fails
+    after the move, the next poll wakes the set (an earlier `ignored` record of
+    the head is deleted before the move, so it cannot block this). It is not a
+    send-back and counts towards no limit. A review queued or running is
+    discarded because the issue left review; a review already posted still
+    reaches the author as `review_feedback`. The fixed head is then promoted
+    like any other, which starts a new review.
+  - Green draft: one `pr_checks_passed`; nothing is moved.
+  - Green and ready: `ignored`. A new head is not reviewed again by itself.
 - **Draft -> ready** (`pull_request` `ready_for_review`): a new chance to
   promote that head. Green and promotable promotes at once; otherwise it
   promotes when CI turns green. It never wakes a set a second time.
@@ -514,17 +531,23 @@ gets an owner costs few Linear reads.
   never a second wake-up. A head that is no longer the PR's head is ignored.
 - **Poll:** every `review.ci.pollInterval`, next to the watch poll, for the
   open pull requests of `CONDUCTOR_REVIEW_REPO` whose head has no recorded
-  action, or is not a draft and is recorded `woken_passed` or `woken_failed`;
+  action, or is recorded `ignored`, or is not a draft and is recorded
+  `woken_passed` or `woken_failed`;
   an unowned pull request is included, so its owner lookup is retried. Such a recorded head is re-read every interval until it is
   promoted, retargeted `not_promotable` (sent back, or green before the issue
-  entered its state) or `ignored` (issue in In Review, Done or Canceled), or
+  entered its state, or issue in In Review, Done or Canceled), or
   replaced by a new head; a red one costs one check-runs read per interval and
   no Linear read. Calls are bounded: one list call per hundred open pull
   requests, one check-runs read per such pull request, and Linear reads only
   after its checks have finished (for an unowned pull request, every interval
   until it has an owner). A webhook for a
-  head recorded `promoted`, `ignored` or `not_promotable` costs no GitHub call;
-  for one recorded `woken_*` it reads the pull request and its check runs.
+  head recorded `promoted` costs no GitHub call; for any other recorded head it
+  reads the pull request and its check runs.
+- **A head recorded `ignored`** woke nobody, so it stays open: once it is red, or
+  green on a draft, with checks newer than the issue's entry into In Review, it
+  is acted on as above (a late check that fails, or a head recorded before
+  NEX-397). Until then it costs one check-runs read per interval, plus the
+  Linear reads unless it is ready and green.
 - **Events** queued for the set, in `<channel source="webhook" event="...">`:
   `pr_checks_failed` and `pr_checks_passed`, with `repo`, `pr_number`,
   `head_ref`, `head_sha` and `issue`; `pr_checks_failed` also carries
@@ -535,7 +558,10 @@ gets an owner costs few Linear reads.
 - Metrics `conductor_pr_checks_total{outcome}` (`promoted`, `woken_failed`,
   `woken_passed`, `not_promotable`, `gate_watching`, `duplicate`, `stale`,
   `no_owner`, `github_error`, plus `ignored` and `linear_error`); panel "Pull
-  request CI results (per hour)" on the Conductor dashboard.
+  request CI results (per hour)" on the Conductor dashboard. The wake-ups for an
+  issue in In Review are also counted in
+  `conductor_pr_checks_in_review_total{outcome}` (`woken_failed`,
+  `woken_passed`); panel "CI wake-ups while In Review (per hour)".
 
 ### Tokens and the private key
 

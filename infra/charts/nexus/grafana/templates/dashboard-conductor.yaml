@@ -1036,7 +1036,7 @@ data:
           "gridPos": {
             "x": 6,
             "y": 65,
-            "w": 18,
+            "w": 9,
             "h": 7
           },
           "datasource": {
@@ -1068,6 +1068,46 @@ data:
             }
           ],
           "description": "What conductor did when every check on a pull request head finished: promoted = ready PR green, issue moved to In Review; woken_failed / woken_passed = the owning set was woken; not_promotable = green but sent back or green before the issue entered its state; the rest were ignored (see the conductor README, Pull request CI results)."
+        },
+        {
+          "id": 41,
+          "type": "timeseries",
+          "title": "CI wake-ups while In Review (per hour)",
+          "gridPos": {
+            "x": 15,
+            "y": 65,
+            "w": 9,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (outcome) (increase(conductor_pr_checks_in_review_total{job=\"conductor\"}[1h]))",
+              "legendFormat": "{{ "{{" }}outcome{{ "}}" }}"
+            }
+          ],
+          "description": "Wake-ups for a new head of a pull request whose issue was in In Review: woken_failed = red, the issue was moved to In Progress; woken_passed = a green draft, nothing moved. Also counted in the panel to the left."
         },
         {
           "id": 26,
