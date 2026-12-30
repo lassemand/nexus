@@ -4224,3 +4224,56 @@ async fn the_set_is_kept_until_the_verdict_is_handled(pool: PgPool) {
     let rows = dependency_reviews_done(&s.h, 1).await;
     assert_eq!(rows[0].outcome.as_deref(), Some("changes_requested"));
 }
+
+/// Runs a review to `verdict` while Postgres refuses to close its row, and
+/// lets the write through after a few attempts.
+async fn end_while_the_row_cannot_be_closed(s: &Setup, verdict: &str) -> DependencyReview {
+    for sql in [
+        "CREATE FUNCTION refuse_done() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'read-only'; END $$",
+        "CREATE TRIGGER refuse_done BEFORE UPDATE ON dependency_reviews \
+         FOR EACH ROW WHEN (NEW.state = 'done') EXECUTE FUNCTION refuse_done()",
+    ] {
+        sqlx::query(sql).execute(&s.h.pool).await.unwrap();
+    }
+    s.h.fake
+        .set_turn(50, Some(&dependency_verdict(verdict, &s.sha)));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(labelled(UPDATER, "d1"));
+    assert!(wait_until(|| !s.github.removed.lock().unwrap().is_empty()).await);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(dependency_rows(&s.h).await[0].state, "running");
+    let key = GroupKey::dependency_review(REPO, DEP_PR);
+    assert!(s.h.group(&key).await.is_some(), "the set must be kept");
+    sqlx::query("DROP TRIGGER refuse_done ON dependency_reviews")
+        .execute(&s.h.pool)
+        .await
+        .unwrap();
+    let row = dependency_reviews_done(&s.h, 1).await.remove(0);
+    assert_eq!(row.outcome.as_deref(), Some(verdict), "{row:?}");
+    assert_eq!(s.github.removed.lock().unwrap().len(), 1);
+    row
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_approval_that_cannot_be_recorded_yet_stays_an_approval(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    end_while_the_row_cannot_be_closed(&s, "approve").await;
+    assert!(s.github.added.lock().unwrap().is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn side_effects_are_not_repeated_while_the_row_cannot_be_closed(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.linear
+        .tickets
+        .lock()
+        .unwrap()
+        .push(ticket("t", "backlog"));
+    end_while_the_row_cannot_be_closed(&s, "changes_requested").await;
+    assert_eq!(
+        *s.github.added.lock().unwrap(),
+        vec![(DEP_PR, "needs-human".to_string())]
+    );
+    assert_eq!(s.linear.comments().len(), 1);
+}

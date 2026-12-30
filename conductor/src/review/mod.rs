@@ -66,7 +66,7 @@ const ISSUE_KEY_PREFIX: &str = "nex-";
 /// enters only with a review slot, before the review is failed.
 pub const STUCK_GRACE: Duration = Duration::from_secs(10 * 60);
 
-/// Longest pause between retries of a Linear write.
+/// Longest pause between retries of a Linear or database write.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// How often closing a review set is tried while its state keeps changing,

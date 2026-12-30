@@ -29,7 +29,7 @@ use sqlx::{types::Json, PgPool, Row};
 use super::ci_gate::Gate;
 use super::{
     InFlight, Outcome, PrComment, PrUnderReview, PullRequest, Reviews, TurnStatus, Verdict,
-    VerdictKind, HEAD_LOOKUP_ATTEMPTS, NEEDS_HUMAN_LABEL, VERDICT_FILE,
+    VerdictKind, HEAD_LOOKUP_ATTEMPTS, MAX_RETRY_DELAY, NEEDS_HUMAN_LABEL, VERDICT_FILE,
 };
 use crate::architect::dependabot::DEPENDABOT;
 use crate::architect::dependabot_key;
@@ -266,6 +266,22 @@ where
                 attempt += 1;
             }
         }
+    }
+}
+
+/// Repeats a database write until it succeeds, with a growing delay. The caller
+/// holds the pull request's claim meanwhile, so what it did before the write is
+/// not done again.
+async fn until_written<F, Fut>(what: &str, mut write: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), sqlx::Error>>,
+{
+    let mut delay = Duration::from_secs(1);
+    while let Err(e) = write().await {
+        tracing::error!(what, error = %e, retry_in_s = delay.as_secs(), "database write failed; retrying");
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(MAX_RETRY_DELAY);
     }
 }
 
@@ -631,15 +647,12 @@ impl Reviews {
                 .to_string_lossy()
                 .into_owned(),
         };
-        match self.queue_dependency_review(&key, request).await {
-            Ok(()) => {
-                tracing::info!(repo = %pr.repo, pr = pr.number, group = %slug, "dependency review queued");
-                self.wake.notify_one();
-            }
-            Err(e) => {
-                tracing::error!(repo = %pr.repo, pr = pr.number, error = %e, "cannot queue the dependency review")
-            }
-        }
+        until_written("queue the dependency review", || {
+            self.queue_dependency_review(&key, &request)
+        })
+        .await;
+        tracing::info!(repo = %pr.repo, pr = pr.number, group = %slug, "dependency review queued");
+        self.wake.notify_one();
     }
 
     /// Creates the review set and queues the prompt, atomically with the row's
@@ -647,7 +660,7 @@ impl Reviews {
     async fn queue_dependency_review(
         &self,
         key: &GroupKey,
-        request: DependencyReviewRequest,
+        request: &DependencyReviewRequest,
     ) -> Result<(), sqlx::Error> {
         let mut txn = self.registry.begin().await?;
         let started = sqlx::query(
@@ -667,6 +680,7 @@ impl Reviews {
         }
         txn.session_for_dispatch(key).await?;
         super::store::set_worktree_ref(txn.conn(), &key.slug(), &request.pr.head_sha).await?;
+        let request = request.clone();
         txn.enqueue(key, &InboundEvent::DependencyReviewRequested { request })
             .await?;
         txn.commit().await
@@ -729,8 +743,9 @@ impl Reviews {
         }
     }
 
-    /// Does the side effects of a review that is over, and closes its row. A
-    /// review that reached no verdict is never run again.
+    /// Does the side effects of a review that is over, and closes its row;
+    /// returns only once the row is closed. A review that reached no verdict is
+    /// never run again.
     async fn end_dependency_review(&self, pr: &PrUnderReview, result: Result<Verdict, String>) {
         let (outcome, reason) = match &result {
             Ok(verdict) => (verdict.verdict.as_str(), None),
@@ -755,9 +770,10 @@ impl Reviews {
                 .find(|entry| entry.number == pr.number)?
                 .review_id
         });
-        if let Err(e) = close_row(self.registry.pool(), pr, outcome, review_id, reason).await {
-            tracing::error!(error = %e, "cannot record the dependency review");
-        }
+        until_written("record the dependency review", || {
+            close_row(self.registry.pool(), pr, outcome, review_id, reason)
+        })
+        .await;
         count(outcome, 1);
     }
 
