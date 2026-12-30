@@ -483,11 +483,7 @@ fn build_architect(
         );
         return Ok(None);
     };
-    let url = std::env::var("CONDUCTOR_LINEAR_API_URL").ok();
-    let linear = LinearReviewApi::new(
-        LinearGraphql::new(api_key.clone(), url.clone())?,
-        LinearWriter::new(LinearIdentity::ApiKey(api_key), url)?,
-    );
+    let linear = LinearGraphql::new(api_key, std::env::var("CONDUCTOR_LINEAR_API_URL").ok())?;
     let session = SwitchSession {
         switch: args.architect_switch,
         uid: args.architect_uid,

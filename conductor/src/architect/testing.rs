@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::dependabot::DEPENDABOT;
-use super::github::ArchitectGithub;
-use super::linear::{ArchitectLinear, Setup};
-use super::prompt::Plan;
+use super::github::{ArchitectGithub, ChangedFile, CommitInfo, PullDetail, Step};
+use super::linear::{ArchitectLinear, Setup, Ticket};
+use super::prompt::{LabelRef, Plan};
 use super::session::{ArchitectSession, Outcome};
 use super::store::Job;
 use super::Kind;
@@ -49,7 +49,7 @@ pub fn check(name: &str, status: &str, conclusion: &str) -> CheckRun {
 }
 
 pub struct FakeGithub {
-    pub pull: Mutex<Value>,
+    pub pull: Mutex<PullDetail>,
     pub update: String,
     pub checks: Vec<CheckRun>,
     pub log: Option<String>,
@@ -59,14 +59,14 @@ pub struct FakeGithub {
 impl FakeGithub {
     pub fn green(update: &str) -> Self {
         Self {
-            pull: Mutex::new(json!({
-                "title": "chore(deps): bump a",
-                "body": "Release notes",
-                "html_url": "https://github.com/o/r/pull/7",
-                "head": { "sha": "abc" },
-                "state": "open",
-                "merged": false,
-            })),
+            pull: Mutex::new(PullDetail {
+                title: "chore(deps): bump a".into(),
+                body: "Release notes".into(),
+                url: "https://github.com/o/r/pull/7".into(),
+                head_sha: "abc".into(),
+                open: true,
+                merged: false,
+            }),
             update: update.into(),
             checks: vec![check("moon ci (crates)", "completed", "success")],
             log: Some("2026-01-01T00:00:11.0Z error: boom\n".into()),
@@ -87,59 +87,71 @@ impl FakeGithub {
 
     pub fn close(&self, merged: bool) {
         let mut pull = self.pull.lock().unwrap();
-        pull["state"] = json!("closed");
-        pull["merged"] = json!(merged);
+        pull.open = false;
+        pull.merged = merged;
     }
 }
 
 #[async_trait::async_trait]
 impl ArchitectGithub for FakeGithub {
-    async fn json(&self, path: &str) -> Result<Value, GithubApiError> {
-        Ok(if path.contains("/commits?") {
-            *self.commit_reads.lock().unwrap() += 1;
-            let message = format!(
+    async fn pull(&self, _: &str, _: u64) -> Result<PullDetail, GithubApiError> {
+        Ok(self.pull.lock().unwrap().clone())
+    }
+    async fn commits(&self, _: &str, _: u64) -> Result<Vec<CommitInfo>, GithubApiError> {
+        *self.commit_reads.lock().unwrap() += 1;
+        Ok(vec![CommitInfo {
+            author: DEPENDABOT.into(),
+            message: format!(
                 "bump\n\n---\nupdated-dependencies:\n- dependency-name: a\n  update-type: version-update:semver-{}\n...\n",
                 self.update
-            );
-            json!([{ "author": { "login": DEPENDABOT }, "commit": { "message": message } }])
-        } else if path.contains("/files?") {
-            json!([
-                { "filename": "Cargo.lock", "status": "modified", "additions": 1, "deletions": 1 },
-                { "filename": "Cargo.toml", "status": "modified", "additions": 1, "deletions": 1, "patch": "-x\n+y" },
-            ])
-        } else if path.contains("/actions/jobs/") {
-            json!({ "steps": [{
-                "name": "test",
-                "conclusion": "failure",
-                "started_at": "2026-01-01T00:00:10Z",
-                "completed_at": "2026-01-01T00:00:20Z",
-            }] })
-        } else {
-            self.pull.lock().unwrap().clone()
-        })
+            ),
+        }])
+    }
+    async fn files(&self, _: &str, _: u64) -> Result<Vec<ChangedFile>, GithubApiError> {
+        let file = |name: &str, patch: Option<&str>| ChangedFile {
+            filename: name.into(),
+            status: "modified".into(),
+            additions: 1,
+            deletions: 1,
+            patch: patch.map(str::to_string),
+        };
+        Ok(vec![
+            file("Cargo.lock", None),
+            file("Cargo.toml", Some("-x\n+y")),
+        ])
     }
     async fn checks(&self, _: &str, _: &str) -> Result<Vec<CheckRun>, GithubApiError> {
         Ok(self.checks.clone())
+    }
+    async fn job_steps(&self, _: &str, _: u64) -> Result<Vec<Step>, GithubApiError> {
+        Ok(vec![Step {
+            name: "test".into(),
+            conclusion: Some("failure".into()),
+            started_at: "2026-01-01T00:00:10Z".parse().ok(),
+            completed_at: "2026-01-01T00:00:20Z".parse().ok(),
+        }])
     }
     async fn job_log(&self, _: &str, _: u64) -> Result<String, GithubApiError> {
         self.log.clone().ok_or(GithubApiError::Status(410))
     }
 }
 
-pub fn ticket(n: u32) -> Value {
-    json!({
-        "id": format!("i-{n}"),
-        "identifier": format!("NEX-{n}"),
-        "createdAt": Utc::now(),
-        "state": { "type": "backlog", "name": "Backlog" },
-        "assignee": { "id": "u-backend" },
-        "labels": { "nodes": [{ "id": "l-dep" }] },
-    })
+pub fn ticket(n: u32) -> Ticket {
+    Ticket {
+        id: format!("i-{n}"),
+        identifier: format!("NEX-{n}"),
+        url: format!("https://linear.app/x/NEX-{n}"),
+        created_at: Utc::now(),
+        state_type: "backlog".into(),
+        state_name: "Backlog".into(),
+        assignee_id: Some("u-backend".into()),
+        label_ids: vec!["l-dep".into()],
+    }
 }
 
 #[derive(Default)]
 pub struct FakeLinear {
-    pub open: Mutex<Vec<Value>>,
+    pub open: Mutex<Vec<Ticket>>,
     pub updates: Mutex<Vec<(String, Value)>>,
     pub comments: Mutex<Vec<(String, String)>>,
     /// Searches answered with nothing before `open` shows.
@@ -149,7 +161,7 @@ pub struct FakeLinear {
 
 #[async_trait::async_trait]
 impl ArchitectLinear for FakeLinear {
-    async fn tickets(&self, marker: &str) -> Result<Vec<Value>, LinearApiError> {
+    async fn tickets(&self, marker: &str) -> Result<Vec<Ticket>, LinearApiError> {
         assert_eq!(marker, "<!-- architect-ticket:dependabot-pr-7 -->");
         let mut lag = self.lag.lock().unwrap();
         if *lag > 0 {
@@ -164,7 +176,10 @@ impl ArchitectLinear for FakeLinear {
             team_id: "t-nex".into(),
             state_id: "s-backlog".into(),
             assignee_id: "u-backend".into(),
-            labels: vec![json!({ "id": "l-dep", "name": "dependabot" })],
+            labels: vec![LabelRef {
+                id: "l-dep".into(),
+                name: "dependabot".into(),
+            }],
         })
     }
     async fn update(&self, id: &str, fields: Value) -> Result<(), LinearApiError> {

@@ -3,9 +3,7 @@
 //! `scripts/ci/dependabot-automerge.py`, so the auto-merge and the tickets
 //! agree on what a major update is.
 
-use serde_json::Value;
-
-use super::github::text;
+use super::github::CommitInfo;
 use super::Kind;
 
 /// Dependabot's GitHub login.
@@ -155,11 +153,11 @@ pub fn dependencies_of(message: &str) -> Vec<Dependency> {
 }
 
 /// Every dependency Dependabot's own commits update.
-pub fn updates(commits: &[Value]) -> Vec<Dependency> {
+pub fn updates(commits: &[CommitInfo]) -> Vec<Dependency> {
     commits
         .iter()
-        .filter(|c| c["author"]["login"] == DEPENDABOT)
-        .flat_map(|c| dependencies_of(text(&c["commit"]["message"])))
+        .filter(|c| c.author == DEPENDABOT)
+        .flat_map(|c| dependencies_of(&c.message))
         .collect()
 }
 
@@ -189,8 +187,11 @@ mod tests {
         out + "...\n\nSigned-off-by: dependabot[bot] <support@github.com>"
     }
 
-    fn commit(author: &str, message: String) -> Value {
-        serde_json::json!({ "author": { "login": author }, "commit": { "message": message } })
+    fn commit(author: &str, message: String) -> CommitInfo {
+        CommitInfo {
+            author: author.into(),
+            message,
+        }
     }
 
     fn kind(failed: bool, deps: &[(&str, &str)]) -> Option<Kind> {

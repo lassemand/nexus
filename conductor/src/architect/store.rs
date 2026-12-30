@@ -2,21 +2,33 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 
 use super::Kind;
-use crate::review::PullRequest;
+
+/// A job to queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewJob {
+    /// Names the ticket: `dependabot-pr-<n>`.
+    pub dedupe_key: String,
+    /// Why a ticket is needed.
+    pub kind: Kind,
+    /// The head SHA the job is about.
+    pub subject: String,
+    /// `owner/name` of the repository.
+    pub repo: String,
+    /// The pull request's number.
+    pub pr_number: u64,
+}
 
 /// One row of the queue.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Job {
     pub id: i64,
     pub dedupe_key: String,
-    #[sqlx(try_from = "String")]
     pub kind: Kind,
     pub subject: String,
     pub repo: String,
-    #[sqlx(try_from = "i64")]
     pub pr_number: u64,
     /// `queued`, `running`, `done` or `failed`.
     pub state: String,
@@ -32,25 +44,39 @@ pub struct Job {
     pub updated_at: DateTime<Utc>,
 }
 
+fn job_from_row(r: &sqlx::postgres::PgRow) -> Result<Job, sqlx::Error> {
+    let kind: String = r.try_get("kind")?;
+    Ok(Job {
+        id: r.try_get("id")?,
+        dedupe_key: r.try_get("dedupe_key")?,
+        kind: Kind::parse(&kind)
+            .ok_or_else(|| sqlx::Error::Decode(format!("unknown job kind {kind:?}").into()))?,
+        subject: r.try_get("subject")?,
+        repo: r.try_get("repo")?,
+        pr_number: r.try_get::<i64, _>("pr_number")? as u64,
+        state: r.try_get("state")?,
+        attempts: r.try_get("attempts")?,
+        not_before: r.try_get("not_before")?,
+        issue_identifier: r.try_get("issue_identifier")?,
+        note: r.try_get("note")?,
+        created_at: r.try_get("created_at")?,
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
 /// Queues a job; `false` when this key, subject and kind already has one.
-pub async fn enqueue(
-    pool: &PgPool,
-    key: &str,
-    kind: Kind,
-    pr: &PullRequest,
-    now: DateTime<Utc>,
-) -> Result<bool, sqlx::Error> {
+pub async fn enqueue(pool: &PgPool, job: &NewJob, now: DateTime<Utc>) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "INSERT INTO architect_jobs \
          (dedupe_key, kind, subject, repo, pr_number, not_before, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $6, $6) \
          ON CONFLICT (dedupe_key, subject, kind) DO NOTHING",
     )
-    .bind(key)
-    .bind(kind.as_str())
-    .bind(&pr.head_sha)
-    .bind(&pr.repo)
-    .bind(pr.number as i64)
+    .bind(&job.dedupe_key)
+    .bind(job.kind.as_str())
+    .bind(&job.subject)
+    .bind(&job.repo)
+    .bind(job.pr_number as i64)
     .bind(now)
     .execute(pool)
     .await?;
@@ -61,7 +87,7 @@ pub async fn enqueue(
 /// key never run at the same time, so the second always sees the first one's
 /// ticket.
 pub async fn claim(pool: &PgPool, now: DateTime<Utc>) -> Result<Option<Job>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query(
         "UPDATE architect_jobs SET state = 'running', attempts = attempts + 1, updated_at = $1 \
          WHERE id = (SELECT q.id FROM architect_jobs q \
                      WHERE q.state = 'queued' AND q.not_before <= $1 \
@@ -72,7 +98,10 @@ pub async fn claim(pool: &PgPool, now: DateTime<Utc>) -> Result<Option<Job>, sql
     )
     .bind(now)
     .fetch_optional(pool)
-    .await
+    .await?
+    .as_ref()
+    .map(job_from_row)
+    .transpose()
 }
 
 /// Ends a job as `done` or `failed`.
@@ -124,9 +153,12 @@ pub async fn requeue(
 
 /// The jobs left `running` by a conductor that stopped.
 pub async fn interrupted(pool: &PgPool) -> Result<Vec<Job>, sqlx::Error> {
-    sqlx::query_as("SELECT * FROM architect_jobs WHERE state = 'running' ORDER BY id")
+    sqlx::query("SELECT * FROM architect_jobs WHERE state = 'running' ORDER BY id")
         .fetch_all(pool)
-        .await
+        .await?
+        .iter()
+        .map(job_from_row)
+        .collect()
 }
 
 /// Ends the waiting jobs of a dedupe key without a ticket; returns how many.
@@ -175,11 +207,14 @@ pub async fn depth(pool: &PgPool) -> Result<i64, sqlx::Error> {
 
 /// The newest `limit` jobs, open ones first.
 pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<Job>, sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query(
         "SELECT * FROM architect_jobs \
          ORDER BY (state IN ('queued', 'running')) DESC, updated_at DESC, id DESC LIMIT $1",
     )
     .bind(limit)
     .fetch_all(pool)
-    .await
+    .await?
+    .iter()
+    .map(job_from_row)
+    .collect()
 }

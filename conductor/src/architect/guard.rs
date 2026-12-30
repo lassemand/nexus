@@ -18,7 +18,6 @@ use std::path::{Component, Path, PathBuf};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::github::text;
 use super::prompt::Plan;
 
 /// Linear's MCP tool that creates an issue.
@@ -144,9 +143,9 @@ fn create_problem(given: &Map<String, Value>, plan: &Plan) -> Option<String> {
         ));
     }
     for (key, id) in [
-        ("team", &plan.setup.team_id),
-        ("state", &plan.setup.state_id),
-        ("assignee", &plan.setup.assignee_id),
+        ("team", &plan.team_id),
+        ("state", &plan.state_id),
+        ("assignee", &plan.assignee_id),
     ] {
         let want = json!({ "id": id });
         if given.get(key) != Some(&want) {
@@ -219,7 +218,7 @@ fn refusal(event: &Event, plan: &Plan, state: &Path) -> std::io::Result<Option<S
         )));
     }
     let problem = match &plan.issue {
-        Some(issue) => comment_problem(&event.tool_input, text(&issue["id"])),
+        Some(issue) => comment_problem(&event.tool_input, &issue.id),
         None => create_problem(&event.tool_input, plan),
     };
     if problem.is_some() {

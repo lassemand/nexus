@@ -4,9 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::context::Block;
-use super::github::text;
 use super::guard::{COMMENT, CREATE};
-use super::linear::Setup;
 use super::Kind;
 
 /// Largest prompt, in bytes.
@@ -14,6 +12,20 @@ pub const MAX_PROMPT_BYTES: usize = 100_000;
 
 /// Largest single block of untrusted text, in bytes.
 pub const MAX_BLOCK_BYTES: usize = 30_000;
+
+/// An issue as the plan names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueRef {
+    pub id: String,
+    pub identifier: String,
+}
+
+/// A label as the plan names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelRef {
+    pub id: String,
+    pub name: String,
+}
 
 /// What one session may do. Conductor decides it; the guard enforces it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,9 +37,11 @@ pub struct Plan {
     pub pr_url: String,
     pub head_sha: String,
     /// The open ticket to comment on; `None` creates one.
-    pub issue: Option<Value>,
-    /// What a new ticket is created with.
-    pub setup: Setup,
+    pub issue: Option<IssueRef>,
+    pub team_id: String,
+    pub state_id: String,
+    pub assignee_id: String,
+    pub labels: Vec<LabelRef>,
     /// The checkout of `main`, the session's working directory.
     pub checkout: String,
     /// The folder with the collected context.
@@ -46,11 +60,7 @@ impl Plan {
 
     /// The `labels` field of the issue to create.
     pub fn label_ids(&self) -> Vec<Value> {
-        self.setup
-            .labels
-            .iter()
-            .map(|l| json!({ "id": l["id"] }))
-            .collect()
+        self.labels.iter().map(|l| json!({ "id": l.id })).collect()
     }
 }
 
@@ -173,20 +183,19 @@ pub fn prompt_for(plan: &Plan, title: &str, blocks: &[Block]) -> String {
             "An open ticket exists: {}. Create nothing. Read it, then post exactly one comment with `{COMMENT}`, \
              with `target` `{}`: this run, and what is new since the ticket and its comments were written. If \
              nothing is new, say that in one sentence with the pull request's link.",
-            text(&issue["identifier"]),
-            json!({ "type": "Issue", "id": issue["id"] })
+            issue.identifier,
+            json!({ "type": "Issue", "id": issue.id })
         ),
         None => {
             let labels: Vec<_> = plan
-                .setup
                 .labels
                 .iter()
-                .map(|l| format!("`{}`", text(&l["name"])))
+                .map(|l| format!("`{}`", l.name))
                 .collect();
             let fields = json!({
-                "team": { "id": plan.setup.team_id },
-                "state": { "id": plan.setup.state_id },
-                "assignee": { "id": plan.setup.assignee_id },
+                "team": { "id": plan.team_id },
+                "state": { "id": plan.state_id },
+                "assignee": { "id": plan.assignee_id },
                 "labels": plan.label_ids(),
             });
             format!(
@@ -252,14 +261,17 @@ pub(crate) mod tests {
             pr_number: 7,
             pr_url: "https://github.com/o/r/pull/7".into(),
             head_sha: "abc".into(),
-            issue: issue
-                .map(|n| json!({ "id": format!("i-{n}"), "identifier": format!("NEX-{n}") })),
-            setup: Setup {
-                team_id: "t-nex".into(),
-                state_id: "s-backlog".into(),
-                assignee_id: "u-backend".into(),
-                labels: vec![json!({ "id": "l-dep", "name": "dependabot" })],
-            },
+            issue: issue.map(|n| IssueRef {
+                id: format!("i-{n}"),
+                identifier: format!("NEX-{n}"),
+            }),
+            team_id: "t-nex".into(),
+            state_id: "s-backlog".into(),
+            assignee_id: "u-backend".into(),
+            labels: vec![LabelRef {
+                id: "l-dep".into(),
+                name: "dependabot".into(),
+            }],
             checkout: "/repo".into(),
             context: "/context".into(),
         }

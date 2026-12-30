@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde::Deserialize;
 
 use crate::github_api::{GithubApiError, GithubRest};
 use crate::review::ci_gate::CheckRun;
@@ -20,47 +20,65 @@ const PER_PAGE: usize = 100;
 /// Pages read of a pull request's commits or files.
 const MAX_PAGES: usize = 5;
 
+/// A pull request with the text a ticket needs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullDetail {
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub head_sha: String,
+    pub open: bool,
+    pub merged: bool,
+}
+
+/// One commit: its author's login and its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitInfo {
+    pub author: String,
+    pub message: String,
+}
+
+/// One changed file with its patch, which GitHub leaves out when it is large.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChangedFile {
+    pub filename: String,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub patch: Option<String>,
+}
+
+/// One step of an Actions job.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Step {
+    pub name: String,
+    pub conclusion: Option<String>,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// The GitHub reads of an architect job.
 #[async_trait::async_trait]
 pub trait ArchitectGithub: Send + Sync {
-    /// What GitHub answers a `GET` of `path` with.
-    async fn json(&self, path: &str) -> Result<Value, GithubApiError>;
+    /// The pull request as it is now.
+    async fn pull(&self, repo: &str, number: u64) -> Result<PullDetail, GithubApiError>;
+    /// The pull request's commits.
+    async fn commits(&self, repo: &str, number: u64) -> Result<Vec<CommitInfo>, GithubApiError>;
+    /// The pull request's changed files.
+    async fn files(&self, repo: &str, number: u64) -> Result<Vec<ChangedFile>, GithubApiError>;
     /// Every check run of a commit.
     async fn checks(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>, GithubApiError>;
+    /// The steps of an Actions job.
+    async fn job_steps(&self, repo: &str, job: u64) -> Result<Vec<Step>, GithubApiError>;
     /// The log of an Actions job.
     async fn job_log(&self, repo: &str, job: u64) -> Result<String, GithubApiError>;
 }
 
-/// The text of a JSON string; empty for anything else.
-pub(super) fn text(value: &Value) -> &str {
-    value.as_str().unwrap_or_default()
-}
-
-/// The items of a paged list.
-pub(super) async fn pages(
-    github: &dyn ArchitectGithub,
-    path: &str,
-) -> Result<Vec<Value>, GithubApiError> {
-    let mut out = Vec::new();
-    for page in 1..=MAX_PAGES {
-        let got = github
-            .json(&format!("{path}?per_page={PER_PAGE}&page={page}"))
-            .await?;
-        let Value::Array(items) = got else {
-            return Err(GithubApiError::Malformed(format!("{path} is not a list")));
-        };
-        let last = items.len() < PER_PAGE;
-        out.extend(items);
-        if last {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-#[async_trait::async_trait]
-impl ArchitectGithub for GithubRest {
-    async fn json(&self, path: &str) -> Result<Value, GithubApiError> {
+impl GithubRest {
+    async fn get_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+    ) -> Result<T, GithubApiError> {
         let response = self.send(reqwest::Method::GET, path, None).await?;
         Self::check(&response, &[])?;
         response
@@ -69,8 +87,100 @@ impl ArchitectGithub for GithubRest {
             .map_err(|e| GithubApiError::Malformed(e.without_url().to_string()))
     }
 
+    async fn get_pages<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+    ) -> Result<Vec<T>, GithubApiError> {
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let got: Vec<T> = self
+                .get_json(&format!("{path}?per_page={PER_PAGE}&page={page}"))
+                .await?;
+            let last = got.len() < PER_PAGE;
+            out.extend(got);
+            if last {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[async_trait::async_trait]
+impl ArchitectGithub for GithubRest {
+    async fn pull(&self, repo: &str, number: u64) -> Result<PullDetail, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Body {
+            title: Option<String>,
+            body: Option<String>,
+            html_url: String,
+            state: String,
+            #[serde(default)]
+            merged: bool,
+            head: Head,
+        }
+        #[derive(Deserialize)]
+        struct Head {
+            sha: String,
+        }
+        let pr: Body = self
+            .get_json(&format!("/repos/{repo}/pulls/{number}"))
+            .await?;
+        Ok(PullDetail {
+            title: pr.title.unwrap_or_default(),
+            body: pr.body.unwrap_or_default(),
+            url: pr.html_url,
+            head_sha: pr.head.sha,
+            open: pr.state == "open" && !pr.merged,
+            merged: pr.merged,
+        })
+    }
+
+    async fn commits(&self, repo: &str, number: u64) -> Result<Vec<CommitInfo>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Item {
+            author: Option<User>,
+            commit: Commit,
+        }
+        #[derive(Deserialize)]
+        struct User {
+            login: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Commit {
+            message: String,
+        }
+        let items: Vec<Item> = self
+            .get_pages(&format!("/repos/{repo}/pulls/{number}/commits"))
+            .await?;
+        Ok(items
+            .into_iter()
+            .map(|i| CommitInfo {
+                author: i.author.and_then(|a| a.login).unwrap_or_default(),
+                message: i.commit.message,
+            })
+            .collect())
+    }
+
+    async fn files(&self, repo: &str, number: u64) -> Result<Vec<ChangedFile>, GithubApiError> {
+        self.get_pages(&format!("/repos/{repo}/pulls/{number}/files"))
+            .await
+    }
+
     async fn checks(&self, repo: &str, sha: &str) -> Result<Vec<CheckRun>, GithubApiError> {
         ReviewGithub::check_runs(self, repo, sha).await
+    }
+
+    async fn job_steps(&self, repo: &str, job: u64) -> Result<Vec<Step>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Body {
+            #[serde(default)]
+            steps: Vec<Step>,
+        }
+        let body: Body = self
+            .get_json(&format!("/repos/{repo}/actions/jobs/{job}"))
+            .await?;
+        Ok(body.steps)
     }
 
     /// GitHub answers with a redirect to a storage host; reqwest drops the
@@ -104,6 +214,7 @@ impl ArchitectGithub for GithubRest {
 mod tests {
     use super::*;
     use crate::github_api::GithubToken;
+    use serde_json::json;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -133,5 +244,41 @@ mod tests {
         assert!(!asked.headers.contains_key("authorization"));
         let first = &api.received_requests().await.unwrap()[0];
         assert_eq!(first.headers["authorization"], "Bearer ghs_x");
+    }
+
+    #[tokio::test]
+    async fn reads_a_pull_request_its_commits_and_files() {
+        let api = MockServer::start().await;
+        for (at, body) in [
+            (
+                "/repos/o/r/pulls/7",
+                json!({"title": "bump", "body": null, "html_url": "u", "state": "closed", "merged": true, "head": {"sha": "abc"}}),
+            ),
+            (
+                "/repos/o/r/pulls/7/commits",
+                json!([{"author": null, "commit": {"message": "a"}},
+                       {"author": {"login": "dependabot[bot]"}, "commit": {"message": "b"}}]),
+            ),
+            (
+                "/repos/o/r/pulls/7/files",
+                json!([{"filename": "Cargo.lock", "status": "modified", "additions": 1, "deletions": 2}]),
+            ),
+            (
+                "/repos/o/r/actions/jobs/9",
+                json!({"steps": [{"name": "test", "conclusion": "failure", "started_at": "2026-01-01T00:00:00Z", "completed_at": null}]}),
+            ),
+        ] {
+            Mock::given(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&api)
+                .await;
+        }
+        let gh = client(&api);
+        let pr = gh.pull("o/r", 7).await.unwrap();
+        assert!(!pr.open && pr.merged);
+        let commits = gh.commits("o/r", 7).await.unwrap();
+        assert_eq!(commits[1].author, "dependabot[bot]");
+        assert_eq!(gh.files("o/r", 7).await.unwrap()[0].patch, None);
+        assert_eq!(gh.job_steps("o/r", 9).await.unwrap()[0].name, "test");
     }
 }
