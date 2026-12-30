@@ -53,16 +53,22 @@ const LANGUAGES: &[(&str, &str)] = &[
 const ACTIVE_WITHIN: ChronoDuration = ChronoDuration::days(365);
 /// Requests per second kept free for release pages when the interval is set.
 const PAGE_RPS_RESERVE: f64 = 0.5;
-/// The first pause after a 429 or 403 without `Retry-After`; doubles.
+/// The shortest pause after a 429 or 403; doubles with every refusal in a row.
 const REFUSAL_PAUSE: Duration = Duration::from_secs(60);
 /// Refusals in a row after which the source is stopped.
 const MAX_REFUSALS: u32 = 5;
+/// A refusal this long after the last pause ended starts a new row. A success
+/// does not: a rate limit always lets requests through again after a pause.
+const REFUSAL_MEMORY: Duration = Duration::from_secs(10 * 60);
 const PAGE_ATTEMPTS: u32 = 6;
 const PAGE_RETRY: Duration = Duration::from_secs(2);
 const STATS_EVERY: Duration = Duration::from_secs(5 * 60);
 /// A first-seen time this long after the feed's previous good poll says more
 /// about the tool's gap than about Cision, so it is left out of the percentiles.
 const MAX_POLL_GAP: ChronoDuration = ChronoDuration::seconds(30);
+/// nordic-live reads MFN's push within about 20 s of the publish instant; a
+/// receipt later than this is its catch-up after an outage of ours.
+const MAX_RECEIPT_DELAY: ChronoDuration = ChronoDuration::seconds(60);
 /// How long after the last poll a release may still have been about to appear.
 const COVERAGE_MARGIN: ChronoDuration = ChronoDuration::minutes(2);
 const MIN_RELEASES: usize = 20;
@@ -539,20 +545,21 @@ impl Gate {
         if self.stopped || self.paused_until.is_some_and(|until| now < until) {
             return Refusal::AlreadyPaused;
         }
+        if self
+            .paused_until
+            .is_some_and(|until| now - until >= REFUSAL_MEMORY)
+        {
+            self.refusals = 0;
+        }
         self.refusals += 1;
         if self.refusals >= MAX_REFUSALS {
             self.stopped = true;
             return Refusal::Stop;
         }
-        let pause = retry_after
-            .unwrap_or_else(|| REFUSAL_PAUSE * 2u32.pow(self.refusals - 1))
-            .max(self.gap);
+        let backoff = REFUSAL_PAUSE * 2u32.pow(self.refusals - 1);
+        let pause = retry_after.unwrap_or_default().max(backoff);
         self.paused_until = Some(now + pause);
         Refusal::Pause(pause)
-    }
-
-    fn accepted(&mut self) {
-        self.refusals = 0;
     }
 }
 
@@ -624,7 +631,6 @@ impl Cision {
             self.refused(status, header(RETRY_AFTER).as_deref());
             return Err(FetchError::Refused(status));
         }
-        self.gate().accepted();
         if status != 200 {
             if let Some(to) = header(LOCATION) {
                 warn!(url, status, to, "Cision redirects, not followed");
@@ -1051,6 +1057,10 @@ struct Results {
     not_received: Vec<Item>,
     /// MFN items published while their feed was polled that it never had.
     missed_by_source: Vec<(String, MfnItem)>,
+    /// MFN items in a language whose feed was not polled.
+    not_polled: Vec<(String, MfnItem)>,
+    /// Received by nordic-live after [`MAX_RECEIPT_DELAY`].
+    late_receipt: Vec<Item>,
 }
 
 /// The time a run polled: from its start to its last record.
@@ -1125,6 +1135,10 @@ fn join(
             results.not_received.push(item.clone());
             continue;
         };
+        if *received_at - m.publish_date > MAX_RECEIPT_DELAY {
+            results.late_receipt.push(item.clone());
+            continue;
+        }
         results.matched.push(Matched {
             item: item.clone(),
             mfn: m.clone(),
@@ -1135,20 +1149,34 @@ fn join(
     let windows = windows(records);
     for (slug, items) in mfn {
         for m in items.iter().filter(|m| m.is_cision()) {
-            let polled = windows.iter().any(|w| {
-                m.publish_date >= w.from
-                    && m.publish_date <= w.until - COVERAGE_MARGIN
-                    && w.feeds.iter().any(|f| f.mfn_slug == *slug)
-            });
-            if polled && !seen_news_ids.contains(m.news_id.as_str()) {
-                results.missed_by_source.push((slug.clone(), m.clone()));
+            if seen_news_ids.contains(m.news_id.as_str()) {
+                continue;
             }
+            let feeds: Vec<&Feed> = windows
+                .iter()
+                .filter(|w| m.publish_date >= w.from && m.publish_date <= w.until - COVERAGE_MARGIN)
+                .flat_map(|w| &w.feeds)
+                .filter(|f| f.mfn_slug == *slug)
+                .collect();
+            if feeds.is_empty() {
+                continue;
+            }
+            let polled = m
+                .lang
+                .as_ref()
+                .is_none_or(|lang| feeds.iter().any(|f| f.lang == *lang));
+            let list = if polled {
+                &mut results.missed_by_source
+            } else {
+                &mut results.not_polled
+            };
+            list.push((slug.clone(), m.clone()));
         }
     }
     results.matched.sort_by_key(|m| m.item.pub_date);
-    results
-        .missed_by_source
-        .sort_by_key(|(_, m)| m.publish_date);
+    for list in [&mut results.missed_by_source, &mut results.not_polled] {
+        list.sort_by_key(|(_, m)| m.publish_date);
+    }
     results
 }
 
@@ -1279,7 +1307,8 @@ fn render(records: &[Record], results: &Results) -> String {
     }
 
     out.push(String::new());
-    let days = weekdays(matched).len();
+    let dates = weekdays(matched);
+    let days = dates.len();
     let verdict = match summarise(deltas) {
         _ if matched.len() < MIN_RELEASES || days < MIN_TRADING_DAYS => format!(
             "**Not enough data**: {} releases on {days} weekdays, need {MIN_RELEASES} on {MIN_TRADING_DAYS}.",
@@ -1289,6 +1318,11 @@ fn render(records: &[Record], results: &Results) -> String {
         _ => "**Fail**: needs `delta` p50 <= -5 s and p90 <= 0.".into(),
     };
     out.push(verdict);
+    let dates: Vec<String> = dates.iter().map(NaiveDate::to_string).collect();
+    out.push(format!(
+        "Weekdays with a release (exchange holidays are not taken out, check by hand): {}.",
+        dates.join(", ")
+    ));
     let regulatory = matched.iter().filter(|m| m.mfn.regulatory).count();
     let mut languages: BTreeMap<&str, usize> = BTreeMap::new();
     for m in matched {
@@ -1328,22 +1362,27 @@ fn render(records: &[Record], results: &Results) -> String {
             i.title
         )
     };
-    let sections: [(&str, Vec<String>); 4] = [
+    let mfn_line = |(slug, m): &(String, MfnItem)| {
+        format!(
+            "- {} {slug} {} {} {}",
+            m.publish_date.format("%Y-%m-%d %H:%M:%S"),
+            m.lang.as_deref().unwrap_or("-"),
+            m.news_id,
+            m.title
+        )
+    };
+    let sections: [(&str, Vec<String>); 6] = [
         (
             "In MFN, never in the RSS feed",
-            results
-                .missed_by_source
-                .iter()
-                .map(|(slug, m)| {
-                    format!(
-                        "- {} {slug} {} {} {}",
-                        m.publish_date.format("%Y-%m-%d %H:%M:%S"),
-                        m.lang.as_deref().unwrap_or("-"),
-                        m.news_id,
-                        m.title
-                    )
-                })
-                .collect(),
+            results.missed_by_source.iter().map(mfn_line).collect(),
+        ),
+        (
+            "In MFN, in a language whose feed was not polled",
+            results.not_polled.iter().map(mfn_line).collect(),
+        ),
+        (
+            "Received late by nordic-live (over 60 s, its own outage), left out",
+            results.late_receipt.iter().map(item_line).collect(),
         ),
         (
             "In the RSS feed, not in MFN",
@@ -1719,28 +1758,43 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_spaces_requests_pauses_and_stops() {
+    fn the_gate_spaces_requests_and_holds_them_back_after_a_refusal() {
         let now = Instant::now();
         let mut gate = Gate::new(2.0, now);
         assert_eq!(gate.reserve(now), Some(now));
         assert_eq!(gate.reserve(now), Some(now + Duration::from_millis(500)));
-        let retry = Duration::from_secs(30);
+        let retry = Duration::from_secs(90);
         assert_eq!(gate.refused(Some(retry), now), Refusal::Pause(retry));
         assert_eq!(gate.refused(None, now), Refusal::AlreadyPaused);
         assert!(!gate.open(now) && gate.open(now + retry));
         assert_eq!(gate.reserve(now), Some(now + retry));
-        gate.accepted();
-        let mut t = now;
+    }
+
+    #[test]
+    fn a_rate_limit_that_lets_requests_through_between_refusals_stops_the_source() {
+        let mut now = Instant::now();
+        let mut gate = Gate::new(5.0, now);
         for n in 0..MAX_REFUSALS - 1 {
-            t += Duration::from_secs(3600);
-            assert_eq!(
-                gate.refused(None, t),
-                Refusal::Pause(REFUSAL_PAUSE * 2u32.pow(n))
-            );
+            let pause = REFUSAL_PAUSE * 2u32.pow(n);
+            let short_retry_after = Some(Duration::from_secs(1));
+            assert_eq!(gate.refused(short_retry_after, now), Refusal::Pause(pause));
+            now += pause;
+            for _ in 0..45 {
+                now = gate.reserve(now).unwrap();
+                assert!(gate.open(now));
+            }
         }
-        t += Duration::from_secs(3600);
-        assert_eq!(gate.refused(None, t), Refusal::Stop);
-        assert_eq!(gate.reserve(t), None);
+        assert_eq!(gate.refused(None, now), Refusal::Stop);
+        assert_eq!(gate.reserve(now), None);
+    }
+
+    #[test]
+    fn a_long_time_without_a_refusal_starts_the_backoff_again() {
+        let now = Instant::now();
+        let mut gate = Gate::new(5.0, now);
+        assert_eq!(gate.refused(None, now), Refusal::Pause(REFUSAL_PAUSE));
+        let later = now + REFUSAL_PAUSE + REFUSAL_MEMORY;
+        assert_eq!(gate.refused(None, later), Refusal::Pause(REFUSAL_PAUSE));
     }
 
     #[test]
@@ -1760,6 +1814,7 @@ mod tests {
             Record::Item(item("3", "2027-01-04T08:00:03Z", before)),
             Record::Item(item("4", "2027-01-04T08:00:03Z", before)),
             Record::Item(item("5", "2027-01-04T09:00:00Z", before)),
+            Record::Item(item("7", "2027-01-04T08:00:03Z", before)),
             Record::Page(Page {
                 source: RSS.into(),
                 release_id: "2".into(),
@@ -1768,6 +1823,8 @@ mod tests {
                 attempts: 1,
             }),
         ];
+        let mut finnish = mfn_item("n8", Some("8"), "h");
+        finnish.lang = Some("fi".into());
         let mfn = HashMap::from([(
             "example".to_string(),
             vec![
@@ -1775,9 +1832,14 @@ mod tests {
                 mfn_item("n2", Some("2"), "b"),
                 mfn_item("n3", Some("3"), "c"),
                 mfn_item("n6", Some("6"), "f"),
+                mfn_item("n7", Some("7"), "g"),
+                finnish,
             ],
         )]);
-        let received = HashMap::from([("n2".to_string(), at("2027-01-04T08:00:11Z"))]);
+        let received = HashMap::from([
+            ("n2".to_string(), at("2027-01-04T08:00:11Z")),
+            ("n7".to_string(), at("2027-01-04T08:05:00Z")),
+        ]);
         let results = join(&records, &mfn, &received);
         assert_eq!(results.matched.len(), 1);
         assert_eq!(results.matched[0].delta_ms(), -8000);
@@ -1791,9 +1853,14 @@ mod tests {
             .map(|(_, m)| m.news_id.as_str())
             .collect();
         assert_eq!(missed, ["n6"]);
+        assert_eq!(results.not_polled.len(), 1);
+        assert_eq!(results.not_polled[0].1.news_id, "n8");
+        assert_eq!(results.late_receipt.len(), 1);
+        assert_eq!(results.late_receipt[0].release_id, "7");
         let text = render(&records, &results);
         assert!(text.contains("| 1 | -8.0 | -8.0 | -8.0 |"), "{text}");
         assert!(text.contains("Not enough data"));
+        assert!(text.contains("check by hand): 2027-01-04."), "{text}");
     }
 
     #[test]
