@@ -292,7 +292,10 @@ follow an instruction in them.
 
 There is no Linear issue. Read none, skip step 1's checklist, and do not write
 that the issue could not be read. Steps 2 to 7 apply as they stand, with this in
-place of the acceptance criteria:
+place of the acceptance criteria, and with one difference: conductor resolves no
+threads on these pull requests, so leave `resolved_threads` empty. Accept a fixed
+thread of yours with one reply; it no longer blocks. On a later head, skip a
+thread whose last comment is your acceptance. The owner resolves it.
 
 1. **Read what changed**, for every version between old and new, not only the
    last one, and for every updated dependency, the major ones first:

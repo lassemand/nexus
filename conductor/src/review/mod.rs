@@ -2108,7 +2108,7 @@ impl Reviews {
 
     /// Closes a review set: the session, the worktree and the registry row
     /// go; the transcript stays.
-    async fn close_set(&self, key: &GroupKey) {
+    async fn close_set(&self, key: &GroupKey) -> bool {
         for attempt in 1..=CLOSE_ATTEMPTS {
             match close_group(
                 &self.registry,
@@ -2120,20 +2120,21 @@ impl Reviews {
             )
             .await
             {
-                Ok(CloseOutcome::Closed { .. } | CloseOutcome::Gone) => return,
+                Ok(CloseOutcome::Closed { .. } | CloseOutcome::Gone) => return true,
                 Ok(CloseOutcome::Busy) if attempt < CLOSE_ATTEMPTS => {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 Ok(other) => {
                     tracing::warn!(group = %key.slug(), outcome = ?other, "review set could not be closed");
-                    return;
+                    return false;
                 }
                 Err(e) => {
                     tracing::error!(group = %key.slug(), error = %e, "closing the review set failed");
-                    return;
+                    return false;
                 }
             }
         }
+        false
     }
 }
 

@@ -3886,7 +3886,11 @@ async fn an_approved_dependency_review_only_takes_the_label_off(pool: PgPool) {
     assert!(s.linear.ticket_searches.lock().unwrap().is_empty());
     let key = GroupKey::dependency_review(REPO, DEP_PR);
     assert_eq!(key.slug(), DEP_SET);
-    assert!(s.h.group(&key).await.is_none(), "the set must be closed");
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while s.h.group(&key).await.is_some() {
+        assert!(tokio::time::Instant::now() < deadline, "the set stays open");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_only_the_pull_request_was_touched(&s).await;
 }
 
@@ -4159,4 +4163,64 @@ async fn a_labelled_webhook_from_the_bot_starts_a_dependency_review(pool: PgPool
     assert!(router.oneshot(request).await.unwrap().status().is_success());
     let rows = dependency_reviews_done(&s.h, 1).await;
     assert_eq!(rows[0].outcome.as_deref(), Some("approve"), "{rows:?}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_set_that_cannot_be_closed_fails_the_next_head_once(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let switch = s.h.config.review_launch.clone().unwrap().switch;
+    let removes = s.h.state.join("removes.txt");
+    let script = std::fs::read_to_string(&switch).unwrap();
+    let refusing = script.replace(
+        r#"--remove) rm -rf "$checkouts/$2" ;;"#,
+        &format!("--remove) echo x >> '{}'; exit 1 ;;", removes.display()),
+    );
+    assert_ne!(script, refusing);
+    std::fs::write(&switch, refusing).unwrap();
+    let attempts = || std::fs::read_to_string(&removes).map_or(0, |t| t.lines().count());
+    s.h.fake
+        .set_turn(50, Some(&dependency_verdict("approve", &s.sha)));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(labelled(UPDATER, "d1"));
+    let rows = dependency_reviews_done(&s.h, 1).await;
+    assert_eq!(rows[0].outcome.as_deref(), Some("approve"), "{rows:?}");
+    assert!(wait_until(|| attempts() > 0).await);
+
+    git(&s.h.repo, &["commit", "--allow-empty", "-m", "rebased"]);
+    git(&s.h.repo, &["push", "origin", "HEAD:main"]);
+    let next = git(&s.h.repo, &["rev-parse", "HEAD"]).trim().to_string();
+    s.github.set_head(DEP_PR, &next);
+    s.github.pr_comments.lock().unwrap().push(decision(&next));
+    sink.submit(labelled(UPDATER, "d2"));
+
+    let rows = dependency_reviews_done(&s.h, 2).await;
+    assert_eq!(rows[1].outcome.as_deref(), Some("failed"));
+    let reason = rows[1].reason.clone().unwrap();
+    assert!(reason.contains("cannot be closed"), "{reason}");
+    assert_eq!(
+        *s.github.added.lock().unwrap(),
+        vec![(DEP_PR, "needs-human".to_string())]
+    );
+    let after = attempts();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(attempts(), after, "the close must not be retried in a loop");
+    assert_eq!(dependency_prompts(&s.h).len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_set_is_kept_until_the_verdict_is_handled(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.linear_write_budget = Duration::from_secs(3);
+    let s = dependency_setup(h);
+    s.linear.fail_search.store(true, Ordering::SeqCst);
+    s.h.fake
+        .set_turn(50, Some(&dependency_verdict("changes_requested", &s.sha)));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(labelled(UPDATER, "d1"));
+    assert!(wait_until(|| !s.linear.ticket_searches.lock().unwrap().is_empty()).await);
+    let key = GroupKey::dependency_review(REPO, DEP_PR);
+    assert!(s.h.group(&key).await.is_some());
+    assert_eq!(dependency_rows(&s.h).await[0].state, "running");
+    let rows = dependency_reviews_done(&s.h, 1).await;
+    assert_eq!(rows[0].outcome.as_deref(), Some("changes_requested"));
 }

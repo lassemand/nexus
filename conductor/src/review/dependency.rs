@@ -17,6 +17,7 @@
 //! set is free, `running`, then `done`. A newer head supersedes an older one,
 //! whose review then ends without touching the labels.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -521,8 +522,7 @@ impl Reviews {
         self.check_prs(std::slice::from_ref(pr)).await == Gate::Green
     }
 
-    /// Starts the waiting dependency reviews whose set is free, and hands each
-    /// one that is over to a task.
+    /// Hands each pull request with a review that is not over to a task.
     pub(super) async fn pass_dependency_reviews(self: &Arc<Self>) {
         let reviews = match active(self.registry.pool()).await {
             Ok(r) => r,
@@ -531,20 +531,51 @@ impl Reviews {
                 return;
             }
         };
-        for review in &reviews {
-            let same_pr = |r: &&DependencyReview| {
-                r.pr.repo == review.pr.repo && r.pr.number == review.pr.number
-            };
-            if review.superseded_at.is_none() && review.state == "waiting" {
-                if !reviews.iter().filter(same_pr).any(|r| r.state == "running") {
-                    self.start_dependency_review(review).await;
-                }
-                continue;
-            }
+        let prs: BTreeSet<(String, u64)> = reviews
+            .into_iter()
+            .map(|r| (r.pr.repo, r.pr.number))
+            .collect();
+        for (repo, number) in prs {
             let me = Arc::clone(self);
-            let review = review.clone();
-            tokio::spawn(async move { me.finish_dependency_review(review.pr).await });
+            tokio::spawn(async move {
+                if me.advance_dependency_reviews(&repo, number).await {
+                    me.wake.notify_one();
+                }
+            });
         }
+    }
+
+    /// Finishes the pull request's reviews that are over or superseded, then
+    /// starts the waiting one if the set is free. One task per pull request at
+    /// a time; the rows are read under that claim, because an earlier task may
+    /// have handled them. Returns whether a review ended, which frees its slot.
+    async fn advance_dependency_reviews(&self, repo: &str, number: u64) -> bool {
+        let claim = format!("dep:{repo}#{number}");
+        let Some(_claim) = InFlight::claim(&self.finishing, &claim) else {
+            return false;
+        };
+        let reviews = match active(self.registry.pool()).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read the dependency reviews");
+                return false;
+            }
+        };
+        let (mut busy, mut ended) = (false, false);
+        for review in reviews
+            .iter()
+            .filter(|r| r.pr.repo == repo && r.pr.number == number)
+        {
+            if review.superseded_at.is_some() || review.state == "running" {
+                match self.finish_dependency_review(review).await {
+                    true => ended = true,
+                    false => busy = true,
+                }
+            } else if !busy {
+                self.start_dependency_review(review).await;
+            }
+        }
+        ended
     }
 
     /// Queues a waiting review in its own review set.
@@ -566,9 +597,14 @@ impl Reviews {
             Ok(None) => {}
             Ok(Some(existing)) if existing.key == key => {
                 tracing::warn!(group = %slug, "a stale review set exists; closing it first");
-                self.close_set(&key).await;
-                self.wake.notify_one();
-                return;
+                if !self.close_set(&key).await {
+                    self.end_dependency_review(
+                        pr,
+                        Err(format!("the earlier review set `{slug}` cannot be closed")),
+                    )
+                    .await;
+                    return;
+                }
             }
             Ok(Some(_)) => {
                 self.end_dependency_review(
@@ -636,37 +672,25 @@ impl Reviews {
         txn.commit().await
     }
 
-    /// Handles a review that is over or superseded. The row and the set are
-    /// read again under the claim: an earlier pass may have handled it.
-    async fn finish_dependency_review(self: Arc<Self>, pr: PrUnderReview) {
-        let claim = format!("dep:{}#{}@{}", pr.repo, pr.number, pr.head_sha);
-        let Some(_claim) = InFlight::claim(&self.finishing, &claim) else {
-            return;
-        };
-        let review = match active(self.registry.pool()).await {
-            Ok(all) => match all.into_iter().find(|r| r.pr == pr) {
-                Some(review) => review,
-                None => return,
-            },
-            Err(e) => {
-                tracing::error!(error = %e, "cannot read the dependency review");
-                return;
-            }
-        };
+    /// Handles a review that is over or superseded; returns `false` when it is
+    /// neither yet. The set is closed last, so that a restart in between finds
+    /// the verdict again.
+    async fn finish_dependency_review(&self, review: &DependencyReview) -> bool {
+        let pr = &review.pr;
         let key = GroupKey::dependency_review(&pr.repo, pr.number);
         let queued_at = match review.started_at {
             Some(at) if review.state == "running" => at,
             _ => {
-                self.end_dependency_review(&pr, Err("a newer head replaced it".into()))
+                self.end_dependency_review(pr, Err("a newer head replaced it".into()))
                     .await;
-                return;
+                return true;
             }
         };
         let group = match self.registry.group_by_slug(&key.slug()).await {
             Ok(g) => g,
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the review set");
-                return;
+                return false;
             }
         };
         let result = match &group {
@@ -680,9 +704,9 @@ impl Reviews {
                     super::turn_status_since(queued_at, group, Utc::now(), self.config.timeout),
                     TurnStatus::Running | TurnStatus::Queued
                 ) {
-                    return;
+                    return false;
                 }
-                let prs = std::slice::from_ref(&pr);
+                let prs = std::slice::from_ref(pr);
                 match self
                     .judge_turn(&key.slug(), queued_at, prs, &key.slug(), group)
                     .await
@@ -692,9 +716,9 @@ impl Reviews {
                 }
             }
         };
+        self.end_dependency_review(pr, result).await;
         self.close_set(&key).await;
-        self.end_dependency_review(&pr, result).await;
-        self.wake.notify_one();
+        true
     }
 
     async fn interrupt_if_busy(&self, key: &GroupKey, group: Option<&Group>) {
@@ -720,6 +744,11 @@ impl Reviews {
             }
             self.remove_review_label(pr).await;
         }
+        if let Ok(verdict) = &result {
+            if !approved {
+                self.comment_on_ticket(pr, verdict).await;
+            }
+        }
         let review_id = result.as_ref().ok().and_then(|v| {
             v.prs
                 .iter()
@@ -730,10 +759,6 @@ impl Reviews {
             tracing::error!(error = %e, "cannot record the dependency review");
         }
         count(outcome, 1);
-        match &result {
-            Ok(verdict) if !approved => self.comment_on_ticket(pr, verdict).await,
-            _ => {}
-        }
     }
 
     /// Whether a newer head was accepted since: the labels then belong to that

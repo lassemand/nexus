@@ -418,10 +418,11 @@ review still waiting or running. Afterwards:
   review link and the blocking findings. Its state, labels and assignee stay as
   they are, and no ticket is created.
 - **failed** (no valid verdict, a moved head, a timeout, an identity that is not
-  ready, GitHub unreadable): logged, `needs-human` added, `review` removed, never
+  ready, an earlier set that cannot be closed, GitHub unreadable): logged, `needs-human` added, `review` removed, never
   run again for that head. A new head
   gets a new review.
 
+Conductor resolves none of Annette's threads on these pull requests.
 No Linear issue is read, moved or created, nothing is pushed to Dependabot's
 branch, and no author set gets an event. Metric
 `conductor_dependency_reviews_total{outcome}`; row "Dependency reviews" on the
