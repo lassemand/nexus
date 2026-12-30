@@ -25,6 +25,9 @@ spec:
           ports:
             - name: metrics
               containerPort: 9464
+          env:
+            - name: MCP_ALLOWED_HOSTS
+              value: {{ .Values.mcpAllowedHosts | quote }}
           envFrom:
             - secretRef:
                 name: insight-secret
