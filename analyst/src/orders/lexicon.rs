@@ -14,6 +14,25 @@ use super::text::Word;
 /// A phrase: one pattern per word.
 pub(crate) type Phrase = &'static [&'static str];
 
+/// How a title says that new orders are added to a period's order intake
+/// (`adds 860 MW to Q4 order intake`), and how the body then says that those
+/// orders were received.
+pub(crate) struct IntakeAdd {
+    /// The verb before the amount (`adds`).
+    pub verbs: &'static [Phrase],
+    /// The word right after the amount (`to`); empty when the language says it
+    /// with the case of the intake word (`tilauskertymään`).
+    pub to: &'static [Phrase],
+    /// The period (`Q4`, `fourth quarter`).
+    pub period: &'static [Phrase],
+    /// The intake the amount is added to, never a backlog.
+    pub intake: &'static [Phrase],
+    /// The period may also follow the intake (`ordreindgangen i 4. kvartal`).
+    pub period_may_follow: bool,
+    /// In the body: received (an order).
+    pub received: &'static [Phrase],
+}
+
 /// The word lists of one language. Nothing in it names a company.
 pub(crate) struct Lexicon {
     /// The language's code (`sv`, `da`, `fi`, `en`).
@@ -25,6 +44,8 @@ pub(crate) struct Lexicon {
     pub not_order: &'static [Phrase],
     /// In the title: order intake or backlog figures.
     pub intake: &'static [Phrase],
+    /// New orders added to a period's order intake: the exception to `intake`.
+    pub intake_add: IntakeAdd,
     /// In the title, without a strong order word: a partnership or licence.
     pub cooperation: &'static [Phrase],
     /// The company buys (supply security, its own charter).

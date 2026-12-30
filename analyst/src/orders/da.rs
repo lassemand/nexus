@@ -1,6 +1,6 @@
 //! Danish word lists.
 
-use super::lexicon::Lexicon;
+use super::lexicon::{IntakeAdd, Lexicon};
 
 /// Danish.
 pub(crate) const DA: Lexicon = Lexicon {
@@ -58,6 +58,14 @@ pub(crate) const DA: Lexicon = Lexicon {
         &["ordrebog"],
         &["ordredækning"],
     ],
+    intake_add: IntakeAdd {
+        verbs: &[&["tilføjer"], &["føjer"]],
+        to: &[&["til"]],
+        period: &[&["q1$"], &["q2$"], &["q3$"], &["q4$"], &["~kvartal"]],
+        intake: &[&["ordreindgang"], &["ordretilgang"]],
+        period_may_follow: true,
+        received: &[&["modtaget"], &["modtager"]],
+    },
     cooperation: &[
         &["samarbejd"],
         &["partnerskab"],

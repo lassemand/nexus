@@ -1,0 +1,12 @@
+{
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "860",
+      "unit": "MW"
+    }
+  ],
+  "stated_value": true,
+  "holdout": true,
+  "note": "adds 860 MW to the quarter's order intake and the body has received orders for 860 MW: new firm orders, not an intake figure"
+}

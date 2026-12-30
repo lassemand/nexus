@@ -1,7 +1,12 @@
 {
-  "kind": "not_an_order",
-  "values": [],
-  "stated_value": false,
+  "kind": "firm",
+  "values": [
+    {
+      "amount": "135",
+      "unit": "MW"
+    }
+  ],
+  "stated_value": true,
   "holdout": true,
-  "note": "adds 135 MW to the quarter's order intake: an intake round-up, as for money"
+  "note": "adds 135 MW to the quarter's order intake and the body has received an order for 135 MW: a new firm order, not an intake figure (NEX-396)"
 }

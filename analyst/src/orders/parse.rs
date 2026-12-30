@@ -26,6 +26,11 @@ const QUALIFIER_WINDOW: usize = 4;
 const NEAR_WORDS: usize = 6;
 const EVIDENCE_BYTES: usize = 400;
 const PAIR_GAP_BYTES: usize = 48;
+/// The most words between an `adds` verb and its amount (`adds another`).
+const ADD_GAP: usize = 2;
+/// The most words after an amount in which its order word is looked for
+/// (`received a 135 MW order`).
+const ORDER_AFTER: usize = 3;
 
 /// One announcement to read.
 #[derive(Debug, Clone, Copy)]
@@ -587,7 +592,183 @@ fn amount_up_front(doc: &Doc, home: Currency) -> bool {
     (0..doc.lead_end).any(|i| !scan(doc.sentence_text(i), &ctx).is_empty())
 }
 
-fn kind_of(doc: &Doc, lexs: &[&Lexicon], home: Currency) -> Option<OrderKind> {
+/// An amount with its byte range in the document.
+#[derive(Debug, Clone, Copy)]
+struct Amount {
+    start: usize,
+    end: usize,
+    value: Quantity,
+}
+
+/// New orders added to a period's order intake.
+struct AddedIntake {
+    value: Quantity,
+    evidence: String,
+    /// The words of the title that say so.
+    title_words: (usize, usize),
+}
+
+/// The index of the first word of the document at or after byte `at`.
+fn word_at(doc: &Doc, at: usize) -> usize {
+    doc.words.partition_point(|w| w.start < at)
+}
+
+/// The amounts of money and the capacities the title states, except turbine
+/// ratings.
+fn title_amounts(doc: &Doc, lexs: &[&Lexicon], home: Currency) -> Vec<Amount> {
+    let Some(i) = doc.title else {
+        return Vec::new();
+    };
+    let text = doc.sentence_text(i);
+    let offset = doc.sentences[i].start;
+    let ctx = MoneyContext {
+        home,
+        usd_named: doc.usd_named,
+    };
+    let money = scan(text, &ctx)
+        .into_iter()
+        .filter_map(|m| match (m.currency, m.num) {
+            (Cur::Known(currency), Num::Exact(amount)) => Some(Amount {
+                start: m.start + offset,
+                end: m.end + offset,
+                value: Quantity::from(Money { amount, currency }),
+            }),
+            _ => None,
+        });
+    let capacity = capacity::scan(text, Style::of(lexs[0].code))
+        .into_iter()
+        .filter(|f| !f.rating)
+        .filter_map(|f| {
+            Some(Amount {
+                start: f.start + offset,
+                end: f.end + offset,
+                value: Quantity {
+                    amount: f.mw?,
+                    unit: Unit::Mw,
+                },
+            })
+        });
+    money.chain(capacity).collect()
+}
+
+/// The words of the title that add `amount` to a period's order intake: a
+/// verb, the amount, `to`, the period and the intake.
+fn added_words(
+    doc: &Doc,
+    lexs: &[&Lexicon],
+    title: (usize, usize),
+    amount: &Amount,
+) -> Option<(usize, usize)> {
+    let words = &doc.words[..title.1];
+    let from = word_at(doc, amount.start);
+    let after = word_at(doc, amount.end);
+    lexs.iter().find_map(|lex| {
+        let add = &lex.intake_add;
+        let verb = (title.0..from).rev().find(|at| {
+            match_at(add.verbs, words, *at)
+                .is_some_and(|len| at + len <= from && from - (at + len) <= ADD_GAP)
+        })?;
+        if found(lexs, |l| l.up_to, &words[verb..from]) {
+            return None;
+        }
+        let target = if add.to.is_empty() {
+            after
+        } else {
+            after + match_at(add.to, words, after)?
+        };
+        let (intake_at, intake_len) = (target..words.len().min(target + NEAR_WORDS))
+            .find_map(|at| match_at(add.intake, words, at).map(|len| (at, len)))?;
+        let end = intake_at + intake_len;
+        if find(add.period, &words[target..intake_at]).is_some() {
+            return Some((verb, end));
+        }
+        if !add.period_may_follow {
+            return None;
+        }
+        (end..words.len().min(end + ORDER_AFTER))
+            .find_map(|at| match_at(add.period, words, at).map(|len| (verb, at + len)))
+    })
+}
+
+/// The amounts of the lead in `unit`, each with its sentence and whether it
+/// can be an order's own size: no option, ceiling, total, revenue, service
+/// agreement or earlier order.
+fn lead_amounts(
+    doc: &Doc,
+    lexs: &[&Lexicon],
+    home: Currency,
+    unit: Unit,
+) -> Vec<(usize, usize, usize, Option<Quantity>)> {
+    let own = |role: Role, up_to: bool| matches!(role, Role::Order | Role::Neutral) && !up_to;
+    if unit == Unit::Mw {
+        return capacity_found(doc, lexs, OrderKind::Firm)
+            .into_iter()
+            .filter(|f| !f.in_title)
+            .map(|f| {
+                let value =
+                    f.mw.filter(|_| f.usable && own(f.role, f.up_to))
+                        .map(|amount| Quantity { amount, unit });
+                (f.sentence, f.start, f.end, value)
+            })
+            .collect();
+    }
+    mentions(doc, lexs, home, false)
+        .into_iter()
+        .filter(|f| !f.in_title && f.sentence < doc.lead_end)
+        .map(|f| {
+            let value = match (f.mention.currency, f.mention.num) {
+                (Cur::Known(currency), Num::Exact(amount)) if own(f.role, f.up_to) => {
+                    Some(Quantity::from(Money { amount, currency }))
+                }
+                _ => None,
+            };
+            (f.sentence, f.mention.start, f.mention.end, value)
+        })
+        .collect()
+}
+
+/// Reads `<company> adds <amount> to <period> order intake` with a lead that
+/// says orders for the same amount were received: new firm orders, not an
+/// intake figure (NEX-396). `None` when either half is missing or the amounts
+/// differ.
+fn added_intake(doc: &Doc, lexs: &[&Lexicon], home: Currency) -> Option<AddedIntake> {
+    let title = doc.sentence_words[doc.title?];
+    let (amount, title_words) = title_amounts(doc, lexs, home)
+        .into_iter()
+        .find_map(|a| added_words(doc, lexs, title, &a).map(|words| (a, words)))?;
+    let stated = lead_amounts(doc, lexs, home, amount.value.unit);
+    let sentence = (doc.body_first..doc.lead_end).find(|i| {
+        let (ws, we) = doc.sentence_words[*i];
+        let window = &doc.words[..we];
+        (ws..we)
+            .filter(|at| hit(lexs, |l| l.intake_add.received, window, *at))
+            .any(|received| {
+                let next = stated
+                    .iter()
+                    .find(|(s, start, ..)| s == i && word_at(doc, *start) > received);
+                let Some((_, start, end, value)) = next else {
+                    return false;
+                };
+                let (from, after) = (word_at(doc, *start), word_at(doc, *end));
+                let order = (received + 1..from)
+                    .chain(after..we.min(after + ORDER_AFTER))
+                    .any(|at| hit(lexs, |l| l.firm_order, window, at));
+                *value == Some(amount.value) && order && from - received <= BACK_WINDOW
+            })
+    })?;
+    Some(AddedIntake {
+        value: amount.value,
+        evidence: clip(&squeeze(doc.sentence_text(sentence)), EVIDENCE_BYTES).to_string(),
+        title_words,
+    })
+}
+
+fn kind_of(
+    doc: &Doc,
+    lexs: &[&Lexicon],
+    home: Currency,
+    added: Option<&AddedIntake>,
+) -> Option<OrderKind> {
     let title = doc.title_words();
     let lead = doc.lead_words();
     let first = doc.first_body_sentence_words();
@@ -597,7 +778,17 @@ fn kind_of(doc: &Doc, lexs: &[&Lexicon], home: Currency) -> Option<OrderKind> {
     {
         return Some(OrderKind::Negative);
     }
-    if found(lexs, |l| l.not_order, title) || found(lexs, intake, title) {
+    let about_something_else =
+        |words: &[Word]| found(lexs, |l| l.not_order, words) || found(lexs, intake, words);
+    let rejected = match (added, doc.title) {
+        (Some(added), Some(i)) => {
+            let (start, end) = doc.sentence_words[i];
+            about_something_else(&doc.words[start..added.title_words.0])
+                || about_something_else(&doc.words[added.title_words.1..end])
+        }
+        _ => about_something_else(title),
+    };
+    if rejected {
         return None;
     }
     let title_text = doc.title.map(|i| doc.sentence_text(i)).unwrap_or("");
@@ -894,8 +1085,12 @@ fn is_service_word(word: &str) -> bool {
 
 struct CapFound {
     mw: Option<Decimal>,
+    start: usize,
+    end: usize,
     sentence: usize,
     in_title: bool,
+    role: Role,
+    up_to: bool,
     usable: bool,
     service: bool,
 }
@@ -913,7 +1108,7 @@ fn capacity_found(doc: &Doc, lexs: &[&Lexicon], kind: OrderKind) -> Vec<CapFound
                 continue;
             }
             let (start, end) = (figure.start + sentence.start, figure.end + sentence.start);
-            let (role, _) = role_at(doc, lexs, i, start, end);
+            let (role, up_to) = role_at(doc, lexs, i, start, end);
             let k = ws + words[ws..we].partition_point(|w| w.start < start);
             let a0 = ws + words[ws..we].partition_point(|w| w.start < end);
             let back = k.saturating_sub(BACK_WINDOW).max(ws);
@@ -943,8 +1138,12 @@ fn capacity_found(doc: &Doc, lexs: &[&Lexicon], kind: OrderKind) -> Vec<CapFound
             };
             out.push(CapFound {
                 mw: figure.mw,
+                start,
+                end,
                 sentence: i,
                 in_title: sentence.in_title,
+                role,
+                up_to,
                 usable: role_ok && !service && !cumulative && !after && !bound,
                 service,
             });
@@ -998,9 +1197,18 @@ fn capacity_of(
 }
 
 fn classify(doc: &Doc, lexs: &[&Lexicon], home: Currency) -> Parsed {
-    let Some(kind) = kind_of(doc, lexs, home) else {
+    let added = added_intake(doc, lexs, home);
+    let Some(kind) = kind_of(doc, lexs, home, added.as_ref()) else {
         return Parsed::NotAnOrder;
     };
+    if let Some(added) = added.filter(|_| kind == OrderKind::Firm) {
+        return Parsed::Order(Order {
+            kind,
+            value: Some(added.value),
+            evidence: Some(added.evidence),
+            reason: None,
+        });
+    }
     let exercised = found(lexs, |l| l.exercised, doc.title_words())
         || found(lexs, |l| l.exercised, doc.lead_words());
     let all = mentions(doc, lexs, home, exercised && kind != OrderKind::Option);
@@ -1523,5 +1731,174 @@ mod tests {
             Currency::DKK,
         );
         assert_eq!(firm.kind, OrderKind::Firm);
+    }
+
+    fn tagged(lang: &str, title: &str, text: &str, home: Currency) -> Parsed {
+        parse_order(&OrderInput {
+            title,
+            text,
+            lang: Some(lang),
+            home_currency: home,
+        })
+    }
+
+    fn assert_added(lang: &str, title: &str, text: &str, value: Option<Quantity>) {
+        let Parsed::Order(order) = tagged(lang, title, text, Currency::DKK) else {
+            panic!("{title}: not an order");
+        };
+        assert_eq!(order.kind, OrderKind::Firm, "{title}");
+        assert_eq!(order.value, value, "{title}");
+        assert_eq!(order.reason, None, "{title}");
+        assert_eq!(order.evidence.as_deref(), Some(text), "{title}");
+    }
+
+    fn assert_not_an_order(lang: &str, title: &str, text: &str) {
+        assert_eq!(
+            tagged(lang, title, text, Currency::DKK),
+            Parsed::NotAnOrder,
+            "{title} / {text}"
+        );
+    }
+
+    fn megawatts(amount: &str) -> Option<Quantity> {
+        Some(Quantity {
+            amount: Decimal::from_str(amount).expect("test amount"),
+            unit: Unit::Mw,
+        })
+    }
+
+    #[test]
+    fn an_amount_added_to_a_periods_intake_is_a_firm_order() {
+        assert_added(
+            "en",
+            "The company adds 860 MW to Q4 order intake",
+            "The company is proud to have received orders for 860 MW in the USA for undisclosed projects.",
+            megawatts("860"),
+        );
+        assert_added(
+            "en",
+            "The company adds 1.2 GW to fourth-quarter order intake",
+            "The company has received orders totalling 1,200 MW in the USA and Canada.",
+            megawatts("1200"),
+        );
+        assert_added(
+            "en",
+            "The company added another 135 MW to Q1 2026 order intake",
+            "The company has received a 135 MW order in the USA for an undisclosed project.",
+            megawatts("135"),
+        );
+        assert_added(
+            "en",
+            "The company adds EUR 45 million to Q4 order intake",
+            "The company has received orders for EUR 45 million from undisclosed customers.",
+            money("45000000", Currency::EUR),
+        );
+    }
+
+    #[test]
+    fn an_added_intake_needs_orders_received_for_the_same_amount() {
+        let title = "The company adds 860 MW to Q4 order intake";
+        for text in [
+            "",
+            "The company has received orders for 680 MW in the USA for undisclosed projects.",
+            "The company has received orders for EUR 860 million from undisclosed customers.",
+            "The company is proud of its 860 MW in the USA and of its undisclosed projects.",
+            "The company has received orders for several undisclosed projects in the USA.",
+            "The company has received orders for up to 860 MW in the USA for its projects.",
+            "The company has previously received orders for 860 MW in the USA this year.",
+            "The company has received an order intake of 860 MW in the USA so far.",
+            "The company has received service orders for 860 MW in the USA and Canada.",
+            "The company has received orders for 500 MW and now has a total of 860 MW.",
+        ] {
+            assert_not_an_order("en", title, text);
+        }
+    }
+
+    #[test]
+    fn an_intake_figure_is_not_an_order_whatever_the_body_says() {
+        let text =
+            "The company has received orders for 5.2 GW in the USA for undisclosed projects.";
+        for title in [
+            "Q4 order intake was 5.2 GW",
+            "The company reports strong order intake",
+            "Order intake rose 12%",
+            "The company adds 5.2 GW to order intake",
+            "The company adds 5.2 GW to Q4 order backlog",
+            "The company adds up to 5.2 GW to Q4 order intake",
+            "Interim report January-September: the company adds 5.2 GW to Q3 order intake",
+            "Q4 results: the company adds 5.2 GW to Q4 order intake",
+            "The company adds 5.2 GW to Q4 order intake and has a record order backlog",
+        ] {
+            assert_not_an_order("en", title, text);
+        }
+    }
+
+    #[test]
+    fn a_cancellation_beats_an_added_intake() {
+        let parsed = tagged(
+            "en",
+            "The company adds 860 MW to Q4 order intake after cancelled order",
+            "The company has received orders for 860 MW in the USA for undisclosed projects.",
+            Currency::DKK,
+        );
+        let Parsed::Order(order) = parsed else {
+            panic!("not an order");
+        };
+        assert_eq!(order.kind, OrderKind::Negative);
+    }
+
+    #[test]
+    fn an_added_intake_in_danish() {
+        let text = "Selskabet har modtaget ordrer på 505 MW til projekter i USA, som ikke er offentliggjort.";
+        for title in [
+            "Selskabet tilføjer 505 MW til ordreindgangen i 4. kvartal",
+            "Selskabet føjer 505 MW til Q4-ordreindgangen",
+        ] {
+            assert_added("da", title, text, megawatts("505"));
+        }
+        for title in [
+            "Ordreindgangen i 4. kvartal var 505 MW",
+            "Selskabet tilføjer 505 MW til ordrebeholdningen i 4. kvartal",
+            "Selskabet tilføjer 550 MW til ordreindgangen i 4. kvartal",
+        ] {
+            assert_not_an_order("da", title, text);
+        }
+    }
+
+    #[test]
+    fn an_added_intake_in_swedish() {
+        let text =
+            "Bolaget har erhållit order på 505 MW till projekt i USA som inte är offentliga.";
+        for title in [
+            "Bolaget lägger till 505 MW till orderingången i fjärde kvartalet",
+            "Bolaget lägger till 505 MW i Q4-orderingången",
+        ] {
+            assert_added("sv", title, text, megawatts("505"));
+        }
+        for title in [
+            "Orderingången i fjärde kvartalet var 505 MW",
+            "Bolaget lägger till 505 MW till orderstocken i fjärde kvartalet",
+            "Bolaget lägger till 550 MW till orderingången i fjärde kvartalet",
+        ] {
+            assert_not_an_order("sv", title, text);
+        }
+    }
+
+    #[test]
+    fn an_added_intake_in_finnish() {
+        let text = "Yhtiö on saanut tilauksia yhteensä 505 MW Yhdysvalloista, ja ne ovat julkistamattomia.";
+        for title in [
+            "Yhtiö lisää 505 MW neljännen vuosineljänneksen tilauskertymään",
+            "Yhtiö lisää 505 MW Q4:n tilauskertymään",
+        ] {
+            assert_added("fi", title, text, megawatts("505"));
+        }
+        for title in [
+            "Neljännen vuosineljänneksen tilauskertymä oli 505 MW",
+            "Yhtiö lisää 505 MW neljännen vuosineljänneksen tilauskantaan",
+            "Yhtiö lisää 550 MW neljännen vuosineljänneksen tilauskertymään",
+        ] {
+            assert_not_an_order("fi", title, text);
+        }
     }
 }

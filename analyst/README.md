@@ -819,6 +819,19 @@ it names a company.
   meetings; releases where the company is the buyer (it exercises a charter option itself,
   "security of supply"); partnerships and licences without an order word; and anything with
   no order word in the title or the first three sentences of at least 8 words.
+* **Added to the order intake** (NEX-396), the one exception to the intake rule. "Adds 860 MW to
+  Q4 order intake" is how some companies announce new firm orders for undisclosed projects. It is
+  a `firm` order when both halves are there: the title has an "add" verb, an amount, "to", a
+  period and an order intake phrase (`adds`/`added ... to Q4 order intake`, `tilføjer`/`føjer ...
+  til ordreindgangen i 4. kvartal`, `lägger till ... till orderingången i fjärde kvartalet`,
+  `lisää ... Q4:n tilauskertymään`; lexicon field `intake_add`), and one of the first three body
+  sentences of at least 8 words says that an order or orders for the **same** amount and unit
+  were received. The value is that amount, `MW` or money, and the evidence is the body sentence.
+  With another amount, no such sentence, an amount that is a ceiling, an option, an earlier order
+  or service, no period, or a backlog instead of an intake, it stays not an order; so does a title
+  that is also about a report or a backlog outside that phrase. A reported total (`Q4 order
+  intake was 5.2 GW`, `order intake rose 12%`) never matches. Cancellations are checked first,
+  and an intent word or a standstill still makes the order `intent`.
 * **Kind**, in this order: cancelled/reduced/postponed next to an order word in the title or
   first sentence is `negative`; an intent word in the title or lead, or a standstill or appeal
   period anywhere, is `intent`, unless the title or lead names the final contract; an expected
@@ -872,13 +885,14 @@ Reading capacities did not make it measurably slower: 0.33 to 0.39 ms before NEX
 
 ### Accuracy
 
-`tests/orders/` holds 115 real announcements from 44 companies, taken from MFN's public feed
-(`mfn.se/all/a/<slug>.json`), each trimmed of its attachment list, with the hand-checked result
+`tests/orders/` holds 116 real announcements from 44 companies, taken from MFN's public feed
+(`mfn.se/all/a/<slug>.json`), each trimmed of its attachment list (one is from an Inderes
+newsroom, with the text exactly as `nordic-live` publishes it), with the hand-checked result
 beside it (`<company>-<id>.release.json`, `<company>-<id>.expected.json`: kind, the accepted
 values, each a number and a unit, a currency or `MW`, whether the release states the order's
 value, holdout). By the
-language of the text: 26 Swedish, 26 Danish, 21 Finnish and 42 English (three are tagged with
-the wrong language on MFN); 26 are not orders; kinds: 57 firm, 9 framework, 13 intent, 9
+language of the text: 26 Swedish, 26 Danish, 21 Finnish and 43 English (three are tagged with
+the wrong language on MFN); 24 are not orders; kinds: 60 firm, 9 framework, 13 intent, 9
 negative, 1 option. A
 "stated value" is one order value in a certain currency (31 firm orders); two separate orders in
 one release, or an amount in "dollars" without `USD`, are not.
@@ -908,12 +922,12 @@ no stated value when that definition was written down (two separate orders in on
 undetermined, never wrong: six orders of a week with a combined total, and a value given with a
 second figure "at standard metal prices".
 
-**Capacity** (NEX-364): 24 Vestas releases (19 English, 5 Danish), chosen from its MFN feed to
+**Capacity** (NEX-364, NEX-396): 25 Vestas releases (20 English, 5 Danish), chosen to
 cover every rule above: orders in MW and GW in both languages, turbine models, platforms, a
 running total, a disclosure threshold, service agreements and extensions, conditional
-agreements and intake round-ups. Their accepted values are in `MW`. Unlike the value fixtures
-they were chosen and labelled while the capacity rules were written, so they are no independent
-test. With them, 62 values are read (15 in MW) and none is wrong, and 42 of the 45 firm orders
+agreements and orders added to a quarter's intake. Their accepted values are in `MW`. Unlike
+the value fixtures they were chosen and labelled while the capacity rules were written, so they are no independent
+test. With them, 65 values are read (18 in MW) and none is wrong, and 45 of the 48 firm orders
 with a stated value are read; the MW one missed is the 184 MW order of a release titled with a
 running total, left without a value. Every kind and value of the 91 earlier fixtures is
 unchanged.
