@@ -499,7 +499,9 @@ gets an owner costs few Linear reads.
     `pr_checks_failed` and comments `CI failed on <repo> PR <n> at <short sha>;
     moved back to In Progress until it passes.` with the failed runs and their
     links. The move comes first: if Linear refuses it, nothing is queued or
-    recorded (`linear_error`) and the next poll tries again. It is not a
+    recorded (`linear_error`) and the next poll tries again; if queuing fails
+    after the move, the next poll wakes the set (an earlier `ignored` record of
+    the head is deleted before the move, so it cannot block this). It is not a
     send-back and counts towards no limit. A review queued or running is
     discarded because the issue left review; a review already posted still
     reaches the author as `review_feedback`. The fixed head is then promoted

@@ -12,9 +12,11 @@
 //! Its pull request still gets new heads. Only a head whose checks completed
 //! after the issue entered In Review is acted on; an older one belongs to the
 //! CI gate. Red, ready or draft, moves the issue to In Progress with a Linear
-//! comment and wakes the set with `pr_checks_failed`; the move is made first,
-//! so a Linear error queues and records nothing, and a database error after it
-//! leaves a red head on an In Progress issue, which the next poll wakes for.
+//! comment and wakes the set with `pr_checks_failed`. An `ignored` record of the
+//! head is forgotten first, then the move is made, then the event is queued: a
+//! Linear error queues and records nothing, and a failure after the move leaves
+//! an unrecorded red head on an In Progress issue, which the next poll wakes
+//! for.
 //! It is not a send-back, and a review still running is discarded because the
 //! issue left review. Green on a draft wakes the set with `pr_checks_passed`
 //! and moves nothing. Green on a ready pull request is `ignored`.
@@ -418,9 +420,17 @@ impl Reviews {
                 };
                 let Some(comment) = comment else {
                     return self
-                        .wake_set(&set, &event, pr, left_alone, PrChecksOutcome::WokenFailed)
+                        .wake_set(&set, &event, pr, false, PrChecksOutcome::WokenFailed)
                         .await;
                 };
+                if left_alone {
+                    if let Err(e) =
+                        store::release_head(pool, &pr.repo, pr.number, &pr.head_sha).await
+                    {
+                        tracing::error!(error = %e, "cannot forget the ignored head; the next poll tries again");
+                        return PrChecksOutcome::Idle;
+                    }
+                }
                 let moved = self
                     .write_linear("move to In Progress after red CI in review", || {
                         self.linear.move_to_state(&issue, IN_PROGRESS_STATE)
@@ -432,7 +442,7 @@ impl Reviews {
                 }
                 tracing::info!(issue = %issue.identifier, repo = %pr.repo, pr = pr.number, head = %pr.head_sha, "CI failed in review; issue moved to In Progress");
                 let outcome = self
-                    .wake_set(&set, &event, pr, left_alone, PrChecksOutcome::WokenFailed)
+                    .wake_set(&set, &event, pr, false, PrChecksOutcome::WokenFailed)
                     .await;
                 count_in_review(outcome);
                 self.post_or_log(&issue.id, &comment).await;
