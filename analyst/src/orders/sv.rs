@@ -1,6 +1,6 @@
 //! Swedish word lists.
 
-use super::lexicon::Lexicon;
+use super::lexicon::{IntakeAdd, Lexicon};
 
 /// Swedish.
 pub(crate) const SV: Lexicon = Lexicon {
@@ -63,6 +63,24 @@ pub(crate) const SV: Lexicon = Lexicon {
         &["orderbok"],
         &["orderbeläggning"],
     ],
+    intake_add: IntakeAdd {
+        verbs: &[&["lägger", "till"]],
+        to: &[&["till"], &["i"]],
+        period: &[
+            &["q1$"],
+            &["q2$"],
+            &["q3$"],
+            &["q4$"],
+            &["kv1$"],
+            &["kv2$"],
+            &["kv3$"],
+            &["kv4$"],
+            &["~kvartal"],
+        ],
+        intake: &[&["~orderingång"]],
+        period_may_follow: true,
+        received: &[&["erhållit"], &["erhåller"], &["mottagit"], &["fått"]],
+    },
     cooperation: &[
         &["samarbet"],
         &["~samarbetsavtal"],

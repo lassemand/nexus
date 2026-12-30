@@ -2,7 +2,7 @@
 //! (`tilau` matches `tilaus`, `tilauksen`, `tilauksella`) or compound parts
 //! (`~tilau` matches `ostotilaus`).
 
-use super::lexicon::Lexicon;
+use super::lexicon::{IntakeAdd, Lexicon};
 
 /// Finnish.
 pub(crate) const FI: Lexicon = Lexicon {
@@ -45,6 +45,14 @@ pub(crate) const FI: Lexicon = Lexicon {
         &["saadut", "tilaukset"],
         &["saaduissa", "tilauksissa"],
     ],
+    intake_add: IntakeAdd {
+        verbs: &[&["lisää$"]],
+        to: &[],
+        period: &[&["q1$"], &["q2$"], &["q3$"], &["q4$"], &["~neljännek"]],
+        intake: &[&["tilauskertymään"]],
+        period_may_follow: false,
+        received: &[&["saanut"], &["saa$"]],
+    },
     cooperation: &[&["yhteistyö"], &["~kumppanuu"], &["lisenssi"]],
     buyer_side: &[&["toimitusvarmuu"], &["huoltovarmuu"]],
     order_strong: &[

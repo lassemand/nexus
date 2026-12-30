@@ -1,7 +1,7 @@
 //! English word lists. English is always read alongside the release's own
 //! language: Nordic releases mix in `MSEK`, `order`, `call-off`.
 
-use super::lexicon::Lexicon;
+use super::lexicon::{IntakeAdd, Lexicon};
 
 /// English.
 pub(crate) const EN: Lexicon = Lexicon {
@@ -78,6 +78,22 @@ pub(crate) const EN: Lexicon = Lexicon {
         &["orders", "received"],
         &["inflow", "of", "orders"],
     ],
+    intake_add: IntakeAdd {
+        verbs: &[&["adds$"], &["added$"]],
+        to: &[&["to"]],
+        period: &[
+            &["q1$"],
+            &["q2$"],
+            &["q3$"],
+            &["q4$"],
+            &["quarter$"],
+            &["half", "year"],
+            &["full", "year"],
+        ],
+        intake: &[&["order", "intake"]],
+        period_may_follow: false,
+        received: &[&["received"], &["receives"]],
+    },
     cooperation: &[
         &["partnership"],
         &["partner$"],
