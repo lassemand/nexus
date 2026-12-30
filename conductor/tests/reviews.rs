@@ -15,15 +15,16 @@ use conductor::architect::linear::{ArchitectLinear, Setup as TicketSetup, Ticket
 use conductor::architect::session::{ArchitectSession, Outcome};
 use conductor::architect::{Architect, ArchitectConfig};
 use conductor::dispatcher::{ensure_review_checkout, remove_review_checkout};
-use conductor::github::ReviewCommand;
+use conductor::github::{DependencyReviewLabel, ReviewCommand};
 use conductor::github_api::GithubApiError;
 use conductor::linear::IssueStateChange;
 use conductor::linear_api::LinearApiError;
 use conductor::registry::{GroupKey, GroupState};
 use conductor::review::ci_gate::CheckRun;
+use conductor::review::dependency::{self, DependencyReview};
 use conductor::review::threads::{ThreadInfo, ThreadSession, ThreadsApi};
 use conductor::review::{
-    store, PostedReview, PullRequest, ReviewGithub, ReviewIssue, ReviewLinear, Trigger,
+    store, PostedReview, PrComment, PullRequest, ReviewGithub, ReviewIssue, ReviewLinear, Trigger,
 };
 use conductor::sessions::SessionsCommand;
 use conductor::{EventSink, InboundEvent};
@@ -43,6 +44,9 @@ struct FakeLinear {
     fail_move: AtomicBool,
     fail_reads: AtomicBool,
     issue_reads: std::sync::atomic::AtomicUsize,
+    tickets: Mutex<Vec<Ticket>>,
+    ticket_searches: Mutex<Vec<String>>,
+    fail_search: AtomicBool,
     attached: Mutex<HashMap<String, String>>,
 }
 
@@ -78,6 +82,14 @@ impl ReviewLinear for FakeLinear {
             return Err(LinearApiError::Status(503));
         }
         Ok(self.attached.lock().unwrap().get(url).cloned())
+    }
+
+    async fn open_tickets(&self, marker: &str) -> Result<Vec<Ticket>, LinearApiError> {
+        self.ticket_searches.lock().unwrap().push(marker.into());
+        if self.fail_search.load(Ordering::SeqCst) {
+            return Err(LinearApiError::Unauthorized);
+        }
+        Ok(self.tickets.lock().unwrap().clone())
     }
 
     async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError> {
@@ -135,6 +147,8 @@ struct FakeGithub {
     push_after_first_check: Mutex<Option<(u64, String)>>,
     completed_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     review_author: Mutex<Option<String>>,
+    commit_authors: Mutex<Vec<String>>,
+    pr_comments: Mutex<Vec<PrComment>>,
 }
 
 impl FakeGithub {
@@ -223,6 +237,12 @@ impl ReviewGithub for FakeGithub {
             author,
             commit_id: commit_id.ok_or(GithubApiError::Status(404))?,
         })
+    }
+    async fn commit_authors(&self, _: &str, _: u64) -> Result<Vec<String>, GithubApiError> {
+        Ok(self.commit_authors.lock().unwrap().clone())
+    }
+    async fn pr_comments(&self, _: &str, _: u64) -> Result<Vec<PrComment>, GithubApiError> {
+        Ok(self.pr_comments.lock().unwrap().clone())
     }
     async fn check_runs(&self, _repo: &str, _sha: &str) -> Result<Vec<CheckRun>, GithubApiError> {
         self.check_calls.fetch_add(1, Ordering::SeqCst);
@@ -3711,4 +3731,430 @@ async fn a_closed_dependabot_pr_is_told_on_its_ticket_once(pool: PgPool) {
     assert!(wait_until(|| !commented().is_empty()).await);
     settle().await;
     assert_eq!(commented(), ["PR #316 merged"]);
+}
+
+const DEP_PR: u64 = 480;
+const UPDATER: &str = "updater[bot]";
+const DEP_SET: &str = "review-dep-lassemand-nexus-pr-480";
+
+fn decision(sha: &str) -> PrComment {
+    let updates = r#"[{"name":"rdkafka","old":"0.36.2","new":"1.0.0","update":"major"}]"#;
+    PrComment {
+        author: UPDATER.into(),
+        body: format!(
+            "Not auto-merged: major update of `rdkafka`.\n\n\
+             <!-- dependabot-automerge major {sha} -->\n\
+             <!-- dependabot-automerge updates {} -->",
+            hex::encode(updates)
+        ),
+    }
+}
+
+/// [`setup`] with a green major Dependabot pull request, #480, that CI has
+/// commented on, and `UPDATER` allowed to ask for its review.
+fn dependency_setup(mut h: Harness) -> Setup {
+    h.config.review.dependency_bots = vec![UPDATER.into()];
+    let s = setup(h);
+    s.github.prs.lock().unwrap().insert(
+        DEP_PR,
+        PullRequest {
+            repo: REPO.into(),
+            number: DEP_PR,
+            url: format!("https://github.com/{REPO}/pull/{DEP_PR}"),
+            open: true,
+            head_sha: s.sha.clone(),
+            head_ref: "dependabot/cargo/rdkafka-1.0.0".into(),
+            head_repo: Some(REPO.into()),
+            base_repo: Some(REPO.into()),
+            body: "Release notes: the consumer API changed.".into(),
+            author: "dependabot[bot]".into(),
+            draft: false,
+        },
+    );
+    *s.github.commit_authors.lock().unwrap() = vec!["dependabot[bot]".into()];
+    s.github.pr_comments.lock().unwrap().push(decision(&s.sha));
+    s
+}
+
+fn labelled(sender: &str, delivery: &str) -> InboundEvent {
+    InboundEvent::DependencyReviewLabelled {
+        label: DependencyReviewLabel {
+            repo: REPO.into(),
+            pr_number: DEP_PR,
+            sender: sender.into(),
+        },
+        delivery_id: Some(delivery.into()),
+    }
+}
+
+fn dependency_verdict(verdict: &str, sha: &str) -> String {
+    format!(
+        "mkdir -p .review && printf '%s' '{{\"verdict\":\"{verdict}\",\"prs\":[{{\"number\":{DEP_PR},\"head_sha\":\"{sha}\",\"review_id\":77,\"blocking\":1,\"non_blocking\":2,\"blocking_titles\":[\"StreamConsumer::recv is gone\"]}}],\"summary\":\"s\"}}' > .review/verdict.json"
+    )
+}
+
+fn dependency_prompts(h: &Harness) -> Vec<String> {
+    h.fake
+        .delivered
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(slug, _)| slug == DEP_SET)
+        .map(|(_, text)| text.clone())
+        .collect()
+}
+
+async fn dependency_rows(h: &Harness) -> Vec<DependencyReview> {
+    dependency::reviews_of(&h.pool, REPO, DEP_PR).await.unwrap()
+}
+
+/// Waits until the pull request has `n` dependency reviews, all over.
+async fn dependency_reviews_done(h: &Harness, n: usize) -> Vec<DependencyReview> {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let rows = dependency_rows(h).await;
+        if rows.len() == n && rows.iter().all(|r| r.state == "done") {
+            return rows;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{rows:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Nothing a dependency review does may reach an issue or an author's set.
+async fn assert_only_the_pull_request_was_touched(s: &Setup) {
+    assert_eq!(s.linear.issue_reads.load(Ordering::SeqCst), 0);
+    assert!(s.linear.moved.lock().unwrap().is_empty());
+    assert!(s.linear.moves.lock().unwrap().is_empty());
+    assert_eq!(send_backs(&s.h).await, 0);
+    assert!(s.github.comments.lock().unwrap().is_empty());
+    let delivered = s.h.fake.delivered.lock().unwrap().clone();
+    assert!(delivered.iter().all(|(slug, _)| slug == DEP_SET));
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_events")
+        .fetch_one(&s.h.pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+}
+
+fn ticket(id: &str, state_type: &str) -> Ticket {
+    Ticket {
+        id: id.into(),
+        identifier: "NEX-9".into(),
+        url: String::new(),
+        created_at: chrono::Utc::now(),
+        state_type: state_type.into(),
+        state_name: state_type.into(),
+        assignee_id: None,
+        label_ids: vec![],
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_approved_dependency_review_only_takes_the_label_off(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.linear
+        .tickets
+        .lock()
+        .unwrap()
+        .push(ticket("t", "backlog"));
+    let head = s.h.state.join("dependency-head.txt");
+    let cmd = format!(
+        "git rev-parse HEAD > {} && {}",
+        head.display(),
+        dependency_verdict("approve", &s.sha)
+    );
+    s.h.fake.set_turn(50, Some(&cmd));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    sink.submit(labelled("Updater[bot]", "d1"));
+
+    let rows = dependency_reviews_done(&s.h, 1).await;
+    assert_eq!(rows[0].outcome.as_deref(), Some("approve"), "{rows:?}");
+    assert_eq!(rows[0].review_id, Some(77));
+    assert_eq!(std::fs::read_to_string(head).unwrap().trim(), s.sha);
+    let prompts = dependency_prompts(&s.h);
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("rdkafka: 0.36.2 -> 1.0.0 (major)"));
+    assert!(prompts[0].contains("the consumer API changed"));
+    assert_eq!(
+        *s.github.removed.lock().unwrap(),
+        vec![(DEP_PR, "review".to_string())]
+    );
+    assert!(s.github.added.lock().unwrap().is_empty());
+    assert!(s.linear.comments().is_empty());
+    assert!(s.linear.ticket_searches.lock().unwrap().is_empty());
+    let key = GroupKey::dependency_review(REPO, DEP_PR);
+    assert_eq!(key.slug(), DEP_SET);
+    assert!(s.h.group(&key).await.is_none(), "the set must be closed");
+    assert_only_the_pull_request_was_touched(&s).await;
+}
+
+async fn changes_requested_with(s: &Setup) {
+    s.h.fake
+        .set_turn(50, Some(&dependency_verdict("changes_requested", &s.sha)));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(labelled(UPDATER, "d1"));
+    let rows = dependency_reviews_done(&s.h, 1).await;
+    assert_eq!(rows[0].outcome.as_deref(), Some("changes_requested"));
+    assert!(wait_until(|| !s.linear.ticket_searches.lock().unwrap().is_empty()).await);
+    assert_eq!(
+        s.linear.ticket_searches.lock().unwrap()[0],
+        "<!-- architect-ticket:dependabot-pr-480 -->"
+    );
+    assert_eq!(
+        *s.github.added.lock().unwrap(),
+        vec![(DEP_PR, "needs-human".to_string())]
+    );
+    assert_only_the_pull_request_was_touched(s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn requested_changes_are_told_on_the_open_ticket(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    *s.linear.tickets.lock().unwrap() = vec![ticket("old", "completed"), ticket("open", "backlog")];
+    changes_requested_with(&s).await;
+    assert!(wait_until(|| !s.linear.comments().is_empty()).await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let comments = s.linear.comments.lock().unwrap().clone();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    assert_eq!(comments[0].0, "open");
+    assert!(comments[0].1.contains("pull/480#pullrequestreview-77"));
+    assert!(comments[0].1.contains("- StreamConsumer::recv is gone"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn requested_changes_without_an_open_ticket_comment_nowhere(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.linear
+        .tickets
+        .lock()
+        .unwrap()
+        .push(ticket("t", "completed"));
+    changes_requested_with(&s).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(s.linear.comments().is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn requested_changes_survive_a_linear_error(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.linear.fail_search.store(true, Ordering::SeqCst);
+    changes_requested_with(&s).await;
+    assert!(s.linear.comments().is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_review_without_a_verdict_needs_a_human_and_is_not_retried(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.h.fake.set_turn(50, Some("true"));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(labelled(UPDATER, "d1"));
+    let rows = dependency_reviews_done(&s.h, 1).await;
+    assert_eq!(rows[0].outcome.as_deref(), Some("failed"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(dependency_prompts(&s.h).len(), 1);
+    assert_eq!(
+        *s.github.added.lock().unwrap(),
+        vec![(DEP_PR, "needs-human".to_string())]
+    );
+    assert!(s.linear.comments().is_empty());
+    assert_only_the_pull_request_was_touched(&s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn one_dependency_review_per_head(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.h.fake
+        .set_turn(50, Some(&dependency_verdict("approve", &s.sha)));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(labelled(UPDATER, "d1"));
+    dependency_reviews_done(&s.h, 1).await;
+
+    sink.submit(labelled(UPDATER, "d2"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(dependency_rows(&s.h).await.len(), 1);
+    assert_eq!(dependency_prompts(&s.h).len(), 1);
+
+    git(&s.h.repo, &["commit", "--allow-empty", "-m", "rebased"]);
+    let next = git(&s.h.repo, &["rev-parse", "HEAD"]).trim().to_string();
+    s.github.set_head(DEP_PR, &next);
+    s.github.pr_comments.lock().unwrap().push(decision(&next));
+    s.h.fake
+        .set_turn(50, Some(&dependency_verdict("approve", &next)));
+    sink.submit(labelled(UPDATER, "d3"));
+    let rows = dependency_reviews_done(&s.h, 2).await;
+    assert_eq!(rows[1].pr.head_sha, next);
+    assert_eq!(rows[1].outcome.as_deref(), Some("approve"), "{rows:?}");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_newer_head_replaces_a_running_dependency_review(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.h.fake.set_turn(20_000, None);
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(labelled(UPDATER, "d1"));
+    assert!(wait_until(|| dependency_prompts(&s.h).len() == 1).await);
+
+    git(&s.h.repo, &["commit", "--allow-empty", "-m", "rebased"]);
+    let next = git(&s.h.repo, &["rev-parse", "HEAD"]).trim().to_string();
+    s.github.set_head(DEP_PR, &next);
+    s.github.pr_comments.lock().unwrap().push(decision(&next));
+    s.h.fake
+        .set_turn(50, Some(&dependency_verdict("approve", &next)));
+    sink.submit(labelled(UPDATER, "d2"));
+
+    let rows = dependency_reviews_done(&s.h, 2).await;
+    assert_eq!(rows[0].outcome.as_deref(), Some("failed"));
+    assert_eq!(rows[1].outcome.as_deref(), Some("approve"), "{rows:?}");
+    assert!(s.github.added.lock().unwrap().is_empty());
+    assert_eq!(s.github.removed.lock().unwrap().len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_label_that_does_not_qualify_starts_nothing(pool: PgPool) {
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    let edit = |f: &dyn Fn(&mut PullRequest)| {
+        f(s.github.prs.lock().unwrap().get_mut(&DEP_PR).unwrap());
+    };
+    let settle = || tokio::time::sleep(Duration::from_millis(300));
+
+    sink.submit(labelled("stranger[bot]", "sender"));
+    settle().await;
+    edit(&|pr| pr.author = "someone".into());
+    sink.submit(labelled(UPDATER, "author"));
+    settle().await;
+    edit(&|pr| {
+        pr.author = "dependabot[bot]".into();
+        pr.open = false;
+    });
+    sink.submit(labelled(UPDATER, "closed"));
+    settle().await;
+    edit(&|pr| pr.open = true);
+    for (n, authors) in [
+        vec!["dependabot[bot]", "someone"],
+        vec!["dependabot[bot]", ""],
+        vec![],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *s.github.commit_authors.lock().unwrap() = authors.into_iter().map(String::from).collect();
+        sink.submit(labelled(UPDATER, &format!("commits-{n}")));
+        settle().await;
+    }
+    *s.github.commit_authors.lock().unwrap() = vec!["dependabot[bot]".into(), UPDATER.into()];
+    let decided = std::mem::take(&mut *s.github.pr_comments.lock().unwrap());
+    sink.submit(labelled(UPDATER, "no-decision"));
+    settle().await;
+    *s.github.pr_comments.lock().unwrap() = decided;
+    for ci in [Ci::Pending, Ci::NoChecks, Ci::Failed] {
+        s.github.set_ci(ci);
+        sink.submit(labelled(UPDATER, &format!("ci-{}", ci as u8)));
+        settle().await;
+    }
+
+    assert!(dependency_rows(&s.h).await.is_empty());
+    assert!(s.github.added.lock().unwrap().is_empty());
+    assert!(s.github.removed.lock().unwrap().is_empty());
+    assert!(s.linear.comments().is_empty());
+    assert_only_the_pull_request_was_touched(&s).await;
+
+    s.github.set_ci(Ci::Green);
+    sink.submit(labelled(UPDATER, "qualifies"));
+    assert!(wait_until(|| dependency_prompts(&s.h).len() == 1).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn without_a_configured_bot_no_dependency_review_starts(pool: PgPool) {
+    let mut s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.h.config.review.dependency_bots.clear();
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(labelled(UPDATER, "d1"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(dependency_rows(&s.h).await.is_empty());
+    assert!(dependency_prompts(&s.h).is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_dependency_review_never_gets_a_token_that_can_write_contents(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    let mut launch = h.config.review_launch.clone().unwrap();
+    launch.app = Some(fake_app(
+        &h.state,
+        r#"{"token":"ghs_bad","permissions":{"contents":"write","pull_requests":"write"}}"#,
+    ));
+    h.config.review_launch = Some(launch.clone());
+    h.config.review.launch = Some(launch.clone());
+    let s = dependency_setup(h);
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    sink.submit(labelled(UPDATER, "d1"));
+
+    let rows = dependency_reviews_done(&s.h, 1).await;
+    let reason = rows[0].reason.clone().unwrap();
+    assert!(reason.contains("contents: write"), "{reason}");
+    assert!(dependency_prompts(&s.h).is_empty());
+    assert!(!launch.identity_dir.join("token").exists());
+    assert_eq!(
+        *s.github.added.lock().unwrap(),
+        vec![(DEP_PR, "needs-human".to_string())]
+    );
+    assert_only_the_pull_request_was_touched(&s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_dependency_review_session_gets_the_read_only_token(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    let mut launch = h.config.review_launch.clone().unwrap();
+    launch.app = Some(fake_app(
+        &h.state,
+        r#"{"token":"ghs_read","permissions":{"contents":"read","pull_requests":"write","issues":"read","metadata":"read"}}"#,
+    ));
+    h.config.review_launch = Some(launch.clone());
+    h.config.review.launch = Some(launch.clone());
+    let s = dependency_setup(h);
+    s.h.fake
+        .set_turn(50, Some(&dependency_verdict("approve", &s.sha)));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(labelled(UPDATER, "d1"));
+    let rows = dependency_reviews_done(&s.h, 1).await;
+    assert_eq!(rows[0].outcome.as_deref(), Some("approve"), "{rows:?}");
+    assert_eq!(
+        std::fs::read_to_string(launch.identity_dir.join("token")).unwrap(),
+        "ghs_read"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_labelled_webhook_from_the_bot_starts_a_dependency_review(pool: PgPool) {
+    use tower::ServiceExt;
+    let s = dependency_setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.h.fake
+        .set_turn(50, Some(&dependency_verdict("approve", &s.sha)));
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    let router = conductor::http::router(conductor::http::AppState {
+        sink: Arc::new(sink),
+        github_webhook_secret: None,
+        watched_github_users: vec!["lassemand".into()],
+        shutting_down: Arc::clone(&s.h.shutting_down),
+        review_bot_login: Some("annette-review[bot]".into()),
+        review_label: "review".into(),
+    });
+    let payload = serde_json::json!({
+        "action": "labeled",
+        "number": DEP_PR,
+        "label": { "name": "review" },
+        "sender": { "login": UPDATER },
+        "repository": { "full_name": REPO }
+    });
+    let request = axum::http::Request::post("/webhook/github")
+        .header("x-github-event", "pull_request")
+        .header("x-github-delivery", "d1")
+        .body(axum::body::Body::from(payload.to_string()))
+        .unwrap();
+    assert!(router.oneshot(request).await.unwrap().status().is_success());
+    let rows = dependency_reviews_done(&s.h, 1).await;
+    assert_eq!(rows[0].outcome.as_deref(), Some("approve"), "{rows:?}");
 }

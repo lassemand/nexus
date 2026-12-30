@@ -344,6 +344,9 @@ off every trading path.
   the label call falls back to the author app with a warning and
   `conductor_review_label_identity_fallback_total`.
 
+- **Dependency reviews (NEX-395).** A green Dependabot pull request with a major
+  update is reviewed without a Linear issue; see "Dependency reviews" below.
+
 ```bash
 scripts/conductor reviews list              # send-backs, last verdict and time per issue
 scripts/conductor reviews list --json
@@ -371,6 +374,58 @@ ready starts no session (below). Metrics
 `conductor_review_sessions{kind}`, `conductor_review_linear_identity{kind}`,
 `conductor_review_linear_auth_failures_total`; alert
 `ConductorReviewsFailing`; row "Reviews" on the Conductor dashboard.
+
+### Dependency reviews
+
+Annette reviews every green Dependabot pull request that holds a **major**
+update, once per head, without a Linear issue (NEX-395). CI alone decides that
+an update is major (`scripts/ci/dependabot-automerge.py`,
+`docs/guides/releases.md`, "Dependency updates"): it comments on the pull request
+with the list of updates and then adds the label `review` as its App. Conductor
+never works out versions; it reads the list from that comment.
+
+**Off by default.** `CONDUCTOR_DEPENDENCY_REVIEW_BOTS` holds the logins
+(comma-separated, any case) whose label is accepted: the App's bot,
+`<app-slug>[bot]`, of `CLAUDE_CODE_UPDATE_APP_*`. Empty turns these reviews off.
+They are never watched users: nothing else such a bot does reaches a session.
+Do not add it to `githubWebhookUsers`. The label from a `githubWebhookUsers`
+login is still the manual review above.
+
+A label that fails a check is dropped: one log line (`review label dropped`, with
+`reason`), counted as `dropped`, no comment, and the label stays. In this order:
+
+| `reason` | Dropped because |
+|---|---|
+| `disabled` | no bot is configured, or reviews are off |
+| `sender_not_allowed` | the label is by someone else |
+| `other_repository` | not `review.repo` |
+| `not_open` | the pull request is merged or closed |
+| `not_dependabot` | its author is not `dependabot[bot]` |
+| `foreign_commit` | a commit's author is neither Dependabot nor a configured bot |
+| `no_decision` | no comment by a configured bot calls this head a major update |
+| `not_green` | a check on the head is not finished and passed (the CI gate's rules) |
+| `duplicate_head` | this head already has a review |
+
+An accepted head is a row in `dependency_reviews`, kept afterwards. It runs in the
+set `review-dep-<owner>-<repo>-pr-<n>` like any other review: the same uid,
+checkout, Contents-read token, settings, `review.maxSessions` slots and
+`review.timeout`. It counts against no send-back limit. A newer head replaces a
+review still waiting or running. Afterwards:
+
+- `approve`: the label `review` is removed. Nothing is merged.
+- `changes_requested`: `needs-human` is added and `review` removed, and the pull
+  request's open architect ticket, if there is one, gets one comment with the
+  review link and the blocking findings. Its state, labels and assignee stay as
+  they are, and no ticket is created.
+- **failed** (no valid verdict, a moved head, a timeout, an identity that is not
+  ready, GitHub unreadable): logged, `needs-human` added, `review` removed, never
+  run again for that head. A new head
+  gets a new review.
+
+No Linear issue is read, moved or created, nothing is pushed to Dependabot's
+branch, and no author set gets an event. Metric
+`conductor_dependency_reviews_total{outcome}`; row "Dependency reviews" on the
+Conductor dashboard.
 
 ### CI gate
 

@@ -24,6 +24,7 @@
 pub mod app;
 pub mod ci_gate;
 pub mod cli;
+pub mod dependency;
 mod feedback;
 pub mod pr_checks;
 pub mod store;
@@ -40,6 +41,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+use crate::architect::linear::Ticket;
 use crate::closing::{close_group, CloseMode, CloseOutcome};
 use crate::github::ReviewCommand;
 use crate::github_api::GithubApiError;
@@ -114,6 +116,18 @@ pub struct ReviewArgs {
     #[arg(long, env = "CONDUCTOR_REVIEW_LABEL", default_value = "review")]
     pub review_label: String,
 
+    /// GitHub logins of the apps (`<slug>[bot]`, comma-separated) whose review
+    /// label on a Dependabot pull request starts a dependency review. Empty
+    /// turns those reviews off. Never watched users: nothing else they do
+    /// reaches a session.
+    #[arg(
+        long,
+        env = "CONDUCTOR_DEPENDENCY_REVIEW_BOTS",
+        default_value = "",
+        value_delimiter = ','
+    )]
+    pub dependency_review_bots: Vec<String>,
+
     /// `owner/name` of the repository reviews cover; defaults to the `origin`
     /// remote of the repository the worktrees come from.
     #[arg(long, env = "CONDUCTOR_REVIEW_REPO")]
@@ -148,6 +162,12 @@ impl ReviewArgs {
             timeout: self.review_timeout,
             bot_login: self.review_bot_login.filter(|l| !l.is_empty()),
             label: self.review_label.trim().to_string(),
+            dependency_bots: self
+                .dependency_review_bots
+                .iter()
+                .map(|b| b.trim().to_string())
+                .filter(|b| !b.is_empty())
+                .collect(),
             repo: self.review_repo.filter(|r| !r.is_empty()),
             ci_poll_interval: self.ci_poll_interval,
             ci_max_wait: self.ci_max_wait,
@@ -213,6 +233,8 @@ pub struct ReviewConfig {
     pub bot_login: Option<String>,
     /// Pull request label that asks for a manual review; empty is off.
     pub label: String,
+    /// Apps whose review label starts a dependency review; empty is off.
+    pub dependency_bots: Vec<String>,
     /// `owner/name` of the repository the worktrees come from. Only its pull
     /// requests are reviewed; `None` reviews whatever the issue lists.
     pub repo: Option<String>,
@@ -241,6 +263,7 @@ impl Default for ReviewConfig {
             timeout: Duration::from_secs(45 * 60),
             bot_login: None,
             label: "review".into(),
+            dependency_bots: Vec::new(),
             repo: None,
             ci_poll_interval: Duration::from_secs(60),
             ci_max_wait: Duration::from_secs(2 * 3600),
@@ -385,6 +408,11 @@ pub trait ReviewLinear: Send + Sync {
     }
     /// Posts a comment on the issue.
     async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError>;
+    /// The open tickets whose description carries `marker`. A client that
+    /// cannot search finds none.
+    async fn open_tickets(&self, _marker: &str) -> Result<Vec<Ticket>, LinearApiError> {
+        Ok(Vec::new())
+    }
     /// Moves the issue to Todo.
     async fn move_to_todo(&self, issue: &ReviewIssue) -> Result<(), LinearApiError>;
     /// Moves the issue to the team's workflow state with this name.
@@ -415,6 +443,24 @@ pub trait ReviewGithub: Send + Sync {
     async fn open_pull_requests(&self, _repo: &str) -> Result<Vec<PullRequest>, GithubApiError> {
         Ok(Vec::new())
     }
+    /// GitHub login of each commit's author on a pull request, empty when
+    /// GitHub knows none. A client that cannot list them returns none, which
+    /// no dependency review accepts.
+    async fn commit_authors(
+        &self,
+        _repo: &str,
+        _number: u64,
+    ) -> Result<Vec<String>, GithubApiError> {
+        Ok(Vec::new())
+    }
+    /// The comments in a pull request's conversation.
+    async fn pr_comments(
+        &self,
+        _repo: &str,
+        _number: u64,
+    ) -> Result<Vec<PrComment>, GithubApiError> {
+        Ok(Vec::new())
+    }
     /// Every check run reported for a commit.
     async fn check_runs(
         &self,
@@ -428,6 +474,14 @@ pub trait ReviewGithub: Send + Sync {
         number: u64,
         review_id: u64,
     ) -> Result<PostedReview, GithubApiError>;
+}
+
+/// A comment in a pull request's conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrComment {
+    /// Login of the comment's author.
+    pub author: String,
+    pub body: String,
 }
 
 /// A review as GitHub has it.
@@ -590,6 +644,9 @@ pub struct VerdictPr {
     /// Node ids (`PRRT_…`) of the review threads the reviewer checked and accepts.
     #[serde(default)]
     pub resolved_threads: Vec<String>,
+    /// One line per blocking finding; a dependency review gives them.
+    #[serde(default)]
+    pub blocking_titles: Vec<String>,
 }
 
 /// Largest verdict file read.
@@ -899,6 +956,7 @@ impl Reviews {
         worktree_root: PathBuf,
         wake: Arc<Notify>,
     ) -> Self {
+        dependency::register_metrics();
         Self {
             config: deps.config,
             linear: deps.linear,
@@ -937,6 +995,9 @@ impl Reviews {
                 command,
                 delivery_id,
             } => self.on_command(command, delivery_id).await,
+            InboundEvent::DependencyReviewLabelled { label, delivery_id } => {
+                self.on_dependency_label(label, delivery_id).await
+            }
             InboundEvent::GithubChecksCompleted {
                 repo,
                 head_sha,
@@ -1546,6 +1607,7 @@ impl Reviews {
 
     /// Looks at every review run and hands each one that is over to a task.
     pub async fn pass(self: &Arc<Self>) {
+        self.pass_dependency_reviews().await;
         let runs = match store::runs(self.registry.pool()).await {
             Ok(r) => r,
             Err(e) => {
@@ -1627,7 +1689,7 @@ impl Reviews {
             if verdict.is_none() {
                 if let Some(group) = &group {
                     *verdict = read_verdict(
-                        &self.verdict_path(&run, group),
+                        &self.verdict_path(&run.group_slug, group),
                         &run.prs,
                         self.verdict_owner(),
                     )
@@ -1720,20 +1782,41 @@ impl Reviews {
 
     /// Decides what a finished turn amounts to.
     async fn judge(&self, run: &ReviewRun, group: &Group) -> Outcome {
-        if turn_status(run, group, Utc::now(), self.config.timeout) != TurnStatus::Over {
+        self.judge_turn(
+            &run.identifier,
+            run.created_at,
+            &run.prs,
+            &run.group_slug,
+            group,
+        )
+        .await
+    }
+
+    /// Decides what the finished turn of a review queued at `queued_at`
+    /// amounts to. `what` names the review in the log.
+    async fn judge_turn(
+        &self,
+        what: &str,
+        queued_at: chrono::DateTime<Utc>,
+        prs: &[PrUnderReview],
+        slug: &str,
+        group: &Group,
+    ) -> Outcome {
+        if turn_status_since(queued_at, group, Utc::now(), self.config.timeout) != TurnStatus::Over
+        {
             return Outcome::Failed("the review session did not start in time".into());
         }
         let timed_out = group
             .last_run
             .as_ref()
-            .is_some_and(|r| r.result == RunResult::TimedOut && r.finished_at >= run.created_at);
+            .is_some_and(|r| r.result == RunResult::TimedOut && r.finished_at >= queued_at);
         if timed_out {
             return Outcome::Failed(format!(
                 "the review took longer than {} minutes and was interrupted",
                 self.config.timeout.as_secs() / 60
             ));
         }
-        for pr in &run.prs {
+        for pr in prs {
             match self.current_head(pr).await {
                 Ok(head) if head != pr.head_sha => {
                     return Outcome::Discarded {
@@ -1746,11 +1829,8 @@ impl Reviews {
                 Err(reason) => return Outcome::Failed(reason),
             }
         }
-        let verdict = match read_verdict(
-            &self.verdict_path(run, group),
-            &run.prs,
-            self.verdict_owner(),
-        ) {
+        let verdict = match read_verdict(&self.verdict_path(slug, group), prs, self.verdict_owner())
+        {
             Ok(v) => v,
             Err(reason) => {
                 if !reason.starts_with("the reviewer wrote no verdict") {
@@ -1760,8 +1840,8 @@ impl Reviews {
                 return Outcome::Failed(reason);
             }
         };
-        if let Err((check, reason)) = self.verify_reviews(&verdict, &run.prs).await {
-            tracing::warn!(issue = %run.identifier, %reason, check, "verdict not accepted");
+        if let Err((check, reason)) = self.verify_reviews(&verdict, prs).await {
+            tracing::warn!(review = %what, %reason, check, "verdict not accepted");
             metrics::counter!("conductor_review_verdicts_rejected_total", "check" => check)
                 .increment(1);
             return Outcome::Failed(format!("the verdict was rejected: {reason}"));
@@ -1769,9 +1849,9 @@ impl Reviews {
         Outcome::Verdict(verdict)
     }
 
-    fn verdict_path(&self, run: &ReviewRun, group: &Group) -> PathBuf {
+    fn verdict_path(&self, slug: &str, group: &Group) -> PathBuf {
         if group.worktree.as_os_str().is_empty() {
-            self.checkout_dir(&run.group_slug)
+            self.checkout_dir(slug)
         } else {
             group.worktree.clone()
         }
@@ -2081,6 +2161,16 @@ pub fn turn_status(
     now: chrono::DateTime<Utc>,
     timeout: Duration,
 ) -> TurnStatus {
+    turn_status_since(run.created_at, group, now, timeout)
+}
+
+/// [`turn_status`] of a review queued at `queued_at`.
+fn turn_status_since(
+    queued_at: chrono::DateTime<Utc>,
+    group: &Group,
+    now: chrono::DateTime<Utc>,
+    timeout: Duration,
+) -> TurnStatus {
     let elapsed = |since: chrono::DateTime<Utc>| (now - since).to_std().unwrap_or_default();
     match group.state {
         GroupState::Busy { .. } => return TurnStatus::Running,
@@ -2099,8 +2189,8 @@ pub fn turn_status(
     let start_failed = group
         .last_run
         .as_ref()
-        .is_some_and(|r| r.result == RunResult::StartFailed && r.finished_at >= run.created_at);
-    if start_failed && elapsed(run.created_at) > timeout + STUCK_GRACE {
+        .is_some_and(|r| r.result == RunResult::StartFailed && r.finished_at >= queued_at);
+    if start_failed && elapsed(queued_at) > timeout + STUCK_GRACE {
         TurnStatus::Stuck
     } else {
         TurnStatus::Queued

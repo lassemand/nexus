@@ -119,46 +119,57 @@ impl LinearGraphql {
     }
 }
 
+/// The query and variables that find the open tickets carrying `marker`; read
+/// the answer with [`tickets_from`].
+pub(crate) fn tickets_request(marker: &str) -> (&'static str, Value) {
+    (
+        SEARCH_QUERY,
+        json!({ "marker": marker, "team": TEAM_KEY,
+                "closed": ["completed", "canceled", "duplicate"] }),
+    )
+}
+
+/// The tickets in the `data` of a [`tickets_request`]'s answer.
+pub(crate) fn tickets_from(data: Value) -> Result<Vec<Ticket>, LinearApiError> {
+    #[derive(Deserialize)]
+    struct Data {
+        issues: Nodes<Node>,
+    }
+    #[derive(Deserialize)]
+    struct Node {
+        id: String,
+        identifier: String,
+        url: String,
+        #[serde(rename = "createdAt")]
+        created_at: chrono::DateTime<chrono::Utc>,
+        state: State,
+        assignee: Option<Id>,
+        labels: Nodes<Id>,
+    }
+    let data: Data =
+        serde_json::from_value(data).map_err(|e| LinearApiError::Malformed(e.to_string()))?;
+    Ok(data
+        .issues
+        .nodes
+        .into_iter()
+        .map(|n| Ticket {
+            id: n.id,
+            identifier: n.identifier,
+            url: n.url,
+            created_at: n.created_at,
+            state_type: n.state.state_type,
+            state_name: n.state.name,
+            assignee_id: n.assignee.map(|a| a.id),
+            label_ids: n.labels.nodes.into_iter().map(|l| l.id).collect(),
+        })
+        .collect())
+}
+
 #[async_trait::async_trait]
 impl ArchitectLinear for LinearGraphql {
     async fn tickets(&self, marker: &str) -> Result<Vec<Ticket>, LinearApiError> {
-        #[derive(Deserialize)]
-        struct Data {
-            issues: Nodes<Node>,
-        }
-        #[derive(Deserialize)]
-        struct Node {
-            id: String,
-            identifier: String,
-            url: String,
-            #[serde(rename = "createdAt")]
-            created_at: chrono::DateTime<chrono::Utc>,
-            state: State,
-            assignee: Option<Id>,
-            labels: Nodes<Id>,
-        }
-        let data: Data = self
-            .ask(
-                SEARCH_QUERY,
-                json!({ "marker": marker, "team": TEAM_KEY,
-                        "closed": ["completed", "canceled", "duplicate"] }),
-            )
-            .await?;
-        Ok(data
-            .issues
-            .nodes
-            .into_iter()
-            .map(|n| Ticket {
-                id: n.id,
-                identifier: n.identifier,
-                url: n.url,
-                created_at: n.created_at,
-                state_type: n.state.state_type,
-                state_name: n.state.name,
-                assignee_id: n.assignee.map(|a| a.id),
-                label_ids: n.labels.nodes.into_iter().map(|l| l.id).collect(),
-            })
-            .collect())
+        let (query, variables) = tickets_request(marker);
+        tickets_from(self.ask(query, variables).await?)
     }
 
     async fn setup(&self, labels: &[&str]) -> Result<Setup, LinearApiError> {
