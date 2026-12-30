@@ -195,7 +195,7 @@ data:
         {
           "id": 5,
           "type": "timeseries",
-          "title": "SSE sessions",
+          "title": "MCP sessions",
           "gridPos": {
             "x": 0,
             "y": 14,
@@ -229,7 +229,7 @@ data:
               "legendFormat": "open sessions"
             }
           ],
-          "description": "Open SSE connections."
+          "description": "Open MCP (Streamable HTTP) sessions."
         },
         {
           "id": 6,

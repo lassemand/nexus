@@ -1,6 +1,4 @@
-# NOTE: insight uses rmcp transport-io (stdio). This Deployment will not serve
-# traffic until the binary is updated to use transport-sse or
-# transport-streamable-http. See insight/Cargo.toml.
+# insight serves MCP over Streamable HTTP at /mcp on port 8080 (../README.md).
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -5,12 +5,11 @@
 //! `insight_tool_result_rows`. Tool arguments and results are never recorded.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Instant;
 
 use metrics::{counter, gauge, histogram};
 use rmcp::model::{CallToolResult, ErrorCode};
-use rmcp::Error as McpError;
+use rmcp::ErrorData as McpError;
 
 /// Histogram bounds (seconds) for tool and database durations.
 pub const DURATION_BUCKETS: &[f64] = &[
@@ -76,19 +75,20 @@ pub fn db_error(error: sqlx::Error) -> McpError {
     McpError::internal_error(error.to_string(), None)
 }
 
-/// Keeps `insight_sse_sessions` at the number of open SSE sessions.
+/// Keeps `insight_sse_sessions` at the number of open Streamable HTTP sessions (the name is from
+/// the SSE transport it replaced).
 ///
-/// Created when a session is accepted; the gauge drops when the last clone of the
-/// owning server is dropped, which rmcp does when the session ends.
+/// Created when a session is initialized; the gauge drops when the owning server is dropped, which
+/// rmcp does when the session ends or has been idle too long.
 #[derive(Debug)]
 pub struct SessionGuard;
 
 impl SessionGuard {
-    /// Counts a newly accepted SSE session.
-    pub fn open() -> Arc<Self> {
+    /// Counts a newly initialized session.
+    pub fn open() -> Self {
         counter!("insight_sse_connections_total").increment(1);
         gauge!("insight_sse_sessions").increment(1.0);
-        Arc::new(Self)
+        Self
     }
 }
 
@@ -101,7 +101,7 @@ impl Drop for SessionGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rmcp::model::Content;
+    use rmcp::model::ContentBlock;
 
     fn render(f: impl FnOnce()) -> String {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -122,7 +122,7 @@ mod tests {
         let text = render(|| {
             let out = run(observe("fetch_trade_results", async {
                 Ok(ToolOutput {
-                    result: CallToolResult::success(vec![Content::text("[]")]),
+                    result: CallToolResult::success(vec![ContentBlock::text("[]")]),
                     rows: 3,
                 })
             }));
