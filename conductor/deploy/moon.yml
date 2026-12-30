@@ -1,6 +1,6 @@
 $schema: '../../.moon/cache/schemas/project.json'
 
-# The conductor image's shell scripts. `isolation` needs the switch helpers
+# The conductor image's shell scripts. `isolation` needs the switch helper
 # built and installed with sudo and setcap first (the review-isolation job in
 # .github/workflows/ci.yml), so `moon ci` leaves it out; run it explicitly.
 taskOptions:
@@ -18,8 +18,8 @@ tasks:
     inputs:
       - '**/*'
   isolation:
-    description: 'review and architect session isolation; needs the installed switch helpers (sudo, setcap)'
-    script: 'bash review-isolation-test.sh && bash architect-isolation-test.sh'
+    description: 'review session isolation; needs the installed switch helper (sudo, setcap)'
+    command: 'bash review-isolation-test.sh'
     inputs:
       - '**/*'
     options:

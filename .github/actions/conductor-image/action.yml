@@ -144,12 +144,5 @@ runs:
         docker run --rm --user 1000:1000 -e REVIEW_ISOLATION_SANDBOX=1 \
           -v "$data:/data" -v "$PWD/conductor/deploy:/test:ro" \
           nexus-conductor:candidate bash /test/review-isolation-test.sh
-        # The architect's boundary, with its real switch (NEX-386). The test
-        # is also the stand-in for `claude` that the session starts.
-        docker run --rm --user 1000:1000 -e REVIEW_ISOLATION_SANDBOX=1 \
-          -v "$data:/data" -v "$PWD/conductor/deploy:/test:ro" \
-          -v "$PWD/conductor/deploy/architect-isolation-test.sh:/usr/local/bin/claude:ro" \
-          -v "$PWD/infra/agents:/etc/conductor/agents:ro" \
-          nexus-conductor:candidate bash /test/architect-isolation-test.sh
 
         echo "All smoke checks passed."

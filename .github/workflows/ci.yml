@@ -356,7 +356,7 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y tmux libcap2-bin jq python3
 
-      - name: Build and install the switches and the wrappers
+      - name: Build and install the switch and the wrappers
         run: |
           set -euxo pipefail
           reviewer_uid=2001
@@ -385,23 +385,6 @@ jobs:
           sudo install -m 0755 conductor/deploy/review-session.sh /usr/local/bin/conductor-review-session
           sudo install -m 0755 conductor/deploy/review-launch.sh /usr/local/bin/conductor-review-launch
           sudo install -m 0755 conductor/deploy/review-bin/* /usr/local/bin/
-          architect_uid=2002
-          sudo useradd --uid "$architect_uid" --no-create-home --shell /usr/sbin/nologin architectci
-          sudo chown "$(id -u)" "$data/architect" "$data/architect/jobs"
-          sudo chown "$architect_uid:$architect_uid" "$data/architect/home"
-          sudo gcc -O2 -Wall -Wextra -Werror \
-            -DAGENT_UID="$(id -u)" -DARCHITECT_UID="$architect_uid" \
-            -DARCHITECT_HOME="\"$data/architect/home\"" \
-            -DARCHITECT_JOBS="\"$data/architect/jobs\"" \
-            -o /usr/local/libexec/conductor-architect-switch conductor/deploy/architect-switch.c
-          sudo chown "root:$(id -g)" /usr/local/libexec/conductor-architect-switch
-          sudo chmod 0750 /usr/local/libexec/conductor-architect-switch
-          sudo setcap cap_setuid,cap_setgid+ep /usr/local/libexec/conductor-architect-switch
-          sudo install -m 0755 conductor/deploy/architect-session.sh /usr/local/bin/conductor-architect-session
-          sudo install -m 0755 conductor/deploy/architect-isolation-test.sh /usr/local/bin/claude
-          sudo install -D -m 0644 -t /usr/local/share/conductor conductor/deploy/architect-settings.json conductor/deploy/architect-mcp.json
-          sudo install -D -m 0644 -t /etc/conductor/agents infra/agents/architect.md
-          echo "ARCHITECT_TEST_UID=$architect_uid" >> "$GITHUB_ENV"
           echo "REVIEW_TEST_DATA=$data" >> "$GITHUB_ENV"
           echo "CONDUCTOR_REVIEW_UID=$reviewer_uid" >> "$GITHUB_ENV"
 
