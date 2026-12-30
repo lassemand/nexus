@@ -1,6 +1,6 @@
 image:
   repository: "lmapwns/nexus"
-  tag: "0.43.21"
+  tag: "0.44.0"
 replicaCount: 1
 # Hosts (comma-separated, `host` or `host:port`) a request's Host and Origin may name; any other gets 403.
 # 192.168.139.16 is the Service's MetalLB address, which can change when the VM restarts.
