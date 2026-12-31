@@ -26,6 +26,9 @@ on:
 jobs:
   docker:
     name: Build and push conductor image
+    # A tag pushed by an App (the automatic release, after its build) builds
+    # nothing; a person's tag and a workflow call do.
+    if: github.event_name != 'push' || github.event.sender.type != 'Bot'
     runs-on: ubuntu-24.04-arm
     environment: production
     permissions:
