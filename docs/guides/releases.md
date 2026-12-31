@@ -212,6 +212,9 @@ gives the commands that tag it and create its GitHub Release by hand.
    run the commands in the issue, or leave it: the next run picks the next
    version above it and includes the same changes. A failed token step means a
    missing secret or a permission withdrawn from the App ("The tag token").
+   Push a hand tag over SSH, or over HTTPS with a token that has the `workflow`
+   scope (`gh auth refresh -s workflow`; `gh auth login` does not ask for it),
+   else GitHub can refuse it for the same reason.
    "already exists; a release never overwrites an image" means an image was
    pushed between the plan and the build.
 7. The plan failed (moon, a tag, Docker Hub or GitHub): the job log says what

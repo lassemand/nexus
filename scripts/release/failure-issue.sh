@@ -36,7 +36,7 @@ unfinished() {
   if [[ "${TAGGED:-}" == "true" ]]; then
     state="The image is on Docker Hub and tagged \`$TAG\`, but the release did not finish. If \`$TAG\` has no GitHub Release, create it:"
   else
-    state="**The image is on Docker Hub without a git tag.** Tag it and create its release by hand:"
+    state="**The image is on Docker Hub without a git tag.** Tag it and create its release by hand. Push the tag over SSH, or over HTTPS with a token that has the \`workflow\` scope (\`gh auth refresh -s workflow\`), else GitHub can refuse it:"
     commands="git fetch origin $SHA
 git tag -a $TAG $SHA -m \"$image $version\"
 git push origin refs/tags/$TAG
