@@ -36,7 +36,10 @@ message. The rules on the run, the head, the label, `mergeable_state` and
 - for Claude Code, the check `image smoke` succeeded on the head.
 
 Anything else is a skip: one log line with the reason, exit 0. A major update
-also gets one comment per head. When `main` moved during the merge (another
+whose `ci-ok` is successful also gets one comment per head, and one by Dependabot
+the label `review` right after it, `no-automerge` or not: conductor answers the
+label with a dependency review (conductor chart README, "Dependency reviews",
+NEX-395) and reads what is updated from the comment. When `main` moved during the merge (another
 pull request merged at the same moment), everything is checked again and the
 merge retried, a few times. An API error, or GitHub refusing the merge for any
 reason but a moved head, exits 1.
@@ -47,7 +50,7 @@ the end of its commit message. An indirect dependency (a security update) has no
 type that cannot be told is never merged.
 
 Environment: GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_TOKEN (reads), and for
-`merge` APP_TOKEN (the comment and the merge: a merge made with GITHUB_TOKEN
+`merge` APP_TOKEN (the comment, the label and the merge: a merge made with GITHUB_TOKEN
 starts no workflow, so nothing would be released) and APP_SLUG (from the action
 that mints the token, which reads it from the App).
 
@@ -79,6 +82,7 @@ spec.loader.exec_module(updates)
 DEPENDABOT = "dependabot[bot]"
 GITHUB_COMMITTER = "web-flow"
 OPT_OUT_LABEL = "no-automerge"
+REVIEW_LABEL = "review"
 CHECK = "ci-ok"
 SMOKE_CHECK = "image smoke"
 REREADS = 5
@@ -157,7 +161,13 @@ class GitHub(Protocol):
 
     def comments(self, number: int) -> list[dict]: ...
 
-    def comment(self, number: int, body: str) -> None: ...
+    def comment(self, number: int, body: str) -> int: ...
+
+    def delete_comment(self, comment: int) -> None: ...
+
+    def add_label(self, number: int, label: str) -> None: ...
+
+    def remove_label(self, number: int, label: str) -> None: ...
 
     def merge(self, number: int, sha: str, title: str) -> None: ...
 
@@ -250,9 +260,15 @@ def pull_problem(pull: dict, run: dict, repo: str, app_bot: Optional[str] = None
         return f"the head is in {head_repo or 'a deleted repository'}, not {repo}"
     if head["sha"] != run["head_sha"]:
         return f"the head is {head['sha']}, but CI ran on {run['head_sha']}"
-    if any(label.get("name") == OPT_OUT_LABEL for label in pull.get("labels") or []):
-        return f"it has the label {OPT_OUT_LABEL}"
     return None
+
+
+def has_label(pull: dict, name: str) -> bool:
+    return any((label.get("name") or "").lower() == name for label in pull.get("labels") or [])
+
+
+def opt_out_problem(pull: dict) -> Optional[str]:
+    return f"it has the label {OPT_OUT_LABEL}" if has_label(pull, OPT_OUT_LABEL) else None
 
 
 def commits_problem(commits: list[dict], expected: int, app_bot: str) -> Optional[str]:
@@ -305,7 +321,8 @@ def find_pull(run: dict, gh: GitHub) -> Optional[dict]:
 
 
 def precheck(run: dict, repo: str, gh: GitHub) -> Decision:
-    """The checks that need no App token."""
+    """The checks that need no App token. A Dependabot pull request that opted out of
+    the merge is still a candidate: a major update in it is reviewed."""
     problem = run_problem(run)
     if problem:
         return Decision(False, problem)
@@ -313,6 +330,8 @@ def precheck(run: dict, repo: str, gh: GitHub) -> Decision:
     if pull is None:
         return Decision(False, f"no open pull request has the head {run['head_sha']}")
     problem = pull_problem(pull, run, repo)
+    if login(pull.get("user")) != DEPENDABOT:
+        problem = problem or opt_out_problem(pull)
     return Decision(problem is None, problem or "an update's pull request with green CI", pull)
 
 
@@ -385,7 +404,14 @@ def decide(run: dict, repo: str, app_bot: str, gh: GitHub, sleep: Callable[[floa
         return Decision(False, "no Dependabot commit lists the updated dependencies", pull)
     majors = list(dict.fromkeys(d.name for d in deps if d.update == MAJOR))
     if majors:
-        return Decision(False, f"major update of {', '.join(majors)}", pull, deps, majors)
+        reason = f"major update of {', '.join(majors)}"
+        problem = check_problem(gh.check_runs(run["head_sha"], CHECK))
+        if problem:
+            return Decision(False, f"{reason}, and {problem}", pull, deps)
+        return Decision(False, reason, pull, deps, majors)
+    problem = opt_out_problem(pull)
+    if problem:
+        return Decision(False, problem, pull, deps)
     unknown = [d.name for d in deps if d.update == UNKNOWN]
     if unknown:
         return Decision(False, f"the update type of {', '.join(unknown)} is unknown", pull, deps)
@@ -400,21 +426,43 @@ def decide(run: dict, repo: str, app_bot: str, gh: GitHub, sleep: Callable[[floa
     if state != "clean":
         return Decision(False, f"mergeable_state is {state}", pull, deps)
 
-    problem = pull_problem(pull, run, repo, app_bot)
+    problem = pull_problem(pull, run, repo, app_bot) or opt_out_problem(pull)
     for name in (CHECK, *(tool.checks if tool else ())):
         problem = problem or check_problem(gh.check_runs(run["head_sha"], name), name)
     return Decision(problem is None, problem or "every check passed", pull, deps)
 
 
+def updates_marker(dependencies: list[Dependency]) -> str:
+    """The updates for conductor, which never works them out itself: hex, so that no
+    name can end the HTML comment."""
+    updates = [{"name": d.name, "old": d.old, "new": d.new, "update": d.update} for d in dependencies]
+    return f"<!-- dependabot-automerge updates {json.dumps(updates).encode().hex()} -->"
+
+
 def comment_major(decision: Decision, gh: GitHub) -> bool:
-    """Says once per head why a major update was left alone."""
+    """Says once per head why a major update was left alone, and asks for its review."""
     number, sha = decision.pull["number"], decision.pull["head"]["sha"]
     marker = f"<!-- dependabot-automerge major {sha} -->"
     if any(marker in (c.get("body") or "") for c in gh.comments(number)):
         return False
     names = ", ".join(f"`{n}`" for n in decision.majors)
-    gh.comment(number, f"Not auto-merged: major update of {names}.\n\n{marker}")
+    comment = gh.comment(number, f"Not auto-merged: major update of {names}.\n\n{marker}\n"
+                                 f"{updates_marker(decision.dependencies)}")
+    if login(decision.pull.get("user")) == DEPENDABOT:
+        try:
+            ask_for_review(decision.pull, gh)
+        except AutomergeError:
+            gh.delete_comment(comment)
+            raise
     return True
+
+
+def ask_for_review(pull: dict, gh: GitHub) -> None:
+    """GitHub sends no event for a label that is already there, so one left from an
+    earlier head is taken off first."""
+    if has_label(pull, REVIEW_LABEL):
+        gh.remove_label(pull["number"], REVIEW_LABEL)
+    gh.add_label(pull["number"], REVIEW_LABEL)
 
 
 def summary(decision: Decision) -> str:
@@ -470,7 +518,7 @@ class RestGitHub:
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
                      "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "nexus-dependabot-automerge"})
         with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read())
+            return json.loads(resp.read() or b"null")
 
     def _try(self, method: str, path: str, token: str, payload: Optional[dict] = None):
         try:
@@ -513,8 +561,23 @@ class RestGitHub:
     def comments(self, number: int) -> list[dict]:
         return self._pages(f"/issues/{number}/comments")
 
-    def comment(self, number: int, body: str) -> None:
-        self._try("POST", f"/issues/{number}/comments", self.app_token, {"body": body})
+    def comment(self, number: int, body: str) -> int:
+        return self._try("POST", f"/issues/{number}/comments", self.app_token, {"body": body})["id"]
+
+    def delete_comment(self, comment: int) -> None:
+        self._try("DELETE", f"/issues/comments/{comment}", self.app_token)
+
+    def add_label(self, number: int, label: str) -> None:
+        self._try("POST", f"/issues/{number}/labels", self.app_token, {"labels": [label]})
+
+    def remove_label(self, number: int, label: str) -> None:
+        try:
+            self._call("DELETE", f"/issues/{number}/labels/{urllib.parse.quote(label)}", self.app_token)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise AutomergeError(f"GitHub refused to remove the label {label} from #{number}: {e.code}") from e
+        except OSError as e:
+            raise AutomergeError(f"removing the label {label} from #{number} failed: {e}") from e
 
     def merge(self, number: int, sha: str, title: str) -> None:
         payload = {"merge_method": "squash", "sha": sha, "commit_title": title}

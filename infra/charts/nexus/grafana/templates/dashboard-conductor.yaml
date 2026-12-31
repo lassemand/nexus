@@ -1691,6 +1691,59 @@ data:
             }
           ],
           "description": "Wall time of one attempt: collecting the context, the session and the check in Linear. A session is ended at CONDUCTOR_ARCHITECT_TIMEOUT (20 m)."
+        },
+        {
+          "id": 43,
+          "type": "row",
+          "title": "Dependency reviews",
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 110,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "id": 42,
+          "type": "timeseries",
+          "title": "Dependency reviews by outcome (per hour)",
+          "gridPos": {
+            "x": 0,
+            "y": 111,
+            "w": 24,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (outcome) (increase(conductor_dependency_reviews_total{job=\"conductor\"}[1h]))",
+              "legendFormat": "{{ "{{" }}outcome{{ "}}" }}"
+            }
+          ],
+          "description": "Reviews of Dependabot's major updates (NEX-395). approve and changes_requested = the verdict; failed = no valid verdict, the pull request gets needs-human and is not reviewed again on that head; dropped = a review label that did not qualify, the log line 'review label dropped' has the reason."
         }
       ]
     }

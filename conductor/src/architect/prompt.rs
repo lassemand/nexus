@@ -78,7 +78,7 @@ pub fn marker_for(key: &str) -> Result<String, String> {
 }
 
 /// `text` in at most `limit` bytes, saying so when something was cut.
-fn clip(text: &str, limit: usize) -> String {
+pub(crate) fn clip(text: &str, limit: usize) -> String {
     const NOTE: &str = "\n[cut here: too long]";
     if text.len() <= limit {
         return text.to_string();

@@ -77,8 +77,10 @@ pub enum GroupKey {
     /// A GitHub PR comment, whose group needs a branch lookup to resolve
     /// (NEX-130). Never used as a registry key.
     Unresolved,
-    /// The automatic review of one Linear issue, keyed by its identifier.
-    /// Built only through [`GroupKey::review`], which validates it.
+    /// The automatic review of one Linear issue, keyed by its identifier, or
+    /// of one Dependabot pull request, keyed by `dep-<repo>-pr-<n>`. Built only
+    /// through [`GroupKey::review`], which validates it, and
+    /// [`GroupKey::dependency_review`].
     Review(String),
 }
 
@@ -105,6 +107,21 @@ impl GroupKey {
     pub fn review(identifier: &str) -> Option<GroupKey> {
         let key = GroupKey::Review(identifier.to_string());
         is_valid_named_key(&key.slug()).then_some(key)
+    }
+
+    /// The review set for a dependency update's pull request,
+    /// `review-dep-<repo>-pr-<n>`, with the repository cut to fit.
+    pub fn dependency_review(repo: &str, number: u64) -> GroupKey {
+        const PREFIX: &str = "dep-";
+        let suffix = format!("-pr-{number}");
+        let room = MAX_KEY_LEN - REVIEW_SLUG_PREFIX.len() - PREFIX.len() - suffix.len();
+        let repo: String = repo
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .take(room)
+            .collect();
+        GroupKey::Review(format!("{PREFIX}{}{suffix}", repo.trim_end_matches('-')))
     }
 
     /// Whether this is a review set.
@@ -154,8 +171,12 @@ pub fn group_key_for(event: &InboundEvent) -> GroupKey {
         | InboundEvent::PrChecksFailed { .. }
         | InboundEvent::PrChecksPassed { .. }
         | InboundEvent::ReviewFeedback { .. }
+        | InboundEvent::DependencyReviewLabelled { .. }
         | InboundEvent::ResumeLost { .. } => GroupKey::Unresolved,
         InboundEvent::ReviewRequested { request } => GroupKey::Review(request.identifier.clone()),
+        InboundEvent::DependencyReviewRequested { request } => {
+            GroupKey::dependency_review(&request.pr.repo, request.pr.number)
+        }
     }
 }
 
@@ -1640,6 +1661,8 @@ impl RegistryTxn<'_> {
                     | InboundEvent::PrChecksFailed { .. }
                     | InboundEvent::PrChecksPassed { .. }
                     | InboundEvent::ReviewFeedback { .. }
+                    | InboundEvent::DependencyReviewLabelled { .. }
+                    | InboundEvent::DependencyReviewRequested { .. }
                     | InboundEvent::ResumeLost { .. } => None,
                 };
                 if let Some(issue) = issue {
@@ -2503,6 +2526,16 @@ mod tests {
             group_key_for(&linear_event("NEX-42", &["conductor-core"])),
             GroupKey::Named("conductor-core".into())
         );
+    }
+
+    #[test]
+    fn a_dependency_review_has_a_valid_review_set_of_its_own() {
+        let key = GroupKey::dependency_review("Lassemand/nexus.rs", 480);
+        assert_eq!(key.slug(), "review-dep-lassemand-nexus-rs-pr-480");
+        assert!(key.is_review());
+        let long = GroupKey::dependency_review(&format!("o/{}", "é_x".repeat(60)), u64::MAX).slug();
+        assert!(is_valid_named_key(&long), "{long}");
+        assert!(long.ends_with(&format!("-pr-{}", u64::MAX)));
     }
 
     #[test]

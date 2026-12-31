@@ -331,6 +331,7 @@ mod tests {
                 blocking: None,
                 non_blocking: None,
                 resolved_threads: threads.iter().map(|t| t.to_string()).collect(),
+                blocking_titles: Vec::new(),
             }],
             summary: String::new(),
         }

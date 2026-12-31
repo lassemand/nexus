@@ -915,6 +915,14 @@ fn summarise(queued: &QueuedEvent) -> String {
         InboundEvent::GithubPrPushed {
             repo, pr_number, ..
         } => format!("{received}  github push {repo}#{pr_number}"),
+        InboundEvent::DependencyReviewLabelled { label, .. } => format!(
+            "{received}  review label {}#{}",
+            label.repo, label.pr_number
+        ),
+        InboundEvent::DependencyReviewRequested { request } => format!(
+            "{received}  dependency review {}#{}",
+            request.pr.repo, request.pr.number
+        ),
         InboundEvent::ReviewRequested { request } => format!(
             "{received}  review {} #{} ({})",
             request.identifier,

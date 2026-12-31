@@ -87,7 +87,7 @@ impl GithubRest {
             .map_err(|e| GithubApiError::Malformed(e.without_url().to_string()))
     }
 
-    async fn get_pages<T: for<'de> Deserialize<'de>>(
+    pub(crate) async fn get_pages<T: for<'de> Deserialize<'de>>(
         &self,
         path: &str,
     ) -> Result<Vec<T>, GithubApiError> {
