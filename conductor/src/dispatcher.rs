@@ -782,6 +782,7 @@ impl Dispatcher {
                 | InboundEvent::GithubPrPushed { .. }
                 | InboundEvent::GithubPrReady { .. }
                 | InboundEvent::DependabotPrClosed { .. }
+                | InboundEvent::WorkflowRunCompleted { .. }
                 | InboundEvent::PrChecksFailed { .. }
                 | InboundEvent::PrChecksPassed { .. }
                 | InboundEvent::ReviewFeedback { .. }
@@ -2647,6 +2648,7 @@ fn event_name(event: &InboundEvent) -> &'static str {
         InboundEvent::GithubPrPushed { .. } => "pr_pushed",
         InboundEvent::GithubPrReady { .. } => "pr_ready",
         InboundEvent::DependabotPrClosed { .. } => "dependabot_pr_closed",
+        InboundEvent::WorkflowRunCompleted { .. } => "workflow_run_completed",
         InboundEvent::PrChecksFailed { .. } => "pr_checks_failed",
         InboundEvent::PrChecksPassed { .. } => "pr_checks_passed",
         InboundEvent::ReviewFeedback { .. } => "review_feedback",
@@ -2719,6 +2721,7 @@ fn prompt_for(event: &InboundEvent, branch: Option<&str>) -> String {
         } => serde_json::to_string(
             &serde_json::json!({ "repo": repo, "pr_number": pr_number, "merged": merged }),
         ),
+        InboundEvent::WorkflowRunCompleted { run, .. } => serde_json::to_string(run),
         InboundEvent::PrChecksFailed {
             repo,
             pr_number,
@@ -2815,7 +2818,8 @@ fn issue_identifier(event: &InboundEvent) -> Option<String> {
         | InboundEvent::MainChecksFailed { .. }
         | InboundEvent::GithubPrPushed { .. }
         | InboundEvent::GithubPrReady { .. }
-        | InboundEvent::DependabotPrClosed { .. } => None,
+        | InboundEvent::DependabotPrClosed { .. }
+        | InboundEvent::WorkflowRunCompleted { .. } => None,
     }
 }
 
@@ -2831,6 +2835,7 @@ fn delivery_id(event: &InboundEvent) -> Option<&str> {
         | InboundEvent::GithubPrPushed { delivery_id, .. }
         | InboundEvent::GithubPrReady { delivery_id, .. }
         | InboundEvent::DependencyReviewLabelled { delivery_id, .. }
+        | InboundEvent::WorkflowRunCompleted { delivery_id, .. }
         | InboundEvent::DependabotPrClosed { delivery_id, .. } => delivery_id.as_deref(),
         InboundEvent::ReviewRequested { .. }
         | InboundEvent::GithubMainChecksCompleted { .. }

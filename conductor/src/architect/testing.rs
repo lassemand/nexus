@@ -1,9 +1,10 @@
 //! Fakes shared by the architect tests.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::dependabot::DEPENDABOT;
@@ -13,7 +14,9 @@ use super::prompt::{LabelRef, Plan};
 use super::session::{ArchitectSession, Outcome};
 use super::store::Job;
 use super::Kind;
-use crate::github_api::types::{ChangedFile, CommitInfo, PullDetail, Step};
+use crate::github_api::types::{
+    Annotation, ChangedFile, CommitInfo, PullDetail, RunJob, Step, WorkflowRun,
+};
 use crate::github_api::GithubApiError;
 use crate::linear_api::LinearApiError;
 use crate::review::ci_gate::CheckRun;
@@ -55,6 +58,11 @@ pub struct FakeGithub {
     pub checks: Vec<CheckRun>,
     pub log: Option<String>,
     pub commit_reads: Mutex<usize>,
+    pub runs: Mutex<Vec<WorkflowRun>>,
+    /// The jobs of each attempt of every run.
+    pub attempts: Mutex<Vec<Vec<RunJob>>>,
+    /// The plan notice of each job that has one.
+    pub notices: Mutex<HashMap<u64, String>>,
 }
 
 impl FakeGithub {
@@ -72,6 +80,9 @@ impl FakeGithub {
             checks: vec![check("moon ci (crates)", "completed", "success")],
             log: Some("2026-01-01T00:00:11.0Z error: boom\n".into()),
             commit_reads: Mutex::new(0),
+            runs: Mutex::default(),
+            attempts: Mutex::default(),
+            notices: Mutex::default(),
         }
     }
 
@@ -135,6 +146,46 @@ impl ArchitectGithub for FakeGithub {
     async fn job_log(&self, _: &str, _: u64) -> Result<String, GithubApiError> {
         self.log.clone().ok_or(GithubApiError::Status(410))
     }
+    async fn runs(
+        &self,
+        _: &str,
+        workflow: &str,
+        _: DateTime<Utc>,
+    ) -> Result<Vec<WorkflowRun>, GithubApiError> {
+        let mut runs = self.runs.lock().unwrap().clone();
+        runs.retain(|run| run.path.ends_with(workflow));
+        Ok(runs)
+    }
+    async fn run_jobs(&self, _: &str, _: i64, attempt: i32) -> Result<Vec<RunJob>, GithubApiError> {
+        let attempts = self.attempts.lock().unwrap();
+        attempts
+            .get(attempt as usize - 1)
+            .cloned()
+            .ok_or(GithubApiError::Status(404))
+    }
+    async fn tags(&self, _: &str, _: &str) -> Result<Vec<String>, GithubApiError> {
+        Ok(
+            ["conductor-v0.8.0", "conductor-v0.10.0", "conductor-v0.9.0"]
+                .map(String::from)
+                .to_vec(),
+        )
+    }
+    async fn range(&self, _: &str, base: &str, head: &str) -> Result<Vec<String>, GithubApiError> {
+        Ok(vec![format!(
+            "Merge pull request #9 from o/x\n\nfeature(x): {base} to {head}"
+        )])
+    }
+    async fn annotations(&self, _: &str, job: u64) -> Result<Vec<Annotation>, GithubApiError> {
+        let notices = self.notices.lock().unwrap();
+        Ok(notices
+            .get(&job)
+            .map(|message| Annotation {
+                title: Some("release-plan".into()),
+                message: Some(message.clone()),
+            })
+            .into_iter()
+            .collect())
+    }
 }
 
 pub fn ticket(n: u32) -> Ticket {
@@ -163,7 +214,10 @@ pub struct FakeLinear {
 #[async_trait::async_trait]
 impl ArchitectLinear for FakeLinear {
     async fn tickets(&self, marker: &str) -> Result<Vec<Ticket>, LinearApiError> {
-        assert_eq!(marker, "<!-- architect-ticket:dependabot-pr-7 -->");
+        let known = ["dependabot-pr-7", "release-nexus", "release-conductor"];
+        assert!(known
+            .iter()
+            .any(|key| marker == format!("<!-- architect-ticket:{key} -->")));
         let mut lag = self.lag.lock().unwrap();
         if *lag > 0 {
             *lag -= 1;
@@ -172,7 +226,7 @@ impl ArchitectLinear for FakeLinear {
         Ok(self.open.lock().unwrap().clone())
     }
     async fn setup(&self, labels: &[&str]) -> Result<Setup, LinearApiError> {
-        assert_eq!(labels, ["dependabot"]);
+        assert!(labels == ["dependabot"] || labels == ["release-failure"]);
         Ok(Setup {
             team_id: "t-nex".into(),
             state_id: "s-backlog".into(),
@@ -244,7 +298,7 @@ impl ArchitectSession for FakeSession {
         let plan: Plan = serde_json::from_slice(&std::fs::read(dir.join("plan.json"))?)?;
         assert!(dir.join("repo/README.md").is_file(), "the checkout of main");
         assert!(!dir.join("repo/.git").exists());
-        assert!(dir.join("context/1-dependencies.txt").is_file());
+        assert!(dir.join("context").read_dir()?.next().is_some());
         self.prompts
             .lock()
             .unwrap()

@@ -670,7 +670,8 @@ workflow file `ci.yml` on `main` (runs for a `push` or a `schedule`) of
 - **Metric** `conductor_main_ci_total{outcome}`: `flaky`, `woken`,
   `issue_created`, `issue_commented`, `github_error`, `linear_error`; panel "CI
   on main (per hour)".
-- **Not covered:** failures of the `Release` workflow and Dependabot's own jobs.
+- **Not covered:** failures of the `Release` workflow (they get a ticket,
+  "Architect tickets") and Dependabot's own jobs.
 
 | Value | Variable | Default | Meaning |
 |---|---|---|---|
@@ -1070,7 +1071,7 @@ in `conductor_review_linear_auth_failures_total`; it never switches to
 ## Architect tickets
 
 Conductor files a Linear ticket when a Dependabot pull request is stuck
-(NEX-386). One short Claude Code session per job, agent `architect`
+(NEX-386) or the release of an image failed (NEX-387). One short Claude Code session per job, agent `architect`
 (`infra/agents/architect.md`, "Unattended mode"), writes it. Code:
 `conductor/src/architect/`.
 
@@ -1094,8 +1095,40 @@ set already works on is that set's, as any other. A ticket is expected within
 about 10 minutes of the last check; a missed webhook is picked up within
 `CONDUCTOR_CI_POLL_INTERVAL`.
 
+**Failed releases.** Conductor looks at each completed run of a workflow in
+`CONDUCTOR_RELEASE_WORKFLOWS`, on `main` or a release tag, and decides per image
+(`release-auto.yml` can release several):
+
+| The image in the run | What conductor does |
+|---|---|
+| A job failed or timed out | Job `release-failed`: ticket `Release failed: <image> <version>`, label `release-failure`, marker `<!-- architect-ticket:release-<image> -->`; while that is open, a comment on it |
+| Released | Comments `Released <image> <version>: <run url>` on the open ticket, if there is one. No session, no state change: a person closes the ticket |
+| Cancelled, a dry run, or nothing to release or build (the run an automatic release's own tag starts) | Nothing |
+
+The image and version come from the notice `release-plan` the plan job of
+`release-image.yml` leaves on the run, or from the tag of a run started by one;
+a release that failed before its version was planned says `unknown version`. One
+job per image and attempt of a run, so running a failed release again gives a
+comment, never a second ticket. A failure gets no ticket when another run
+released that version, or released the image later, and neither does a run that fails before it
+has any job (an invalid workflow file): conductor logs a warning. The session
+gets the failed jobs' logs and the release plan (base tag, bump and the titles of
+the pull requests in it); for a release nothing planned, such as a pushed tag,
+the commits since the image's previous release tag instead.
+
+Runs arrive as `workflow_run` webhooks. The GitHub App **and** the Hookdeck
+source `github` must be subscribed to `workflow_run`, and the App needs the
+*Actions: read* permission. At start and every `CONDUCTOR_RELEASE_POLL_INTERVAL`
+conductor also lists the runs that finished since its stored watermark, which
+moves only when every one was handled; the first start ever only sets it, so
+older failures get no ticket. **While conductor is down nothing is filed**; the
+poll catches up when it is back (a run started again more than a day after it
+was created is seen through the webhook only). A ticket is expected about 10
+minutes after the run failed, plus the poll interval if the webhook was missed.
+
 The ticket goes to Backlog in team `NEX`, assigned to `Backend`, with the label
-`dependabot` (create it in Linear; a missing label is left out) and never a
+`dependabot` or `release-failure` (create them in Linear; a missing label is left
+out) and never a
 `session:` label. After the session conductor checks in Linear that exactly one
 open ticket carries the marker and puts a new one's state, assignee and labels
 right. A job is tried three times (again after 2 and 10 minutes), then `failed`:
@@ -1117,6 +1150,8 @@ each job fails.
 | `CONDUCTOR_MAX_ARCHITECT_SESSIONS` | `1` | Sessions at once, apart from every other limit. |
 | `CONDUCTOR_ARCHITECT_TIMEOUT` | `20m` | Longest session. |
 | `CONDUCTOR_ARCHITECT_MODEL` | `opus` | Model; turns are capped at 30. |
+| `CONDUCTOR_RELEASE_WORKFLOWS` | `release-auto.yml,release.yml,release-conductor.yml,release-analyst-prep.yml` | Workflow files whose runs release images. |
+| `CONDUCTOR_RELEASE_POLL_INTERVAL` | `10m` | How often missed release runs are looked for. |
 
 **Isolation.** The session reads logs, diffs and release notes that others
 wrote, so it can do very little:

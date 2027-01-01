@@ -16,7 +16,9 @@ use conductor::architect::session::{ArchitectSession, Outcome};
 use conductor::architect::{Architect, ArchitectConfig};
 use conductor::dispatcher::{ensure_review_checkout, remove_review_checkout};
 use conductor::github::{DependencyReviewLabel, ReviewCommand};
-use conductor::github_api::types::{ChangedFile, CommitInfo, PullDetail, Step};
+use conductor::github_api::types::{
+    Annotation, ChangedFile, CommitInfo, PullDetail, RunJob, Step, WorkflowRun,
+};
 use conductor::github_api::GithubApiError;
 use conductor::linear::IssueStateChange;
 use conductor::linear_api::LinearApiError;
@@ -3571,6 +3573,26 @@ impl ArchitectGithub for ArchitectFakes {
     async fn job_steps(&self, _: &str, _: u64) -> Result<Vec<Step>, GithubApiError> {
         Ok(vec![])
     }
+    async fn runs(
+        &self,
+        _: &str,
+        _: &str,
+        _: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<WorkflowRun>, GithubApiError> {
+        Ok(vec![])
+    }
+    async fn run_jobs(&self, _: &str, _: i64, _: i32) -> Result<Vec<RunJob>, GithubApiError> {
+        Ok(vec![])
+    }
+    async fn tags(&self, _: &str, _: &str) -> Result<Vec<String>, GithubApiError> {
+        Ok(vec![])
+    }
+    async fn range(&self, _: &str, _: &str, _: &str) -> Result<Vec<String>, GithubApiError> {
+        Ok(vec![])
+    }
+    async fn annotations(&self, _: &str, _: u64) -> Result<Vec<Annotation>, GithubApiError> {
+        Ok(vec![])
+    }
     async fn job_log(&self, _: &str, _: u64) -> Result<String, GithubApiError> {
         Err(GithubApiError::Status(404))
     }
@@ -3637,6 +3659,8 @@ fn start_with_architect(
             jobs_dir: s.h.repo.join("jobs"),
             max_sessions: 1,
             search_wait: Duration::from_millis(1),
+            release_workflows: vec![],
+            release_poll_interval: Duration::from_secs(600),
         },
         s.h.pool.clone(),
         fakes.clone(),

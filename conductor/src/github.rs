@@ -374,6 +374,14 @@ pub fn dependabot_closed(payload: &PullRequestEventPayload) -> Option<Dependabot
     })
 }
 
+/// Payload for `workflow_run`.
+#[derive(Debug, Deserialize)]
+pub struct WorkflowRunPayload {
+    pub action: Option<String>,
+    pub workflow_run: Option<crate::github_api::types::WorkflowRun>,
+    pub repository: Option<GithubRepository>,
+}
+
 /// Payload for `check_suite` and `check_run`; only the commit is needed.
 #[derive(Debug, Deserialize)]
 pub struct CheckEventPayload {

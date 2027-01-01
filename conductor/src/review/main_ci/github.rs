@@ -98,19 +98,10 @@ impl MainCiGithub for GithubRest {
         head: &str,
     ) -> Result<Vec<String>, GithubApiError> {
         #[derive(Deserialize)]
-        struct Body {
-            commits: Vec<Commit>,
-        }
-        #[derive(Deserialize)]
         struct Commit {
             sha: String,
         }
-        let commits = self
-            .get_pages_of(
-                &format!("/repos/{repo}/compare/{base}...{head}"),
-                |body: Body| body.commits,
-            )
-            .await?;
+        let commits: Vec<Commit> = self.compare(repo, base, head).await?;
         Ok(commits.into_iter().map(|c| c.sha).collect())
     }
 
@@ -169,7 +160,7 @@ mod tests {
     }
 
     fn run(id: i64, event: &str) -> serde_json::Value {
-        json!({ "id": id, "run_number": id, "run_attempt": 1, "event": event,
+        json!({ "id": id, "run_number": id, "path": ".github/workflows/ci.yml", "head_branch": "main", "updated_at": "2027-01-01T10:00:00Z", "run_attempt": 1, "event": event,
                 "status": "completed", "conclusion": "failure", "head_sha": "abc",
                 "html_url": "https://github.com/o/r/actions/runs/1" })
     }

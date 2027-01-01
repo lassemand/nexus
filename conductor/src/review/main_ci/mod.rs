@@ -912,6 +912,9 @@ mod tests {
 
     fn run(number: i64, attempt: i32, status: &str, conclusion: Option<&str>) -> WorkflowRun {
         WorkflowRun {
+            path: ".github/workflows/ci.yml".into(),
+            head_branch: Some("main".into()),
+            updated_at: chrono::Utc::now(),
             id: number * 100,
             run_number: number,
             run_attempt: attempt,

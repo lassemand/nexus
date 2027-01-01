@@ -328,6 +328,22 @@ impl GithubRest {
         Ok(out)
     }
 
+    /// The commits after `base` up to and including `head`, oldest first, each
+    /// as the fields `T` asks for.
+    pub(crate) async fn compare<T: for<'de> Deserialize<'de>>(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<T>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Body<T> {
+            commits: Vec<T>,
+        }
+        let path = format!("/repos/{repo}/compare/{base}...{head}");
+        self.get_pages_of(&path, |body: Body<T>| body.commits).await
+    }
+
     pub(crate) fn check(response: &reqwest::Response, allow: &[u16]) -> Result<(), GithubApiError> {
         let status = response.status().as_u16();
         if response.status().is_success() || allow.contains(&status) {

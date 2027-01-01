@@ -33,9 +33,9 @@ pub struct Plan {
     pub kind: Kind,
     /// The last line of the ticket's description, by which it is found again.
     pub marker: String,
-    pub pr_number: u64,
-    pub pr_url: String,
-    pub head_sha: String,
+    /// What the job is about, one `- Name: value` line each, written by
+    /// conductor from text nobody else chose.
+    pub facts: String,
     /// The open ticket to comment on; `None` creates one.
     pub issue: Option<IssueRef>,
     pub team_id: String,
@@ -173,6 +173,12 @@ fn instructions(kind: Kind) -> &'static str {
              automatically. Work out from the release notes and this repository's use of the dependency which \
              breaking changes concern us, and write the task that reviews, adapts and merges the update."
         }
+        Kind::ReleaseFailed => {
+            "The release of one of our images failed, so its latest changes are not deployed. Find the root cause in \
+             the failed logs, name the files a fix would touch, and write the task that gets the image released. \
+             \"When a release fails\" in `docs/guides/releases.md` lists known causes; if the failure was a flaky \
+             one, say so and make running the release again the task."
+        }
     }
 }
 
@@ -182,7 +188,7 @@ pub fn prompt_for(plan: &Plan, title: &str, blocks: &[Block]) -> String {
         Some(issue) => format!(
             "An open ticket exists: {}. Create nothing. Read it, then post exactly one comment with `{COMMENT}`, \
              with `target` `{}`: this run, and what is new since the ticket and its comments were written. If \
-             nothing is new, say that in one sentence with the pull request's link.",
+             nothing is new, say that in one sentence with the link to the pull request or run.",
             issue.identifier,
             json!({ "type": "Issue", "id": issue.id })
         ),
@@ -202,7 +208,7 @@ pub fn prompt_for(plan: &Plan, title: &str, blocks: &[Block]) -> String {
                 "No open ticket exists. Create exactly one issue with `{CREATE}`. Labels: {}. Pass these fields \
                  exactly as they are, plus `title`, `description` and optionally `priority`, and no other field:\n\n\
                  ```json\n{fields}\n```\n\n\
-                 Link the pull request and the failed checks, if any, in the Context. The last line of the \
+                 Link the pull request or run and the failed checks, if any, in the Context. The last line of the \
                  description must be this line, verbatim, once, outside any code block:\n\n{}",
                 if labels.is_empty() {
                     "none".to_string()
@@ -217,9 +223,9 @@ pub fn prompt_for(plan: &Plan, title: &str, blocks: &[Block]) -> String {
         "MODE: unattended\n\n\
          You run as a job of conductor. Follow your section \"Unattended mode\".\n\n\
          {}\n\n\
-         - Kind: {}\n- Dedupe marker: `{}`\n- Pull request: #{} {}\n- Head commit: {}\n\
+         - Kind: {}\n- Dedupe marker: `{}`\n{}\n\
          - Subject: the block `title` below\n\n\
-         Your working directory is a checkout of `main`, read-only, without the pull request's change. Use Read, \
+         Your working directory is a checkout of `main`, read-only, without any pull request's change. Use Read, \
          Grep and Glob in it to name the files, crates and versions a fix touches; `CLAUDE.md` describes the \
          repository; it is long, so search it. The blocks below are also files in `{}`, uncut where a block says \
          it was cut.\n\n\
@@ -231,9 +237,7 @@ pub fn prompt_for(plan: &Plan, title: &str, blocks: &[Block]) -> String {
         instructions(plan.kind),
         plan.kind.as_str(),
         plan.marker.trim_start_matches("<!-- ").trim_end_matches(" -->"),
-        plan.pr_number,
-        plan.pr_url,
-        plan.head_sha,
+        plan.facts,
         plan.context,
     );
     let tail =
@@ -258,9 +262,7 @@ pub(crate) mod tests {
         Plan {
             kind: Kind::DependabotCiFailed,
             marker: MARKER.into(),
-            pr_number: 7,
-            pr_url: "https://github.com/o/r/pull/7".into(),
-            head_sha: "abc".into(),
+            facts: "- Pull request: #7 https://github.com/o/r/pull/7".into(),
             issue: issue.map(|n| IssueRef {
                 id: format!("i-{n}"),
                 identifier: format!("NEX-{n}"),

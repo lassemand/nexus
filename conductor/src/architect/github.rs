@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::github_api::types::{ChangedFile, CommitInfo, PullDetail, Step};
+use crate::github_api::types::{
+    Annotation, ChangedFile, CommitInfo, PullDetail, RunJob, Step, WorkflowRun,
+};
 use crate::github_api::{GithubApiError, GithubRest};
 use crate::review::ci_gate::CheckRun;
 use crate::review::ReviewGithub;
@@ -31,6 +33,32 @@ pub trait ArchitectGithub: Send + Sync {
     async fn job_steps(&self, repo: &str, job: u64) -> Result<Vec<Step>, GithubApiError>;
     /// The log of an Actions job.
     async fn job_log(&self, repo: &str, job: u64) -> Result<String, GithubApiError>;
+    /// The completed runs of a workflow file that can have finished after
+    /// `since`.
+    async fn runs(
+        &self,
+        repo: &str,
+        workflow: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<WorkflowRun>, GithubApiError>;
+    /// The jobs of one attempt of a run.
+    async fn run_jobs(
+        &self,
+        repo: &str,
+        run: i64,
+        attempt: i32,
+    ) -> Result<Vec<RunJob>, GithubApiError>;
+    /// The annotations of a job.
+    async fn annotations(&self, repo: &str, job: u64) -> Result<Vec<Annotation>, GithubApiError>;
+    /// The tags that start with `prefix`.
+    async fn tags(&self, repo: &str, prefix: &str) -> Result<Vec<String>, GithubApiError>;
+    /// The messages of the commits in `head` but not in `base`, oldest first.
+    async fn range(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, GithubApiError>;
 }
 
 #[async_trait::async_trait]
@@ -135,6 +163,78 @@ impl ArchitectGithub for GithubRest {
         }
         Ok(String::from_utf8_lossy(&log).into_owned())
     }
+
+    /// GitHub filters by creation only, so runs created up to a day earlier
+    /// are read too: they can have finished, or been run again, since.
+    async fn runs(
+        &self,
+        repo: &str,
+        workflow: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<WorkflowRun>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Body {
+            workflow_runs: Vec<WorkflowRun>,
+        }
+        let created = (since - chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M:%SZ");
+        self.get_pages_of(
+            &format!("/repos/{repo}/actions/workflows/{workflow}/runs?status=completed&created=%3E%3D{created}"),
+            |body: Body| body.workflow_runs,
+        )
+        .await
+    }
+
+    async fn run_jobs(
+        &self,
+        repo: &str,
+        run: i64,
+        attempt: i32,
+    ) -> Result<Vec<RunJob>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Body {
+            jobs: Vec<RunJob>,
+        }
+        let path = format!("/repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs");
+        self.get_pages_of(&path, |body: Body| body.jobs).await
+    }
+
+    async fn annotations(&self, repo: &str, job: u64) -> Result<Vec<Annotation>, GithubApiError> {
+        self.get_pages(&format!("/repos/{repo}/check-runs/{job}/annotations"))
+            .await
+    }
+
+    async fn tags(&self, repo: &str, prefix: &str) -> Result<Vec<String>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Item {
+            #[serde(rename = "ref")]
+            name: String,
+        }
+        let path = format!("/repos/{repo}/git/matching-refs/tags/{prefix}");
+        let items: Vec<Item> = self.get_pages(&path).await?;
+        Ok(items
+            .iter()
+            .filter_map(|i| i.name.strip_prefix("refs/tags/"))
+            .map(str::to_string)
+            .collect())
+    }
+
+    async fn range(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Item {
+            commit: Commit,
+        }
+        #[derive(Deserialize)]
+        struct Commit {
+            message: String,
+        }
+        let items: Vec<Item> = self.compare(repo, base, head).await?;
+        Ok(items.into_iter().map(|i| i.commit.message).collect())
+    }
 }
 
 #[cfg(test)]
@@ -207,5 +307,49 @@ mod tests {
         assert_eq!(commits[1].author, "dependabot[bot]");
         assert_eq!(gh.files("o/r", 7).await.unwrap()[0].patch, None);
         assert_eq!(gh.job_steps("o/r", 9).await.unwrap()[0].name, "test");
+    }
+
+    #[tokio::test]
+    async fn reads_the_runs_and_jobs_of_a_workflow() {
+        let api = MockServer::start().await;
+        let run = json!({"id": 5, "run_attempt": 2, "path": ".github/workflows/release-auto.yml", "event": "workflow_run",
+                         "head_branch": "main", "conclusion": "failure", "run_number": 1, "status": "completed", "head_sha": "abc", "html_url": "u", "updated_at": "2027-01-01T10:00:00Z"});
+        let job = json!({"id": 9, "name": "nexus / plan", "conclusion": "success", "html_url": "u", "head_sha": "abc", "head_branch": "main"});
+        for (at, body) in [
+            (
+                "/repos/o/r/actions/workflows/release-auto.yml/runs",
+                json!({"total_count": 1, "workflow_runs": [run]}),
+            ),
+            (
+                "/repos/o/r/actions/runs/5/attempts/2/jobs",
+                json!({"total_count": 1, "jobs": [job]}),
+            ),
+            (
+                "/repos/o/r/git/matching-refs/tags/v",
+                json!([{"ref": "refs/tags/v1.2.3"}]),
+            ),
+            (
+                "/repos/o/r/compare/v1.2.3...abc",
+                json!({"commits": [{"commit": {"message": "a change"}}]}),
+            ),
+        ] {
+            Mock::given(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&api)
+                .await;
+        }
+        let gh = client(&api);
+        let since = "2027-01-01T09:00:00Z".parse().unwrap();
+        let runs = gh.runs("o/r", "release-auto.yml", since).await.unwrap();
+        assert_eq!((runs[0].id, runs[0].run_attempt), (5, 2));
+        let asked = &api.received_requests().await.unwrap()[0];
+        let created = asked.url.query_pairs().find(|(k, _)| k == "created");
+        assert_eq!(created.unwrap().1, ">=2026-12-31T09:00:00Z");
+        let jobs = gh.run_jobs("o/r", 5, 2).await.unwrap();
+        assert_eq!(jobs[0].name, "nexus / plan");
+        let tags = gh.tags("o/r", "v").await.unwrap();
+        assert_eq!(tags, ["v1.2.3"]);
+        let range = gh.range("o/r", "v1.2.3", "abc").await.unwrap();
+        assert_eq!(range, ["a change"]);
     }
 }

@@ -1040,6 +1040,11 @@ impl Reviews {
                     architect.on_closed(&repo, pr_number, merged).await;
                 }
             }
+            InboundEvent::WorkflowRunCompleted { repo, run, .. } => {
+                if let Some(architect) = &self.architect {
+                    architect.on_run(&repo, &run).await;
+                }
+            }
             InboundEvent::GithubPrPushed {
                 repo,
                 pr_number,
