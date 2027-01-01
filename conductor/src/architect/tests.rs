@@ -704,3 +704,26 @@ async fn a_failure_seen_after_a_later_release_gets_no_ticket(pool: PgPool) {
     s.architect.on_run(REPO, &newest).await;
     assert_eq!(s.jobs().await.len(), 1);
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_cancelled_tag_release_is_not_told_to_the_open_ticket(pool: PgPool) {
+    let s = setup(pool, FakeGithub::red());
+    s.linear.open.lock().unwrap().push(ticket(1));
+    let tag = "conductor-v0.9.1";
+    let pushed = |id, conclusion: &str| {
+        let jobs = jobs_on(tag, &[("Build and push", conclusion)]);
+        *s.github.attempts.lock().unwrap() = vec![jobs];
+        WorkflowRun {
+            id,
+            path: ".github/workflows/release-conductor.yml".into(),
+            event: "push".into(),
+            head_branch: Some(tag.into()),
+            ..run(1, conclusion)
+        }
+    };
+    s.architect.on_run(REPO, &pushed(1, "cancelled")).await;
+    assert!(s.comments().is_empty());
+    assert!(s.jobs().await.is_empty());
+    s.architect.on_run(REPO, &pushed(2, "success")).await;
+    assert_eq!(s.comments().len(), 1);
+}

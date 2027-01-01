@@ -31,8 +31,6 @@ const POLL_OVERLAP: chrono::Duration = chrono::Duration::minutes(10);
 pub enum ReleaseEnd {
     Released,
     Failed,
-    /// Cancelled, or there was nothing to release.
-    Neither,
 }
 
 /// One image in a run of a release workflow.
@@ -149,18 +147,19 @@ fn is_plan(job: &RunJob) -> bool {
     job.name.ends_with(" / plan")
 }
 
-fn end_of(jobs: &[RunJob]) -> ReleaseEnd {
+/// `None` when it was cancelled, or there was nothing to release.
+fn end_of(jobs: &[RunJob]) -> Option<ReleaseEnd> {
     let any = |ends: &[&str]| {
         jobs.iter()
             .any(|j| ends.contains(&j.conclusion.as_deref().unwrap_or_default()))
     };
     let built = |j: &RunJob| !is_plan(j) && j.conclusion.as_deref() == Some("success");
     if any(&["failure", "timed_out", "startup_failure"]) {
-        ReleaseEnd::Failed
+        Some(ReleaseEnd::Failed)
     } else if !any(&["cancelled"]) && jobs.iter().any(built) {
-        ReleaseEnd::Released
+        Some(ReleaseEnd::Released)
     } else {
-        ReleaseEnd::Neither
+        None
     }
 }
 
@@ -223,13 +222,14 @@ pub async fn releases(
     let jobs = github.run_jobs(repo, run, attempt).await?;
     let tag = jobs.first().and_then(|j| j.head_branch.as_deref());
     if let Some((image, version)) = tag.and_then(from_tag) {
-        return Ok(vec![Release {
+        let release = end_of(&jobs).map(|end| Release {
             image,
             version: Some(version),
-            end: end_of(&jobs),
+            end,
             jobs,
             plan: None,
-        }]);
+        });
+        return Ok(release.into_iter().collect());
     }
     let mut callers: Vec<(String, Vec<RunJob>)> = Vec::new();
     for job in &jobs {
@@ -243,10 +243,9 @@ pub async fn releases(
     }
     let mut out = Vec::new();
     for (caller, group) in callers {
-        let end = end_of(&group);
-        if end == ReleaseEnd::Neither {
+        let Some(end) = end_of(&group) else {
             continue;
-        }
+        };
         let plan = planned(github, repo, (run, attempt), &caller, &jobs).await?;
         let lost = automatic && end == ReleaseEnd::Failed && is_image(&caller);
         let (image, version, plan) = match plan {
