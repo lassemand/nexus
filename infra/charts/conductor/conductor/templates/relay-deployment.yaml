@@ -1,0 +1,127 @@
+{{- if .Values.hookdeck.enabled }}
+# Webhook intake (NEX-405): Hookdeck's listeners and conductor-relay, which
+# writes each webhook to the Kafka topic conductor.webhooks. A pod of its own,
+# so that a conductor restart loses none. README, "Webhooks".
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: conductor-relay
+  labels:
+    app: conductor-relay
+  annotations:
+    # Before the conductor Deployment (wave 0), so the relay is listening when
+    # conductor restarts. Its secret comes before it (external-secret.yaml).
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  replicas: 1
+  # The new pod is connected before the old one stops. While both are, an event
+  # may arrive twice; conductor ignores the second copy.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  # The Hookdeck CLI has no readiness endpoint: this is its time to connect.
+  minReadySeconds: 15
+  selector:
+    matchLabels:
+      app: conductor-relay
+  template:
+    metadata:
+      labels:
+        app: conductor-relay
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+      # The listeners stop first; the receiver then has the rest of this to
+      # answer what is in flight, which takes at most 30 s (the broker's ack).
+      terminationGracePeriodSeconds: 60
+
+      # A native sidecar (restartPolicy Always): started before the listeners
+      # and stopped after them.
+      initContainers:
+        - name: relay
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          command: ["/usr/local/bin/conductor-relay"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # The receiver listens on localhost only, so it has no port here.
+          ports:
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+          env:
+            - name: KAFKA_BROKERS
+              value: {{ required "kafka.brokers is needed by conductor-relay" .Values.kafka.brokers | quote }}
+          # /metrics is served only once the receiver's port is bound. The
+          # listeners start when this passes.
+          startupProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 1
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 10
+          resources:
+            requests:
+              memory: {{ .Values.relay.resources.requests.memory | quote }}
+            limits:
+              memory: {{ .Values.relay.resources.limits.memory | quote }}
+
+      containers:
+        # The second argument to `hookdeck listen` is the Hookdeck **source**
+        # name (`linear`, `github`), not the destination name (`cli-linear`,
+        # `cli-github`). Getting that wrong makes the CLI prompt interactively,
+        # which in a container means it hangs forever with no useful log.
+        {{- range $source, $path := dict "linear" "/webhook" "github" "/webhook/github" }}
+        - name: hookdeck-{{ $source }}
+          image: {{ $.Values.hookdeck.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              hookdeck ci --api-key "$HOOKDECK_API_KEY"
+              # --output compact because the default is a Bubble Tea TUI that
+              # opens /dev/tty, which a container does not have:
+              #   could not open a new TTY: open /dev/tty: no such device
+              # Set explicitly rather than relying on the CLI noticing it has
+              # no terminal — v2.1.1 does not, and even in versions that do,
+              # intake should not depend on TTY detection. `compact` keeps a
+              # log line per event, which is what makes deliveries visible
+              # here; `quiet` would log only errors.
+              exec hookdeck listen 8788 {{ $source }} --path {{ $path }} --output compact
+          env:
+            # The image has no passwd entry for uid 1000, so HOME resolves to
+            # "/" and the CLI dies on startup trying to create its config:
+            #   mkdir /.config: permission denied
+            # Each container has its own /tmp, so this is private to the
+            # listener, and `hookdeck ci` re-authenticates on every start — the
+            # config file never needs to outlive the container.
+            - name: HOME
+              value: /tmp
+            - name: HOOKDECK_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: conductor-secret
+                  key: HOOKDECK_API_KEY
+          resources:
+            requests:
+              memory: {{ $.Values.hookdeck.resources.requests.memory | quote }}
+            limits:
+              memory: {{ $.Values.hookdeck.resources.limits.memory | quote }}
+        {{- end }}
+{{- end }}

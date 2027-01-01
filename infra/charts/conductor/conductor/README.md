@@ -4,15 +4,15 @@ The webhook router that runs Claude Code agent sessions — one per session
 group, each in its own git worktree on the pod's volume.
 
 The old local `mcp` webhook pipeline has been removed from the repository
-(NEX-140). Make sure no `hookdeck listen` is still running on any machine, or
-every event is worked twice.
+(NEX-140). Make sure no `hookdeck listen` is still running on any machine: what
+reaches only that one never gets to conductor.
 
 ```
 Linear ──┐
-         ├─ Hookdeck ─→ hookdeck sidecars (off) ─→ conductor serve ─→ Postgres
-GitHub ──┘                                              │
-                                                        └─→ claude, one per group,
-                                                            in /data/worktrees/<slug>
+         ├─ Hookdeck ─→ conductor-relay ─→ Kafka topic ─→ conductor serve ─→ Postgres
+GitHub ──┘              (own pod)          conductor.webhooks    │
+                                                                 └─→ claude, one per group,
+                                                                     in /data/worktrees/<slug>
 ```
 
 ## Manual prerequisite: write the Vault secret
@@ -45,7 +45,7 @@ change is needed.
 | `LINEAR_API_KEY` | the Linear MCP server the agent uses to move issues |
 | `GITHUB_WEBHOOK_SECRET` | webhook signature verification |
 | `CONDUCTOR_AUTH_MODE` | `subscription` or `api_key` — the billing choice, made explicit |
-| `HOOKDECK_API_KEY` | only needed once `hookdeck.enabled` is true |
+| `HOOKDECK_API_KEY` | the relay's two Hookdeck listeners, the only ones that read it; the relay does not start without it |
 | `REVIEW_LINEAR_READ_API_KEY` | optional: a Linear API key for review sessions' Linear MCP, in place of `LINEAR_API_KEY` ("The review session's boundary") |
 
 Plus **exactly one** model credential:
@@ -174,8 +174,8 @@ failure says what was already changed and the command that finishes the job.
 
 ## Operating it
 
-There is **no Service and no Ingress** by design. Webhooks arrive through the
-in-pod sidecars over localhost; humans use `kubectl exec`.
+There is **no Service and no Ingress** by design. Webhooks arrive through Kafka
+("Webhooks"); humans use `kubectl exec`.
 
 ```bash
 # What is running
@@ -256,8 +256,8 @@ off every trading path.
   - the issue leaving review mid-review (Done, Todo, Canceled): the session is
     interrupted and the verdict discarded.
 - **Missed reviews are caught up (NEX-399).** The webhook of the move into
-  review is what starts a review; one that arrives while the pod drains or
-  restarts is refused and lost. So every CI poll pass (`review.ci.pollInterval`,
+  review is what starts a review, and one that never reaches the relay is
+  lost ("Webhooks"). So every CI poll pass (`review.ci.pollInterval`,
   60 s), the first after startup included, lists the issues in `review.state`
   and queues one automatic review for each that:
   - has had no review queued or finished since it last **entered** the state
@@ -698,8 +698,7 @@ workflow file `ci.yml` on `main` (runs for a `push` or a `schedule`) of
   `main` triggers a look at once; the poll (`review.ci.pollInterval`) is the
   fallback.
 - **Shutdown:** a pod that is shutting down re-runs, wakes, creates and comments
-  nothing and records nothing; the next pod acts. An issue created then would
-  not be dispatched, because its webhook is refused.
+  nothing and records nothing; the next pod acts.
 - **Once per attempt:** table `main_ci_runs` (`repo`, `run_id`, `run_attempt`);
   the open failure is in `main_ci_failures`. The issue's id is stored before
   the issue is created, so a lost answer or a restart does not create a second
@@ -1216,17 +1215,52 @@ Claude credential. Nothing it is allowed to run can send them anywhere but
 Linear and Anthropic, but the key is not limited to the one ticket by Linear
 itself, only by the settings and the guard.
 
-## Enabling webhook intake
+## Webhooks
 
-Only once no local `hookdeck listen` is running anywhere:
-
-```yaml
-hookdeck:
-  enabled: true
+```
+GitHub / Linear → Hookdeck → conductor-relay (two `hookdeck listen` + a receiver)
+                           → Kafka topic conductor.webhooks → conductor
 ```
 
-`HOOKDECK_API_KEY` must be in Vault first. The second argument to
-`hookdeck listen` is the Hookdeck **source** name (`linear`, `github`), not the
+A webhook that arrives while conductor restarts waits in the topic (7 days) and
+is handled as soon as the new pod reads (NEX-405). Before this, every rollout
+lost the webhooks of its drain and start, because Hookdeck delivers nothing
+later when no listener was connected.
+
+- **The relay** is the Deployment `conductor-relay`: the containers
+  `hookdeck-linear` and `hookdeck-github`, and the receiver `relay`
+  (`conductor-relay` from conductor's image). The receiver listens on localhost
+  only, writes each request unchanged to Kafka and answers 200 once the broker
+  has it, 503 after 30 s, 413 over 2 MiB. It verifies nothing; conductor checks
+  the signatures. The listeners hold `HOOKDECK_API_KEY` and nothing else from
+  `conductor-secret`; the receiver holds no secret, and nothing mounts `/data`.
+- **Its updates overlap.** Every conductor release updates it too. The new pod
+  is up for 15 s (`minReadySeconds`; the Hookdeck CLI has no readiness endpoint)
+  before the old one stops. An event may then arrive twice, and conductor
+  ignores the second copy by its delivery id. When a pod stops, the listeners
+  end first and the receiver, a native sidecar (Kubernetes 1.29 or later), last,
+  after answering what is in flight.
+- **Order of a sync:** the secret (wave -2), the relay (-1), then conductor (0).
+  If the relay does not become available, ArgoCD does not update conductor.
+- **Conductor** reads the topic as consumer group `conductor` while
+  `kafka.brokers` is set. Kafka being down does not stop it.
+- **Still lost:** webhooks sent while the relay itself is down, and those
+  answered 503 if the Hookdeck connection has no retry rule. Check that the
+  connections `linear` and `github` have one. Retry lost requests by hand in
+  Hookdeck.
+- **To look:** `kubectl --context orbstack -n conductor logs deploy/conductor-relay -c relay`
+  (one line per webhook), row "Webhook relay" on the Conductor dashboard, alerts
+  `ConductorWebhookLag`, `ConductorRelayProduceFailing` and `ConductorRelayDown`.
+
+**Rollback:** revert the pull request that added the relay Deployment. The
+listeners return to the conductor pod and deliver to its HTTP routes, which
+still work. Messages left in the topic are not handled until the consumer is on
+again; it then goes on from its committed offset and skips deliveries already
+handled. Look at `ConductorWebhookLag`'s metric first, so that nothing is left
+behind.
+
+`hookdeck.enabled: false` removes the relay and with it all intake. The second
+argument to `hookdeck listen` is the Hookdeck **source** name (`linear`, `github`), not the
 destination name (`cli-linear`, `cli-github`) — the wrong one makes the CLI
 prompt interactively, which in a container means it hangs with no useful log.
 

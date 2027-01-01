@@ -682,6 +682,54 @@ groups:
             architect list` for what the job was about and the reason, and the
             "Architect" row on the Conductor dashboard.
 
+      # NEX-405: webhooks reach conductor through the topic conductor.webhooks.
+      # Lag also counts messages that were read but are not finished. Quiet while
+      # conductor is down: they wait there, and other alerts cover that.
+      - alert: ConductorWebhookLag
+        expr: >
+          (sum(kafka_consumergroup_lag{consumergroup="conductor",topic="conductor.webhooks"}) > 0)
+          and on () (max(up{job="conductor"}) == 1)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Conductor is behind on its webhooks"
+          description: >-
+            Webhooks have been waiting in conductor.webhooks for 10 minutes while
+            conductor is up: it cannot read Kafka, its database fails, or one event
+            takes very long. New tasks and comments may not be picked up. See the
+            "Webhook relay" row on the Conductor dashboard and the pod logs.
+
+      # The counter is registered at 0 at start, so the first failure counts.
+      - alert: ConductorRelayProduceFailing
+        expr: sum(increase(conductor_relay_produce_failures_total{job="conductor-relay"}[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The webhook relay could not write to Kafka"
+          description: >-
+            Kafka did not acknowledge a webhook within 30 seconds, so the relay
+            answered 503. Only a retry by Hookdeck brings it back: check Kafka, then
+            the failed events in Hookdeck.
+
+      # Nothing receives webhooks while this holds. Quiet when the relay is not
+      # deployed or scaled to 0.
+      - alert: ConductorRelayDown
+        expr: >
+          (max(kube_deployment_spec_replicas{namespace="conductor",deployment="conductor-relay"}) > 0)
+          unless on ()
+          (max(kube_deployment_status_replicas_available{namespace="conductor",deployment="conductor-relay"}) > 0)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The webhook relay is not available"
+          description: >-
+            No conductor-relay pod has been available for 2 minutes, so Linear and
+            GitHub webhooks are lost: Hookdeck does not deliver them later. See
+            `kubectl -n conductor get pods -l app=conductor-relay` and, once it is
+            back, retry the missed requests in Hookdeck.
+
       # The nightly cargo cache sweep (NEX-324, conductor chart README "Disk")
       # pushes conductor_cache_sweep_last_success_timestamp per container to
       # the Pushgateway (jobs conductor-cache-sweep-author and -review). Fires

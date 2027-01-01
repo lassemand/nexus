@@ -1642,6 +1642,123 @@ tests:
               summary: "The Claude credential's expiry date is unknown"
               description: "Conductor is up but exports no expiry. For a static token, run `nexus conductor claude-token`: it rotates the token and registers its estimated expiry, so no date is typed. For a credentials file, check that it exists and holds claudeAiOauth.refreshTokenExpiresAt. The pod log has the reason (\"Claude credential expiry unknown\")."
 
+  # ── ConductorWebhookLag: lag > 0 for 10m while conductor is up ────────────
+  - name: ConductorWebhookLag fires after 10 minutes behind
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="conductor",topic="conductor.webhooks",partition="0"}'
+        values: '0x5 1x20'
+      - series: 'up{job="conductor",namespace="conductor"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ConductorWebhookLag
+        exp_alerts: []
+      - eval_time: 17m
+        alertname: ConductorWebhookLag
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Conductor is behind on its webhooks"
+              description: "Webhooks have been waiting in conductor.webhooks for 10 minutes while conductor is up: it cannot read Kafka, its database fails, or one event takes very long. New tasks and comments may not be picked up. See the \"Webhook relay\" row on the Conductor dashboard and the pod logs."
+
+  - name: ConductorWebhookLag is quiet while conductor is down
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="conductor",topic="conductor.webhooks",partition="0"}'
+        values: '3x30'
+      - series: 'up{job="conductor",namespace="conductor"}'
+        values: '0x30'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ConductorWebhookLag
+        exp_alerts: []
+
+  - name: ConductorWebhookLag is quiet when the lag clears and for another topic
+    input_series:
+      - series: 'kafka_consumergroup_lag{consumergroup="conductor",topic="conductor.webhooks",partition="0"}'
+        values: '2x8 0 2x8 0 2x8'
+      - series: 'kafka_consumergroup_lag{consumergroup="conductor",topic="other",partition="0"}'
+        values: '9x30'
+      - series: 'up{job="conductor",namespace="conductor"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ConductorWebhookLag
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: ConductorWebhookLag
+        exp_alerts: []
+      - eval_time: 26m
+        alertname: ConductorWebhookLag
+        exp_alerts: []
+
+  # ── ConductorRelayProduceFailing: any failure in 5m ──────────────────────
+  - name: ConductorRelayProduceFailing fires on one failure and clears
+    input_series:
+      - series: 'conductor_relay_produce_failures_total{job="conductor-relay"}'
+        values: '0x5 1x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ConductorRelayProduceFailing
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ConductorRelayProduceFailing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "The webhook relay could not write to Kafka"
+              description: "Kafka did not acknowledge a webhook within 30 seconds, so the relay answered 503. Only a retry by Hookdeck brings it back: check Kafka, then the failed events in Hookdeck."
+      - eval_time: 15m
+        alertname: ConductorRelayProduceFailing
+        exp_alerts: []
+
+  # ── ConductorRelayDown: wanted but not available for 2m ───────────────────
+  - name: ConductorRelayDown fires after 2 minutes without an available pod
+    input_series:
+      - series: 'kube_deployment_spec_replicas{job="kube-state-metrics",namespace="conductor",deployment="conductor-relay"}'
+        values: '1x20'
+      - series: 'kube_deployment_status_replicas_available{job="kube-state-metrics",namespace="conductor",deployment="conductor-relay"}'
+        values: '1x5 0x14'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ConductorRelayDown
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ConductorRelayDown
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: ConductorRelayDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "The webhook relay is not available"
+              description: "No conductor-relay pod has been available for 2 minutes, so Linear and GitHub webhooks are lost: Hookdeck does not deliver them later. See `kubectl -n conductor get pods -l app=conductor-relay` and, once it is back, retry the missed requests in Hookdeck."
+
+  - name: ConductorRelayDown is quiet for a short gap and when scaled to 0
+    input_series:
+      - series: 'kube_deployment_spec_replicas{job="kube-state-metrics",namespace="conductor",deployment="conductor-relay"}'
+        values: '1x10 0x10'
+      - series: 'kube_deployment_status_replicas_available{job="kube-state-metrics",namespace="conductor",deployment="conductor-relay"}'
+        values: '1x3 0 1x5 0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ConductorRelayDown
+        exp_alerts: []
+      - eval_time: 18m
+        alertname: ConductorRelayDown
+        exp_alerts: []
+
+  - name: ConductorRelayDown is quiet when the relay is not deployed
+    input_series:
+      - series: 'kube_deployment_spec_replicas{job="kube-state-metrics",namespace="conductor",deployment="conductor"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ConductorRelayDown
+        exp_alerts: []
+
   - name: ConductorDataDiskFull fires over 85 % after 15m and not at 80 %
     input_series:
       - series: 'node_filesystem_size_bytes{instance="node",mountpoint="/var/lib/rancher/k3s",fstype="btrfs",device="/dev/vdb1"}'

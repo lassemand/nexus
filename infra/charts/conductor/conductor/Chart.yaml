@@ -3,8 +3,8 @@ name: conductor
 description: >
   Helm chart for nexus conductor — the webhook router that runs Claude Code
   agent sessions, one per session group, each in its own git worktree on the
-  pod's volume. Deployed with webhook intake switched off; intake is enabled
-  at cutover (NEX-132).
+  pod's volume — and its webhook relay, which writes Hookdeck's deliveries to
+  Kafka.
 type: application
 version: 0.1.0
 appVersion: "0.1.3"

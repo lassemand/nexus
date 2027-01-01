@@ -528,6 +528,8 @@ The relay (`conductor-relay`, its own process and `/metrics` on `CONDUCTOR_RELAY
 
 How far conductor is behind is `kafka_consumergroup_lag{consumergroup="conductor"}`. It also counts messages that were read but not committed: a running review event holds back its own offset and every later one.
 
+Alerts `ConductorWebhookLag` (lag above 0 for 10 minutes while conductor is up), `ConductorRelayProduceFailing` (any failure in 5 minutes) and `ConductorRelayDown` (no available relay pod for 2 minutes). Dashboard "Conductor", row "Webhook relay".
+
 ## conductor pull request CI results
 
 | Metric | Labels | Meaning |
@@ -584,4 +586,4 @@ Dashboard "Conductor", row "Architect".
 | nordic-live | PodMonitor in `infra/charts/chronicle/chronicle/templates/`, dashboard `Nordic Live`, alerts `nexus.nordic-live` (`nordic_live_*`, `nordic_slack_posts_total`) |
 | signal | PodMonitor in `infra/charts/signal/signal/templates/`, dashboard `Signal`, alerts `nexus.signal` |
 | insight | PodMonitor in `infra/charts/insight/insight/templates/` (port 9464, not on the Service), dashboard `Insight`, alerts `nexus.insight` (`insight_tool_calls_total{tool,outcome}`, `insight_tool_duration_seconds`, `insight_db_query_duration_seconds`, `insight_tool_result_rows`, `insight_sse_sessions` and `insight_sse_connections_total`, the open and the initialized Streamable HTTP sessions, named after the SSE transport they replaced); every tool body runs through `observe` in `insight/src/metrics.rs` |
-| conductor | PodMonitor in `infra/charts/conductor/conductor/templates/`, dashboard `Conductor`, alerts `nexus.conductor` |
+| conductor, conductor-relay | One PodMonitor each in `infra/charts/conductor/conductor/templates/`, dashboard `Conductor`, alerts `nexus.conductor` |

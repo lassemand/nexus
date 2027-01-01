@@ -204,22 +204,32 @@ resources:
     memory: "6Gi"
     # No CPU limit on purpose: parallel cargo builds are bursty, and throttling
     # them lengthens every run without bounding anything that matters.
-# Webhook intake. Enabled at the NEX-132 cutover.
+# Webhook intake (NEX-405, README "Webhooks"): the Deployment conductor-relay
+# runs Hookdeck's listeners and writes each webhook to Kafka; conductor reads
+# them from there, so a webhook that arrives while it restarts is not lost.
 #
-# The sidecars dial *out* to Hookdeck and forward into localhost:8788, so this
-# needs no Service, no ingress and no change to the Hookdeck sources — the pod
-# simply becomes the CLI client that was previously running on a laptop.
+# The listeners dial *out* to Hookdeck and forward to the relay on
+# localhost:8788, so this needs no Service and no ingress.
 #
-# Exactly one CLI client may be connected per source. While the laptop's
-# `hookdeck listen` was also connected, an event could be handled twice, and
-# there is no delivery dedup: one ticket would become two agents on two
-# branches opening two pull requests. The laptop listeners were stopped before
-# this was flipped, and Hookdeck reported CLI_UNAVAILABLE in the gap between
-# the two — those events are retained and can be retried once the pod attaches.
+# Two CLI clients on one source are fine: an event then may arrive twice, as in
+# every rollout of the relay, and conductor ignores the second copy by its
+# delivery id. What must not run is a listener somewhere else, such as a
+# laptop, because what reaches only that one never gets to conductor.
+kafka:
+  # Used by the relay and by conductor. Empty turns conductor's consumer off;
+  # the relay cannot run without it.
+  brokers: "nexus-kafka-bootstrap.nexus.svc.cluster.local:9092"
+relay:
+  resources:
+    requests:
+      memory: "32Mi"
+    limits:
+      memory: "128Mi"
 hookdeck:
+  # false removes the whole relay, and with it all webhook intake.
   enabled: true
   # Tags in this repository are v-prefixed; "0.14.1" was pinned here while the
-  # sidecars were disabled and never existed at all, which nothing caught
+  # listeners were disabled and never existed at all, which nothing caught
   # because a disabled container is never pulled.
   #
   # v2.1.1 is the version that forwarded these same sources with these same

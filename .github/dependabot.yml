@@ -105,7 +105,7 @@ updates:
         patterns:
           - "*"
 
-  # The Hookdeck sidecar in values.yaml. Image Updater bumps our own image.
+  # The Hookdeck listeners in values.yaml. Image Updater bumps our own image.
   # Merging one deploys it too, hence no-automerge.
   - package-ecosystem: docker
     directory: "/infra/charts/conductor/conductor"

@@ -40,10 +40,10 @@ spec:
         fsGroup: 1000
         runAsNonRoot: true
 
-      # conductor's own shutdown grace is 600s: on SIGTERM it stops accepting
-      # webhooks and waits for running agents before stopping them. 660 leaves
-      # a minute of margin so Kubernetes does not SIGKILL mid-drain and lose
-      # the record of what was interrupted.
+      # conductor's own shutdown grace is 600s: on SIGTERM it stops reading
+      # webhooks (they wait in Kafka) and waits for running agents before
+      # stopping them. 660 leaves a minute of margin so Kubernetes does not
+      # SIGKILL mid-drain and lose the record of what was interrupted.
       terminationGracePeriodSeconds: 660
 
       volumes:
@@ -172,6 +172,10 @@ spec:
               value: {{ .Values.githubWebhookUsers | quote }}
             - name: CONDUCTOR_BIND
               value: "0.0.0.0:8788"
+            # Webhooks are read from the topic conductor.webhooks, where
+            # conductor-relay writes them (NEX-405). Empty turns that off.
+            - name: KAFKA_BROKERS
+              value: {{ .Values.kafka.brokers | quote }}
             # tmux-backed sessions. The hook port is loopback only, so it is
             # deliberately not a containerPort or a Service port.
             - name: CONDUCTOR_TMUX_SOCKET
@@ -275,51 +279,3 @@ spec:
               memory: {{ .Values.resources.requests.memory | quote }}
             limits:
               memory: {{ .Values.resources.limits.memory | quote }}
-
-{{- if .Values.hookdeck.enabled }}
-        # Webhook intake. Off until cutover (NEX-132) — see values.yaml.
-        #
-        # The second argument to `hookdeck listen` is the Hookdeck **source**
-        # name (`linear`, `github`), not the destination name (`cli-linear`,
-        # `cli-github`). Getting that wrong makes the CLI prompt interactively,
-        # which in a container means it hangs forever with no useful log.
-        {{- range $source, $path := dict "linear" "/webhook" "github" "/webhook/github" }}
-        - name: hookdeck-{{ $source }}
-          image: {{ $.Values.hookdeck.image | quote }}
-          imagePullPolicy: IfNotPresent
-          command:
-            - /bin/sh
-            - -c
-            - |
-              set -eu
-              hookdeck ci --api-key "$HOOKDECK_API_KEY"
-              # --output compact because the default is a Bubble Tea TUI that
-              # opens /dev/tty, which a container does not have:
-              #   could not open a new TTY: open /dev/tty: no such device
-              # Set explicitly rather than relying on the CLI noticing it has
-              # no terminal — v2.1.1 does not, and even in versions that do,
-              # intake should not depend on TTY detection. `compact` keeps a
-              # log line per event, which is what makes deliveries visible
-              # here; `quiet` would log only errors.
-              exec hookdeck listen 8788 {{ $source }} --path {{ $path }} --output compact
-          env:
-            # The image has no passwd entry for uid 1000, so HOME resolves to
-            # "/" and the CLI dies on startup trying to create its config:
-            #   mkdir /.config: permission denied
-            # Each container has its own /tmp, so this is private to the
-            # sidecar, and `hookdeck ci` re-authenticates on every start — the
-            # config file never needs to outlive the container.
-            - name: HOME
-              value: /tmp
-            - name: HOOKDECK_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: conductor-secret
-                  key: HOOKDECK_API_KEY
-          resources:
-            requests:
-              memory: {{ $.Values.hookdeck.resources.requests.memory | quote }}
-            limits:
-              memory: {{ $.Values.hookdeck.resources.limits.memory | quote }}
-        {{- end }}
-{{- end }}

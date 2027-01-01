@@ -1,6 +1,5 @@
 # Scrapes conductor's /metrics on the `metrics` port (9464). That port is
-# separate from the webhook port (8788), which Hookdeck delivers external
-# traffic to. jobLabel makes the `job` label `conductor`.
+# separate from the HTTP port (8788). jobLabel makes the `job` label `conductor`.
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:
@@ -15,3 +14,21 @@ spec:
   podMetricsEndpoints:
     - port: metrics
       path: /metrics
+{{- if .Values.hookdeck.enabled }}
+---
+# The relay's own /metrics; `job` is `conductor-relay`.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: conductor-relay
+  labels:
+    app: conductor-relay
+spec:
+  jobLabel: app
+  selector:
+    matchLabels:
+      app: conductor-relay
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+{{- end }}
