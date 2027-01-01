@@ -5,9 +5,8 @@ name: Release one image
 # overlap: plan (scripts/release/release.py: base = the last successful
 # release, recomputed here; moon decides whether the image is affected; the
 # PR titles decide the bump), build and push with the image's own release
-# workflow, then tag the commit and create the GitHub Release. A failure opens
-# (or updates) the issue `Release failed: <image> <version>`; the next success
-# closes it.
+# workflow, then tag the commit and create the GitHub Release. Conductor
+# files a Linear ticket when it fails.
 
 on:
   workflow_call:
@@ -117,11 +116,8 @@ jobs:
     name: build nexus
     needs: plan
     if: needs.plan.outputs.release == 'true' && !inputs.dry_run && inputs.image == 'nexus'
-    # The called workflow's job that closes the issue after a hand release
-    # needs issues: write, and a call may not grant less than it asks for.
     permissions:
       contents: read
-      issues: write
     uses: ./.github/workflows/release.yml
     with:
       version: ${{ needs.plan.outputs.version }}
@@ -132,11 +128,8 @@ jobs:
     name: build conductor
     needs: plan
     if: needs.plan.outputs.release == 'true' && !inputs.dry_run && inputs.image == 'conductor'
-    # The called workflow's job that closes the issue after a hand release
-    # needs issues: write, and a call may not grant less than it asks for.
     permissions:
       contents: read
-      issues: write
     uses: ./.github/workflows/release-conductor.yml
     with:
       version: ${{ needs.plan.outputs.version }}
@@ -147,11 +140,8 @@ jobs:
     name: build analyst-prep
     needs: plan
     if: needs.plan.outputs.release == 'true' && !inputs.dry_run && inputs.image == 'analyst-prep'
-    # The called workflow's job that closes the issue after a hand release
-    # needs issues: write, and a call may not grant less than it asks for.
     permissions:
       contents: read
-      issues: write
     uses: ./.github/workflows/release-analyst-prep.yml
     with:
       version: ${{ needs.plan.outputs.version }}
@@ -169,7 +159,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      issues: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -201,23 +190,16 @@ jobs:
           printf '%s\n' "$NOTES" > notes.md
           gh release create "$TAG" --verify-tag --title "$TITLE" --notes-file notes.md --latest="$LATEST"
 
-      - name: Close a release failure issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/release/failure-issue.sh close "${{ inputs.image }}" "${{ needs.plan.outputs.version }}" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-
+  # The ticket is conductor's (conductor/src/architect/release.rs): it sees the
+  # finished run, and comments on the ticket when the image is released.
   report-failure:
-    name: open a release failure issue
+    name: summarise the release failure
     needs: [plan, build-nexus, build-conductor, build-analyst-prep, publish]
     if: always() && !inputs.dry_run && contains(needs.*.result, 'failure')
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
+    permissions: {}
     steps:
-      - uses: actions/checkout@v7
-      - name: Open or update the issue
+      - name: Write the summary
         env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.plan.outputs.version || 'unknown version' }}
-        run: bash scripts/release/failure-issue.sh open "${{ inputs.image }}" "$VERSION" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          RELEASE: ${{ inputs.image }} ${{ needs.plan.outputs.version || 'unknown version' }}
+        run: echo "**Release failed:** $RELEASE. Conductor files the Linear ticket (label \`release-failure\`)." >> "$GITHUB_STEP_SUMMARY"

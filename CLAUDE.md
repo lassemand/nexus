@@ -185,7 +185,8 @@ that touched the image (`feature` minor; `bug`/`fix`/`chore`/`migration`/
 minor below 1.0, major from 1.0; 1.0.0 only by hand). Each image has its own
 concurrency group; the image is built through the workflow's `workflow_call`,
 then the commit is tagged and a GitHub Release created. A failure opens the
-issue `Release failed: <image> <version>`, closed by the next success. Hand
+Linear ticket `Release failed: <image> <version>` through conductor ("Architect
+tickets"), and the next success is noted on it. Hand
 releases: push a tag, or Actions → Release → Run workflow (bump, force,
 `dry_run`, `first_release` for an image none of whose tags has an image yet,
 such as analyst-prep today; without it such an image fails closed); locally

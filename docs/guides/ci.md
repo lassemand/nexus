@@ -188,8 +188,7 @@ conductor, the review session's boundary, and `verdict/prep/smoke.sh`.
 - Build and checks are the composite actions `.github/actions/conductor-image`
   and `.github/actions/analyst-prep-image`, which the two release workflows use
   as well, then push. The release workflows themselves cannot be called from a pull
-  request: they use the `production` environment, the Docker Hub secrets and
-  `issues: write`.
+  request: they use the `production` environment and the Docker Hub secrets.
 - The jobs have no secret, publish nothing, and read the release's build
   cache without writing to it.
 - The check **`image smoke`** is green when both passed. `ci-ok` needs it, so

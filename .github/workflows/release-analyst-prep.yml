@@ -107,20 +107,3 @@ jobs:
             ${{ secrets.DOCKERHUB_USERNAME }}/nexus-analyst-prep:latest
           cache-from: type=gha,scope=analyst-prep
           cache-to: type=gha,mode=max,scope=analyst-prep
-
-  # A hand release is a successful release too: it closes the failure issue.
-  # (A call leaves that to release-image.yml, after tagging.)
-  close-failure-issue:
-    name: Close a release failure issue
-    needs: docker
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v7
-      - name: Close
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/release/failure-issue.sh close analyst-prep "${GITHUB_REF_NAME#analyst-prep-v}" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

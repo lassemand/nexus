@@ -80,7 +80,7 @@ An image with tags but **no image on Docker Hub for any of them** is not
 released automatically: the planner cannot tell a stream that never built
 (the first `analyst-prep-v0.1.0`) from an answer it cannot trust (a wrong
 namespace, a renamed or private repository), and trusting the latter would
-release every image on every run. The run fails and opens the failure issue.
+release every image on every run. The run fails and gets a ticket.
 Release such an image once by hand: Actions → Release → Run workflow with the
 image and `first_release` (the version goes above every tag); from then on it
 is released automatically. The planner reads the Docker Hub namespace the
@@ -148,7 +148,8 @@ release's own tag, if it ever started one), they build nothing.
 
 - **Push a tag** (`v0.15.0`, `conductor-v0.2.0`, `analyst-prep-v0.2.0`) on the
   commit to release: the image's workflow builds it as before, and the tag
-  becomes the next base. It also closes an open failure issue of the image.
+  becomes the next base. Conductor notes it on an open failure ticket
+  of the image.
 - **Actions → Release → Run workflow** (`workflow_dispatch`, on `main`):
   `image` (one or all), `bump` (`auto`, or force `patch`/`minor`/`major`),
   `force` (release even if unaffected, as a patch unless a bump is chosen),
@@ -171,13 +172,17 @@ release's own tag, if it ever started one), they build nothing.
 
 ## When a release fails
 
-The run fails and opens the issue **`Release failed: <image> <version>`** (or
-comments the run on it, when it is open already). Nothing was tagged, so the
-next green CI run on `main` retries with every change since the last
-successful release; the next successful release of that image (automatic or
-by hand) closes the issue.
+The run fails, and about 10 minutes later conductor has filed the Linear ticket
+**`Release failed: <image> <version>`** in Backlog (label `release-failure`),
+with the logs read and a proposed fix, or commented on the one that is open
+already. Nothing was tagged, so the next green CI run on `main` retries with
+every change since the last successful release. The next successful release of
+that image (automatic or by hand) is noted on the ticket; a person closes it.
+Conductor files nothing while it is down and catches up when it is back; a
+failed conductor release does not stop the running one. How it works: conductor
+chart README, "Architect tickets".
 
-1. Open the run linked in the issue and read the failed job.
+1. Open the run linked in the ticket and read the failed job.
 2. A broken build or smoke check: fix it in a pull request; its merge releases
    everything that was waiting.
 3. A flaky failure: Actions → Release → Run workflow with that image.
@@ -406,8 +411,7 @@ checks run there as on any pull request.
   build is rejected before it starts; without `analyst-prep-v*` a hand prep
   release is (that is why `analyst-prep-v0.1.0` never built).
 - Secrets: the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. The tag,
-  the GitHub Release and the issues use `GITHUB_TOKEN` (`contents: write`,
-  `issues: write`).
+  and the GitHub Release use `GITHUB_TOKEN` (`contents: write`).
 - Deployment: argocd-image-updater (`infra/charts/argocd/argocd-image-updater`)
   tracks `lmapwns/nexus` (semver) for signal, chronicle, market, insight and
   analyst, `lmapwns/nexus-conductor` for conductor, and

@@ -88,20 +88,3 @@ jobs:
             ${{ secrets.DOCKERHUB_USERNAME }}/nexus:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-  # A hand release is a successful release too: it closes the failure issue.
-  # (A call leaves that to release-image.yml, after tagging.)
-  close-failure-issue:
-    name: Close a release failure issue
-    needs: docker
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v7
-      - name: Close
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/release/failure-issue.sh close nexus "${GITHUB_REF_NAME#v}" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
