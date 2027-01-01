@@ -28,8 +28,6 @@ jobs:
     name: Build and push conductor image
     runs-on: ubuntu-24.04-arm
     environment: production
-    outputs:
-      pushed: ${{ steps.push.outcome == 'success' }}
     permissions:
       contents: read
 
@@ -86,7 +84,6 @@ jobs:
           version: ${{ steps.version.outputs.version }}
 
       - name: Push image
-        id: push
         if: steps.exists.outputs.exists != 'true'
         uses: docker/build-push-action@v7
         with:
@@ -102,21 +99,3 @@ jobs:
             ${{ secrets.DOCKERHUB_USERNAME }}/nexus-conductor:latest
           cache-from: type=gha,scope=conductor
           cache-to: type=gha,mode=max,scope=conductor
-
-  # A hand release is a successful release too: it closes the failure issue.
-  # (A call leaves that to release-image.yml, after tagging.) A tag for an
-  # image that exists built nothing, so it closes nothing.
-  close-failure-issue:
-    name: Close a release failure issue
-    needs: docker
-    if: github.event_name == 'push' && needs.docker.outputs.pushed == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      issues: write
-    steps:
-      - uses: actions/checkout@v7
-      - name: Close
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/release/failure-issue.sh close conductor "${GITHUB_REF_NAME#conductor-v}" "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

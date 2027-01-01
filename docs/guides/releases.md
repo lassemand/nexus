@@ -80,7 +80,7 @@ An image with tags but **no image on Docker Hub for any of them** is not
 released automatically: the planner cannot tell a stream that never built
 (the first `analyst-prep-v0.1.0`) from an answer it cannot trust (a wrong
 namespace, a renamed or private repository), and trusting the latter would
-release every image on every run. The run fails and opens the failure issue.
+release every image on every run. The run fails and gets a ticket.
 Release such an image once by hand: Actions → Release → Run workflow with the
 image and `first_release` (the version goes above every tag); from then on it
 is released automatically. The planner reads the Docker Hub namespace the
@@ -88,7 +88,7 @@ build workflows push to (`DOCKERHUB_USERNAME`; `lmapwns` locally, or
 `DOCKERHUB_NAMESPACE`).
 
 If anything cannot be determined (moon fails, a ref or tag cannot be read,
-GitHub or Docker Hub fails), the run fails and opens an issue: never a guess.
+GitHub or Docker Hub fails), the run fails and gets a ticket: never a guess.
 
 The selection is proven by `scripts/ci/test-affected.sh` (cases
 `release, ...`: fixed touched-file lists, the same function the planner uses),
@@ -145,8 +145,8 @@ The build workflows never overwrite an image: called with a version whose
 image exists, they fail; started by a tag whose image exists, they build
 nothing. The automatic release's own tag starts such a run too (an App's push
 starts workflows): it asks Docker Hub, finds the image, builds nothing and
-closes no failure issue. A tag run closes the image's failure issue only when
-it built and pushed the image itself.
+is not noted on a failure ticket. A tag run is noted there only when it built and
+pushed the image itself.
 
 ## The tag token
 
@@ -161,16 +161,16 @@ it built and pushed the image itself.
   is building (v0.43.12, NEX-393). `GITHUB_TOKEN` can never have it.
 
 Removing `workflows` (or `contents`) from the App, or from its installation,
-makes the token step fail: the image is pushed, nothing is tagged and the
-failure issue says how to tag it by hand. The GitHub Release and the issues
-still use `GITHUB_TOKEN`; creating a release for an existing tag pushes no ref.
+makes the token step fail: the image is pushed and nothing is tagged ("When a
+release fails" says how to tag it by hand). The GitHub Release still uses
+`GITHUB_TOKEN`; creating a release for an existing tag pushes no ref.
 
 ## Hand releases and dry runs
 
 - **Push a tag** (`v0.15.0`, `conductor-v0.2.0`, `analyst-prep-v0.2.0`) on the
   commit to release: the image's workflow builds it as before, and the tag
-  becomes the next base. When it builds the image, it also closes an open
-  failure issue of the image.
+  becomes the next base. When it builds the image, conductor notes it on an
+  open failure ticket of the image.
 - **Actions → Release → Run workflow** (`workflow_dispatch`, on `main`):
   `image` (one or all), `bump` (`auto`, or force `patch`/`minor`/`major`),
   `force` (release even if unaffected, as a patch unless a bump is chosen),
@@ -193,15 +193,17 @@ still use `GITHUB_TOKEN`; creating a release for an existing tag pushes no ref.
 
 ## When a release fails
 
-The run fails and opens the issue **`Release failed: <image> <version>`** (or
-comments the run on it, when it is open already). Without a tag, the next
-green CI run on `main` retries with every change since the last successful
-release; the next successful release of that image (automatic, or a hand
-release that builds) closes the issue. When the image was already pushed, the
-issue says so and gives the commands that tag it and create its GitHub Release
-by hand; those build nothing, so close the issue yourself afterwards.
+The run fails, and about 10 minutes later conductor has filed the Linear ticket
+**`Release failed: <image> <version>`** in Backlog (label `release-failure`),
+with the logs read and a proposed fix, or commented on the one that is open
+already. Without a tag, the next green CI run on `main` retries with every
+change since the last successful release. The next successful release of that
+image (automatic, or a hand release that builds) is noted on the ticket; a
+person closes it. Conductor files nothing while it is down and catches up when it
+is back; a failed conductor release does not stop the running one. How it works:
+conductor chart README, "Architect tickets".
 
-1. Open the run linked in the issue and read the failed job. If only `tag and
+1. Open the run linked in the ticket and read the failed job. If only `tag and
    GitHub Release` failed, "Re-run failed jobs" finishes the release: it keeps
    a tag that is already on the commit and a GitHub Release that exists.
 2. A broken build or smoke check: fix it in a pull request; its merge releases
@@ -213,12 +215,23 @@ by hand; those build nothing, so close the issue yourself afterwards.
 5. "cannot tell whether ... exists": Docker Hub did not answer (rate limit,
    network, auth). Re-run; the step never treats that as a missing image.
 6. The image is on Docker Hub but has no tag (the token or tag step failed):
-   run the commands in the issue, or leave it: the next run picks the next
-   version above it and includes the same changes. A failed token step means a
+   re-run the failed jobs, finish it by hand as below, or leave it: the next run
+   picks the next version above it and includes the same changes. A failed token step means a
    missing secret or a permission withdrawn from the App ("The tag token").
    Push a hand tag over SSH, or over HTTPS with a token that has the `workflow`
    scope (`gh auth refresh -s workflow`; `gh auth login` does not ask for it),
    else GitHub can refuse it for the same reason.
+
+   ```bash
+   git fetch origin <sha>
+   git tag -a <tag> <sha> -m "<image> <version>"
+   git push origin refs/tags/<tag>
+   gh release create <tag> --verify-tag --title "<image> <version>" --notes "See <run url>" --latest=false
+   ```
+
+   Use `--latest=true` for the newest `nexus` release. This builds nothing, so
+   conductor does not note it on the ticket: close the ticket yourself.
+
    "already exists; a release never overwrites an image" means an image was
    pushed between the plan and the build.
 7. The plan failed (moon, a tag, Docker Hub or GitHub): the job log says what
@@ -439,8 +452,8 @@ checks run there as on any pull request.
   release is (that is why `analyst-prep-v0.1.0` never built).
 - Secrets: the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, and for the
   tag the update App's `CLAUDE_CODE_UPDATE_APP_CLIENT_ID` and
-  `CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY` ("The tag token"). The GitHub Release and
-  the issues use `GITHUB_TOKEN` (`contents: write`, `issues: write`).
+  `CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY` ("The tag token"). The GitHub Release
+  uses `GITHUB_TOKEN` (`contents: write`).
 - Deployment: argocd-image-updater (`infra/charts/argocd/argocd-image-updater`)
   tracks `lmapwns/nexus` (semver) for signal, chronicle, market, insight and
   analyst, `lmapwns/nexus-conductor` for conductor, and
