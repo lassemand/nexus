@@ -2179,6 +2179,11 @@ async fn head_action(s: &Setup, sha: &str) -> Option<String> {
     store::head_action(&s.h.pool, REPO, 316, sha).await.unwrap()
 }
 
+/// Waits for the promotion's record, which follows its Linear move.
+async fn wait_promoted(s: &Setup) -> bool {
+    wait_until_async(|| async { head_action(s, &s.sha).await.as_deref() == Some("promoted") }).await
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn green_on_a_ready_pr_moves_the_issue_to_review_once_per_head(pool: PgPool) {
     let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
@@ -2189,7 +2194,7 @@ async fn green_on_a_ready_pr_moves_the_issue_to_review_once_per_head(pool: PgPoo
     sink.submit(pr_checks_done("c1", &s.sha, &[316]));
 
     assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
-    assert_eq!(head_action(&s, &s.sha).await.as_deref(), Some("promoted"));
+    assert!(wait_promoted(&s).await);
     set_issue_state(&s.linear, "In Progress");
     sink.submit(pr_checks_done("c2", &s.sha, &[316]));
     sink.submit(pr_checks_done("c1", &s.sha, &[316]));
@@ -3072,7 +3077,7 @@ async fn a_branch_the_set_never_checked_out_is_promoted_through_its_issue_and_re
     sink.submit(pr_checks_done("c1", &s.sha, &[316]));
 
     assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
-    assert_eq!(head_action(&s, &s.sha).await.as_deref(), Some("promoted"));
+    assert!(wait_promoted(&s).await);
     assert!(branches_of(&s.h, &set).await.contains(&BRANCH.to_string()));
     assert_eq!(unowned_row(&s).await, None);
 }
