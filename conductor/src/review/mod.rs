@@ -26,6 +26,7 @@ pub mod ci_gate;
 pub mod cli;
 pub mod dependency;
 mod feedback;
+pub mod main_ci;
 pub mod pr_checks;
 pub mod store;
 pub mod threads;
@@ -370,6 +371,8 @@ pub struct ReviewIssue {
     /// When Linear last updated the issue; a lower bound of when it entered
     /// its state for an issue conductor has not seen move.
     pub updated_at: Option<chrono::DateTime<Utc>>,
+    /// Whether the issue is in Linear's trash, which Linear still returns.
+    pub trashed: bool,
 }
 
 /// A pull request as GitHub reports it now.
@@ -508,6 +511,8 @@ pub struct ReviewDeps {
     pub notices: Option<Arc<dyn ReviewLinear>>,
     /// Files tickets for Dependabot pull requests; `None` files none.
     pub architect: Option<Arc<crate::architect::Architect>>,
+    /// Watches CI on `main`; `None` does not.
+    pub main_ci: Option<main_ci::MainCi>,
 }
 
 /// Why a review-flow label call must use the author app: `None` when the
@@ -927,6 +932,7 @@ pub struct Reviews {
     threads: Option<Arc<dyn threads::ThreadsApi>>,
     notices: Option<Arc<dyn ReviewLinear>>,
     architect: Option<Arc<crate::architect::Architect>>,
+    main_ci: Option<main_ci::MainCi>,
     registry: Registry,
     runtime: Arc<dyn SessionRuntime>,
     repo_root: PathBuf,
@@ -944,6 +950,8 @@ pub struct Reviews {
     /// Held while a pull request's checks are acted on, so an event and the
     /// poll never both act on one head.
     pr_checks_lock: tokio::sync::Mutex<()>,
+    /// Held while CI on `main` is acted on, for the same reason.
+    main_ci_lock: tokio::sync::Mutex<main_ci::Retry>,
 }
 
 impl Reviews {
@@ -965,6 +973,7 @@ impl Reviews {
             threads: deps.threads,
             notices: deps.notices,
             architect: deps.architect,
+            main_ci: deps.main_ci,
             registry,
             runtime,
             repo_root,
@@ -975,6 +984,7 @@ impl Reviews {
             watching: StdMutex::new(HashSet::new()),
             passing: AtomicBool::new(false),
             pr_checks_lock: tokio::sync::Mutex::new(()),
+            main_ci_lock: tokio::sync::Mutex::default(),
         }
     }
 
@@ -1007,6 +1017,7 @@ impl Reviews {
                 self.on_checks_completed(&repo, &head_sha, &pr_numbers, delivery_id)
                     .await
             }
+            InboundEvent::GithubMainChecksCompleted { repo } => self.on_main_checks(&repo).await,
             InboundEvent::GithubPrReady {
                 repo,
                 pr_number,

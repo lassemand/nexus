@@ -6,6 +6,8 @@
 //! credential helper the entrypoint installs for git, cached for less than its
 //! hour.
 
+pub mod types;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -33,6 +35,12 @@ pub enum GithubApiError {
     #[error("no GitHub credentials: {0}")]
     NoToken(String),
 }
+
+/// Items asked for per page of a list.
+pub(crate) const PER_PAGE: usize = 100;
+
+/// Most pages read of one list.
+const MAX_PAGES: usize = 5;
 
 /// Where the GitHub token comes from.
 pub enum GithubToken {
@@ -275,6 +283,65 @@ impl GithubRest {
             metrics::counter!("conductor_github_api_errors_total").increment(1);
             GithubApiError::Network(e.without_url().to_string())
         })
+    }
+
+    /// Reads one JSON answer.
+    pub(crate) async fn get_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+    ) -> Result<T, GithubApiError> {
+        let response = self.send(reqwest::Method::GET, path, None).await?;
+        Self::check(&response, &[])?;
+        response
+            .json()
+            .await
+            .map_err(|e| GithubApiError::Malformed(e.without_url().to_string()))
+    }
+
+    /// Reads a list, up to five pages of 100.
+    pub(crate) async fn get_pages<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+    ) -> Result<Vec<T>, GithubApiError> {
+        self.get_pages_of(path, |items: Vec<T>| items).await
+    }
+
+    /// [`GithubRest::get_pages`] for a list GitHub wraps in an object.
+    pub(crate) async fn get_pages_of<B: for<'de> Deserialize<'de>, T>(
+        &self,
+        path: &str,
+        items: impl Fn(B) -> Vec<T>,
+    ) -> Result<Vec<T>, GithubApiError> {
+        let joint = if path.contains('?') { '&' } else { '?' };
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let got = items(
+                self.get_json(&format!("{path}{joint}per_page={PER_PAGE}&page={page}"))
+                    .await?,
+            );
+            let last = got.len() < PER_PAGE;
+            out.extend(got);
+            if last {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The commits after `base` up to and including `head`, oldest first, each
+    /// as the fields `T` asks for.
+    pub(crate) async fn compare<T: for<'de> Deserialize<'de>>(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<T>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Body<T> {
+            commits: Vec<T>,
+        }
+        let path = format!("/repos/{repo}/compare/{base}...{head}");
+        self.get_pages_of(&path, |body: Body<T>| body.commits).await
     }
 
     pub(crate) fn check(response: &reqwest::Response, allow: &[u16]) -> Result<(), GithubApiError> {
@@ -686,5 +753,37 @@ mod tests {
             .await;
         let c = GithubRest::new(&server.uri(), token).unwrap();
         c.remove_label("o/r", 7, "review").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_list_is_read_page_by_page_wrapped_or_not() {
+        use wiremock::matchers::query_param;
+        let api = MockServer::start().await;
+        for (page, len) in [("1", PER_PAGE), ("2", 1)] {
+            let items = vec![7u32; len];
+            Mock::given(path("/plain"))
+                .and(query_param("per_page", "100"))
+                .and(query_param("page", page))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&items))
+                .mount(&api)
+                .await;
+            Mock::given(path("/wrapped"))
+                .and(query_param("filter", "latest"))
+                .and(query_param("page", page))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "items": items })))
+                .mount(&api)
+                .await;
+        }
+        #[derive(Deserialize)]
+        struct Body {
+            items: Vec<u32>,
+        }
+        let client = GithubRest::new(&api.uri(), GithubToken::Static("t".into())).unwrap();
+        assert_eq!(client.get_pages::<u32>("/plain").await.unwrap().len(), 101);
+        let wrapped = client
+            .get_pages_of("/wrapped?filter=latest", |body: Body| body.items)
+            .await
+            .unwrap();
+        assert_eq!(wrapped.len(), 101);
     }
 }

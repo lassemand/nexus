@@ -855,6 +855,7 @@ esac
             threads,
             notices: Some(linear),
             architect: None,
+            main_ci: None,
         })
     }
 

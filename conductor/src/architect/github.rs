@@ -3,8 +3,11 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
+use crate::github_api::types::{
+    Annotation, ChangedFile, CommitInfo, PullDetail, RunJob, Step, WorkflowRun,
+};
 use crate::github_api::{GithubApiError, GithubRest};
 use crate::review::ci_gate::CheckRun;
 use crate::review::ReviewGithub;
@@ -14,82 +17,6 @@ const MAX_LOG_DOWNLOAD: usize = 32 * 1024 * 1024;
 
 /// How long a log download may take.
 const LOG_TIMEOUT: Duration = Duration::from_secs(60);
-
-const PER_PAGE: usize = 100;
-
-/// Pages read of a pull request's commits or files.
-const MAX_PAGES: usize = 5;
-
-/// A pull request with the text a ticket needs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PullDetail {
-    pub title: String,
-    pub body: String,
-    pub url: String,
-    pub head_sha: String,
-    pub open: bool,
-    pub merged: bool,
-}
-
-/// One commit: its author's login and its message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitInfo {
-    pub author: String,
-    pub message: String,
-}
-
-/// One changed file with its patch, which GitHub leaves out when it is large.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ChangedFile {
-    pub filename: String,
-    pub status: String,
-    pub additions: u64,
-    pub deletions: u64,
-    pub patch: Option<String>,
-}
-
-/// One step of an Actions job.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Step {
-    pub name: String,
-    pub conclusion: Option<String>,
-    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-/// A run of a workflow, as the `workflow_run` webhook and the API describe it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowRun {
-    pub id: u64,
-    pub run_attempt: u64,
-    /// The workflow's file, `.github/workflows/<file>`.
-    pub path: String,
-    /// What started it: `push`, `workflow_run`, `workflow_dispatch`, ...
-    pub event: String,
-    /// The branch or tag it ran on.
-    pub head_branch: Option<String>,
-    pub conclusion: Option<String>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// One job of a run.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct RunJob {
-    pub id: u64,
-    /// With the calling jobs in front: `nexus / build nexus / docker`.
-    pub name: String,
-    pub conclusion: Option<String>,
-    pub html_url: String,
-    pub head_sha: String,
-    pub head_branch: Option<String>,
-}
-
-/// A message a job left on its check run (`::notice title=...::...`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Annotation {
-    pub title: Option<String>,
-    pub message: Option<String>,
-}
 
 /// The GitHub reads of an architect job.
 #[async_trait::async_trait]
@@ -118,8 +45,8 @@ pub trait ArchitectGithub: Send + Sync {
     async fn run_jobs(
         &self,
         repo: &str,
-        run: u64,
-        attempt: u64,
+        run: i64,
+        attempt: i32,
     ) -> Result<Vec<RunJob>, GithubApiError>;
     /// The annotations of a job.
     async fn annotations(&self, repo: &str, job: u64) -> Result<Vec<Annotation>, GithubApiError>;
@@ -132,63 +59,6 @@ pub trait ArchitectGithub: Send + Sync {
         base: &str,
         head: &str,
     ) -> Result<Vec<String>, GithubApiError>;
-}
-
-impl GithubRest {
-    async fn get_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-    ) -> Result<T, GithubApiError> {
-        let response = self.send(reqwest::Method::GET, path, None).await?;
-        Self::check(&response, &[])?;
-        response
-            .json()
-            .await
-            .map_err(|e| GithubApiError::Malformed(e.without_url().to_string()))
-    }
-
-    pub(crate) async fn get_pages<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-    ) -> Result<Vec<T>, GithubApiError> {
-        let mut out = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let got: Vec<T> = self
-                .get_json(&format!("{path}?per_page={PER_PAGE}&page={page}"))
-                .await?;
-            let last = got.len() < PER_PAGE;
-            out.extend(got);
-            if last {
-                break;
-            }
-        }
-        Ok(out)
-    }
-}
-
-impl GithubRest {
-    /// The items GitHub lists under `field` of a paged object.
-    async fn get_listed<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        query: &str,
-        field: &str,
-    ) -> Result<Vec<T>, GithubApiError> {
-        let mut out = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let mut body: serde_json::Value = self
-                .get_json(&format!("{path}?{query}per_page={PER_PAGE}&page={page}"))
-                .await?;
-            let got: Vec<T> = serde_json::from_value(body[field].take())
-                .map_err(|e| GithubApiError::Malformed(e.to_string()))?;
-            let last = got.len() < PER_PAGE;
-            out.extend(got);
-            if last {
-                break;
-            }
-        }
-        Ok(out)
-    }
 }
 
 #[async_trait::async_trait]
@@ -302,11 +172,14 @@ impl ArchitectGithub for GithubRest {
         workflow: &str,
         since: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<WorkflowRun>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Body {
+            workflow_runs: Vec<WorkflowRun>,
+        }
         let created = (since - chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M:%SZ");
-        self.get_listed(
-            &format!("/repos/{repo}/actions/workflows/{workflow}/runs"),
-            &format!("status=completed&created=%3E%3D{created}&"),
-            "workflow_runs",
+        self.get_pages_of(
+            &format!("/repos/{repo}/actions/workflows/{workflow}/runs?status=completed&created=%3E%3D{created}"),
+            |body: Body| body.workflow_runs,
         )
         .await
     }
@@ -314,11 +187,15 @@ impl ArchitectGithub for GithubRest {
     async fn run_jobs(
         &self,
         repo: &str,
-        run: u64,
-        attempt: u64,
+        run: i64,
+        attempt: i32,
     ) -> Result<Vec<RunJob>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Body {
+            jobs: Vec<RunJob>,
+        }
         let path = format!("/repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs");
-        self.get_listed(&path, "", "jobs").await
+        self.get_pages_of(&path, |body: Body| body.jobs).await
     }
 
     async fn annotations(&self, repo: &str, job: u64) -> Result<Vec<Annotation>, GithubApiError> {
@@ -355,8 +232,7 @@ impl ArchitectGithub for GithubRest {
         struct Commit {
             message: String,
         }
-        let path = format!("/repos/{repo}/compare/{base}...{head}");
-        let items: Vec<Item> = self.get_listed(&path, "", "commits").await?;
+        let items: Vec<Item> = self.compare(repo, base, head).await?;
         Ok(items.into_iter().map(|i| i.commit.message).collect())
     }
 }
@@ -432,11 +308,12 @@ mod tests {
         assert_eq!(gh.files("o/r", 7).await.unwrap()[0].patch, None);
         assert_eq!(gh.job_steps("o/r", 9).await.unwrap()[0].name, "test");
     }
+
     #[tokio::test]
     async fn reads_the_runs_and_jobs_of_a_workflow() {
         let api = MockServer::start().await;
         let run = json!({"id": 5, "run_attempt": 2, "path": ".github/workflows/release-auto.yml", "event": "workflow_run",
-                         "head_branch": "main", "conclusion": "failure", "updated_at": "2027-01-01T10:00:00Z"});
+                         "head_branch": "main", "conclusion": "failure", "run_number": 1, "status": "completed", "head_sha": "abc", "html_url": "u", "updated_at": "2027-01-01T10:00:00Z"});
         let job = json!({"id": 9, "name": "nexus / plan", "conclusion": "success", "html_url": "u", "head_sha": "abc", "head_branch": "main"});
         for (at, body) in [
             (

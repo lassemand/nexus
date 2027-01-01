@@ -203,55 +203,59 @@ pub async fn is_open(pool: &PgPool, dedupe_key: &str) -> Result<bool, sqlx::Erro
 /// image asks for the whole attempt.
 pub async fn run_seen(
     pool: &PgPool,
-    run: u64,
-    attempt: u64,
+    run: i64,
+    attempt: i32,
     image: &str,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM release_runs_seen \
          WHERE run_id = $1 AND run_attempt = $2 AND image = $3)",
     )
-    .bind(run as i64)
-    .bind(attempt as i64)
+    .bind(run)
+    .bind(attempt)
     .bind(image)
     .fetch_one(pool)
     .await
 }
 
-/// Records what [`run_seen`] asks for, and when the run ended if it released
-/// the image.
+/// Records what [`run_seen`] asks for and, if the run released the image, when
+/// it ended and the version.
 pub async fn mark_run_seen(
     pool: &PgPool,
-    run: u64,
-    attempt: u64,
+    run: i64,
+    attempt: i32,
     image: &str,
-    released_at: Option<DateTime<Utc>>,
+    released: Option<(DateTime<Utc>, Option<&str>)>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO release_runs_seen (run_id, run_attempt, image, released_at) \
-         VALUES ($1, $2, $3, $4) \
+        "INSERT INTO release_runs_seen (run_id, run_attempt, image, released_at, released_version) \
+         VALUES ($1, $2, $3, $4, $5) \
          ON CONFLICT DO NOTHING",
     )
-    .bind(run as i64)
-    .bind(attempt as i64)
+    .bind(run)
+    .bind(attempt)
     .bind(image)
-    .bind(released_at)
+    .bind(released.map(|(at, _)| at))
+    .bind(released.and_then(|(_, version)| version))
     .execute(pool)
     .await
     .map(|_| ())
 }
 
-/// Whether a run that ended after `at` released `image`.
-pub async fn released_after(
+/// Whether a run released `version` of `image`, or released it after `at`.
+pub async fn released_since(
     pool: &PgPool,
     image: &str,
     at: DateTime<Utc>,
+    version: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM release_runs_seen WHERE image = $1 AND released_at > $2)",
+        "SELECT EXISTS (SELECT 1 FROM release_runs_seen \
+         WHERE image = $1 AND (released_at > $2 OR released_version = $3))",
     )
     .bind(image)
     .bind(at)
+    .bind(version)
     .fetch_one(pool)
     .await
 }

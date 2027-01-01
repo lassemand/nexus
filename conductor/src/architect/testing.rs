@@ -8,14 +8,15 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::dependabot::DEPENDABOT;
-use super::github::{
-    Annotation, ArchitectGithub, ChangedFile, CommitInfo, PullDetail, RunJob, Step, WorkflowRun,
-};
+use super::github::ArchitectGithub;
 use super::linear::{ArchitectLinear, Setup, Ticket};
 use super::prompt::{LabelRef, Plan};
 use super::session::{ArchitectSession, Outcome};
 use super::store::Job;
 use super::Kind;
+use crate::github_api::types::{
+    Annotation, ChangedFile, CommitInfo, PullDetail, RunJob, Step, WorkflowRun,
+};
 use crate::github_api::GithubApiError;
 use crate::linear_api::LinearApiError;
 use crate::review::ci_gate::CheckRun;
@@ -155,7 +156,7 @@ impl ArchitectGithub for FakeGithub {
         runs.retain(|run| run.path.ends_with(workflow));
         Ok(runs)
     }
-    async fn run_jobs(&self, _: &str, _: u64, attempt: u64) -> Result<Vec<RunJob>, GithubApiError> {
+    async fn run_jobs(&self, _: &str, _: i64, attempt: i32) -> Result<Vec<RunJob>, GithubApiError> {
         let attempts = self.attempts.lock().unwrap();
         attempts
             .get(attempt as usize - 1)

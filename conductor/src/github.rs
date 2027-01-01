@@ -378,7 +378,7 @@ pub fn dependabot_closed(payload: &PullRequestEventPayload) -> Option<Dependabot
 #[derive(Debug, Deserialize)]
 pub struct WorkflowRunPayload {
     pub action: Option<String>,
-    pub workflow_run: Option<crate::architect::github::WorkflowRun>,
+    pub workflow_run: Option<crate::github_api::types::WorkflowRun>,
     pub repository: Option<GithubRepository>,
 }
 
@@ -394,6 +394,9 @@ pub struct CheckEventPayload {
 #[derive(Debug, Deserialize)]
 pub struct CheckCommit {
     pub head_sha: String,
+    /// Branch of a check suite; a check run does not carry it here.
+    #[serde(default)]
+    pub head_branch: Option<String>,
     /// Pull requests GitHub names for the commit; empty for a fork's.
     #[serde(default)]
     pub pull_requests: Vec<CheckPullRequest>,
@@ -412,6 +415,19 @@ pub fn check_pull_requests(payload: &CheckEventPayload) -> Vec<u64> {
         .or(payload.check_run.as_ref())
         .map(|c| c.pull_requests.iter().map(|p| p.number).collect())
         .unwrap_or_default()
+}
+
+/// The repository whose check suite on `main` finished, or `None` for any
+/// other check event. A pull request from a fork's `main` also matches, which
+/// only costs one look at the runs.
+pub fn main_suite_completed(payload: &CheckEventPayload) -> Option<String> {
+    let suite = payload.check_suite.as_ref()?;
+    if payload.action.as_deref() != Some("completed")
+        || suite.head_branch.as_deref() != Some("main")
+    {
+        return None;
+    }
+    Some(payload.repository.as_ref()?.full_name.clone())
 }
 
 /// `(repo, head sha)` of a `check_suite` or `check_run` that completed, or
@@ -816,6 +832,27 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(checks_completed(&requested), None);
+    }
+
+    #[test]
+    fn only_a_finished_suite_on_main_is_ci_on_main() {
+        let event = |kind: &str, action: &str, branch: serde_json::Value| -> CheckEventPayload {
+            serde_json::from_value(json!({
+                "action": action,
+                kind: { "head_sha": "abc", "head_branch": branch, "pull_requests": [] },
+                "repository": { "full_name": "o/r" }
+            }))
+            .unwrap()
+        };
+        let main = |kind, action, branch| main_suite_completed(&event(kind, action, branch));
+        assert_eq!(
+            main("check_suite", "completed", json!("main")),
+            Some("o/r".into())
+        );
+        assert_eq!(main("check_suite", "requested", json!("main")), None);
+        assert_eq!(main("check_suite", "completed", json!("feature/x")), None);
+        assert_eq!(main("check_suite", "completed", json!(null)), None);
+        assert_eq!(main("check_run", "completed", json!("main")), None);
     }
 
     #[test]

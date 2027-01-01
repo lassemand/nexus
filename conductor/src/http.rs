@@ -377,6 +377,9 @@ async fn handle_github(
             let pr_numbers = crate::github::check_pull_requests(&payload);
             let done = checks_completed(&payload);
             metrics::counter!("conductor_webhooks_total", "source" => "github", "outcome" => outcome_label(done.is_some())).increment(1);
+            if let Some(repo) = crate::github::main_suite_completed(&payload) {
+                submit(&state.sink, InboundEvent::GithubMainChecksCompleted { repo });
+            }
             if let Some((repo, head_sha)) = done {
                 submit(
                     &state.sink,

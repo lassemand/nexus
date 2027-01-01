@@ -52,7 +52,7 @@ const ISSUE_QUERY: &str =
 
 /// `id` accepts an identifier such as `NEX-1` as well as the UUID.
 const REVIEW_ISSUE_QUERY: &str = "query ReviewIssue($id: String!) { issue(id: $id) { \
-id identifier url updatedAt state { name } team { id } attachments(first: 50) { nodes { url } } \
+id identifier url updatedAt trashed state { name } team { id } attachments(first: 50) { nodes { url } } \
 labels(first: 50) { nodes { name } } } }";
 
 /// Issues with an attachment of this URL, as Linear's GitHub integration links a pull request.
@@ -342,6 +342,7 @@ struct ReviewIssueNode {
     url: Option<String>,
     #[serde(rename = "updatedAt")]
     updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    trashed: Option<bool>,
     state: Option<NamedNode>,
     team: Option<IdNode>,
     attachments: Option<UrlConnection>,
@@ -427,6 +428,7 @@ impl LinearGraphql {
             state_name: node.state.and_then(|s| s.name).unwrap_or_default(),
             team_id: node.team.map(|t| t.id).unwrap_or_default(),
             updated_at: node.updated_at,
+            trashed: node.trashed.unwrap_or(false),
             attachment_urls: node
                 .attachments
                 .map(|a| a.nodes.into_iter().filter_map(|n| n.url).collect())
@@ -781,7 +783,7 @@ impl IssueSetSource for LinearGraphql {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{header, method};
+    use wiremock::matchers::{body_string_contains, header, method};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     const KEY: &str = "lin_api_secret";
@@ -1147,6 +1149,7 @@ mod tests {
             state_name: "In Review".into(),
             team_id: "team-1".into(),
             updated_at: None,
+            trashed: false,
             attachment_urls: vec![],
             labels: vec![],
         }
@@ -1342,6 +1345,24 @@ mod tests {
             vec!["https://github.com/o/r/pull/3".to_string()]
         );
         assert_eq!(issue.labels, vec!["Bug", "session:pr-owner"]);
+        assert!(!issue.trashed);
+    }
+
+    #[tokio::test]
+    async fn a_review_issue_says_when_it_is_in_the_trash() {
+        for (trashed, expected) in [(json!(true), true), (Value::Null, false)] {
+            let server = MockServer::start().await;
+            Mock::given(body_string_contains("trashed"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    json!({ "data": { "issue": {
+                        "id": "uuid-1", "identifier": "NEX-1", "trashed": trashed
+                    }}}),
+                ))
+                .mount(&server)
+                .await;
+            let issue = client(&server).review_issue("NEX-1").await.unwrap();
+            assert_eq!(issue.unwrap().trashed, expected);
+        }
     }
 
     #[tokio::test]

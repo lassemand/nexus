@@ -126,12 +126,13 @@ concurrency group (`release-image-<image>`, `cancel-in-progress: false`):
    recomputing the base when the job starts. The step summary shows the plan.
 2. **build**: the image's own release workflow, through its `workflow_call`
    entry (inputs `version` and `sha`). The automatic path never relies on a
-   tag push: a tag pushed with `GITHUB_TOKEN` starts no workflow.
+   tag push to build.
 3. **tag and GitHub Release**, only after the image is pushed: the annotated
    tag `v<x.y.z>` / `conductor-v<x.y.z>` / `analyst-prep-v<x.y.z>` on the
    commit, then a GitHub Release with the version, the bump and the pull
    request that decided it, and every counted pull request. The tag is what
-   makes this release the base of the next one.
+   makes this release the base of the next one. The tag is pushed with the
+   update App's token ("The tag token" below).
 
 Two merges in quick succession: the second image run waits for the first, then
 computes its base from the tag the first created, so the versions are ordered
@@ -141,14 +142,35 @@ second merge's CI finishes first, its release contains both merges and the
 first merge's run then finds its commit already released and does nothing.
 
 The build workflows never overwrite an image: called with a version whose
-image exists, they fail; started by a tag whose image exists (the automatic
-release's own tag, if it ever started one), they build nothing.
+image exists, they fail; started by a tag whose image exists, they build
+nothing. The automatic release's own tag starts such a run too (an App's push
+starts workflows): it asks Docker Hub, finds the image, builds nothing and
+closes no failure issue. A tag run closes the image's failure issue only when
+it built and pushed the image itself.
+
+## The tag token
+
+`release-image.yml` mints an installation token of the update App
+(`nexus-dependabot`, Actions secrets `CLAUDE_CODE_UPDATE_APP_CLIENT_ID` and
+`CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY`) just before the tag push, limited to:
+
+- `contents: write`, to push the tag;
+- `workflows: write`, because GitHub refuses a push of a ref whose commit has
+  other workflow files than `main` **at the moment of the push** from a token
+  without it. That happens whenever a workflow change is merged while a release
+  is building (v0.43.12, NEX-393). `GITHUB_TOKEN` can never have it.
+
+Removing `workflows` (or `contents`) from the App, or from its installation,
+makes the token step fail: the image is pushed, nothing is tagged and the
+failure issue says how to tag it by hand. The GitHub Release and the issues
+still use `GITHUB_TOKEN`; creating a release for an existing tag pushes no ref.
 
 ## Hand releases and dry runs
 
 - **Push a tag** (`v0.15.0`, `conductor-v0.2.0`, `analyst-prep-v0.2.0`) on the
   commit to release: the image's workflow builds it as before, and the tag
-  becomes the next base. It also closes an open failure issue of the image.
+  becomes the next base. When it builds the image, it also closes an open
+  failure issue of the image.
 - **Actions → Release → Run workflow** (`workflow_dispatch`, on `main`):
   `image` (one or all), `bump` (`auto`, or force `patch`/`minor`/`major`),
   `force` (release even if unaffected, as a patch unless a bump is chosen),
@@ -172,12 +194,16 @@ release's own tag, if it ever started one), they build nothing.
 ## When a release fails
 
 The run fails and opens the issue **`Release failed: <image> <version>`** (or
-comments the run on it, when it is open already). Nothing was tagged, so the
-next green CI run on `main` retries with every change since the last
-successful release; the next successful release of that image (automatic or
-by hand) closes the issue.
+comments the run on it, when it is open already). Without a tag, the next
+green CI run on `main` retries with every change since the last successful
+release; the next successful release of that image (automatic, or a hand
+release that builds) closes the issue. When the image was already pushed, the
+issue says so and gives the commands that tag it and create its GitHub Release
+by hand; those build nothing, so close the issue yourself afterwards.
 
-1. Open the run linked in the issue and read the failed job.
+1. Open the run linked in the issue and read the failed job. If only `tag and
+   GitHub Release` failed, "Re-run failed jobs" finishes the release: it keeps
+   a tag that is already on the commit and a GitHub Release that exists.
 2. A broken build or smoke check: fix it in a pull request; its merge releases
    everything that was waiting.
 3. A flaky failure: Actions → Release → Run workflow with that image.
@@ -186,10 +212,15 @@ by hand) closes the issue.
    wrong namespace or repository (fix that; do not use `first_release`).
 5. "cannot tell whether ... exists": Docker Hub did not answer (rate limit,
    network, auth). Re-run; the step never treats that as a missing image.
-6. "already exists; a release never overwrites an image": an image was pushed
-   but its tag was not (the tag push failed). The next run picks the next
-   version above it and includes the same changes; nothing to do unless you
-   want the tag, which you can push by hand on the commit of that build.
+6. The image is on Docker Hub but has no tag (the token or tag step failed):
+   run the commands in the issue, or leave it: the next run picks the next
+   version above it and includes the same changes. A failed token step means a
+   missing secret or a permission withdrawn from the App ("The tag token").
+   Push a hand tag over SSH, or over HTTPS with a token that has the `workflow`
+   scope (`gh auth refresh -s workflow`; `gh auth login` does not ask for it),
+   else GitHub can refuse it for the same reason.
+   "already exists; a release never overwrites an image" means an image was
+   pushed between the plan and the build.
 7. The plan failed (moon, a tag, Docker Hub or GitHub): the job log says what
    could not be read. Re-run once it is fixed.
 
@@ -265,8 +296,8 @@ What updates itself, and what does not (NEX-370, NEX-382):
     version on purpose, so a build uses the newest one. A new Debian release is a
     change by hand.
   - ArgoCD itself (`infra/argocd/install/`), applied by hand, and
-    `cargo-nextest` in `ci.yml`, which the update workflow cannot push: its App
-    has no Workflows permission.
+    `cargo-nextest` in `ci.yml`, which the update workflow cannot push: the
+    token it mints has no Workflows permission.
   - `docker-compose.yml`, for local use only.
 
 Every title starts with `chore(deps)` or `chore(claude-code)`, so a merge
@@ -330,8 +361,8 @@ The run **fails** only on an API error or when GitHub refuses the merge; its log
 GitHub's answer. If `main` moved at that moment, everything is checked again and
 the merge retried, up to 4 attempts. **GitHub Actions updates are expected to fail this
 way**: they edit `.github/workflows/`, which GitHub should refuse from an App token
-without `workflows: write`. Merge them by hand, or give that permission to both the
-App and the token the workflow mints.
+without `workflows: write`. Merge them by hand, or add that permission to the
+token the workflow mints (the App has it, for the release tag).
 
 **Reviews of major updates (NEX-395).** When `ci-ok` is green on a Dependabot pull
 request with a major update, the same script adds the label `review` right after that
@@ -384,12 +415,13 @@ branch, and say in the pull request what changed for us, or "none".
    Dependabot security updates. `.github/dependabot.yml` only schedules the
    version updates.
 2. A GitHub App for the Claude Code workflow and the auto-merge, installed on this repository with
-   Contents and Pull requests read and write. Add its client ID as the secret
+   Contents, Pull requests and Workflows read and write (Workflows only for the
+   release tag, "The tag token"). Add its client ID as the secret
    `CLAUDE_CODE_UPDATE_APP_CLIENT_ID` and its private key as
    `CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY` (Actions secrets). The workflow fails
    at its first step while either is missing: a pull request opened with the
-   workflow's own `GITHUB_TOKEN` would start no CI. The installation token it
-   mints is limited to `contents: write` and `pull-requests: write`.
+   workflow's own `GITHUB_TOKEN` would start no CI. The installation token the
+   update workflow mints is limited to `contents: write` and `pull-requests: write`.
 3. After the merge, Insights → Dependency graph → Dependabot shows a "Check for
    updates" log per entry; a configuration error is reported there.
 
@@ -405,9 +437,10 @@ checks run there as on any pull request.
   and **`analyst-prep-v*`** for hand releases. Without `main` every automatic
   build is rejected before it starts; without `analyst-prep-v*` a hand prep
   release is (that is why `analyst-prep-v0.1.0` never built).
-- Secrets: the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. The tag,
-  the GitHub Release and the issues use `GITHUB_TOKEN` (`contents: write`,
-  `issues: write`).
+- Secrets: the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, and for the
+  tag the update App's `CLAUDE_CODE_UPDATE_APP_CLIENT_ID` and
+  `CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY` ("The tag token"). The GitHub Release and
+  the issues use `GITHUB_TOKEN` (`contents: write`, `issues: write`).
 - Deployment: argocd-image-updater (`infra/charts/argocd/argocd-image-updater`)
   tracks `lmapwns/nexus` (semver) for signal, chronicle, market, insight and
   analyst, `lmapwns/nexus-conductor` for conductor, and

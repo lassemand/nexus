@@ -12,13 +12,18 @@ use std::sync::Arc;
 
 use chrono::Utc;
 
-use super::github::{ArchitectGithub, RunJob, WorkflowRun};
+use super::github::ArchitectGithub;
 use super::store::{self, Job, NewJob};
 use super::{Architect, Kind};
+use crate::github_api::types::{RunJob, WorkflowRun};
 use crate::github_api::GithubApiError;
 
 /// Title of the notice in which `release-image.yml` names what it releases.
 const PLAN_NOTICE: &str = "release-plan";
+
+/// How the notice of `scripts/release/image-exists.sh` ends when a tag was
+/// pushed for an image that exists. The automatic release pushes such a tag.
+const NOTHING_BUILT: &str = "already exists; nothing to build";
 
 /// The image a tag without an image name (`v1.2.3`) releases.
 const UNNAMED_IMAGE: &str = "nexus";
@@ -61,12 +66,12 @@ pub fn release_key(image: &str) -> String {
 }
 
 /// The page of one attempt of a run.
-pub fn run_url(repo: &str, run: u64, attempt: u64) -> String {
+pub fn run_url(repo: &str, run: i64, attempt: i32) -> String {
     format!("https://github.com/{repo}/actions/runs/{run}/attempts/{attempt}")
 }
 
 /// The run and attempt a `release-failed` job is about.
-pub fn run_of(job: &Job) -> Option<(u64, u64)> {
+pub fn run_of(job: &Job) -> Option<(i64, i32)> {
     let (run, attempt) = job.subject.split_once('/')?;
     Some((run.parse().ok()?, attempt.parse().ok()?))
 }
@@ -175,7 +180,7 @@ struct Planned {
 async fn planned(
     github: &dyn ArchitectGithub,
     repo: &str,
-    (run, attempt): (u64, u64),
+    (run, attempt): (i64, i32),
     caller: &str,
     jobs: &[RunJob],
 ) -> Result<Option<Planned>, GithubApiError> {
@@ -215,14 +220,24 @@ async fn planned(
 pub async fn releases(
     github: &dyn ArchitectGithub,
     repo: &str,
-    run: u64,
-    attempt: u64,
+    run: i64,
+    attempt: i32,
     automatic: bool,
 ) -> Result<Vec<Release>, GithubApiError> {
     let jobs = github.run_jobs(repo, run, attempt).await?;
     let tag = jobs.first().and_then(|j| j.head_branch.as_deref());
     if let Some((image, version)) = tag.and_then(from_tag) {
-        let release = end_of(&jobs).map(|end| Release {
+        let mut end = end_of(&jobs);
+        if end == Some(ReleaseEnd::Released) {
+            for job in &jobs {
+                let notices = github.annotations(repo, job.id).await?;
+                let messages = notices.iter().filter_map(|n| n.message.as_deref());
+                if messages.into_iter().any(|m| m.ends_with(NOTHING_BUILT)) {
+                    end = None;
+                }
+            }
+        }
+        let release = end.map(|end| Release {
             image,
             version: Some(version),
             end,
@@ -319,9 +334,9 @@ impl Architect {
                 continue;
             }
             let released = release.end == ReleaseEnd::Released;
-            let released_at = released.then_some(run.updated_at);
+            let released = released.then_some((run.updated_at, release.version.as_deref()));
             match self.handle_release(run, release).await {
-                Ok(()) => store::mark_run_seen(&self.pool, run.id, attempt, image, released_at)
+                Ok(()) => store::mark_run_seen(&self.pool, run.id, attempt, image, released)
                     .await
                     .map_err(database)?,
                 Err(e) => left = Some(format!("{image}: {e}")),
@@ -342,11 +357,16 @@ impl Architect {
     async fn handle_release(&self, run: &WorkflowRun, release: &Release) -> Result<(), String> {
         let key = release_key(&release.image);
         if release.end == ReleaseEnd::Failed {
-            if store::released_after(&self.pool, &release.image, run.updated_at)
-                .await
-                .map_err(|e| e.to_string())?
+            if store::released_since(
+                &self.pool,
+                &release.image,
+                run.updated_at,
+                release.version.as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())?
             {
-                tracing::info!(run = run.id, attempt = run.run_attempt, release = %release.name(), "release failed, but a later run released the image; no ticket");
+                tracing::info!(run = run.id, attempt = run.run_attempt, release = %release.name(), "release failed, but another run released this version or a later one; no ticket");
                 return Ok(());
             }
             let job = NewJob {

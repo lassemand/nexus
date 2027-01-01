@@ -1,6 +1,6 @@
-use super::github::{RunJob, WorkflowRun};
 use super::testing::*;
 use super::*;
+use crate::github_api::types::{RunJob, WorkflowRun};
 
 struct Setup {
     pool: PgPool,
@@ -422,12 +422,16 @@ async fn the_loop_runs_a_queued_job_and_stops_at_shutdown(pool: PgPool) {
 }
 
 /// A finished run of `release-auto.yml` started by CI on `main`.
-fn run(attempt: u64, conclusion: &str) -> WorkflowRun {
+fn run(attempt: i32, conclusion: &str) -> WorkflowRun {
     WorkflowRun {
         id: 52_582_070_917,
         run_attempt: attempt,
         path: ".github/workflows/release-auto.yml".into(),
         event: "workflow_run".into(),
+        run_number: 1,
+        status: "completed".into(),
+        head_sha: "abc".into(),
+        html_url: format!("https://github.com/{REPO}/actions/runs/5"),
         head_branch: Some("main".into()),
         conclusion: Some(conclusion.into()),
         updated_at: Utc::now(),
@@ -701,6 +705,8 @@ async fn a_failure_seen_after_a_later_release_gets_no_ticket(pool: PgPool) {
         updated_at: later.updated_at + chrono::Duration::minutes(5),
         ..missed
     };
+    let notice = "image=nexus version=1.2.4 tag=v1.2.4";
+    s.github.notices.lock().unwrap().insert(1, notice.into());
     s.architect.on_run(REPO, &newest).await;
     assert_eq!(s.jobs().await.len(), 1);
 }
@@ -726,4 +732,31 @@ async fn a_cancelled_tag_release_is_not_told_to_the_open_ticket(pool: PgPool) {
     assert!(s.jobs().await.is_empty());
     s.architect.on_run(REPO, &pushed(2, "success")).await;
     assert_eq!(s.comments().len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_tag_of_an_automatic_release_is_no_release_of_its_own(pool: PgPool) {
+    let s = setup(pool, FakeGithub::red());
+    s.linear.open.lock().unwrap().push(ticket(1));
+    s.releases(&[&NEXUS_RELEASED]);
+    s.architect.on_run(REPO, &run(1, "success")).await;
+    assert_eq!(s.comments().len(), 1);
+
+    let notice = "u/nexus:1.2.3 already exists; nothing to build";
+    s.github.notices.lock().unwrap().insert(1, notice.into());
+    for (id, conclusion) in [(1, "success"), (2, "failure")] {
+        *s.github.attempts.lock().unwrap() =
+            vec![jobs_on("v1.2.3", &[("Build and push", conclusion)])];
+        let pushed = WorkflowRun {
+            id,
+            path: ".github/workflows/release-conductor.yml".into(),
+            event: "push".into(),
+            head_branch: Some("v1.2.3".into()),
+            updated_at: Utc::now() + chrono::Duration::minutes(1),
+            ..run(1, conclusion)
+        };
+        s.architect.on_run(REPO, &pushed).await;
+    }
+    assert_eq!(s.comments().len(), 1, "it built nothing");
+    assert!(s.jobs().await.is_empty(), "the version is released");
 }

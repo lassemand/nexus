@@ -40,11 +40,12 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use tokio::sync::{Notify, Semaphore};
 
+use crate::github_api::types::PullDetail;
 use crate::linear_api::LinearApiError;
 use crate::review::ci_gate::{classify, CheckRun, CommitChecks};
 use crate::review::{parse_duration, PullRequest};
 use dependabot::DEPENDABOT;
-use github::{ArchitectGithub, PullDetail};
+use github::ArchitectGithub;
 use linear::{ArchitectLinear, Setup, Ticket};
 use prompt::{IssueRef, Plan};
 use release::{Release, ReleaseEnd};

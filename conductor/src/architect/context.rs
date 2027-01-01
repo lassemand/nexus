@@ -6,10 +6,11 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 
 use super::dependabot::{self, Dependency};
-use super::github::{ArchitectGithub, ChangedFile, PullDetail, RunJob, Step};
+use super::github::ArchitectGithub;
 use super::release::{previous_release, tag_prefix, Release};
 use super::store::Job;
 use super::Kind;
+use crate::github_api::types::{ChangedFile, PullDetail, RunJob, Step};
 use crate::github_api::GithubApiError;
 use crate::review::ci_gate::{classify, CheckRun, CommitChecks};
 

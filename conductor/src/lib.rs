@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use github::{DependencyReviewLabel, GithubPrComment, PrCommentKind, ReviewCommand};
 use linear::{ClosedIssue, IssueStateChange, LinearIssue};
 use review::dependency::DependencyReviewRequest;
+use review::main_ci::RangePull;
 use review::pr_checks::FailedRun;
 use review::ReviewRequest;
 
@@ -83,6 +84,19 @@ pub enum InboundEvent {
         pr_numbers: Vec<u64>,
         delivery_id: Option<String>,
     },
+    /// A check suite finished on `main`: CI on `main` is looked at now rather
+    /// than at the next poll.
+    GithubMainChecksCompleted { repo: String },
+    /// `CI` failed on `main`, also after a re-run. Queued by conductor for the
+    /// set of the one pull request in the range that has a live set.
+    MainChecksFailed {
+        repo: String,
+        sha: String,
+        run_url: String,
+        failed: Vec<FailedRun>,
+        /// The pull requests merged since `main` was last green.
+        prs: Vec<RangePull>,
+    },
     /// A pull request left draft (`ready_for_review`): a new chance to promote
     /// its head.
     GithubPrReady {
@@ -103,7 +117,7 @@ pub enum InboundEvent {
     /// release images.
     WorkflowRunCompleted {
         repo: String,
-        run: architect::github::WorkflowRun,
+        run: github_api::types::WorkflowRun,
         delivery_id: Option<String>,
     },
     /// Every check on a pull request's head finished and at least one failed.
@@ -267,6 +281,12 @@ impl EventSink for LogSink {
                 ..
             } => {
                 tracing::info!(%repo, %head_sha, delivery_id = ?delivery_id, "github checks completed");
+            }
+            InboundEvent::GithubMainChecksCompleted { repo } => {
+                tracing::info!(%repo, "github checks completed on main");
+            }
+            InboundEvent::MainChecksFailed { repo, sha, .. } => {
+                tracing::info!(%repo, %sha, "CI failed on main");
             }
             InboundEvent::GithubPrReady {
                 repo,
