@@ -44,6 +44,7 @@ git push origin refs/tags/$TAG
   fi
   commands+="gh release create $TAG --verify-tag --title \"$image $version\" --notes \"See $run_url\" --latest=$latest"
   printf '%s\n\n```bash\n%s\n```\n' "$state" "$commands"
+  printf '\nThese commands do not close this issue; close it when they are done.\n'
   if [[ "$latest" == "true" ]]; then
     printf '\nUse `--latest=false` if a newer nexus release exists by then.\n'
   fi

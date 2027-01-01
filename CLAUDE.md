@@ -187,7 +187,7 @@ concurrency group; the image is built through the workflow's `workflow_call`,
 then the commit is tagged and a GitHub Release created. The tag is pushed with
 the update App's token (`contents` and `workflows: write`), because
 `GITHUB_TOKEN` is refused once a workflow change reaches `main` during the
-build; the tag workflows skip a bot's tag. A failure opens the
+build; the tag run that push starts finds the image and builds nothing. A failure opens the
 issue `Release failed: <image> <version>`, closed by the next success. Hand
 releases: push a tag, or Actions → Release → Run workflow (bump, force,
 `dry_run`, `first_release` for an image none of whose tags has an image yet,

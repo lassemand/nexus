@@ -202,7 +202,8 @@ jobs:
           git tag -a "$TAG" "$SHA" -m "$MESSAGE"
           # GITHUB_TOKEN can never have the workflows permission, which GitHub
           # asks for when main's workflow files differ from the tagged commit's.
-          # An App's push starts the tag workflow, which skips a Bot's tag.
+          # An App's push starts the tag workflow, which builds nothing: the
+          # image exists.
           git push "https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG"
           echo "tagged=true" >> "$GITHUB_OUTPUT"
 

@@ -26,11 +26,10 @@ on:
 jobs:
   docker:
     name: Build and push analyst-prep image
-    # A tag pushed by an App (the automatic release, after its build) builds
-    # nothing; a person's tag and a workflow call do.
-    if: github.event_name != 'push' || github.event.sender.type != 'Bot'
     runs-on: ubuntu-24.04-arm
     environment: production
+    outputs:
+      pushed: ${{ steps.push.outcome == 'success' }}
     permissions:
       contents: read
     timeout-minutes: 90
@@ -94,6 +93,7 @@ jobs:
           version: ${{ steps.version.outputs.version }}
 
       - name: Push image
+        id: push
         if: steps.exists.outputs.exists != 'true'
         uses: docker/build-push-action@v7
         with:
@@ -112,11 +112,12 @@ jobs:
           cache-to: type=gha,mode=max,scope=analyst-prep
 
   # A hand release is a successful release too: it closes the failure issue.
-  # (A call leaves that to release-image.yml, after tagging.)
+  # (A call leaves that to release-image.yml, after tagging.) A tag for an
+  # image that exists built nothing, so it closes nothing.
   close-failure-issue:
     name: Close a release failure issue
     needs: docker
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && needs.docker.outputs.pushed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read

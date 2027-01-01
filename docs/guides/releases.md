@@ -143,10 +143,10 @@ first merge's run then finds its commit already released and does nothing.
 
 The build workflows never overwrite an image: called with a version whose
 image exists, they fail; started by a tag whose image exists, they build
-nothing. A tag pushed by an App or bot, which includes the automatic release's
-own tag, skips the build workflow's jobs altogether
-(`github.event.sender.type != 'Bot'`): the run shows as skipped, asks Docker
-Hub nothing and closes no failure issue.
+nothing. The automatic release's own tag starts such a run too (an App's push
+starts workflows): it asks Docker Hub, finds the image, builds nothing and
+closes no failure issue. A tag run closes the image's failure issue only when
+it built and pushed the image itself.
 
 ## The tag token
 
@@ -169,7 +169,8 @@ still use `GITHUB_TOKEN`; creating a release for an existing tag pushes no ref.
 
 - **Push a tag** (`v0.15.0`, `conductor-v0.2.0`, `analyst-prep-v0.2.0`) on the
   commit to release: the image's workflow builds it as before, and the tag
-  becomes the next base. It also closes an open failure issue of the image.
+  becomes the next base. When it builds the image, it also closes an open
+  failure issue of the image.
 - **Actions → Release → Run workflow** (`workflow_dispatch`, on `main`):
   `image` (one or all), `bump` (`auto`, or force `patch`/`minor`/`major`),
   `force` (release even if unaffected, as a patch unless a bump is chosen),
@@ -195,9 +196,10 @@ still use `GITHUB_TOKEN`; creating a release for an existing tag pushes no ref.
 The run fails and opens the issue **`Release failed: <image> <version>`** (or
 comments the run on it, when it is open already). Without a tag, the next
 green CI run on `main` retries with every change since the last successful
-release; the next successful release of that image (automatic or by hand)
-closes the issue. When the image was already pushed, the issue says so and
-gives the commands that tag it and create its GitHub Release by hand.
+release; the next successful release of that image (automatic, or a hand
+release that builds) closes the issue. When the image was already pushed, the
+issue says so and gives the commands that tag it and create its GitHub Release
+by hand; those build nothing, so close the issue yourself afterwards.
 
 1. Open the run linked in the issue and read the failed job.
 2. A broken build or smoke check: fix it in a pull request; its merge releases
