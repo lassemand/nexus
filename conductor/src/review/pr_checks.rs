@@ -35,7 +35,11 @@
 //!
 //! A head is promoted only when no review has sent it back and its checks
 //! completed after the issue entered its current state; see
-//! [`Reviews::promotable`].
+//! [`Reviews::promotable`]. The issue's other open pull requests must be ready
+//! and green too; until then nothing is recorded, so every poll looks again.
+//!
+//! Nothing is done once the pod shuts down: the webhook of a move would be
+//! lost, so the next pod acts.
 //!
 //! # The owning set
 //!
