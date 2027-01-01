@@ -13,6 +13,12 @@ path = "src/main.rs"
 name = "conductor-cache-sweep"
 path = "src/bin/cache_sweep.rs"
 
+# Writes webhooks to Kafka beside Hookdeck's listeners (NEX-405), run from the
+# conductor image.
+[[bin]]
+name = "conductor-relay"
+path = "src/bin/relay.rs"
+
 # A stand-in for an interactive `claude`, used only by the tmux end-to-end
 # tests. It is built with the package so tests can find it through
 # `CARGO_BIN_EXE_fake-claude-tty`; nothing ships it.
@@ -39,6 +45,7 @@ nix = { version = "0.32", features = ["signal", "process", "feature", "term", "f
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 async-trait = "0.1"
 thiserror = "2"
+rdkafka = { version = "0.40", features = ["cmake-build", "tokio"] }
 metrics = "0.25"
 telemetry = { path = "../telemetry" }
 anyhow = "1"

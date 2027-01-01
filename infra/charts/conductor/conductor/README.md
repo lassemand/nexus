@@ -615,7 +615,10 @@ gets an owner costs few Linear reads.
   `pr_checks_*` event, no second move.
 - **Once per head:** table `pr_checks_actions` `(repo, pr_number, head_sha,
   action, at)`. A wake-up is recorded in the same transaction that queues it, a
-  promotion before the Linear move (released if the move fails). A duplicate
+  promotion as `promoting` before the Linear move (released if the move fails)
+  and as `promoted` after it. A head found `promoting` was cut short by a crash:
+  the next webhook or poll makes the move if the issue still qualifies, else
+  only records `promoted`. A duplicate
   webhook, the poll or a restart finds the row and does nothing. The one
   exception is promotion: a non-draft head recorded `woken_passed` or
   `woken_failed` (a draft made ready, or a red run re-run to green) may still
@@ -623,7 +626,7 @@ gets an owner costs few Linear reads.
   never a second wake-up. A head that is no longer the PR's head is ignored.
 - **Poll:** every `review.ci.pollInterval`, next to the watch poll, for the
   open pull requests of `CONDUCTOR_REVIEW_REPO` whose head has no recorded
-  action, or is recorded `ignored`, or is not a draft and is recorded
+  action, or is recorded `ignored` or `promoting`, or is not a draft and is recorded
   `woken_passed` or `woken_failed`;
   an unowned pull request is included, so its owner lookup is retried. Such a recorded head is re-read every interval until it is
   promoted, retargeted `not_promotable` (sent back, or green before the issue

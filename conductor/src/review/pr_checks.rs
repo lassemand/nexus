@@ -33,6 +33,12 @@
 //! never woken for: it is read again too, and acted on once it qualifies under
 //! "An issue in In Review" above, for example when a late check turns it red.
 //!
+//! A promotion is recorded as `promoting` before the Linear move and as
+//! `promoted` after it. A pass that finds `promoting` outside another pass was
+//! preceded by one that a crash cut short: it makes the move if the issue still
+//! qualifies, and otherwise (the move was made, or someone moved the issue)
+//! only records `promoted`.
+//!
 //! A head is promoted only when no review has sent it back and its checks
 //! completed after the issue entered its current state; see
 //! [`Reviews::promotable`]. The issue's other open pull requests must be ready
@@ -70,7 +76,7 @@ use crate::architect::{is_dependabot, Noted};
 use crate::linear_api::LinearApiError;
 use crate::registry::{issue_group_key, GroupKey};
 use crate::resolve::owning_set;
-use crate::InboundEvent;
+use crate::{Accepted, InboundEvent};
 
 /// Linear state a send-back or a hand move leaves an issue in.
 pub const TODO_STATE: &str = "Todo";
@@ -142,7 +148,9 @@ pub enum PrChecksOutcome {
     Waiting,
     /// The pod is shutting down; the next one acts.
     ShuttingDown,
-    /// Nothing to do yet: checks unfinished, or the database could not be read.
+    /// The database could not be read or written; the poll tries again.
+    DatabaseError,
+    /// Nothing to do yet: checks unfinished.
     Idle,
 }
 
@@ -161,10 +169,20 @@ impl PrChecksOutcome {
             PrChecksOutcome::Ignored => "ignored",
             PrChecksOutcome::LinearError => "linear_error",
             PrChecksOutcome::ArchitectQueued => "architect_queued",
-            PrChecksOutcome::Waiting | PrChecksOutcome::ShuttingDown | PrChecksOutcome::Idle => {
-                return None
-            }
+            PrChecksOutcome::Waiting
+            | PrChecksOutcome::ShuttingDown
+            | PrChecksOutcome::DatabaseError
+            | PrChecksOutcome::Idle => return None,
         })
+    }
+
+    /// Whether the webhook that led here may be forgotten.
+    pub(super) fn accepted(self) -> Accepted {
+        match self {
+            PrChecksOutcome::DatabaseError => Accepted::Retry,
+            PrChecksOutcome::ShuttingDown => Accepted::Deferred,
+            _ => Accepted::Done,
+        }
     }
 }
 
@@ -189,6 +207,9 @@ fn count_in_review(outcome: PrChecksOutcome) {
     }
 }
 
+/// Recorded before a promotion's Linear move; `promoted` replaces it after.
+const PROMOTING: &str = "promoting";
+
 fn may_promote(action: &str) -> bool {
     matches!(action, "woken_passed" | "woken_failed" | "not_promotable")
 }
@@ -201,18 +222,13 @@ fn may_wake(action: &str) -> bool {
 
 impl Reviews {
     /// A pull request left draft: a new chance to promote its head.
-    pub(super) async fn on_pr_ready(
-        &self,
-        repo: &str,
-        pr_number: u64,
-        head_sha: &str,
-        delivery_id: Option<String>,
-    ) {
-        if self.stopping() || !self.first_delivery(delivery_id.as_deref()).await {
-            return;
+    pub(super) async fn on_pr_ready(&self, repo: &str, pr_number: u64, head_sha: &str) -> Accepted {
+        if self.stopping() {
+            return Accepted::Deferred;
         }
         let outcome = self.check_pr(repo, pr_number, Some(head_sha), true).await;
         tracing::info!(%repo, pr = pr_number, ?outcome, "pull request ready for review handled");
+        outcome.accepted()
     }
 
     /// Looks at one pull request's checks and acts. `head_hint` is the head
@@ -238,7 +254,7 @@ impl Reviews {
         if let (Some(head), false) = (head_hint, ready_event) {
             if matches!(
                 store::head_action(self.registry.pool(), repo, number, head).await,
-                Ok(Some(a)) if !may_promote(&a) && !may_wake(&a)
+                Ok(Some(a)) if !may_promote(&a) && !may_wake(&a) && a != PROMOTING
             ) {
                 return count(PrChecksOutcome::Duplicate);
             }
@@ -254,7 +270,7 @@ impl Reviews {
     }
 
     /// Checks every open pull request of the reviewed repository whose head
-    /// has no recorded action, or is recorded `ignored`, or is not a draft and
+    /// has no recorded action, or is recorded `ignored` or `promoting`, or is not a draft and
     /// is recorded `woken_passed` or `woken_failed`: the fallback for a lost
     /// webhook, and the retry of an owner lookup that found none or failed on
     /// Linear. One list call per hundred open pull requests, then one check
@@ -281,6 +297,7 @@ impl Reviews {
                 Ok(None) => {}
                 Ok(Some(a))
                     if may_wake(&a)
+                        || a == PROMOTING
                         || (!pr.draft && matches!(a.as_str(), "woken_passed" | "woken_failed")) => {
                 }
                 Ok(Some(_)) | Err(_) => continue,
@@ -305,6 +322,7 @@ impl Reviews {
                     | PrChecksOutcome::Duplicate
                     | PrChecksOutcome::Waiting
                     | PrChecksOutcome::ShuttingDown
+                    | PrChecksOutcome::DatabaseError
             ) {
                 tracing::info!(repo = %pr.repo, pr = pr.number, ?outcome, "pull request checks handled by the poll");
             }
@@ -340,9 +358,11 @@ impl Reviews {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the recorded pull request actions");
-                return PrChecksOutcome::Idle;
+                return PrChecksOutcome::DatabaseError;
             }
         };
+        let cut_short = prior.as_deref() == Some(PROMOTING);
+        let prior = prior.filter(|_| !cut_short);
         let may_promote_again = prior.as_deref().is_some_and(|a| {
             may_promote(a)
                 && (ready_event || (!pr.draft && matches!(a, "woken_passed" | "woken_failed")))
@@ -361,6 +381,13 @@ impl Reviews {
         let checks = classify(&runs);
         if checks == CommitChecks::Pending {
             return PrChecksOutcome::Idle;
+        }
+        let resuming = cut_short && !pr.draft && checks == CommitChecks::Green;
+        if cut_short && !resuming {
+            if let Err(e) = store::release_head(pool, &pr.repo, pr.number, &pr.head_sha).await {
+                tracing::error!(error = %e, "cannot forget the unfinished promotion");
+                return PrChecksOutcome::DatabaseError;
+            }
         }
         let settled = match checks {
             CommitChecks::Failed(_) => prior.is_some() && !left_alone,
@@ -388,7 +415,7 @@ impl Reviews {
             }
             Err(OwnerMiss::Recent) => return PrChecksOutcome::NoOwner,
             Err(OwnerMiss::Linear) => return PrChecksOutcome::LinearError,
-            Err(OwnerMiss::Database) => return PrChecksOutcome::Idle,
+            Err(OwnerMiss::Database) => return PrChecksOutcome::DatabaseError,
         };
         if let Err(e) = store::clear_unowned(pool, &pr.repo, pr.number).await {
             tracing::error!(error = %e, "cannot clear the unowned pull request");
@@ -396,14 +423,22 @@ impl Reviews {
         let in_review = self.in_review_state(&issue);
         let wakes_in_review = in_review
             && (pr.draft || matches!(checks, CommitChecks::Failed(_)))
-            && self.completed_in_state(&issue, &runs).await;
+            && match self.completed_in_state(&issue, &runs).await {
+                Ok(completed) => completed,
+                Err(_) => return PrChecksOutcome::DatabaseError,
+            };
         if left_alone && !wakes_in_review {
             return PrChecksOutcome::Duplicate;
         }
         if closed_state(&issue.state_name) || (in_review && !wakes_in_review) {
+            if resuming {
+                return self.promotion_over(pr).await;
+            }
             match prior.as_deref() {
                 None => {
-                    self.record_head(pr, "ignored").await;
+                    if self.record_head(pr, "ignored").await.is_err() {
+                        return PrChecksOutcome::DatabaseError;
+                    }
                 }
                 Some("woken_passed" | "woken_failed") => {
                     let _ = store::retarget_head(
@@ -425,7 +460,7 @@ impl Reviews {
             Ok(None) => {}
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the CI watch");
-                return PrChecksOutcome::Idle;
+                return PrChecksOutcome::DatabaseError;
             }
         }
         match checks {
@@ -454,7 +489,7 @@ impl Reviews {
                         store::release_head(pool, &pr.repo, pr.number, &pr.head_sha).await
                     {
                         tracing::error!(error = %e, "cannot forget the ignored head; the next poll tries again");
-                        return PrChecksOutcome::Idle;
+                        return PrChecksOutcome::DatabaseError;
                     }
                 }
                 let moved = self
@@ -464,7 +499,7 @@ impl Reviews {
                     .await;
                 if matches!(moved, Err(LinearApiError::ShuttingDown)) {
                     if left_alone {
-                        self.record_head(pr, "ignored").await;
+                        let _ = self.record_head(pr, "ignored").await;
                     }
                     return PrChecksOutcome::ShuttingDown;
                 }
@@ -499,7 +534,7 @@ impl Reviews {
                 }
                 outcome
             }
-            CommitChecks::Green => self.promote_ready(pr, &issue, &runs, prior).await,
+            CommitChecks::Green => self.promote_ready(pr, &issue, &runs, prior, resuming).await,
         }
     }
 
@@ -665,8 +700,9 @@ impl Reviews {
         }
     }
 
-    async fn record_head(&self, pr: &PullRequest, action: &str) -> bool {
-        match store::claim_head(
+    /// Claims the head for `action`; `false` when it has a recorded action.
+    async fn record_head(&self, pr: &PullRequest, action: &str) -> Result<bool, sqlx::Error> {
+        store::claim_head(
             self.registry.pool(),
             &pr.repo,
             pr.number,
@@ -675,13 +711,7 @@ impl Reviews {
             Utc::now(),
         )
         .await
-        {
-            Ok(claimed) => claimed,
-            Err(e) => {
-                tracing::error!(error = %e, "cannot record the pull request action");
-                false
-            }
-        }
+        .inspect_err(|e| tracing::error!(error = %e, "cannot record the pull request action"))
     }
 
     /// Records `outcome` as the head's action and queues the event for `set`
@@ -724,7 +754,7 @@ impl Reviews {
             Ok(false) => PrChecksOutcome::Duplicate,
             Err(e) => {
                 tracing::error!(error = %e, "cannot queue the checks result");
-                PrChecksOutcome::Idle
+                PrChecksOutcome::DatabaseError
             }
         }
     }
@@ -735,12 +765,22 @@ impl Reviews {
         issue: &ReviewIssue,
         runs: &[CheckRun],
         prior: Option<String>,
+        resuming: bool,
     ) -> PrChecksOutcome {
         let pool = self.registry.pool();
-        if !self.promotable(issue, &pr.head_sha, runs).await {
+        let promotable = match self.promotable(issue, &pr.head_sha, runs).await {
+            Ok(promotable) => promotable,
+            Err(_) => return PrChecksOutcome::DatabaseError,
+        };
+        if !promotable {
+            if resuming {
+                return self.promotion_over(pr).await;
+            }
             match prior.as_deref() {
                 None => {
-                    self.record_head(pr, "not_promotable").await;
+                    if self.record_head(pr, "not_promotable").await.is_err() {
+                        return PrChecksOutcome::DatabaseError;
+                    }
                 }
                 Some("woken_passed" | "woken_failed") => {
                     let _ = store::retarget_head(
@@ -773,20 +813,24 @@ impl Reviews {
             return PrChecksOutcome::ShuttingDown;
         }
         let claimed = match &prior {
-            Some(_) => store::retarget_head(
-                pool,
-                &pr.repo,
-                pr.number,
-                &pr.head_sha,
-                "promoted",
-                Utc::now(),
-            )
-            .await
-            .unwrap_or(false),
-            None => self.record_head(pr, "promoted").await,
+            Some(_) => {
+                store::retarget_head(
+                    pool,
+                    &pr.repo,
+                    pr.number,
+                    &pr.head_sha,
+                    PROMOTING,
+                    Utc::now(),
+                )
+                .await
+            }
+            None if resuming => Ok(true),
+            None => self.record_head(pr, PROMOTING).await,
         };
-        if !claimed {
-            return PrChecksOutcome::Duplicate;
+        match claimed {
+            Ok(true) => {}
+            Ok(false) => return PrChecksOutcome::Duplicate,
+            Err(_) => return PrChecksOutcome::DatabaseError,
         }
         let state = self.config.state.clone();
         let moved = self
@@ -797,6 +841,9 @@ impl Reviews {
         match moved {
             Ok(()) => {
                 tracing::info!(issue = %issue.identifier, repo = %pr.repo, pr = pr.number, "ready pull request is green; issue moved to review");
+                if self.promotion_over(pr).await == PrChecksOutcome::DatabaseError {
+                    tracing::warn!(issue = %issue.identifier, "the promotion is not recorded as made; the next poll records it");
+                }
                 PrChecksOutcome::Promoted
             }
             Err(e) => {
@@ -824,6 +871,26 @@ impl Reviews {
                     return PrChecksOutcome::ShuttingDown;
                 }
                 PrChecksOutcome::LinearError
+            }
+        }
+    }
+
+    /// Records that a head's promotion needs nothing more.
+    async fn promotion_over(&self, pr: &PullRequest) -> PrChecksOutcome {
+        match store::retarget_head(
+            self.registry.pool(),
+            &pr.repo,
+            pr.number,
+            &pr.head_sha,
+            "promoted",
+            Utc::now(),
+        )
+        .await
+        {
+            Ok(_) => PrChecksOutcome::Duplicate,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot record the promotion");
+                PrChecksOutcome::DatabaseError
             }
         }
     }
@@ -869,20 +936,25 @@ impl Reviews {
     ///   leaves the reviewed head green;
     /// * the head's latest check run completed after the issue entered its
     ///   current state; see [`Reviews::completed_in_state`].
-    async fn promotable(&self, issue: &ReviewIssue, head_sha: &str, runs: &[CheckRun]) -> bool {
+    async fn promotable(
+        &self,
+        issue: &ReviewIssue,
+        head_sha: &str,
+        runs: &[CheckRun],
+    ) -> Result<bool, sqlx::Error> {
         let state = issue.state_name.as_str();
         if !(state.eq_ignore_ascii_case(TODO_STATE)
             || state.eq_ignore_ascii_case(IN_PROGRESS_STATE))
         {
-            return false;
+            return Ok(false);
         }
         let pool = self.registry.pool();
         match store::head_sent_back(pool, &issue.id, head_sha).await {
             Ok(false) => {}
-            Ok(true) => return false,
+            Ok(true) => return Ok(false),
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the sent-back heads");
-                return false;
+                return Err(e);
             }
         }
         self.completed_in_state(issue, runs).await
@@ -893,15 +965,23 @@ impl Reviews {
     /// state-change webhook; for an issue it has not seen move it is Linear's
     /// `updatedAt`, which is never earlier than the real entry, so an old head
     /// is never acted on by mistake.
-    async fn completed_in_state(&self, issue: &ReviewIssue, runs: &[CheckRun]) -> bool {
+    async fn completed_in_state(
+        &self,
+        issue: &ReviewIssue,
+        runs: &[CheckRun],
+    ) -> Result<bool, sqlx::Error> {
         let Some(completed) = runs.iter().filter_map(|r| r.completed_at).max() else {
-            return false;
+            return Ok(false);
         };
         let entered = match store::state_entered(self.registry.pool(), &issue.id).await {
             Ok(Some((name, at))) if name.eq_ignore_ascii_case(&issue.state_name) => Some(at),
-            _ => issue.updated_at,
+            Ok(_) => issue.updated_at,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read when the issue entered its state");
+                return Err(e);
+            }
         };
-        entered.is_some_and(|entered| completed > entered)
+        Ok(entered.is_some_and(|entered| completed > entered))
     }
 }
 

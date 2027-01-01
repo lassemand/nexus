@@ -29,7 +29,7 @@ use crate::registry::{Group, GroupKey, GroupState, QueuedEvent, Registry, RunRes
 use crate::resolve::{fallback_key, GroupResolver};
 use crate::review::{ReviewArgs, ReviewConfig, ReviewDeps, ReviewLinear, Reviews};
 use crate::tmux::SessionRuntime;
-use crate::{EventSink, InboundEvent};
+use crate::{Accepted, EventAcceptor, EventSink, InboundEvent};
 
 /// How long the scheduler waits before re-scanning when nothing wakes it.
 ///
@@ -581,14 +581,14 @@ pub struct PerPullRequestResolver;
 
 #[async_trait::async_trait]
 impl GroupResolver for PerPullRequestResolver {
-    async fn resolve(&self, event: &InboundEvent) -> Option<GroupKey> {
-        match event {
+    async fn resolve(&self, event: &InboundEvent) -> Result<Option<GroupKey>, sqlx::Error> {
+        Ok(Some(match event {
             InboundEvent::GithubPrComment { comment, .. } => {
-                Some(fallback_key(&comment.repo, comment.pr_number))
+                fallback_key(&comment.repo, comment.pr_number)
             }
             // Linear events already carry their own key.
-            other => Some(crate::registry::group_key_for(other)),
-        }
+            other => crate::registry::group_key_for(other),
+        }))
     }
 }
 
@@ -649,6 +649,28 @@ pub struct Dispatcher {
     /// Pull request states for closing per-pull-request sets; unset (no GitHub
     /// client) leaves them to a manual close.
     pr_states: OnceLock<Arc<dyn PullRequestState>>,
+}
+
+#[async_trait::async_trait]
+impl EventAcceptor for Dispatcher {
+    async fn accept(&self, event: InboundEvent) -> Accepted {
+        if event.is_for_reviews() {
+            return self.accept_review(event).await;
+        }
+        match &event {
+            InboundEvent::LinearIssueClosed { .. } => self.request_close(&event).await,
+            InboundEvent::LinearIssueTodo { .. } | InboundEvent::GithubPrComment { .. } => {
+                self.queue_event(event).await
+            }
+            _ => {
+                tracing::warn!(
+                    event = event_name(&event),
+                    "an event only conductor queues arrived from outside; ignored"
+                );
+                Accepted::Done
+            }
+        }
+    }
 }
 
 impl Dispatcher {
@@ -764,75 +786,62 @@ impl Dispatcher {
         }
     }
 
-    /// Persists an accepted event and wakes the scheduler.
-    ///
-    /// Resolution happens before the lock is taken, so a slow lookup never
-    /// holds up other writers.
-    async fn ingest(&self, event: InboundEvent) {
-        if let InboundEvent::LinearIssueClosed { .. } = &event {
-            self.ingest_closed(&event).await;
-            return;
+    /// Handles an event from the HTTP routes. Review events run on their own
+    /// task, so Linear and GitHub calls never hold up the rest.
+    async fn ingest(self: &Arc<Self>, event: InboundEvent) {
+        let me = Arc::clone(self);
+        let for_reviews = event.is_for_reviews();
+        let handled = async move {
+            let outcome = me.accept(event).await;
+            if outcome != Accepted::Done {
+                tracing::error!(?outcome, "event dropped; its sender was already answered");
+            }
+        };
+        if for_reviews {
+            tokio::spawn(handled);
+        } else {
+            handled.await;
         }
-        if matches!(
-            event,
-            InboundEvent::LinearIssueStateChanged { .. }
-                | InboundEvent::ReviewCommand { .. }
-                | InboundEvent::GithubChecksCompleted { .. }
-                | InboundEvent::GithubMainChecksCompleted { .. }
-                | InboundEvent::MainChecksFailed { .. }
-                | InboundEvent::GithubPrPushed { .. }
-                | InboundEvent::GithubPrReady { .. }
-                | InboundEvent::DependabotPrClosed { .. }
-                | InboundEvent::WorkflowRunCompleted { .. }
-                | InboundEvent::PrChecksFailed { .. }
-                | InboundEvent::PrChecksPassed { .. }
-                | InboundEvent::ReviewFeedback { .. }
-                | InboundEvent::ReviewRequested { .. }
-                | InboundEvent::DependencyReviewLabelled { .. }
-                | InboundEvent::DependencyReviewRequested { .. }
-        ) {
-            match (&self.reviews, &event) {
-                (
-                    _,
-                    InboundEvent::ReviewRequested { .. }
-                    | InboundEvent::DependencyReviewRequested { .. },
-                ) => {
-                    tracing::warn!("a review request arrived from outside; ignored")
-                }
-                (
-                    _,
-                    InboundEvent::PrChecksFailed { .. }
-                    | InboundEvent::PrChecksPassed { .. }
-                    | InboundEvent::MainChecksFailed { .. },
-                ) => {
-                    tracing::warn!("a checks result arrived from outside; ignored")
-                }
-                (_, InboundEvent::ReviewFeedback { .. }) => {
-                    tracing::warn!("review feedback arrived from outside; ignored")
-                }
-                (Some(reviews), _) => {
-                    tokio::spawn(Arc::clone(reviews).handle(event));
-                }
-                (None, InboundEvent::ReviewCommand { command, .. }) => tracing::info!(
+    }
+
+    /// Hands an event to the review orchestration and waits for it to finish.
+    async fn accept_review(&self, event: InboundEvent) -> Accepted {
+        let Some(reviews) = &self.reviews else {
+            match &event {
+                InboundEvent::ReviewCommand { command, .. } => tracing::info!(
                     repo = %command.repo,
                     pr = command.pr_number,
                     "reviews are disabled; /review and the review label ignored"
                 ),
-                (None, InboundEvent::DependencyReviewLabelled { label, .. }) => {
+                InboundEvent::DependencyReviewLabelled { label, .. } => {
                     crate::review::dependency::record_drop(
                         label,
                         crate::review::dependency::DropReason::Disabled,
                     )
                 }
-                (None, _) => {}
+                _ => {}
             }
-            return;
-        }
+            return Accepted::Done;
+        };
+        reviews.handle(event).await
+    }
 
+    /// Persists an event and wakes the scheduler.
+    ///
+    /// Resolution happens before the lock is taken, so a slow lookup never
+    /// holds up other writers.
+    async fn queue_event(&self, event: InboundEvent) -> Accepted {
         // Routing may need a network call, so it happens before any lock.
-        let Some(key) = self.resolver.resolve(&event).await else {
-            tracing::info!("routing declined this event; nothing queued");
-            return;
+        let key = match self.resolver.resolve(&event).await {
+            Ok(Some(key)) => key,
+            Ok(None) => {
+                tracing::info!("routing declined this event; nothing queued");
+                return Accepted::Done;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read which set owns the event");
+                return Accepted::Retry;
+            }
         };
 
         // Also resolved up front: a group created for someone else's pull
@@ -852,8 +861,8 @@ impl Dispatcher {
         let mut txn = match self.registry.begin().await {
             Ok(t) => t,
             Err(e) => {
-                tracing::error!(error = %e, "cannot reach the registry; event dropped");
-                return;
+                tracing::error!(error = %e, "cannot reach the registry; event not queued");
+                return Accepted::Retry;
             }
         };
 
@@ -882,14 +891,18 @@ impl Dispatcher {
             Ok(queued) => {
                 if let Err(e) = txn.commit().await {
                     tracing::error!(error = %e, "failed to persist event");
-                    return;
+                    return Accepted::Retry;
                 }
                 if queued {
                     tracing::info!(group = %key.slug(), "event queued");
                     self.wake.notify_one();
                 }
+                Accepted::Done
             }
-            Err(e) => tracing::error!(error = %e, "failed to queue event"),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to queue event");
+                Accepted::after_write_error(&e)
+            }
         }
     }
 
@@ -897,9 +910,9 @@ impl Dispatcher {
     ///
     /// Never queued as work and never starts `claude`. A set that never ran has
     /// no group, so there is nothing to do.
-    async fn ingest_closed(&self, event: &InboundEvent) {
+    async fn request_close(&self, event: &InboundEvent) -> Accepted {
         if self.issue_source.is_none() {
-            return;
+            return Accepted::Done;
         }
         let key = crate::registry::group_key_for(event);
         let delivery = delivery_id(event).map(str::to_string);
@@ -907,8 +920,8 @@ impl Dispatcher {
         let mut txn = match self.registry.begin().await {
             Ok(t) => t,
             Err(e) => {
-                tracing::error!(error = %e, "cannot reach the registry; close event dropped");
-                return;
+                tracing::error!(error = %e, "cannot reach the registry; close not requested");
+                return Accepted::Retry;
             }
         };
         let result = async {
@@ -923,14 +936,18 @@ impl Dispatcher {
             Ok(requested) => {
                 if let Err(e) = txn.commit().await {
                     tracing::error!(error = %e, "failed to persist close request");
-                    return;
+                    return Accepted::Retry;
                 }
                 if requested {
                     tracing::info!(group = %key.slug(), "close requested; set will be checked");
                     self.wake.notify_one();
                 }
+                Accepted::Done
             }
-            Err(e) => tracing::error!(error = %e, "failed to record close request"),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to record close request");
+                Accepted::after_write_error(&e)
+            }
         }
     }
 
@@ -3365,7 +3382,10 @@ mod tests {
     #[tokio::test]
     async fn linear_events_keep_their_own_key() {
         // The stub only invents a key for events that lack one.
-        let key = PerPullRequestResolver.resolve(&linear("NEX-42")).await;
+        let key = PerPullRequestResolver
+            .resolve(&linear("NEX-42"))
+            .await
+            .expect("resolve");
         assert_eq!(key, Some(GroupKey::Issue("NEX-42".into())));
     }
 

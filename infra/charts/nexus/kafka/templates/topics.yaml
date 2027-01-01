@@ -154,3 +154,27 @@ spec:
   replicas: 1
   config:
     retention.ms: "7776000000"   # 90 days, at least 30 so signal can replay
+---
+# Linear and GitHub webhooks as Hookdeck delivered them (conductor-relay ->
+# conductor, NEX-405). One partition keeps their order. Conductor remembers
+# handled deliveries for 8 days, and no message may outlive that. Kafka deletes
+# whole segments, counting from a segment's newest message, so a message can
+# stay for retention.ms plus segment.ms: keep the sum below 8 days. The relay
+# accepts bodies up to 2 MiB; the message also holds the key and the headers.
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaTopic
+metadata:
+  name: conductor-webhooks
+  namespace: nexus
+  labels:
+    strimzi.io/cluster: nexus
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  topicName: conductor.webhooks
+  partitions: 1
+  replicas: 1
+  config:
+    retention.ms: "604800000"    # 7 days
+    segment.ms: "21600000"       # 6 hours
+    max.message.bytes: "3145728" # 3 MiB

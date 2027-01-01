@@ -28,8 +28,10 @@ pub const DATABASE_URL_ENV: &str = "DATABASE_URL";
 pub const IDLE_DAYS_ENV: &str = "CONDUCTOR_IDLE_DAYS";
 /// Days a group may sit idle before its session is considered expired.
 pub const DEFAULT_IDLE_DAYS: i64 = 7;
-/// Upper bound on remembered delivery IDs, evicted oldest-first.
-pub const MAX_SEEN_DELIVERIES: usize = 1000;
+/// How long a handled delivery is remembered. Longer than the webhook topic can
+/// hold a message (its `retention.ms` plus `segment.ms`), so none is handled
+/// twice even if the topic is read from its start again.
+pub const SEEN_DELIVERY_DAYS: i64 = 8;
 /// Longest a named group key may be.
 const MAX_KEY_LEN: usize = 63;
 /// How long a `Starting` group may lack its tmux session before reconcile gives
@@ -733,6 +735,14 @@ impl Registry {
         Ok(out)
     }
 
+    /// Whether a delivery was recorded, without recording it.
+    pub async fn delivery_seen(&self, delivery_id: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM seen_deliveries WHERE delivery_id = $1)")
+            .bind(delivery_id)
+            .fetch_one(&self.pool)
+            .await
+    }
+
     /// Groups eligible for a completeness check: idle, nothing queued, not
     /// blocked, not a GitHub pull request group (`gh-*`), which has no Linear
     /// set (see [`Registry::pr_set_close_candidates`]), and not a review set,
@@ -1307,14 +1317,10 @@ impl RegistryTxn<'_> {
         .is_some();
 
         if inserted {
-            // Cap the table, oldest first.
-            sqlx::query(
-                "DELETE FROM seen_deliveries \
-                 WHERE seq <= (SELECT MAX(seq) FROM seen_deliveries) - $1",
-            )
-            .bind(MAX_SEEN_DELIVERIES as i64)
-            .execute(&mut *self.tx)
-            .await?;
+            sqlx::query("DELETE FROM seen_deliveries WHERE seen_at < $1")
+                .bind(self.now - chrono::Duration::days(SEEN_DELIVERY_DAYS))
+                .execute(&mut *self.tx)
+                .await?;
         }
 
         Ok(inserted)
@@ -2768,25 +2774,31 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn seen_deliveries_are_capped_oldest_first(pool: PgPool) {
-        let reg = registry(pool.clone(), FakeClock::new(epoch()));
+    async fn seen_deliveries_are_pruned_by_age_not_by_count(pool: PgPool) {
+        let clock = FakeClock::new(epoch());
+        let reg = registry(pool.clone(), clock.clone());
 
         let mut txn = reg.begin().await.expect("begin");
-        txn.mark_delivery_seen(Some("oldest")).await.expect("mark");
-        for i in 0..MAX_SEEN_DELIVERIES {
+        for i in 0..1500 {
             txn.mark_delivery_seen(Some(&format!("id-{i}")))
                 .await
                 .expect("mark");
         }
         txn.commit().await.expect("commit");
+        assert!(reg.delivery_seen("id-0").await.expect("seen"));
 
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM seen_deliveries")
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-        assert_eq!(count, MAX_SEEN_DELIVERIES as i64, "table is capped");
-        // "oldest" was evicted, so it is treated as new again.
-        assert!(reg.mark_delivery_seen(Some("oldest")).await.expect("mark"));
+        clock.advance(chrono::Duration::days(SEEN_DELIVERY_DAYS));
+        assert!(reg.mark_delivery_seen(Some("later")).await.expect("mark"));
+        assert!(reg.delivery_seen("id-0").await.expect("seen"));
+
+        clock.advance(chrono::Duration::seconds(1));
+        assert!(reg.mark_delivery_seen(Some("latest")).await.expect("mark"));
+        let left: Vec<String> =
+            sqlx::query_scalar("SELECT delivery_id FROM seen_deliveries ORDER BY seq")
+                .fetch_all(&pool)
+                .await
+                .expect("deliveries");
+        assert_eq!(left, ["later", "latest"]);
     }
 
     #[sqlx::test(migrations = "./migrations")]

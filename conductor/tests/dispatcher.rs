@@ -716,11 +716,13 @@ async fn a_webhook_posted_to_the_router_reaches_a_run(pool: PgPool) {
 
     let router = conductor::http::router(conductor::http::AppState {
         sink: Arc::new(sink),
-        github_webhook_secret: None,
-        watched_github_users: vec!["lassemand".into()],
         shutting_down: Arc::clone(&h.shutting_down),
-        review_bot_login: None,
-        review_label: "review".into(),
+        intake: conductor::intake::Intake {
+            github_webhook_secret: None,
+            watched_github_users: vec!["lassemand".into()],
+            review_bot_login: None,
+            review_label: "review".into(),
+        },
     });
 
     // A real transition into Todo, as Linear would send it.

@@ -44,6 +44,7 @@ use crate::github_api::types::PullDetail;
 use crate::linear_api::LinearApiError;
 use crate::review::ci_gate::{classify, CheckRun, CommitChecks};
 use crate::review::{parse_duration, PullRequest};
+use crate::Accepted;
 use dependabot::DEPENDABOT;
 use github::ArchitectGithub;
 use linear::{ArchitectLinear, Setup, Ticket};
@@ -377,9 +378,9 @@ impl Architect {
 
     /// A Dependabot pull request was merged or closed: drops its waiting jobs
     /// and says so on its open ticket. A running job says it itself.
-    pub async fn on_closed(&self, repo: &str, number: u64, merged: bool) {
+    pub async fn on_closed(&self, repo: &str, number: u64, merged: bool) -> Accepted {
         if !repo.eq_ignore_ascii_case(&self.config.repo) {
-            return;
+            return Accepted::Done;
         }
         let key = dependabot_key(number);
         if let Ok(mut map) = self.settled.lock() {
@@ -391,14 +392,21 @@ impl Architect {
             Ok(n) => {
                 tracing::info!(%key, jobs = n, "architect jobs dropped; the pull request was closed")
             }
-            Err(e) => tracing::error!(error = %e, "cannot drop the architect jobs"),
+            Err(e) => {
+                tracing::error!(error = %e, "cannot drop the architect jobs");
+                return Accepted::Retry;
+            }
         }
         match store::is_open(&self.pool, &key).await {
-            Ok(true) => return,
+            Ok(true) => return Accepted::Done,
             Ok(false) => {}
-            Err(e) => tracing::error!(error = %e, "cannot read the architect jobs"),
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read the architect jobs");
+                return Accepted::Retry;
+            }
         }
         self.note_closed(&key, number, merged).await;
+        Accepted::Done
     }
 
     /// Comments on the open ticket of a closed pull request, if there is one.

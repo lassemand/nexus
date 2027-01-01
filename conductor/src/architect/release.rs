@@ -17,6 +17,7 @@ use super::store::{self, Job, NewJob};
 use super::{Architect, Kind};
 use crate::github_api::types::{RunJob, WorkflowRun};
 use crate::github_api::GithubApiError;
+use crate::Accepted;
 
 /// Title of the notice in which `release-image.yml` names what it releases.
 const PLAN_NOTICE: &str = "release-plan";
@@ -30,6 +31,15 @@ const UNNAMED_IMAGE: &str = "nexus";
 
 /// How far the watermark stays behind a poll, for runs GitHub lists late.
 const POLL_OVERLAP: chrono::Duration = chrono::Duration::minutes(10);
+
+/// Why a release run was not handled.
+#[derive(Debug, thiserror::Error)]
+enum RunError {
+    #[error("{0}")]
+    Database(#[from] sqlx::Error),
+    #[error("{0}")]
+    Other(String),
+}
 
 /// How a release ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,13 +292,17 @@ pub async fn releases(
 impl Architect {
     /// A run of some workflow finished. Anything but a release from `main` or
     /// of a release tag is ignored; what fails here is left to the poll.
-    pub async fn on_run(&self, repo: &str, run: &WorkflowRun) {
+    pub async fn on_run(&self, repo: &str, run: &WorkflowRun) -> Accepted {
         if !repo.eq_ignore_ascii_case(&self.config.repo) || !self.is_release(run) {
-            return;
+            return Accepted::Done;
         }
         if let Err(e) = self.handle_run(run).await {
             tracing::warn!(run = run.id, attempt = run.run_attempt, error = %e, "the release run is not handled yet; the next poll tries again");
+            if let RunError::Database(_) = e {
+                return Accepted::Retry;
+            }
         }
+        Accepted::Done
     }
 
     fn is_release(&self, run: &WorkflowRun) -> bool {
@@ -299,14 +313,10 @@ impl Architect {
             && (branch == "main" || (run.event == "push" && from_tag(branch).is_some()))
     }
 
-    async fn handle_run(&self, run: &WorkflowRun) -> Result<(), String> {
+    async fn handle_run(&self, run: &WorkflowRun) -> Result<(), RunError> {
         let _one_at_a_time = self.handling_run.lock().await;
         let attempt = run.run_attempt;
-        let database = |e: sqlx::Error| e.to_string();
-        if store::run_seen(&self.pool, run.id, attempt, "")
-            .await
-            .map_err(database)?
-        {
+        if store::run_seen(&self.pool, run.id, attempt, "").await? {
             return Ok(());
         }
         let repo = &self.config.repo;
@@ -315,7 +325,7 @@ impl Architect {
             Some("skipped") => Vec::new(),
             _ => releases(self.github.as_ref(), repo, run.id, attempt, automatic)
                 .await
-                .map_err(|e| format!("its jobs could not be read: {e}"))?,
+                .map_err(|e| RunError::Other(format!("its jobs could not be read: {e}")))?,
         };
         let failed = matches!(
             run.conclusion.as_deref(),
@@ -327,34 +337,30 @@ impl Architect {
         let mut left = None;
         for release in &found {
             let image = &release.image;
-            if store::run_seen(&self.pool, run.id, attempt, image)
-                .await
-                .map_err(database)?
-            {
+            if store::run_seen(&self.pool, run.id, attempt, image).await? {
                 continue;
             }
             let released = release.end == ReleaseEnd::Released;
             let released = released.then_some((run.updated_at, release.version.as_deref()));
             match self.handle_release(run, release).await {
-                Ok(()) => store::mark_run_seen(&self.pool, run.id, attempt, image, released)
-                    .await
-                    .map_err(database)?,
-                Err(e) => left = Some(format!("{image}: {e}")),
+                Ok(()) => {
+                    store::mark_run_seen(&self.pool, run.id, attempt, image, released).await?
+                }
+                Err(RunError::Other(e)) => left = Some(RunError::Other(format!("{image}: {e}"))),
+                Err(e) => left = Some(e),
             }
         }
         if let Some(e) = left {
             return Err(e);
         }
-        store::mark_run_seen(&self.pool, run.id, attempt, "", None)
-            .await
-            .map_err(database)?;
+        store::mark_run_seen(&self.pool, run.id, attempt, "", None).await?;
         let conclusion = run.conclusion.clone().unwrap_or_default();
         metrics::counter!("conductor_release_runs_seen_total", "conclusion" => conclusion)
             .increment(1);
         Ok(())
     }
 
-    async fn handle_release(&self, run: &WorkflowRun, release: &Release) -> Result<(), String> {
+    async fn handle_release(&self, run: &WorkflowRun, release: &Release) -> Result<(), RunError> {
         let key = release_key(&release.image);
         if release.end == ReleaseEnd::Failed {
             if store::released_since(
@@ -363,8 +369,7 @@ impl Architect {
                 run.updated_at,
                 release.version.as_deref(),
             )
-            .await
-            .map_err(|e| e.to_string())?
+            .await?
             {
                 tracing::info!(run = run.id, attempt = run.run_attempt, release = %release.name(), "release failed, but another run released this version or a later one; no ticket");
                 return Ok(());
@@ -376,27 +381,22 @@ impl Architect {
                 repo: self.config.repo.clone(),
                 pr_number: 0,
             };
-            if store::enqueue(&self.pool, &job, Utc::now())
-                .await
-                .map_err(|e| e.to_string())?
-            {
+            if store::enqueue(&self.pool, &job, Utc::now()).await? {
                 tracing::info!(run = run.id, attempt = run.run_attempt, release = %release.name(), "release failed; architect job queued");
                 self.wake.notify_one();
             }
             return Ok(());
         }
-        if store::is_open(&self.pool, &key)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            return Err("the ticket of an earlier failure is still being written".into());
+        if store::is_open(&self.pool, &key).await? {
+            return Err(RunError::Other(
+                "the ticket of an earlier failure is still being written".into(),
+            ));
         }
         let url = run_url(&self.config.repo, run.id, run.run_attempt);
         let body = format!("Released {}: {url}", release.name());
-        let told = self
-            .comment_open(&key, &body)
-            .await
-            .map_err(|e| format!("its ticket could not be told of the release: {e}"))?;
+        let told = self.comment_open(&key, &body).await.map_err(|e| {
+            RunError::Other(format!("its ticket could not be told of the release: {e}"))
+        })?;
         if !told.is_empty() {
             tracing::info!(%key, tickets = ?told, "image released");
         }

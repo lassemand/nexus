@@ -711,11 +711,13 @@ async fn a_review_comment_router_path_and_the_bot_filter(pool: PgPool) {
     let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
     let router = conductor::http::router(conductor::http::AppState {
         sink: Arc::new(sink),
-        github_webhook_secret: None,
-        watched_github_users: vec!["lassemand".into(), "annette-review[bot]".into()],
         shutting_down: Arc::clone(&s.h.shutting_down),
-        review_bot_login: Some("annette-review[bot]".into()),
-        review_label: "review".into(),
+        intake: conductor::intake::Intake {
+            github_webhook_secret: None,
+            watched_github_users: vec!["lassemand".into(), "annette-review[bot]".into()],
+            review_bot_login: Some("annette-review[bot]".into()),
+            review_label: "review".into(),
+        },
     });
     let post = |login: &str, body: &str, delivery: &str| {
         let payload = serde_json::json!({
@@ -773,11 +775,13 @@ async fn adding_the_review_label_queues_a_manual_review_and_removes_the_label(po
     let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
     let router = conductor::http::router(conductor::http::AppState {
         sink: Arc::new(sink),
-        github_webhook_secret: None,
-        watched_github_users: vec!["lassemand".into()],
         shutting_down: Arc::clone(&s.h.shutting_down),
-        review_bot_login: Some("annette-review[bot]".into()),
-        review_label: "review".into(),
+        intake: conductor::intake::Intake {
+            github_webhook_secret: None,
+            watched_github_users: vec!["lassemand".into()],
+            review_bot_login: Some("annette-review[bot]".into()),
+            review_label: "review".into(),
+        },
     });
     let post = |sender: &str, delivery: &str| {
         let payload = serde_json::json!({
@@ -847,11 +851,13 @@ async fn a_second_label_while_a_review_runs_starts_nothing_but_is_removed(pool: 
     let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
     let router = conductor::http::router(conductor::http::AppState {
         sink: Arc::new(sink),
-        github_webhook_secret: None,
-        watched_github_users: vec!["lassemand".into()],
         shutting_down: Arc::clone(&s.h.shutting_down),
-        review_bot_login: Some("annette-review[bot]".into()),
-        review_label: "review".into(),
+        intake: conductor::intake::Intake {
+            github_webhook_secret: None,
+            watched_github_users: vec!["lassemand".into()],
+            review_bot_login: Some("annette-review[bot]".into()),
+            review_label: "review".into(),
+        },
     });
     let post = |delivery: &str| {
         let payload = serde_json::json!({
@@ -2173,6 +2179,11 @@ async fn head_action(s: &Setup, sha: &str) -> Option<String> {
     store::head_action(&s.h.pool, REPO, 316, sha).await.unwrap()
 }
 
+/// Waits for the promotion's record, which follows its Linear move.
+async fn wait_promoted(s: &Setup) -> bool {
+    wait_until_async(|| async { head_action(s, &s.sha).await.as_deref() == Some("promoted") }).await
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn green_on_a_ready_pr_moves_the_issue_to_review_once_per_head(pool: PgPool) {
     let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
@@ -2183,7 +2194,7 @@ async fn green_on_a_ready_pr_moves_the_issue_to_review_once_per_head(pool: PgPoo
     sink.submit(pr_checks_done("c1", &s.sha, &[316]));
 
     assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
-    assert_eq!(head_action(&s, &s.sha).await.as_deref(), Some("promoted"));
+    assert!(wait_promoted(&s).await);
     set_issue_state(&s.linear, "In Progress");
     sink.submit(pr_checks_done("c2", &s.sha, &[316]));
     sink.submit(pr_checks_done("c1", &s.sha, &[316]));
@@ -3066,7 +3077,7 @@ async fn a_branch_the_set_never_checked_out_is_promoted_through_its_issue_and_re
     sink.submit(pr_checks_done("c1", &s.sha, &[316]));
 
     assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
-    assert_eq!(head_action(&s, &s.sha).await.as_deref(), Some("promoted"));
+    assert!(wait_promoted(&s).await);
     assert!(branches_of(&s.h, &set).await.contains(&BRANCH.to_string()));
     assert_eq!(unowned_row(&s).await, None);
 }
@@ -4198,11 +4209,13 @@ async fn a_labelled_webhook_from_the_bot_starts_a_dependency_review(pool: PgPool
     let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
     let router = conductor::http::router(conductor::http::AppState {
         sink: Arc::new(sink),
-        github_webhook_secret: None,
-        watched_github_users: vec!["lassemand".into()],
         shutting_down: Arc::clone(&s.h.shutting_down),
-        review_bot_login: Some("annette-review[bot]".into()),
-        review_label: "review".into(),
+        intake: conductor::intake::Intake {
+            github_webhook_secret: None,
+            watched_github_users: vec!["lassemand".into()],
+            review_bot_login: Some("annette-review[bot]".into()),
+            review_label: "review".into(),
+        },
     });
     let payload = serde_json::json!({
         "action": "labeled",
@@ -4405,6 +4418,13 @@ async fn a_lost_review_trigger_is_caught_up_once_and_not_again_after_a_push(pool
     assert!(s.linear.comments()[0].starts_with("Review approved"));
     catch_up_passes(&s, 2).await;
     assert_eq!(review_prompts(&s.h).len(), 1);
+    let entered = s.linear.entered.lock().unwrap()[ISSUE_ID];
+    let (state, recorded) = store::state_entered(&s.h.pool, ISSUE_ID)
+        .await
+        .unwrap()
+        .expect("the entry is recorded, so a late webhook cannot cancel its review");
+    assert_eq!(state, "In Review");
+    assert_eq!(recorded.timestamp_micros(), entered.timestamp_micros());
     assert!(review_prompts(&s.h)[0].contains("Trigger: automatic"));
 
     s.github.set_head(316, &"b".repeat(40));

@@ -262,17 +262,26 @@ pub async fn runs(pool: &PgPool) -> Result<Vec<ReviewRun>, sqlx::Error> {
         .collect()
 }
 
-/// Marks an issue's run as cancelled. Returns whether there was one.
+/// Marks an issue's run as cancelled because the issue left review at
+/// `left_at`, unless it is recorded as back in `review_state` since: then the
+/// run belongs to that later entry. Returns whether there was one.
 pub async fn cancel_run(
     pool: &PgPool,
     issue_id: &str,
+    review_state: &str,
+    left_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE review_runs SET cancelled_at = $2 WHERE issue_id = $1 AND cancelled_at IS NULL",
+        "UPDATE review_runs SET cancelled_at = $2 \
+         WHERE issue_id = $1 AND cancelled_at IS NULL AND NOT EXISTS ( \
+           SELECT 1 FROM issue_state_entered s \
+           WHERE s.issue_id = $1 AND s.entered_at > $3 AND LOWER(s.state_name) = LOWER($4))",
     )
     .bind(issue_id)
     .bind(now)
+    .bind(left_at)
+    .bind(review_state)
     .execute(pool)
     .await?
     .rows_affected()
@@ -606,7 +615,8 @@ pub async fn record_state_entered(
     sqlx::query(
         "INSERT INTO issue_state_entered (issue_id, state_name, entered_at) VALUES ($1, $2, $3) \
          ON CONFLICT (issue_id) DO UPDATE SET \
-           state_name = EXCLUDED.state_name, entered_at = EXCLUDED.entered_at",
+           state_name = EXCLUDED.state_name, entered_at = EXCLUDED.entered_at \
+         WHERE issue_state_entered.entered_at <= EXCLUDED.entered_at",
     )
     .bind(issue_id)
     .bind(state_name)

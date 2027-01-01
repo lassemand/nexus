@@ -38,7 +38,7 @@ use crate::github::DependencyReviewLabel;
 use crate::github_api::GithubApiError;
 use crate::linear_api::LinearApiError;
 use crate::registry::{Group, GroupKey, GroupState};
-use crate::InboundEvent;
+use crate::{Accepted, InboundEvent};
 
 /// Longest pull request body put in the prompt, in bytes; the reviewer can
 /// read the rest on GitHub.
@@ -191,8 +191,10 @@ pub(super) fn register_metrics() {
 /// Why a label was not turned into a review.
 enum Refused {
     Dropped(DropReason),
-    /// GitHub or the database could not be read.
+    /// GitHub could not be read.
     Failed(String),
+    /// The database could not be written; the label must be handled again.
+    Database(sqlx::Error),
 }
 
 fn among(logins: &[String], login: &str) -> bool {
@@ -246,7 +248,7 @@ fn ticket_comment(verdict: &Verdict, pr: &PrUnderReview) -> String {
 }
 
 /// Runs a GitHub call up to [`HEAD_LOOKUP_ATTEMPTS`] times, with backoff.
-async fn retried<T, F, Fut>(what: &str, mut call: F) -> Result<T, String>
+pub(super) async fn retried<T, F, Fut>(what: &str, mut call: F) -> Result<T, String>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, GithubApiError>>,
@@ -422,26 +424,24 @@ async fn close_row(
 
 impl Reviews {
     /// The review label was added by someone who is not a watched user.
-    pub(super) async fn on_dependency_label(
-        &self,
-        label: DependencyReviewLabel,
-        delivery_id: Option<String>,
-    ) {
-        if !self.first_delivery(delivery_id.as_deref()).await {
-            return;
-        }
-        match self.accept_label(&label).await {
+    pub(super) async fn on_dependency_label(&self, label: &DependencyReviewLabel) -> Accepted {
+        match self.accept_label(label).await {
             Ok(()) => {
                 tracing::info!(repo = %label.repo, pr = label.pr_number, "dependency review accepted");
                 self.wake.notify_one();
             }
-            Err(Refused::Dropped(reason)) => record_drop(&label, reason),
+            Err(Refused::Dropped(reason)) => record_drop(label, reason),
             Err(Refused::Failed(reason)) => {
                 tracing::error!(repo = %label.repo, pr = label.pr_number, %reason, "dependency review failed before it started");
                 count("failed", 1);
                 self.needs_human(&label.repo, label.pr_number).await;
             }
+            Err(Refused::Database(e)) => {
+                tracing::error!(repo = %label.repo, pr = label.pr_number, error = %e, "the dependency review could not be recorded");
+                return Accepted::Retry;
+            }
         }
+        Accepted::Done
     }
 
     /// Checks everything a dependency review needs, cheapest first, and
@@ -516,9 +516,7 @@ impl Reviews {
         };
         match accept(self.registry.pool(), &review).await {
             Ok(accepted) => drop_if(!accepted, DropReason::DuplicateHead),
-            Err(e) => Err(Refused::Failed(format!(
-                "the review could not be recorded ({e})"
-            ))),
+            Err(e) => Err(Refused::Database(e)),
         }
     }
 
