@@ -18,8 +18,10 @@ use conductor::{
     registry::{Registry, SystemClock},
     resolve::BranchResolver,
     review::{
-        cli::ReviewsCommand, github_repo_from_remote, ReviewConfig, ReviewDeps, ReviewGithub,
-        ReviewerLabels,
+        cli::ReviewsCommand,
+        github_repo_from_remote,
+        main_ci::{github::MainCiGithub, MainCi, MainCiArgs, MainCiConfig},
+        ReviewConfig, ReviewDeps, ReviewGithub, ReviewerLabels,
     },
     sessions::{self, SessionsArgs},
     tmux::{SessionRuntime, TmuxRuntime},
@@ -50,6 +52,9 @@ enum Command {
 
         #[command(flatten)]
         architect: ArchitectArgs,
+
+        #[command(flatten)]
+        main_ci: MainCiArgs,
     },
 
     /// Inspect and control the sessions `serve` is running.
@@ -180,6 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bind,
             dispatch,
             architect,
+            main_ci,
         } => {
             // Own port: 8788 receives external webhooks, so /metrics must not live there.
             // Metrics must not take conductor down: a port that cannot bind is only logged.
@@ -309,6 +315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 threads,
                 recovery_linear.clone(),
                 architect.clone(),
+                main_ci.into_config(),
             )?;
             match &config.model {
                 Some(model) => tracing::info!("claude model: {model}"),
@@ -412,6 +419,7 @@ fn review_deps(
     threads: Option<Arc<dyn conductor::review::threads::ThreadsApi>>,
     notices: Option<Arc<dyn conductor::review::ReviewLinear>>,
     architect: Option<Arc<Architect>>,
+    main_ci: Option<MainCiConfig>,
 ) -> Result<Option<ReviewDeps>, Box<dyn std::error::Error>> {
     if !config.enabled {
         tracing::info!("CONDUCTOR_REVIEW_ENABLED is false; automatic and manual reviews are off");
@@ -444,6 +452,26 @@ fn review_deps(
         model = ?config.model,
         "reviews configured"
     );
+    let main_ci = match (main_ci, &notices) {
+        (Some(settings), Some(issues)) => {
+            tracing::info!(
+                assignee = %settings.assignee,
+                team = %settings.team,
+                state = %settings.issue_state,
+                "CI on main is watched"
+            );
+            Some(MainCi {
+                config: settings,
+                github: Arc::clone(&github) as Arc<dyn MainCiGithub>,
+                linear: Arc::new(LinearGraphql::new(api_key.clone(), api_url.clone())?),
+                issues: Arc::clone(issues),
+            })
+        }
+        _ => {
+            tracing::info!("CONDUCTOR_MAIN_CI_ASSIGNEE not set; CI on main is not watched");
+            None
+        }
+    };
     let linear = LinearReviewApi::new(
         LinearGraphql::new(api_key, api_url.clone())?,
         LinearWriter::new(identity, api_url)?,
@@ -456,6 +484,7 @@ fn review_deps(
         threads,
         notices,
         architect,
+        main_ci,
     }))
 }
 
@@ -509,6 +538,8 @@ fn build_architect(
             jobs_dir: args.architect_jobs,
             max_sessions: usize::from(args.max_architect_sessions),
             search_wait: std::time::Duration::from_secs(3),
+            release_workflows: args.release_workflows,
+            release_poll_interval: args.release_poll_interval,
         },
         pool,
         github,

@@ -25,6 +25,7 @@ if err="$(docker buildx imagetools inspect "$image" 2>&1 > /dev/null)"; then
     echo "::error::$image already exists; a release never overwrites an image"
     exit 1
   fi
+  # Conductor reads this notice (conductor/src/architect/release.rs).
   echo "::notice::$image already exists; nothing to build"
   echo "exists=true" >> "$out"
 elif grep -qi 'not found' <<< "$err"; then

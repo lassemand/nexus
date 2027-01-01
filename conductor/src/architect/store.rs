@@ -9,15 +9,15 @@ use super::Kind;
 /// A job to queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewJob {
-    /// Names the ticket: `dependabot-pr-<n>`.
+    /// Names the ticket: `dependabot-pr-<n>` or `release-<image>`.
     pub dedupe_key: String,
     /// Why a ticket is needed.
     pub kind: Kind,
-    /// The head SHA the job is about.
+    /// The head SHA the job is about, or `<run id>/<attempt>` of a release.
     pub subject: String,
     /// `owner/name` of the repository.
     pub repo: String,
-    /// The pull request's number.
+    /// The pull request's number; 0 for a release.
     pub pr_number: u64,
 }
 
@@ -188,14 +188,107 @@ pub async fn ticket_recorded(pool: &PgPool, identifier: &str) -> Result<bool, sq
         .await
 }
 
-/// Whether a job of this dedupe key is running.
-pub async fn is_running(pool: &PgPool, dedupe_key: &str) -> Result<bool, sqlx::Error> {
+/// Whether a job of this dedupe key is waiting or running.
+pub async fn is_open(pool: &PgPool, dedupe_key: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM architect_jobs WHERE dedupe_key = $1 AND state = 'running')",
+        "SELECT EXISTS (SELECT 1 FROM architect_jobs \
+         WHERE dedupe_key = $1 AND state IN ('queued', 'running'))",
     )
     .bind(dedupe_key)
     .fetch_one(pool)
     .await
+}
+
+/// Whether `image` in this attempt of a release run is handled; an empty
+/// image asks for the whole attempt.
+pub async fn run_seen(
+    pool: &PgPool,
+    run: i64,
+    attempt: i32,
+    image: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM release_runs_seen \
+         WHERE run_id = $1 AND run_attempt = $2 AND image = $3)",
+    )
+    .bind(run)
+    .bind(attempt)
+    .bind(image)
+    .fetch_one(pool)
+    .await
+}
+
+/// Records what [`run_seen`] asks for and, if the run released the image, when
+/// it ended and the version.
+pub async fn mark_run_seen(
+    pool: &PgPool,
+    run: i64,
+    attempt: i32,
+    image: &str,
+    released: Option<(DateTime<Utc>, Option<&str>)>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO release_runs_seen (run_id, run_attempt, image, released_at, released_version) \
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(run)
+    .bind(attempt)
+    .bind(image)
+    .bind(released.map(|(at, _)| at))
+    .bind(released.and_then(|(_, version)| version))
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Whether a run released `version` of `image`, or released it after `at`.
+pub async fn released_since(
+    pool: &PgPool,
+    image: &str,
+    at: DateTime<Utc>,
+    version: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM release_runs_seen \
+         WHERE image = $1 AND (released_at > $2 OR released_version = $3))",
+    )
+    .bind(image)
+    .bind(at)
+    .bind(version)
+    .fetch_one(pool)
+    .await
+}
+
+/// The instant release runs are handled up to; `first` is stored and returned
+/// when there is none yet.
+pub async fn release_watermark(
+    pool: &PgPool,
+    repo: &str,
+    first: DateTime<Utc>,
+) -> Result<DateTime<Utc>, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO release_poll (repo, watermark) VALUES ($1, $2) \
+         ON CONFLICT (repo) DO UPDATE SET watermark = release_poll.watermark RETURNING watermark",
+    )
+    .bind(repo)
+    .bind(first)
+    .fetch_one(pool)
+    .await
+}
+
+/// Moves the watermark to `to`, never back.
+pub async fn move_release_watermark(
+    pool: &PgPool,
+    repo: &str,
+    to: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE release_poll SET watermark = GREATEST(watermark, $2) WHERE repo = $1")
+        .bind(repo)
+        .bind(to)
+        .execute(pool)
+        .await
+        .map(|_| ())
 }
 
 /// Jobs waiting or running.

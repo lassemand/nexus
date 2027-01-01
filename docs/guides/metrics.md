@@ -521,7 +521,9 @@ Alerts `ConductorClaudeCredentialExpiring` (under 7 days, 1 h), `ConductorClaude
 | `conductor_pr_checks_total` | `outcome` | What conductor did when every check run on the head of an open pull request had completed (NEX-295). `promoted`: a ready PR was green and its issue moved to In Review. `woken_failed` / `woken_passed`: the owning set was queued `pr_checks_failed` / `pr_checks_passed`. `not_promotable`: green, but the head was sent back by a review, or its checks completed before the issue entered its current state, or the issue is not in Todo / In Progress. `gate_watching`: the issue is in the CI gate's watch, the gate acts. `duplicate`: the head already has a recorded action. `stale`: the event's head is no longer the PR's head. `no_owner`: no set owns the branch, or no issue owns the PR. `github_error`: GitHub could not be read. `ignored`: closed or merged PR, a fork, another repository, an issue in Done or Canceled, or one in In Review whose head is green and ready or finished before the issue entered review. `linear_error`: Linear could not be read or written (the poll retries). Unfinished checks are not counted. |
 | `conductor_pr_checks_in_review_total` | `outcome` | The wake-ups above whose issue was in In Review (NEX-397), also counted in `conductor_pr_checks_total`. `woken_failed`: a new head went red, the issue was moved to In Progress. `woken_passed`: a new draft head went green, nothing was moved. |
 
-Dashboard "Conductor": panels "Pull request CI results (per hour)" and "CI wake-ups while In Review (per hour)".
+| `conductor_main_ci_total` | `outcome` | What conductor did about a red `CI` run on `main` (NEX-398). `flaky`: the one re-run of its failed jobs passed, nothing forwarded. `woken`: the re-run failed too and `main_checks_failed` was queued for the set of the one merged pull request with a live set. `issue_created`: a Linear issue `CI red on main` was created instead. `issue_commented`: another red commit was reported on the open issue. `github_error` / `linear_error`: a pass stopped on an API error, or GitHub refused the re-run; retried with a wait that doubles up to 15 minutes. Three `github_error` per red run usually mean the author app lacks *Actions: write*. |
+
+Dashboard "Conductor": panels "Pull request CI results (per hour)", "CI wake-ups while In Review (per hour)" and "CI on main (per hour)".
 
 ## conductor review feedback and review labels
 
@@ -545,14 +547,15 @@ Dashboard "Conductor", row "Dependency reviews".
 
 ## conductor architect jobs
 
-Jobs that write a Linear ticket for a Dependabot pull request (NEX-386,
-conductor chart README, "Architect tickets").
+Jobs that write a Linear ticket for a Dependabot pull request (NEX-386) or a
+failed image release (NEX-387, conductor chart README, "Architect tickets").
 
 | Metric | Labels | Meaning |
 |---|---|---|
-| `conductor_architect_jobs_total` | `kind` = `dependabot-ci-failed`, `dependabot-major`; `outcome` | `created`: a new ticket. `commented`: a comment on the open one. `failed`: the last attempt failed, or what was written is not as it should be. `rate_limited`: Claude's usage limit, the job waits. Registered at 0 at start. |
+| `conductor_architect_jobs_total` | `kind` = `dependabot-ci-failed`, `dependabot-major`, `release-failed`; `outcome` | `created`: a new ticket. `commented`: a comment on the open one. `failed`: the last attempt failed, or what was written is not as it should be. `rate_limited`: Claude's usage limit, the job waits. Registered at 0 at start. |
 | `conductor_architect_queue_depth` | none | Jobs queued or running. |
 | `conductor_architect_job_seconds` | none | Summary: one attempt, context, session and check. |
+| `conductor_release_runs_seen_total` | `conclusion` | Completed release runs handled, by GitHub's conclusion of the run (`success`, `failure`, `skipped`, ...). Once per attempt. |
 
 Alert `ConductorArchitectFailing`: a job ended `failed` in the last hour.
 Dashboard "Conductor", row "Architect".

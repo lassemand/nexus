@@ -15,7 +15,7 @@ use crate::{
         checks_completed, dependency_review_label, dispatchable_issue_comment,
         dispatchable_review_comment, is_review_bot, is_review_command, pr_push, review_command,
         review_label, verify_github_signature, CheckEventPayload, IssueCommentPayload,
-        PrCommentKind, PullRequestEventPayload, ReviewCommentPayload,
+        PrCommentKind, PullRequestEventPayload, ReviewCommentPayload, WorkflowRunPayload,
     },
     linear::{closed_issue, dispatchable_issue, state_change, LinearWebhook},
     EventSink, InboundEvent,
@@ -377,6 +377,9 @@ async fn handle_github(
             let pr_numbers = crate::github::check_pull_requests(&payload);
             let done = checks_completed(&payload);
             metrics::counter!("conductor_webhooks_total", "source" => "github", "outcome" => outcome_label(done.is_some())).increment(1);
+            if let Some(repo) = crate::github::main_suite_completed(&payload) {
+                submit(&state.sink, InboundEvent::GithubMainChecksCompleted { repo });
+            }
             if let Some((repo, head_sha)) = done {
                 submit(
                     &state.sink,
@@ -384,6 +387,30 @@ async fn handle_github(
                         repo,
                         head_sha,
                         pr_numbers,
+                        delivery_id: delivery,
+                    },
+                );
+            }
+        }
+        "workflow_run" => {
+            let payload: WorkflowRunPayload = match serde_json::from_slice(&body) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed to parse workflow_run payload");
+                    metrics::counter!("conductor_webhooks_total", "source" => "github", "outcome" => "bad_payload").increment(1);
+                    return StatusCode::BAD_REQUEST;
+                }
+            };
+            let completed = payload.action.as_deref() == Some("completed");
+            let run = payload.workflow_run.filter(|_| completed);
+            let done = payload.repository.zip(run);
+            metrics::counter!("conductor_webhooks_total", "source" => "github", "outcome" => outcome_label(done.is_some())).increment(1);
+            if let Some((repository, run)) = done {
+                submit(
+                    &state.sink,
+                    InboundEvent::WorkflowRunCompleted {
+                        repo: repository.full_name,
+                        run,
                         delivery_id: delivery,
                     },
                 );

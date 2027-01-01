@@ -894,12 +894,21 @@ fn summarise(queued: &QueuedEvent) -> String {
         InboundEvent::GithubChecksCompleted { repo, head_sha, .. } => {
             format!("{received}  github checks completed {repo}@{head_sha}")
         }
+        InboundEvent::GithubMainChecksCompleted { repo } => {
+            format!("{received}  github checks completed on main {repo}")
+        }
+        InboundEvent::MainChecksFailed { repo, sha, .. } => {
+            format!("{received}  CI failed on main {repo}@{sha}")
+        }
         InboundEvent::GithubPrReady {
             repo, pr_number, ..
         } => format!("{received}  github ready for review {repo}#{pr_number}"),
         InboundEvent::DependabotPrClosed {
             repo, pr_number, ..
         } => format!("{received}  dependabot pull request closed {repo}#{pr_number}"),
+        InboundEvent::WorkflowRunCompleted { repo, run, .. } => {
+            format!("{received}  workflow run completed {repo} {}", run.id)
+        }
         InboundEvent::PrChecksFailed {
             repo, pr_number, ..
         } => format!("{received}  checks failed {repo}#{pr_number}"),

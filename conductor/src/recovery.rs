@@ -131,13 +131,19 @@ pub fn resume_target(event: &InboundEvent) -> Option<ResumeTarget> {
             key: format!("{}#{}", comment.repo, comment.pr_number),
             issue: None,
         }),
+        InboundEvent::MainChecksFailed { repo, sha, .. } => Some(ResumeTarget {
+            key: format!("{repo}@{sha}"),
+            issue: None,
+        }),
         InboundEvent::ResumeLost { original, .. } => resume_target(original),
         InboundEvent::LinearIssueClosed { .. }
         | InboundEvent::LinearIssueStateChanged { .. }
         | InboundEvent::ReviewCommand { .. }
         | InboundEvent::GithubChecksCompleted { .. }
+        | InboundEvent::GithubMainChecksCompleted { .. }
         | InboundEvent::GithubPrReady { .. }
         | InboundEvent::DependabotPrClosed { .. }
+        | InboundEvent::WorkflowRunCompleted { .. }
         | InboundEvent::GithubPrPushed { .. }
         | InboundEvent::ReviewRequested { .. }
         | InboundEvent::DependencyReviewLabelled { .. }

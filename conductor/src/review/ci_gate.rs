@@ -490,6 +490,7 @@ impl Reviews {
             self.poll_watches().await;
             self.poll_pr_checks().await;
             self.catch_up_reviews().await;
+            self.poll_main_ci().await;
             tokio::time::sleep(self.config.ci_poll_interval).await;
         }
     }

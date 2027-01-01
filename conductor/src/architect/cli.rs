@@ -40,16 +40,16 @@ pub async fn list(
     }
     writeln!(
         out,
-        "{:<22} {:<21} {:<10} {:<8} {:>8} {:<9} {:<20} NOTE",
+        "{:<22} {:<21} {:<14} {:<8} {:>8} {:<9} {:<20} NOTE",
         "KEY", "KIND", "SUBJECT", "STATE", "ATTEMPTS", "TICKET", "UPDATED"
     )?;
     for job in &jobs {
         writeln!(
             out,
-            "{:<22} {:<21} {:<10} {:<8} {:>8} {:<9} {:<20} {}",
+            "{:<22} {:<21} {:<14} {:<8} {:>8} {:<9} {:<20} {}",
             job.dedupe_key,
             job.kind.as_str(),
-            job.subject.chars().take(10).collect::<String>(),
+            job.subject.chars().take(14).collect::<String>(),
             job.state,
             job.attempts,
             job.issue_identifier.as_deref().unwrap_or("-"),

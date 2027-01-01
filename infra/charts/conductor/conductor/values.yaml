@@ -11,7 +11,7 @@ image:
   # below is true, and an image older than this would run reviews without
   # that boundary, so the tag and the switch change together. Push the tag
   # `conductor-v0.1.16` (release-conductor.yml) before merging.
-  tag: "0.12.0"
+  tag: "0.13.0"
 claude:
   # Model for every Claude process conductor starts (`--model`). `sonnet` is an
   # alias that follows the newest Sonnet known to the image's pinned Claude Code
@@ -121,6 +121,17 @@ review:
     pollInterval: "60s"
     # How long an issue is watched for green CI before conductor gives up.
     maxWait: "2h"
+# CI on main (NEX-398): a red `CI` run on main is re-run once, then handed to a
+# session. README "CI on main". Needs review.enabled.
+mainCi:
+  # Name or email of the Linear user a `CI red on main` issue is assigned to.
+  # Empty turns the watch off. Set it only once an image with NEX-398 is
+  # deployed and the author GitHub App has the permission Actions: write.
+  assignee: ""
+  # Key of the Linear team the issue is created in.
+  team: "NEX"
+  # Todo dispatches the issue to a session of its own; Backlog only files it.
+  issueState: "Todo"
 # CARGO_TARGET_DIR shared by every session (CONDUCTOR_CARGO_TARGET_DIR). One
 # workspace build instead of one per worktree (each was 4-40 GB). Parallel
 # builds then wait on cargo's lock. Empty gives each worktree its own target/.

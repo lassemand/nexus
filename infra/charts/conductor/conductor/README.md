@@ -655,6 +655,80 @@ gets an owner costs few Linear reads.
   `conductor_pr_checks_in_review_total{outcome}` (`woken_failed`,
   `woken_passed`); panel "CI wake-ups while In Review (per hour)".
 
+### CI on main (NEX-398)
+
+A red `CI` run on `main` belongs to no open pull request, so nothing above sees
+it, and no image is released until `main` is green. Conductor watches the
+workflow file `ci.yml` on `main` (runs for a `push` or a `schedule`) of
+`CONDUCTOR_REVIEW_REPO`. Code: `conductor/src/review/main_ci/`.
+
+1. **Which run counts.** Only the newest run that finished red or green. A
+   cancelled run and a newer run that is still going are skipped, so a red
+   commit with a newer green one causes nothing.
+2. **Re-run once.** A red first attempt has its failed jobs re-run. A green
+   re-run was a flaky failure: counted, the failed job names logged, nothing
+   else. A red later attempt (this re-run, or one somebody started by hand) is
+   forwarded. Two kinds of first attempt are forwarded without a re-run, and
+   the issue says so: a run without a failed job (a broken workflow file, for
+   example), at once, and a run GitHub refused to re-run three times, after
+   about 3 minutes.
+3. **Who gets it.** Conductor collects the pull requests merged after the last
+   green push run, with their issues and sets (the set that recorded the branch,
+   else the one the issue is dispatched to, also when the issue is Done).
+   - **Exactly one of them has a set that still exists:** that set is queued
+     one `main_checks_failed` event with `repo`, `sha`, `run_url`,
+     `failed_runs` (`name`, `html_url`) and `prs` (`number`, `title`, `issue`;
+     every pull request in the range).
+   - **Otherwise** (none, several, a nightly run, a commit without a pull
+     request, Dependabot): one Linear issue `CI red on main: <failed checks>`,
+     label `Bug`, no `session:` label, in `mainCi.issueState`. `Todo` dispatches
+     it to a session of its own.
+4. **One open issue.** While it is open, another red commit comments on it (the
+   commit and the checks not reported before). A set is not woken again for
+   checks it was already woken for; if a pull request it merged after the
+   wake-up left them red, the Linear issue is created instead. An issue in
+   Linear's trash counts as closed. When `main` turns green the open issue gets
+   one comment `main is green again at <sha>`; its pull request closes it.
+
+- **Latency:** the failure reaches a session about one CI duration (the re-run)
+  plus at most a minute after the first red run. A `check_suite` event for
+  `main` triggers a look at once; the poll (`review.ci.pollInterval`) is the
+  fallback.
+- **Shutdown:** a pod that is shutting down re-runs, wakes, creates and comments
+  nothing and records nothing; the next pod acts. An issue created then would
+  not be dispatched, because its webhook is refused.
+- **Once per attempt:** table `main_ci_runs` (`repo`, `run_id`, `run_attempt`);
+  the open failure is in `main_ci_failures`. The issue's id is stored before
+  the issue is created, so a lost answer or a restart does not create a second
+  one. A GitHub, Linear or database error records nothing and is retried, with
+  a wait that starts at `review.ci.pollInterval` and doubles with every failure
+  in a row up to 15 minutes, for webhooks too: a pass reads one page per commit
+  since the last green run and shares the author app's rate limit with the CI
+  gate. So after a long outage it can take up to 15 minutes to notice that the
+  error is gone.
+- **Metric** `conductor_main_ci_total{outcome}`: `flaky`, `woken`,
+  `issue_created`, `issue_commented`, `github_error`, `linear_error`; panel "CI
+  on main (per hour)".
+- **Not covered:** failures of the `Release` workflow (they get a ticket,
+  "Architect tickets") and Dependabot's own jobs.
+
+| Value | Variable | Default | Meaning |
+|---|---|---|---|
+| `mainCi.assignee` | `CONDUCTOR_MAIN_CI_ASSIGNEE` | empty | Name or email of the issue's assignee. Empty turns the watch off. |
+| `mainCi.team` | `CONDUCTOR_MAIN_CI_TEAM` | `NEX` | Key of the issue's team. |
+| `mainCi.issueState` | `CONDUCTOR_MAIN_CI_ISSUE_STATE` | `Todo` | State the issue is created in; `Backlog` only files it. |
+
+**Turning it on**, in this order:
+
+1. Release and deploy a conductor image that has NEX-398.
+2. Give the **author** GitHub App the repository permission **Actions: Read and
+   write**, and accept it on the installation. Without it GitHub refuses every
+   re-run (403): each red run is forwarded without one after three refusals, so
+   flaky failures are forwarded too, and each refusal counts `github_error`.
+3. Subscribe the webhook behind the Hookdeck source `github` to `check_suite`.
+   Without it only the poll runs, which adds up to `review.ci.pollInterval`.
+4. Set `mainCi.assignee`. Reviews must be on and `LINEAR_API_KEY` set.
+
 ### Tokens and the private key
 
 Both GitHub App private keys are mounted read-only from `conductor-secret`, in
@@ -1036,7 +1110,7 @@ in `conductor_review_linear_auth_failures_total`; it never switches to
 ## Architect tickets
 
 Conductor files a Linear ticket when a Dependabot pull request is stuck
-(NEX-386). One short Claude Code session per job, agent `architect`
+(NEX-386) or the release of an image failed (NEX-387). One short Claude Code session per job, agent `architect`
 (`infra/agents/architect.md`, "Unattended mode"), writes it. Code:
 `conductor/src/architect/`.
 
@@ -1060,8 +1134,40 @@ set already works on is that set's, as any other. A ticket is expected within
 about 10 minutes of the last check; a missed webhook is picked up within
 `CONDUCTOR_CI_POLL_INTERVAL`.
 
+**Failed releases.** Conductor looks at each completed run of a workflow in
+`CONDUCTOR_RELEASE_WORKFLOWS`, on `main` or a release tag, and decides per image
+(`release-auto.yml` can release several):
+
+| The image in the run | What conductor does |
+|---|---|
+| A job failed or timed out | Job `release-failed`: ticket `Release failed: <image> <version>`, label `release-failure`, marker `<!-- architect-ticket:release-<image> -->`; while that is open, a comment on it |
+| Released | Comments `Released <image> <version>: <run url>` on the open ticket, if there is one. No session, no state change: a person closes the ticket |
+| Cancelled, a dry run, or nothing to release or build (the run an automatic release's own tag starts) | Nothing |
+
+The image and version come from the notice `release-plan` the plan job of
+`release-image.yml` leaves on the run, or from the tag of a run started by one;
+a release that failed before its version was planned says `unknown version`. One
+job per image and attempt of a run, so running a failed release again gives a
+comment, never a second ticket. A failure gets no ticket when another run
+released that version, or released the image later, and neither does a run that fails before it
+has any job (an invalid workflow file): conductor logs a warning. The session
+gets the failed jobs' logs and the release plan (base tag, bump and the titles of
+the pull requests in it); for a release nothing planned, such as a pushed tag,
+the commits since the image's previous release tag instead.
+
+Runs arrive as `workflow_run` webhooks. The GitHub App **and** the Hookdeck
+source `github` must be subscribed to `workflow_run`, and the App needs the
+*Actions: read* permission. At start and every `CONDUCTOR_RELEASE_POLL_INTERVAL`
+conductor also lists the runs that finished since its stored watermark, which
+moves only when every one was handled; the first start ever only sets it, so
+older failures get no ticket. **While conductor is down nothing is filed**; the
+poll catches up when it is back (a run started again more than a day after it
+was created is seen through the webhook only). A ticket is expected about 10
+minutes after the run failed, plus the poll interval if the webhook was missed.
+
 The ticket goes to Backlog in team `NEX`, assigned to `Backend`, with the label
-`dependabot` (create it in Linear; a missing label is left out) and never a
+`dependabot` or `release-failure` (create them in Linear; a missing label is left
+out) and never a
 `session:` label. After the session conductor checks in Linear that exactly one
 open ticket carries the marker and puts a new one's state, assignee and labels
 right. A job is tried three times (again after 2 and 10 minutes), then `failed`:
@@ -1083,6 +1189,8 @@ each job fails.
 | `CONDUCTOR_MAX_ARCHITECT_SESSIONS` | `1` | Sessions at once, apart from every other limit. |
 | `CONDUCTOR_ARCHITECT_TIMEOUT` | `20m` | Longest session. |
 | `CONDUCTOR_ARCHITECT_MODEL` | `opus` | Model; turns are capped at 30. |
+| `CONDUCTOR_RELEASE_WORKFLOWS` | `release-auto.yml,release.yml,release-conductor.yml,release-analyst-prep.yml` | Workflow files whose runs release images. |
+| `CONDUCTOR_RELEASE_POLL_INTERVAL` | `10m` | How often missed release runs are looked for. |
 
 **Isolation.** The session reads logs, diffs and release notes that others
 wrote, so it can do very little:

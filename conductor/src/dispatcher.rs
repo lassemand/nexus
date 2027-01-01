@@ -778,9 +778,12 @@ impl Dispatcher {
             InboundEvent::LinearIssueStateChanged { .. }
                 | InboundEvent::ReviewCommand { .. }
                 | InboundEvent::GithubChecksCompleted { .. }
+                | InboundEvent::GithubMainChecksCompleted { .. }
+                | InboundEvent::MainChecksFailed { .. }
                 | InboundEvent::GithubPrPushed { .. }
                 | InboundEvent::GithubPrReady { .. }
                 | InboundEvent::DependabotPrClosed { .. }
+                | InboundEvent::WorkflowRunCompleted { .. }
                 | InboundEvent::PrChecksFailed { .. }
                 | InboundEvent::PrChecksPassed { .. }
                 | InboundEvent::ReviewFeedback { .. }
@@ -796,7 +799,12 @@ impl Dispatcher {
                 ) => {
                     tracing::warn!("a review request arrived from outside; ignored")
                 }
-                (_, InboundEvent::PrChecksFailed { .. } | InboundEvent::PrChecksPassed { .. }) => {
+                (
+                    _,
+                    InboundEvent::PrChecksFailed { .. }
+                    | InboundEvent::PrChecksPassed { .. }
+                    | InboundEvent::MainChecksFailed { .. },
+                ) => {
                     tracing::warn!("a checks result arrived from outside; ignored")
                 }
                 (_, InboundEvent::ReviewFeedback { .. }) => {
@@ -2636,9 +2644,12 @@ fn event_name(event: &InboundEvent) -> &'static str {
         InboundEvent::DependencyReviewLabelled { .. } => "dependency_review_labelled",
         InboundEvent::DependencyReviewRequested { .. } => "dependency_review_requested",
         InboundEvent::GithubChecksCompleted { .. } => "checks_completed",
+        InboundEvent::GithubMainChecksCompleted { .. } => "main_checks_completed",
+        InboundEvent::MainChecksFailed { .. } => "main_checks_failed",
         InboundEvent::GithubPrPushed { .. } => "pr_pushed",
         InboundEvent::GithubPrReady { .. } => "pr_ready",
         InboundEvent::DependabotPrClosed { .. } => "dependabot_pr_closed",
+        InboundEvent::WorkflowRunCompleted { .. } => "workflow_run_completed",
         InboundEvent::PrChecksFailed { .. } => "pr_checks_failed",
         InboundEvent::PrChecksPassed { .. } => "pr_checks_passed",
         InboundEvent::ReviewFeedback { .. } => "review_feedback",
@@ -2677,6 +2688,24 @@ fn prompt_for(event: &InboundEvent, branch: Option<&str>) -> String {
         InboundEvent::GithubChecksCompleted { repo, head_sha, .. } => {
             serde_json::to_string(&serde_json::json!({ "repo": repo, "head_sha": head_sha }))
         }
+        InboundEvent::GithubMainChecksCompleted { repo } => {
+            serde_json::to_string(&serde_json::json!({ "repo": repo }))
+        }
+        InboundEvent::MainChecksFailed {
+            repo,
+            sha,
+            run_url,
+            failed,
+            prs,
+        } => serde_json::to_string(&serde_json::json!({
+            "repo": repo,
+            "sha": sha,
+            "run_url": run_url,
+            "failed_runs": failed,
+            "prs": prs,
+            "handle": "backend.md, section \"Handling `main_checks_failed`\"",
+        }))
+        .map(|json| json.replace('<', "\\u003c").replace('>', "\\u003e")),
         InboundEvent::GithubPrReady {
             repo,
             pr_number,
@@ -2693,6 +2722,7 @@ fn prompt_for(event: &InboundEvent, branch: Option<&str>) -> String {
         } => serde_json::to_string(
             &serde_json::json!({ "repo": repo, "pr_number": pr_number, "merged": merged }),
         ),
+        InboundEvent::WorkflowRunCompleted { run, .. } => serde_json::to_string(run),
         InboundEvent::PrChecksFailed {
             repo,
             pr_number,
@@ -2785,9 +2815,12 @@ fn issue_identifier(event: &InboundEvent) -> Option<String> {
         | InboundEvent::DependencyReviewLabelled { .. }
         | InboundEvent::DependencyReviewRequested { .. }
         | InboundEvent::GithubChecksCompleted { .. }
+        | InboundEvent::GithubMainChecksCompleted { .. }
+        | InboundEvent::MainChecksFailed { .. }
         | InboundEvent::GithubPrPushed { .. }
         | InboundEvent::GithubPrReady { .. }
-        | InboundEvent::DependabotPrClosed { .. } => None,
+        | InboundEvent::DependabotPrClosed { .. }
+        | InboundEvent::WorkflowRunCompleted { .. } => None,
     }
 }
 
@@ -2803,8 +2836,11 @@ fn delivery_id(event: &InboundEvent) -> Option<&str> {
         | InboundEvent::GithubPrPushed { delivery_id, .. }
         | InboundEvent::GithubPrReady { delivery_id, .. }
         | InboundEvent::DependencyReviewLabelled { delivery_id, .. }
+        | InboundEvent::WorkflowRunCompleted { delivery_id, .. }
         | InboundEvent::DependabotPrClosed { delivery_id, .. } => delivery_id.as_deref(),
         InboundEvent::ReviewRequested { .. }
+        | InboundEvent::GithubMainChecksCompleted { .. }
+        | InboundEvent::MainChecksFailed { .. }
         | InboundEvent::DependencyReviewRequested { .. }
         | InboundEvent::PrChecksFailed { .. }
         | InboundEvent::PrChecksPassed { .. }
@@ -3571,6 +3607,7 @@ mod resume_tests {
                 attachment_urls: vec![],
                 labels: vec![],
                 updated_at: None,
+                trashed: false,
             }))
         }
         async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError> {
