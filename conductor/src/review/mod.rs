@@ -22,6 +22,7 @@
 //! production writes as the reviewer's own Linear app.
 
 pub mod app;
+mod catch_up;
 pub mod ci_gate;
 pub mod cli;
 pub mod dependency;
@@ -372,6 +373,15 @@ pub struct ReviewIssue {
     pub updated_at: Option<chrono::DateTime<Utc>>,
 }
 
+/// An issue in the review state and when it last entered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueInReview {
+    pub issue: ReviewIssue,
+    /// The newest entry into the state in the issue's history; the issue's
+    /// creation when the history has none.
+    pub entered_at: chrono::DateTime<Utc>,
+}
+
 /// A pull request as GitHub reports it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequest {
@@ -405,6 +415,11 @@ pub trait ReviewLinear: Send + Sync {
     /// attachments finds none.
     async fn issue_for_pr_url(&self, _url: &str) -> Result<Option<String>, LinearApiError> {
         Ok(None)
+    }
+    /// Every issue in the workflow state with this name. A client that cannot
+    /// list them finds none.
+    async fn issues_in_state(&self, _state: &str) -> Result<Vec<IssueInReview>, LinearApiError> {
+        Ok(Vec::new())
     }
     /// Posts a comment on the issue.
     async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError>;
@@ -875,6 +890,9 @@ pub enum TriggerOutcome {
     CiPending,
     /// A check failed: the issue was moved to Todo.
     CiFailed,
+    /// The checks are not green and the issue was left where it is: the
+    /// catch-up asked, or conductor is shutting down.
+    NotGreen,
 }
 
 /// How a finished review is handled.
@@ -944,6 +962,8 @@ pub struct Reviews {
     /// Held while a pull request's checks are acted on, so an event and the
     /// poll never both act on one head.
     pr_checks_lock: tokio::sync::Mutex<()>,
+    /// Set when the pod shuts down; no CI result moves an issue from then on.
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl Reviews {
@@ -955,6 +975,7 @@ impl Reviews {
         repo_root: PathBuf,
         worktree_root: PathBuf,
         wake: Arc<Notify>,
+        shutting_down: Arc<AtomicBool>,
     ) -> Self {
         dependency::register_metrics();
         Self {
@@ -975,7 +996,14 @@ impl Reviews {
             watching: StdMutex::new(HashSet::new()),
             passing: AtomicBool::new(false),
             pr_checks_lock: tokio::sync::Mutex::new(()),
+            shutting_down,
         }
+    }
+
+    /// Whether the pod is shutting down. The webhook of a move made now would
+    /// be refused, so CI results are left to the next pod.
+    pub(super) fn stopping(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
     }
 
     /// The review settings.
@@ -1076,7 +1104,7 @@ impl Reviews {
         {
             tracing::error!(issue = %change.identifier, error = %e, "cannot record the state change");
         }
-        if matches!(change.state_type.as_str(), "completed" | "canceled") {
+        if matches!(change.state_type.as_str(), "completed" | "canceled") && !self.stopping() {
             self.drop_watch(&change.issue_id, "the issue was closed")
                 .await;
         }
@@ -1171,6 +1199,20 @@ impl Reviews {
         bypass_limit: bool,
         extra: Option<(String, u64)>,
     ) -> TriggerOutcome {
+        self.run_trigger(issue_ref, trigger, bypass_limit, extra, false)
+            .await
+    }
+
+    /// [`Reviews::trigger`]; with `quiet` an issue that gets no review is left
+    /// alone, without a comment or a move.
+    async fn run_trigger(
+        &self,
+        issue_ref: &str,
+        trigger: Trigger,
+        bypass_limit: bool,
+        extra: Option<(String, u64)>,
+        quiet: bool,
+    ) -> TriggerOutcome {
         let issue = match self.linear.issue(issue_ref).await {
             Ok(Some(issue)) => issue,
             Ok(None) => {
@@ -1219,7 +1261,9 @@ impl Reviews {
             && !bypass_limit
             && i64::from(state.send_backs) >= i64::from(limit)
         {
-            self.limit_reached(&issue, &state).await;
+            if !quiet {
+                self.limit_reached(&issue, &state).await;
+            }
             return TriggerOutcome::LimitReached;
         }
 
@@ -1229,7 +1273,7 @@ impl Reviews {
                 if trigger == Trigger::Automatic {
                     tracing::warn!(issue = %issue.identifier, %reason, "pull requests unreadable; CI cannot be confirmed");
                     let (refs, _) = self.split_refs(&issue, extra.clone());
-                    return self.bounce_unconfirmed(&issue, &refs).await;
+                    return self.bounce_unconfirmed(&issue, &refs, quiet).await;
                 }
                 self.post_or_log(&issue.id, &failure_comment(&reason)).await;
                 record_metric(trigger, "failed");
@@ -1243,20 +1287,26 @@ impl Reviews {
         }
         if prs.is_empty() {
             if !skipped.is_empty() {
-                self.post_or_log(&issue.id, &no_allowed_author_comment(&skipped))
-                    .await;
+                if !quiet {
+                    self.post_or_log(&issue.id, &no_allowed_author_comment(&skipped))
+                        .await;
+                }
                 return TriggerOutcome::NoAllowedAuthor;
             }
             tracing::info!(issue = %issue.identifier, "no open pull request; no review");
-            self.post_or_log(&issue.id, NO_PR_COMMENT).await;
+            if !quiet {
+                self.post_or_log(&issue.id, NO_PR_COMMENT).await;
+            }
             return TriggerOutcome::NoPr;
         }
         if let Err(reason) = self.identity_ready().and(self.token_ready().await) {
             tracing::error!(issue = %issue.identifier, %reason, "the reviewer identity is not ready; no review");
             metrics::counter!("conductor_review_failures_total", "reason" => "identity_not_ready")
                 .increment(1);
-            self.post_or_log(&issue.id, &identity_not_ready_comment(&reason))
-                .await;
+            if !quiet {
+                self.post_or_log(&issue.id, &identity_not_ready_comment(&reason))
+                    .await;
+            }
             return TriggerOutcome::IdentityNotReady;
         }
         if !skipped.is_empty() {
@@ -1264,7 +1314,7 @@ impl Reviews {
                 .await;
         }
         if trigger == Trigger::Automatic {
-            if let Err(outcome) = self.require_green(&issue, &prs).await {
+            if let Err(outcome) = self.require_green(&issue, &prs, quiet).await {
                 return outcome;
             }
         }
@@ -1287,7 +1337,7 @@ impl Reviews {
         }
 
         let prs = if trigger == Trigger::Automatic {
-            match self.reconfirm_green(&issue, extra.clone()).await {
+            match self.reconfirm_green(&issue, extra.clone(), quiet).await {
                 Ok(fresh) => fresh,
                 Err(outcome) => return outcome,
             }
@@ -1346,6 +1396,7 @@ impl Reviews {
         if !store::insert_run(txn.conn(), run).await? {
             return Ok(false);
         }
+        store::mark_queued(txn.conn(), run).await?;
         txn.session_for_dispatch(key).await?;
         let head = run.prs.first().map(|p| p.head_sha.as_str()).unwrap_or("");
         store::set_worktree_ref(txn.conn(), &key.slug(), head).await?;
@@ -1557,8 +1608,8 @@ impl Reviews {
         self.label_client().remove_label(repo, number, label).await
     }
 
-    /// Retries a Linear write with backoff until it succeeds or the write
-    /// budget is spent.
+    /// Retries a Linear write with backoff until it succeeds, the write budget
+    /// is spent or the write is given up because of a shutdown.
     async fn write_linear<F, Fut>(&self, what: &str, mut op: F) -> Result<(), LinearApiError>
     where
         F: FnMut() -> Fut,
@@ -1569,6 +1620,10 @@ impl Reviews {
         loop {
             match op().await {
                 Ok(()) => return Ok(()),
+                Err(LinearApiError::ShuttingDown) => {
+                    tracing::info!(what, "shutting down; left to the next pod");
+                    return Err(LinearApiError::ShuttingDown);
+                }
                 Err(e) => {
                     if tokio::time::Instant::now() + delay >= deadline {
                         tracing::error!(what, error = %e, "Linear write kept failing; giving up");

@@ -24,7 +24,8 @@ use conductor::review::ci_gate::CheckRun;
 use conductor::review::dependency::{self, DependencyReview};
 use conductor::review::threads::{ThreadInfo, ThreadSession, ThreadsApi};
 use conductor::review::{
-    store, PostedReview, PrComment, PullRequest, ReviewGithub, ReviewIssue, ReviewLinear, Trigger,
+    store, IssueInReview, PostedReview, PrComment, PullRequest, ReviewGithub, ReviewIssue,
+    ReviewLinear, Trigger,
 };
 use conductor::sessions::SessionsCommand;
 use conductor::{EventSink, InboundEvent};
@@ -44,6 +45,9 @@ struct FakeLinear {
     fail_move: AtomicBool,
     fail_reads: AtomicBool,
     issue_reads: std::sync::atomic::AtomicUsize,
+    entered: Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>,
+    lists: std::sync::atomic::AtomicUsize,
+    fail_lists: AtomicBool,
     tickets: Mutex<Vec<Ticket>>,
     ticket_searches: Mutex<Vec<String>>,
     fail_search: AtomicBool,
@@ -82,6 +86,27 @@ impl ReviewLinear for FakeLinear {
             return Err(LinearApiError::Status(503));
         }
         Ok(self.attached.lock().unwrap().get(url).cloned())
+    }
+
+    async fn issues_in_state(&self, state: &str) -> Result<Vec<IssueInReview>, LinearApiError> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        if self.fail_lists.load(Ordering::SeqCst) {
+            return Err(LinearApiError::Status(503));
+        }
+        let entered = self.entered.lock().unwrap();
+        Ok(self
+            .issues
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|i| i.state_name.eq_ignore_ascii_case(state))
+            .filter_map(|i| {
+                Some(IssueInReview {
+                    issue: i.clone(),
+                    entered_at: *entered.get(&i.id)?,
+                })
+            })
+            .collect())
     }
 
     async fn open_tickets(&self, marker: &str) -> Result<Vec<Ticket>, LinearApiError> {
@@ -143,6 +168,7 @@ struct FakeGithub {
     reactions: Mutex<Vec<(u64, String)>>,
     comments: Mutex<Vec<(u64, String)>>,
     ci: Mutex<Ci>,
+    ci_of: Mutex<HashMap<String, Ci>>,
     check_calls: std::sync::atomic::AtomicUsize,
     push_after_first_check: Mutex<Option<(u64, String)>>,
     completed_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
@@ -244,9 +270,10 @@ impl ReviewGithub for FakeGithub {
     async fn pr_comments(&self, _: &str, _: u64) -> Result<Vec<PrComment>, GithubApiError> {
         Ok(self.pr_comments.lock().unwrap().clone())
     }
-    async fn check_runs(&self, _repo: &str, _sha: &str) -> Result<Vec<CheckRun>, GithubApiError> {
+    async fn check_runs(&self, _repo: &str, sha: &str) -> Result<Vec<CheckRun>, GithubApiError> {
         self.check_calls.fetch_add(1, Ordering::SeqCst);
-        let mode = *self.ci.lock().unwrap();
+        let own = self.ci_of.lock().unwrap().get(sha).copied();
+        let mode = own.unwrap_or(*self.ci.lock().unwrap());
         let push = self.push_after_first_check.lock().unwrap().take();
         if let Some((number, sha)) = push {
             self.set_head(number, &sha);
@@ -4276,4 +4303,418 @@ async fn side_effects_are_not_repeated_while_the_row_cannot_be_closed(pool: PgPo
         vec![(DEP_PR, "needs-human".to_string())]
     );
     assert_eq!(s.linear.comments().len(), 1);
+}
+
+/// NEX-1 in review since now, with every webhook of that move lost.
+fn missed(h: Harness) -> Setup {
+    let s = setup(h);
+    s.linear
+        .entered
+        .lock()
+        .unwrap()
+        .insert(ISSUE_ID.into(), chrono::Utc::now());
+    s
+}
+
+fn missed_in(pool: PgPool) -> Setup {
+    missed(Harness::new(pool).with_fake(50, 0, None, false))
+}
+
+/// Waits until `n` whole catch-up passes have run from now on.
+async fn catch_up_passes(s: &Setup, n: usize) {
+    let from = s.linear.lists.load(Ordering::SeqCst);
+    assert!(wait_until(|| s.linear.lists.load(Ordering::SeqCst) > from + n).await);
+}
+
+fn assert_linear_untouched(s: &Setup) {
+    assert!(s.linear.comments().is_empty(), "{:?}", s.linear.comments());
+    assert!(moves(s).is_empty(), "{:?}", moves(s));
+    assert!(s.linear.moved.lock().unwrap().is_empty());
+}
+
+async fn assert_no_catch_up(s: Setup) {
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    catch_up_passes(&s, 3).await;
+    assert_no_review(&s).await;
+    assert_linear_untouched(&s);
+}
+
+const SIBLING_HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+/// Attaches #317 to NEX-1, on a head of its own with this CI result.
+fn add_sibling(s: &Setup, ci: Ci, draft: bool) {
+    let mut prs = s.github.prs.lock().unwrap();
+    let mut pr = prs[&316].clone();
+    pr.number = 317;
+    pr.url = format!("https://github.com/{REPO}/pull/317");
+    pr.head_sha = SIBLING_HEAD.into();
+    pr.draft = draft;
+    s.linear.issues.lock().unwrap()[0]
+        .attachment_urls
+        .push(pr.url.clone());
+    prs.insert(317, pr);
+    set_sibling_ci(s, ci);
+}
+
+fn set_sibling_ci(s: &Setup, ci: Ci) {
+    s.github
+        .ci_of
+        .lock()
+        .unwrap()
+        .insert(SIBLING_HEAD.into(), ci);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_lost_review_trigger_is_caught_up_once_and_not_again_after_a_push(pool: PgPool) {
+    let s = missed_in(pool);
+    s.h.fake
+        .set_turn(600, Some(&verdict_cmd("approve", &s.sha)));
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    assert!(wait_for_closed(&s.h).await);
+    assert!(wait_until(|| !s.linear.comments().is_empty()).await);
+    assert!(s.linear.comments()[0].starts_with("Review approved"));
+    catch_up_passes(&s, 2).await;
+    assert_eq!(review_prompts(&s.h).len(), 1);
+    assert!(review_prompts(&s.h)[0].contains("Trigger: automatic"));
+
+    s.github.set_head(316, &"b".repeat(40));
+    catch_up_passes(&s, 3).await;
+    assert_eq!(review_prompts(&s.h).len(), 1);
+    assert_eq!(s.linear.comments().len(), 1);
+    assert!(moves(&s).is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_failed_review_is_not_retried_by_the_catch_up(pool: PgPool) {
+    let s = missed_in(pool);
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+
+    assert!(wait_until(|| !s.linear.comments().is_empty()).await);
+    assert!(s.linear.comments()[0].starts_with("Automatic review failed"));
+    assert!(wait_for_closed(&s.h).await);
+    catch_up_passes(&s, 3).await;
+    assert_eq!(review_prompts(&s.h).len(), 1);
+    assert_eq!(s.linear.comments().len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_new_entry_into_review_with_its_webhook_lost_gets_a_new_review(pool: PgPool) {
+    let s = missed_in(pool);
+    s.h.fake.set_turn(50, Some(&verdict_cmd("approve", &s.sha)));
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    assert!(wait_for_closed(&s.h).await);
+    catch_up_passes(&s, 2).await;
+    assert_eq!(review_prompts(&s.h).len(), 1);
+
+    sqlx::query(
+        "UPDATE review_state SET last_queued_at = last_queued_at - interval '1 hour', \
+         last_review_at = last_review_at - interval '1 hour'",
+    )
+    .execute(&s.h.pool)
+    .await
+    .unwrap();
+
+    assert!(wait_until(|| review_prompts(&s.h).len() == 2).await);
+    assert!(wait_for_closed(&s.h).await);
+    catch_up_passes(&s, 2).await;
+    assert_eq!(review_prompts(&s.h).len(), 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_review_finished_since_the_entry_counts_without_a_queue_time(pool: PgPool) {
+    let s = missed_in(pool);
+    sqlx::query(
+        "INSERT INTO review_state (issue_id, identifier, last_review_at) VALUES ($1, 'NEX-1', now())",
+    )
+    .bind(ISSUE_ID)
+    .execute(&s.h.pool)
+    .await
+    .unwrap();
+    assert_no_catch_up(s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_red_pull_request_is_not_caught_up(pool: PgPool) {
+    let s = missed_in(pool);
+    s.github.set_ci(Ci::Failed);
+    assert_no_catch_up(s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_pending_pull_request_is_caught_up_when_it_turns_green(pool: PgPool) {
+    let s = missed_in(pool);
+    s.github.set_ci(Ci::Pending);
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    catch_up_passes(&s, 3).await;
+    assert_no_review(&s).await;
+    assert_linear_untouched(&s);
+
+    s.github.set_ci(Ci::Green);
+    assert!(wait_until(|| review_prompts(&s.h).len() == 1).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn one_pending_pull_request_of_two_is_not_caught_up(pool: PgPool) {
+    let s = missed_in(pool);
+    add_sibling(&s, Ci::Pending, false);
+    assert_no_catch_up(s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_push_between_the_catch_up_check_and_the_trigger_moves_nothing(pool: PgPool) {
+    let s = missed_in(pool);
+    *s.github.push_after_first_check.lock().unwrap() = Some((316, "b".repeat(40)));
+    assert_no_catch_up(s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_outside_author_is_not_caught_up(pool: PgPool) {
+    let s = missed_in(pool);
+    set_author(&s.github, 316, "stranger");
+    assert_no_catch_up(s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_issue_without_an_open_pull_request_is_not_caught_up(pool: PgPool) {
+    let s = missed_in(pool);
+    s.github.prs.lock().unwrap().get_mut(&316).unwrap().open = false;
+    assert_no_catch_up(s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_issue_at_the_send_back_limit_is_not_caught_up(pool: PgPool) {
+    let s = missed_in(pool);
+    seed_send_backs(&s.h, 2).await;
+    assert_no_catch_up(s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn nothing_is_caught_up_while_the_identity_is_not_ready(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    let dir = h.state.join("unready-identity");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("not-ready"), "no key\n").unwrap();
+    let mut launch = h.config.review_launch.clone().unwrap();
+    launch.identity_dir = dir;
+    h.config.review_launch = Some(launch.clone());
+    h.config.review.launch = Some(launch);
+    assert_no_catch_up(missed(h)).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn with_reviews_disabled_nothing_is_caught_up(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.enabled = false;
+    let s = missed(h);
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    settle().await;
+    assert_eq!(s.linear.lists.load(Ordering::SeqCst), 0);
+    assert_no_review(&s).await;
+    assert_linear_untouched(&s);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_catch_up_retries_after_a_linear_and_a_github_error(pool: PgPool) {
+    let s = missed_in(pool);
+    s.linear.fail_lists.store(true, Ordering::SeqCst);
+    s.github.set_ci(Ci::Error);
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    catch_up_passes(&s, 2).await;
+    s.linear.fail_lists.store(false, Ordering::SeqCst);
+    catch_up_passes(&s, 2).await;
+    assert_no_review(&s).await;
+    assert_linear_untouched(&s);
+
+    s.github.set_ci(Ci::Green);
+    assert!(wait_until(|| review_prompts(&s.h).len() == 1).await);
+}
+
+/// NEX-1 in progress with #316 green and ready and #317 as given.
+async fn two_pull_requests(pool: PgPool, ci: Ci, draft: bool) -> Setup {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.repo = Some(REPO.into());
+    let s = setup(h);
+    own_branch(&s.h, &agent_set()).await;
+    add_sibling(&s, ci, draft);
+    seed_state(&s, "In Progress").await;
+    s
+}
+
+async fn assert_waiting(s: &Setup, sink: &conductor::dispatcher::DispatchSink) {
+    sink.submit(pr_checks_done("c1", &s.sha, &[316]));
+    catch_up_passes(s, 3).await;
+    assert!(moves(s).is_empty(), "{:?}", moves(s));
+    assert_eq!(head_action(s, &s.sha).await, None, "nothing claimed");
+}
+
+async fn assert_promoted_once(s: &Setup) {
+    assert!(wait_until(|| !moves(s).is_empty()).await);
+    catch_up_passes(s, 3).await;
+    assert_eq!(moves(s), vec!["In Review"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_issue_is_promoted_once_when_its_last_pull_request_turns_green(pool: PgPool) {
+    let s = two_pull_requests(pool, Ci::Pending, false).await;
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    assert_waiting(&s, &sink).await;
+
+    set_sibling_ci(&s, Ci::Green);
+    assert_promoted_once(&s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_draft_sibling_holds_the_promotion_until_it_is_ready(pool: PgPool) {
+    let s = two_pull_requests(pool, Ci::Green, true).await;
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    assert_waiting(&s, &sink).await;
+    assert!(wait_until(|| agent_prompts(&s.h, "pr_checks_passed").len() == 1).await);
+
+    s.github.prs.lock().unwrap().get_mut(&317).unwrap().draft = false;
+    assert_promoted_once(&s).await;
+    assert_eq!(agent_prompts(&s.h, "pr_checks_passed").len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_unreadable_sibling_holds_the_promotion_and_a_closed_one_does_not(pool: PgPool) {
+    let s = two_pull_requests(pool, Ci::Error, false).await;
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    assert_waiting(&s, &sink).await;
+
+    s.github.prs.lock().unwrap().get_mut(&317).unwrap().open = false;
+    assert_promoted_once(&s).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_sibling_by_an_outside_author_does_not_hold_the_promotion(pool: PgPool) {
+    let s = two_pull_requests(pool, Ci::Pending, false).await;
+    set_author(&s.github, 317, "stranger");
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    assert_promoted_once(&s).await;
+}
+
+async fn queued_events(s: &Setup) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM pending_events")
+        .fetch_one(&s.h.pool)
+        .await
+        .unwrap()
+}
+
+fn polled(pool: PgPool) -> Setup {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.repo = Some(REPO.into());
+    setup(h)
+}
+
+/// Starts a pod that is shutting down, hands it the finished checks and
+/// expects it to do nothing; then lets a new pod take over.
+async fn shutting_down_pod_does_nothing(
+    s: &mut Setup,
+) -> (
+    Arc<conductor::dispatcher::Dispatcher>,
+    conductor::dispatcher::DispatchSink,
+) {
+    s.h.shutting_down.store(true, Ordering::SeqCst);
+    let (_old, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    let recorded = head_action(s, &s.sha).await;
+    let watched = watch_of(&s.h).await;
+    sink.submit(pr_checks_done("c1", &s.sha, &[316]));
+    sink.submit(pr_ready_event("r1", &s.sha));
+    settle().await;
+    assert_linear_untouched(s);
+    assert_eq!(head_action(s, &s.sha).await, recorded);
+    assert_eq!(watch_of(&s.h).await, watched);
+    assert_eq!(queued_events(s).await, 0);
+
+    s.h.shutting_down = Arc::new(AtomicBool::new(false));
+    s.h.start_with_reviews(s.linear.clone(), s.github.clone())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_green_pull_request_is_promoted_by_the_next_pod_not_the_one_shutting_down(pool: PgPool) {
+    let mut s = polled(pool);
+    own_branch(&s.h, &agent_set()).await;
+    seed_state(&s, "In Progress").await;
+    let _new = shutting_down_pod_does_nothing(&mut s).await;
+    assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_red_pull_request_in_review_is_moved_by_the_next_pod(pool: PgPool) {
+    let mut s = polled(pool);
+    own_branch(&s.h, &agent_set()).await;
+    s.github.set_ci(Ci::Failed);
+    seed_state(&s, "In Review").await;
+    store::claim_head(&s.h.pool, REPO, 316, &s.sha, "ignored", chrono::Utc::now())
+        .await
+        .unwrap();
+    let _new = shutting_down_pod_does_nothing(&mut s).await;
+    assert!(wait_until(|| moves(&s) == vec!["In Progress"]).await);
+    assert!(wait_until(|| agent_prompts(&s.h, "pr_checks_failed").len() == 1).await);
+}
+
+async fn watched_issue(pool: PgPool, ci: Ci) -> Setup {
+    let s = polled(pool);
+    s.github.set_ci(ci);
+    set_issue_state(&s.linear, "In Progress");
+    let watch = store::CiWatch {
+        issue_id: ISSUE_ID.into(),
+        identifier: "NEX-1".into(),
+        prs: vec![conductor::review::PrUnderReview {
+            repo: REPO.into(),
+            number: 316,
+            url: format!("https://github.com/{REPO}/pull/316"),
+            head_sha: s.sha.clone(),
+            head_ref: BRANCH.into(),
+        }],
+        created_at: chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0).unwrap(),
+    };
+    store::upsert_watch(&s.h.pool, &watch).await.unwrap();
+    s
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_watched_issue_is_promoted_by_the_next_pod(pool: PgPool) {
+    let mut s = watched_issue(pool, Ci::Green).await;
+    let _new = shutting_down_pod_does_nothing(&mut s).await;
+    assert!(wait_until(|| moves(&s) == vec!["In Review"]).await);
+    assert!(watch_of(&s.h).await.is_none());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_watched_issue_with_red_ci_is_sent_to_todo_by_the_next_pod(pool: PgPool) {
+    let mut s = watched_issue(pool, Ci::Failed).await;
+    let _new = shutting_down_pod_does_nothing(&mut s).await;
+    assert!(wait_until(|| s.linear.moved.lock().unwrap().len() == 1).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_move_being_retried_when_the_pod_shuts_down_is_given_up_without_a_trace(pool: PgPool) {
+    let s = polled(pool);
+    own_branch(&s.h, &agent_set()).await;
+    seed_state(&s, "In Progress").await;
+    s.linear.fail_writes.store(true, Ordering::SeqCst);
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    assert!(wait_until_async(|| async { head_action(&s, &s.sha).await.is_some() }).await);
+
+    s.h.shutting_down.store(true, Ordering::SeqCst);
+    s.linear.fail_writes.store(false, Ordering::SeqCst);
+
+    assert!(wait_until_async(|| async { head_action(&s, &s.sha).await.is_none() }).await);
+    settle().await;
+    assert_linear_untouched(&s);
+    assert_eq!(head_action(&s, &s.sha).await, None);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_unfinished_entry_into_review_is_not_bounced_while_shutting_down(pool: PgPool) {
+    let s = setup(Harness::new(pool).with_fake(50, 0, None, false));
+    s.github.set_ci(Ci::Pending);
+    s.h.shutting_down.store(true, Ordering::SeqCst);
+    let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    sink.submit(entered("In Review", "d1"));
+    settle().await;
+    assert_linear_untouched(&s);
+    assert!(watch_of(&s.h).await.is_none());
 }

@@ -700,6 +700,7 @@ impl Dispatcher {
                 config.repo_root.clone(),
                 config.worktree_root.clone(),
                 Arc::clone(&wake),
+                Arc::clone(&shutting_down),
             ))
         });
         let dispatcher = Arc::new(Dispatcher {

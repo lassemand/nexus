@@ -19,6 +19,8 @@ pub struct ReviewState {
     pub last_trigger: Option<String>,
     pub last_verdict: Option<String>,
     pub last_review_at: Option<DateTime<Utc>>,
+    /// When a review was last queued, by any trigger.
+    pub last_queued_at: Option<DateTime<Utc>>,
     pub limit_notice_sent_at: Option<DateTime<Utc>>,
 }
 
@@ -50,6 +52,7 @@ fn state_from_row(r: &sqlx::postgres::PgRow) -> Result<ReviewState, sqlx::Error>
         last_trigger: r.try_get("last_trigger")?,
         last_verdict: r.try_get("last_verdict")?,
         last_review_at: r.try_get("last_review_at")?,
+        last_queued_at: r.try_get("last_queued_at")?,
         limit_notice_sent_at: r.try_get("limit_notice_sent_at")?,
     })
 }
@@ -206,6 +209,21 @@ pub async fn insert_run(conn: &mut PgConnection, run: &ReviewRun) -> Result<bool
     .fetch_optional(conn)
     .await?
     .is_some())
+}
+
+/// Records when a review was queued, inside the transaction that queues it.
+pub async fn mark_queued(conn: &mut PgConnection, run: &ReviewRun) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO review_state (issue_id, identifier, last_queued_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (issue_id) DO UPDATE SET \
+           identifier = EXCLUDED.identifier, last_queued_at = EXCLUDED.last_queued_at",
+    )
+    .bind(&run.issue_id)
+    .bind(&run.identifier)
+    .bind(run.created_at)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Points a review set's worktree at the commit under review, replacing any
