@@ -24,8 +24,9 @@ const MAX_KEY_LEN: usize = 63;
 /// `None` means drop the event: it is not something this system can act on.
 #[async_trait]
 pub trait GroupResolver: Send + Sync + 'static {
-    /// The group to dispatch into, or `None` to drop the event.
-    async fn resolve(&self, event: &InboundEvent) -> Option<GroupKey>;
+    /// The group to dispatch into, or `None` to drop the event. An error means
+    /// the registry could not be read, so the owner is not known yet.
+    async fn resolve(&self, event: &InboundEvent) -> Result<Option<GroupKey>, sqlx::Error>;
 
     /// Base ref a newly created group's worktree should start from.
     ///
@@ -177,16 +178,10 @@ impl BranchResolver {
 
     /// The group owning `head_ref`, preferring the most recently active when
     /// several have seen it.
-    async fn owner_of(&self, head_ref: &str) -> Option<GroupKey> {
-        let owners = match self.registry.groups_with_branch(head_ref).await {
-            Ok(o) => o,
-            Err(e) => {
-                tracing::error!(error = %e, branch = head_ref, "branch lookup failed");
-                return None;
-            }
-        };
+    async fn owner_of(&self, head_ref: &str) -> Result<Option<GroupKey>, sqlx::Error> {
+        let owners = self.registry.groups_with_branch(head_ref).await?;
 
-        match owners.as_slice() {
+        Ok(match owners.as_slice() {
             [] => None,
             [(key, _)] => Some(key.clone()),
             many => {
@@ -198,19 +193,21 @@ impl BranchResolver {
                 );
                 many.first().map(|(key, _)| key.clone())
             }
-        }
+        })
     }
 }
 
 #[async_trait]
 impl GroupResolver for BranchResolver {
-    async fn resolve(&self, event: &InboundEvent) -> Option<GroupKey> {
+    async fn resolve(&self, event: &InboundEvent) -> Result<Option<GroupKey>, sqlx::Error> {
         let comment = match event {
             // Linear events already carry their own key.
             InboundEvent::LinearIssueTodo { .. }
             | InboundEvent::LinearIssueClosed { .. }
             | InboundEvent::ReviewRequested { .. }
-            | InboundEvent::DependencyReviewRequested { .. } => return Some(group_key_for(event)),
+            | InboundEvent::DependencyReviewRequested { .. } => {
+                return Ok(Some(group_key_for(event)))
+            }
             InboundEvent::LinearIssueStateChanged { .. }
             | InboundEvent::ReviewCommand { .. }
             | InboundEvent::DependencyReviewLabelled { .. }
@@ -224,7 +221,7 @@ impl GroupResolver for BranchResolver {
             | InboundEvent::PrChecksFailed { .. }
             | InboundEvent::PrChecksPassed { .. }
             | InboundEvent::ReviewFeedback { .. }
-            | InboundEvent::ResumeLost { .. } => return None,
+            | InboundEvent::ResumeLost { .. } => return Ok(None),
             InboundEvent::GithubPrComment { comment, .. } => comment,
         };
 
@@ -239,7 +236,7 @@ impl GroupResolver for BranchResolver {
                 group = %fallback.slug(),
                 "routing to a per-pull-request group"
             );
-            return Some(fallback);
+            return Ok(Some(fallback));
         };
 
         // A fork's branch is not ours to push to, so there is nothing useful a
@@ -253,11 +250,11 @@ impl GroupResolver for BranchResolver {
                     base_repo = %base,
                     "pull request is from a fork; dropping the comment"
                 );
-                return None;
+                return Ok(None);
             }
         }
 
-        match self.owner_of(&refs.head_ref).await {
+        Ok(match self.owner_of(&refs.head_ref).await? {
             Some(owner) => {
                 tracing::info!(
                     repo = %comment.repo,
@@ -278,7 +275,7 @@ impl GroupResolver for BranchResolver {
                 );
                 Some(fallback)
             }
-        }
+        })
     }
 
     async fn worktree_ref(&self, event: &InboundEvent) -> Option<String> {
@@ -414,7 +411,8 @@ mod tests {
         let resolver = BranchResolver::new(registry, Some(github(&server)));
         let key = resolver
             .resolve(&review_comment("o/r", 5, "feature/x", "o/r"))
-            .await;
+            .await
+            .expect("resolve");
 
         assert_eq!(key, Some(owner));
         assert!(
@@ -445,7 +443,10 @@ mod tests {
         let resolver = BranchResolver::new(registry, Some(github(&server)));
 
         assert_eq!(
-            resolver.resolve(&issue_comment("o/r", 9)).await,
+            resolver
+                .resolve(&issue_comment("o/r", 9))
+                .await
+                .expect("resolve"),
             Some(owner.clone())
         );
         assert_eq!(
@@ -455,7 +456,10 @@ mod tests {
 
         // A pull request's head ref does not change, so a second comment is free.
         assert_eq!(
-            resolver.resolve(&issue_comment("o/r", 9)).await,
+            resolver
+                .resolve(&issue_comment("o/r", 9))
+                .await
+                .expect("resolve"),
             Some(owner)
         );
         assert_eq!(
@@ -479,7 +483,8 @@ mod tests {
         let resolver = BranchResolver::new(registry, Some(github(&server)));
         let key = resolver
             .resolve(&review_comment("o/r", 5, "feature/shared", "o/r"))
-            .await;
+            .await
+            .expect("resolve");
 
         assert_eq!(key, Some(newer));
     }
@@ -492,7 +497,8 @@ mod tests {
 
         let key = resolver
             .resolve(&review_comment("o/r", 11, "somebodys-branch", "o/r"))
-            .await;
+            .await
+            .expect("resolve");
 
         assert_eq!(key, Some(fallback_key("o/r", 11)));
         // And that group should start on the pull request's branch.
@@ -512,7 +518,8 @@ mod tests {
 
         let key = resolver
             .resolve(&review_comment("o/r", 5, "feature/x", "someone-else/r"))
-            .await;
+            .await
+            .expect("resolve");
 
         assert_eq!(key, None, "a fork's branch cannot be pushed to");
     }
@@ -530,7 +537,10 @@ mod tests {
             let resolver = BranchResolver::new(registry, Some(github(&server)));
 
             assert_eq!(
-                resolver.resolve(&issue_comment("o/r", 3)).await,
+                resolver
+                    .resolve(&issue_comment("o/r", 3))
+                    .await
+                    .expect("resolve"),
                 Some(fallback_key("o/r", 3)),
                 "status {status} should fall back, not drop the comment"
             );
@@ -564,7 +574,10 @@ mod tests {
         );
 
         assert_eq!(
-            resolver.resolve(&issue_comment("o/r", 3)).await,
+            resolver
+                .resolve(&issue_comment("o/r", 3))
+                .await
+                .expect("resolve"),
             Some(fallback_key("o/r", 3))
         );
     }
@@ -576,7 +589,10 @@ mod tests {
         let resolver = BranchResolver::new(registry, None);
 
         assert_eq!(
-            resolver.resolve(&issue_comment("o/r", 7)).await,
+            resolver
+                .resolve(&issue_comment("o/r", 7))
+                .await
+                .expect("resolve"),
             Some(fallback_key("o/r", 7))
         );
         assert!(
@@ -597,7 +613,7 @@ mod tests {
 
         let event = crate::registry::tests_support::linear_event("NEX-42", &["conductor-core"]);
         assert_eq!(
-            resolver.resolve(&event).await,
+            resolver.resolve(&event).await.expect("resolve"),
             Some(GroupKey::Named("conductor-core".into()))
         );
         assert!(server

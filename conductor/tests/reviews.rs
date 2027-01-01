@@ -711,11 +711,13 @@ async fn a_review_comment_router_path_and_the_bot_filter(pool: PgPool) {
     let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
     let router = conductor::http::router(conductor::http::AppState {
         sink: Arc::new(sink),
-        github_webhook_secret: None,
-        watched_github_users: vec!["lassemand".into(), "annette-review[bot]".into()],
         shutting_down: Arc::clone(&s.h.shutting_down),
-        review_bot_login: Some("annette-review[bot]".into()),
-        review_label: "review".into(),
+        intake: conductor::intake::Intake {
+            github_webhook_secret: None,
+            watched_github_users: vec!["lassemand".into(), "annette-review[bot]".into()],
+            review_bot_login: Some("annette-review[bot]".into()),
+            review_label: "review".into(),
+        },
     });
     let post = |login: &str, body: &str, delivery: &str| {
         let payload = serde_json::json!({
@@ -773,11 +775,13 @@ async fn adding_the_review_label_queues_a_manual_review_and_removes_the_label(po
     let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
     let router = conductor::http::router(conductor::http::AppState {
         sink: Arc::new(sink),
-        github_webhook_secret: None,
-        watched_github_users: vec!["lassemand".into()],
         shutting_down: Arc::clone(&s.h.shutting_down),
-        review_bot_login: Some("annette-review[bot]".into()),
-        review_label: "review".into(),
+        intake: conductor::intake::Intake {
+            github_webhook_secret: None,
+            watched_github_users: vec!["lassemand".into()],
+            review_bot_login: Some("annette-review[bot]".into()),
+            review_label: "review".into(),
+        },
     });
     let post = |sender: &str, delivery: &str| {
         let payload = serde_json::json!({
@@ -847,11 +851,13 @@ async fn a_second_label_while_a_review_runs_starts_nothing_but_is_removed(pool: 
     let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
     let router = conductor::http::router(conductor::http::AppState {
         sink: Arc::new(sink),
-        github_webhook_secret: None,
-        watched_github_users: vec!["lassemand".into()],
         shutting_down: Arc::clone(&s.h.shutting_down),
-        review_bot_login: Some("annette-review[bot]".into()),
-        review_label: "review".into(),
+        intake: conductor::intake::Intake {
+            github_webhook_secret: None,
+            watched_github_users: vec!["lassemand".into()],
+            review_bot_login: Some("annette-review[bot]".into()),
+            review_label: "review".into(),
+        },
     });
     let post = |delivery: &str| {
         let payload = serde_json::json!({
@@ -4198,11 +4204,13 @@ async fn a_labelled_webhook_from_the_bot_starts_a_dependency_review(pool: PgPool
     let (_d, sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
     let router = conductor::http::router(conductor::http::AppState {
         sink: Arc::new(sink),
-        github_webhook_secret: None,
-        watched_github_users: vec!["lassemand".into()],
         shutting_down: Arc::clone(&s.h.shutting_down),
-        review_bot_login: Some("annette-review[bot]".into()),
-        review_label: "review".into(),
+        intake: conductor::intake::Intake {
+            github_webhook_secret: None,
+            watched_github_users: vec!["lassemand".into()],
+            review_bot_login: Some("annette-review[bot]".into()),
+            review_label: "review".into(),
+        },
     });
     let payload = serde_json::json!({
         "action": "labeled",

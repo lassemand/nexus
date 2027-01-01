@@ -612,6 +612,7 @@ dependencies = [
  "hmac 0.13.0",
  "metrics",
  "nix",
+ "rdkafka",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

@@ -9,11 +9,13 @@ use conductor::{
     architect::{
         cli::ArchitectCommand, session::SwitchSession, Architect, ArchitectArgs, ArchitectConfig,
     },
+    consumer::{ConsumerArgs, WebhookConsumer},
     dispatcher::{DispatchArgs, DispatchConfig, Dispatcher},
     github::watched_users_from_env,
     github_api::{GithubRest, GithubToken},
     hooks,
     http::{serve_with_shutdown, AppState, DEFAULT_BIND},
+    intake::Intake,
     linear_api::{IssueSetSource, LinearGraphql, LinearIdentity, LinearReviewApi, LinearWriter},
     registry::{Registry, SystemClock},
     resolve::BranchResolver,
@@ -25,6 +27,7 @@ use conductor::{
     },
     sessions::{self, SessionsArgs},
     tmux::{SessionRuntime, TmuxRuntime},
+    wait_for_termination, EventAcceptor,
 };
 
 #[derive(Parser)]
@@ -55,6 +58,9 @@ enum Command {
 
         #[command(flatten)]
         main_ci: MainCiArgs,
+
+        #[command(flatten)]
+        consumer: ConsumerArgs,
     },
 
     /// Inspect and control the sessions `serve` is running.
@@ -86,6 +92,9 @@ enum Command {
 /// The level `serve` logs at without `RUST_LOG`; `telemetry::trace::init`
 /// applies the same default.
 const DEFAULT_LOG_FILTER: &str = "info";
+
+/// How long the webhook consumer may take to finish once every turn is over.
+const CONSUMER_STOP: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The operator commands' filter: `RUST_LOG`, else `warn`, so their own output
 /// on stdout stays readable.
@@ -186,6 +195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dispatch,
             architect,
             main_ci,
+            consumer,
         } => {
             // Own port: 8788 receives external webhooks, so /metrics must not live there.
             // Metrics must not take conductor down: a port that cannot bind is only logged.
@@ -383,13 +393,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::spawn(architect.run());
             }
 
-            let state = AppState {
-                sink: Arc::new(sink),
+            let intake = Intake {
                 github_webhook_secret,
                 watched_github_users: watched_users_from_env(),
-                shutting_down,
                 review_bot_login,
                 review_label,
+            };
+            let state = AppState {
+                sink: Arc::new(sink),
+                intake: intake.clone(),
+                shutting_down: Arc::clone(&shutting_down),
+            };
+
+            let consuming = if consumer.kafka_brokers.trim().is_empty() {
+                tracing::info!("KAFKA_BROKERS not set; webhooks are only accepted over HTTP");
+                None
+            } else {
+                let consumer = WebhookConsumer::new(
+                    &consumer.kafka_brokers,
+                    consumer.webhook_topic,
+                    intake,
+                    Arc::clone(&dispatcher) as Arc<dyn EventAcceptor>,
+                    Arc::clone(&shutting_down),
+                )?;
+                Some(tokio::spawn(consumer.run()))
             };
 
             let stopping = Arc::clone(&dispatcher);
@@ -401,6 +428,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .await?;
 
+            if let Some(consuming) = consuming {
+                if tokio::time::timeout(CONSUMER_STOP, consuming)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        "review events are still running; their webhooks are left to the next process"
+                    );
+                }
+            }
             Ok(())
         }
     }
@@ -638,28 +675,5 @@ async fn run_hook() {
     let url = format!("http://127.0.0.1:{}/hook", hooks::hook_port());
     if let Err(e) = hooks::forward(&url, body).await {
         tracing::warn!(error = %e, %url, "cannot deliver hook to conductor");
-    }
-}
-
-/// Resolves on SIGTERM (how Kubernetes asks a pod to stop) or Ctrl-C.
-async fn wait_for_termination() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = match signal(SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(error = %e, "cannot listen for SIGTERM");
-                return std::future::pending().await;
-            }
-        };
-        tokio::select! {
-            _ = term.recv() => tracing::info!("SIGTERM received"),
-            _ = tokio::signal::ctrl_c() => tracing::info!("interrupt received"),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
     }
 }

@@ -1,8 +1,9 @@
 //! Webhook receiver for Linear and GitHub events.
 //!
 //! `conductor` runs as an ordinary long-running service on the cluster. It
-//! accepts webhooks over HTTP, reduces them to [`InboundEvent`]s, and hands those
-//! to an [`EventSink`]. Unlike the `mcp` crate it replaces, it is not a child of
+//! reads webhooks from Kafka ([`consumer`]), where [`relay`] wrote them, or
+//! accepts them over HTTP ([`http`]), reduces them to [`InboundEvent`]s, and
+//! hands those to the dispatcher. Unlike the `mcp` crate it replaces, it is not a child of
 //! any Claude Code session, so its lifetime is independent of any consumer and it
 //! can eventually serve several sessions at once.
 //!
@@ -14,18 +15,21 @@ pub mod agents;
 pub mod architect;
 pub mod cache_sweep;
 pub mod closing;
+pub mod consumer;
 pub mod credential;
 pub mod dispatcher;
 pub mod github;
 pub mod github_api;
 pub mod hooks;
 pub mod http;
+pub mod intake;
 pub mod linear;
 pub mod linear_api;
 pub mod linear_oauth;
 pub mod pr_sets;
 pub mod recovery;
 pub mod registry;
+pub mod relay;
 pub mod resolve;
 pub mod review;
 pub mod sessions;
@@ -42,8 +46,8 @@ use review::ReviewRequest;
 
 /// A webhook that was accepted and parsed, ready to be acted on.
 ///
-/// `delivery_id` carries the provider's delivery header so a future sink can
-/// deduplicate retried deliveries. It is `None` when the header was absent,
+/// `delivery_id` carries the provider's delivery header, by which redelivered
+/// webhooks are deduplicated. It is `None` when the header was absent,
 /// which is not treated as an error.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum InboundEvent {
@@ -199,6 +203,44 @@ pub enum InboundEvent {
     },
 }
 
+/// What became of an event handed to an [`EventAcceptor`], worst last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Accepted {
+    /// The work is done or safely queued, or there is nothing to do.
+    Done,
+    /// The database could not be read or written; the event must be handed
+    /// over again.
+    Retry,
+    /// Conductor began shutting down before the work was done; it is the next
+    /// process's.
+    Deferred,
+}
+
+impl Accepted {
+    /// What a failed write of an event's own data means. Data the database
+    /// refuses (SQLSTATE class 22, such as a NUL character in JSON) is refused
+    /// every time, so handing the event over again would only hold up the ones
+    /// behind it.
+    fn after_write_error(error: &sqlx::Error) -> Self {
+        let refused = error
+            .as_database_error()
+            .and_then(|e| e.code())
+            .is_some_and(|code| code.starts_with("22"));
+        if refused {
+            tracing::error!(%error, "the database refuses this event's data; the event is dropped");
+            return Accepted::Done;
+        }
+        Accepted::Retry
+    }
+}
+
+/// Accepts events one at a time and says when each is safe to forget.
+#[async_trait::async_trait]
+pub trait EventAcceptor: Send + Sync + 'static {
+    /// Handles `event` and reports whether it may be forgotten.
+    async fn accept(&self, event: InboundEvent) -> Accepted;
+}
+
 /// Destination for accepted events.
 ///
 /// Implementations must not block: the HTTP handler hands events over on a
@@ -214,6 +256,26 @@ pub trait EventSink: Send + Sync + 'static {
 /// Placeholder until dispatch exists, and useful on its own for confirming that
 /// webhooks arrive and that the transition filter behaves as expected.
 pub struct LogSink;
+
+impl InboundEvent {
+    /// Whether the review orchestration handles this event. Such an event can
+    /// take minutes and is independent of the others, so it never runs in
+    /// line with the dispatcher's, which are handled in order.
+    pub fn is_for_reviews(&self) -> bool {
+        matches!(
+            self,
+            InboundEvent::LinearIssueStateChanged { .. }
+                | InboundEvent::ReviewCommand { .. }
+                | InboundEvent::GithubChecksCompleted { .. }
+                | InboundEvent::GithubMainChecksCompleted { .. }
+                | InboundEvent::GithubPrPushed { .. }
+                | InboundEvent::GithubPrReady { .. }
+                | InboundEvent::DependabotPrClosed { .. }
+                | InboundEvent::WorkflowRunCompleted { .. }
+                | InboundEvent::DependencyReviewLabelled { .. }
+        )
+    }
+}
 
 impl EventSink for LogSink {
     fn submit(&self, event: InboundEvent) {
@@ -350,5 +412,28 @@ impl EventSink for LogSink {
                 tracing::info!(issue = ?issue, attempt, "lost turn queued to resume");
             }
         }
+    }
+}
+
+/// Resolves on SIGTERM (how Kubernetes asks a pod to stop) or Ctrl-C.
+pub async fn wait_for_termination() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot listen for SIGTERM");
+                return std::future::pending().await;
+            }
+        };
+        tokio::select! {
+            _ = term.recv() => tracing::info!("SIGTERM received"),
+            _ = tokio::signal::ctrl_c() => tracing::info!("interrupt received"),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }

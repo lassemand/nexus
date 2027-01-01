@@ -70,7 +70,7 @@ use crate::architect::{is_dependabot, Noted};
 use crate::linear_api::LinearApiError;
 use crate::registry::{issue_group_key, GroupKey};
 use crate::resolve::owning_set;
-use crate::InboundEvent;
+use crate::{Accepted, InboundEvent};
 
 /// Linear state a send-back or a hand move leaves an issue in.
 pub const TODO_STATE: &str = "Todo";
@@ -142,7 +142,9 @@ pub enum PrChecksOutcome {
     Waiting,
     /// The pod is shutting down; the next one acts.
     ShuttingDown,
-    /// Nothing to do yet: checks unfinished, or the database could not be read.
+    /// The database could not be read or written; the poll tries again.
+    DatabaseError,
+    /// Nothing to do yet: checks unfinished.
     Idle,
 }
 
@@ -161,10 +163,20 @@ impl PrChecksOutcome {
             PrChecksOutcome::Ignored => "ignored",
             PrChecksOutcome::LinearError => "linear_error",
             PrChecksOutcome::ArchitectQueued => "architect_queued",
-            PrChecksOutcome::Waiting | PrChecksOutcome::ShuttingDown | PrChecksOutcome::Idle => {
-                return None
-            }
+            PrChecksOutcome::Waiting
+            | PrChecksOutcome::ShuttingDown
+            | PrChecksOutcome::DatabaseError
+            | PrChecksOutcome::Idle => return None,
         })
+    }
+
+    /// Whether the webhook that led here may be forgotten.
+    pub(super) fn accepted(self) -> Accepted {
+        match self {
+            PrChecksOutcome::DatabaseError => Accepted::Retry,
+            PrChecksOutcome::ShuttingDown => Accepted::Deferred,
+            _ => Accepted::Done,
+        }
     }
 }
 
@@ -201,18 +213,13 @@ fn may_wake(action: &str) -> bool {
 
 impl Reviews {
     /// A pull request left draft: a new chance to promote its head.
-    pub(super) async fn on_pr_ready(
-        &self,
-        repo: &str,
-        pr_number: u64,
-        head_sha: &str,
-        delivery_id: Option<String>,
-    ) {
-        if self.stopping() || !self.first_delivery(delivery_id.as_deref()).await {
-            return;
+    pub(super) async fn on_pr_ready(&self, repo: &str, pr_number: u64, head_sha: &str) -> Accepted {
+        if self.stopping() {
+            return Accepted::Deferred;
         }
         let outcome = self.check_pr(repo, pr_number, Some(head_sha), true).await;
         tracing::info!(%repo, pr = pr_number, ?outcome, "pull request ready for review handled");
+        outcome.accepted()
     }
 
     /// Looks at one pull request's checks and acts. `head_hint` is the head
@@ -305,6 +312,7 @@ impl Reviews {
                     | PrChecksOutcome::Duplicate
                     | PrChecksOutcome::Waiting
                     | PrChecksOutcome::ShuttingDown
+                    | PrChecksOutcome::DatabaseError
             ) {
                 tracing::info!(repo = %pr.repo, pr = pr.number, ?outcome, "pull request checks handled by the poll");
             }
@@ -340,7 +348,7 @@ impl Reviews {
             Ok(p) => p,
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the recorded pull request actions");
-                return PrChecksOutcome::Idle;
+                return PrChecksOutcome::DatabaseError;
             }
         };
         let may_promote_again = prior.as_deref().is_some_and(|a| {
@@ -388,7 +396,7 @@ impl Reviews {
             }
             Err(OwnerMiss::Recent) => return PrChecksOutcome::NoOwner,
             Err(OwnerMiss::Linear) => return PrChecksOutcome::LinearError,
-            Err(OwnerMiss::Database) => return PrChecksOutcome::Idle,
+            Err(OwnerMiss::Database) => return PrChecksOutcome::DatabaseError,
         };
         if let Err(e) = store::clear_unowned(pool, &pr.repo, pr.number).await {
             tracing::error!(error = %e, "cannot clear the unowned pull request");
@@ -403,7 +411,9 @@ impl Reviews {
         if closed_state(&issue.state_name) || (in_review && !wakes_in_review) {
             match prior.as_deref() {
                 None => {
-                    self.record_head(pr, "ignored").await;
+                    if self.record_head(pr, "ignored").await.is_err() {
+                        return PrChecksOutcome::DatabaseError;
+                    }
                 }
                 Some("woken_passed" | "woken_failed") => {
                     let _ = store::retarget_head(
@@ -425,7 +435,7 @@ impl Reviews {
             Ok(None) => {}
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the CI watch");
-                return PrChecksOutcome::Idle;
+                return PrChecksOutcome::DatabaseError;
             }
         }
         match checks {
@@ -454,7 +464,7 @@ impl Reviews {
                         store::release_head(pool, &pr.repo, pr.number, &pr.head_sha).await
                     {
                         tracing::error!(error = %e, "cannot forget the ignored head; the next poll tries again");
-                        return PrChecksOutcome::Idle;
+                        return PrChecksOutcome::DatabaseError;
                     }
                 }
                 let moved = self
@@ -464,7 +474,7 @@ impl Reviews {
                     .await;
                 if matches!(moved, Err(LinearApiError::ShuttingDown)) {
                     if left_alone {
-                        self.record_head(pr, "ignored").await;
+                        let _ = self.record_head(pr, "ignored").await;
                     }
                     return PrChecksOutcome::ShuttingDown;
                 }
@@ -665,8 +675,9 @@ impl Reviews {
         }
     }
 
-    async fn record_head(&self, pr: &PullRequest, action: &str) -> bool {
-        match store::claim_head(
+    /// Claims the head for `action`; `false` when it has a recorded action.
+    async fn record_head(&self, pr: &PullRequest, action: &str) -> Result<bool, sqlx::Error> {
+        store::claim_head(
             self.registry.pool(),
             &pr.repo,
             pr.number,
@@ -675,13 +686,7 @@ impl Reviews {
             Utc::now(),
         )
         .await
-        {
-            Ok(claimed) => claimed,
-            Err(e) => {
-                tracing::error!(error = %e, "cannot record the pull request action");
-                false
-            }
-        }
+        .inspect_err(|e| tracing::error!(error = %e, "cannot record the pull request action"))
     }
 
     /// Records `outcome` as the head's action and queues the event for `set`
@@ -724,7 +729,7 @@ impl Reviews {
             Ok(false) => PrChecksOutcome::Duplicate,
             Err(e) => {
                 tracing::error!(error = %e, "cannot queue the checks result");
-                PrChecksOutcome::Idle
+                PrChecksOutcome::DatabaseError
             }
         }
     }
@@ -740,7 +745,9 @@ impl Reviews {
         if !self.promotable(issue, &pr.head_sha, runs).await {
             match prior.as_deref() {
                 None => {
-                    self.record_head(pr, "not_promotable").await;
+                    if self.record_head(pr, "not_promotable").await.is_err() {
+                        return PrChecksOutcome::DatabaseError;
+                    }
                 }
                 Some("woken_passed" | "woken_failed") => {
                     let _ = store::retarget_head(
@@ -773,20 +780,23 @@ impl Reviews {
             return PrChecksOutcome::ShuttingDown;
         }
         let claimed = match &prior {
-            Some(_) => store::retarget_head(
-                pool,
-                &pr.repo,
-                pr.number,
-                &pr.head_sha,
-                "promoted",
-                Utc::now(),
-            )
-            .await
-            .unwrap_or(false),
+            Some(_) => {
+                store::retarget_head(
+                    pool,
+                    &pr.repo,
+                    pr.number,
+                    &pr.head_sha,
+                    "promoted",
+                    Utc::now(),
+                )
+                .await
+            }
             None => self.record_head(pr, "promoted").await,
         };
-        if !claimed {
-            return PrChecksOutcome::Duplicate;
+        match claimed {
+            Ok(true) => {}
+            Ok(false) => return PrChecksOutcome::Duplicate,
+            Err(_) => return PrChecksOutcome::DatabaseError,
         }
         let state = self.config.state.clone();
         let moved = self

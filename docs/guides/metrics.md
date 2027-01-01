@@ -514,6 +514,20 @@ rule reads the share above that bucket). Dashboard "Order announcements" (`docs/
 
 Alerts `ConductorClaudeCredentialExpiring` (under 7 days, 1 h), `ConductorClaudeCredentialExpired` and `ConductorClaudeCredentialExpiryUnknown`; rotation steps in the conductor chart README. Dashboard "Conductor": stat "Claude credential: days left".
 
+## conductor webhook relay
+
+The relay (`conductor-relay`, its own process and `/metrics` on `CONDUCTOR_RELAY_METRICS_PORT`, 9464) writes webhooks to the topic `conductor.webhooks`; conductor reads them when `KAFKA_BROKERS` is set (NEX-405).
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `conductor_relay_received_total` | `source` = `linear`, `github` | Requests the relay received. |
+| `conductor_relay_produce_failures_total` | none | Webhooks the broker did not acknowledge within 30 s, answered 503: only Hookdeck's retry brings them back. |
+| `conductor_relay_rejected_total` | `reason` = `too_large` | Bodies over 2 MiB, answered 413. |
+| `conductor_webhook_consumed_total` | `source` = `linear`, `github`, `unknown`; `outcome` | What conductor did with the messages it read. Per message: `done` (all its events handled), `ignored` (nothing in it concerns conductor), `bad_signature` / `bad_payload` (skipped). Per event: `retry` (the database failed, tried again with backoff; every attempt counts), `deferred` (left uncommitted at a shutdown for the next process). |
+| `conductor_webhooks_total` | `source`, `outcome` | As before, counted where a webhook is verified and parsed, whether it came over HTTP or from Kafka. |
+
+How far conductor is behind is `kafka_consumergroup_lag{consumergroup="conductor"}`. It also counts messages that were read but not committed: a running review event holds back its own offset and every later one.
+
 ## conductor pull request CI results
 
 | Metric | Labels | Meaning |

@@ -65,7 +65,7 @@ use crate::github_api::GithubApiError;
 use crate::linear_api::LinearApiError;
 use crate::registry::{issue_group_key, GroupKey};
 use crate::resolve::owning_set;
-use crate::InboundEvent;
+use crate::{Accepted, InboundEvent};
 
 /// File of the workflow that is watched, `CI`.
 pub const WORKFLOW_FILE: &str = "ci.yml";
@@ -436,8 +436,9 @@ fn still_red_comment(run: &WorkflowRun, new: &[FailedRun], confirmed: Confirmed)
 
 impl Reviews {
     /// A check suite finished on `main`: looks at once instead of at the next
-    /// poll. Deliveries are not deduplicated; the recorded attempts are.
-    pub(super) async fn on_main_checks(&self, repo: &str) {
+    /// poll. Deliveries are not deduplicated; the recorded attempts are. A pass
+    /// that failed is left to the poll, which waits longer after each failure.
+    pub(super) async fn on_main_checks(&self, repo: &str) -> Accepted {
         if self
             .config
             .repo
@@ -445,7 +446,11 @@ impl Reviews {
             .is_some_and(|ours| ours.eq_ignore_ascii_case(repo))
         {
             self.poll_main_ci().await;
+            if self.stopping() {
+                return Accepted::Deferred;
+            }
         }
+        Accepted::Done
     }
 
     /// One pass over the `CI` runs on `main`, unless the last one failed a

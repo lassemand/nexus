@@ -15,6 +15,7 @@ use chrono::Utc;
 use super::store::{self, CiWatch};
 use super::{InFlight, PrUnderReview, ReviewIssue, Reviews, TriggerOutcome};
 use crate::linear_api::{LinearApiError, TODO_STATE};
+use crate::Accepted;
 
 /// Linear state an issue with unfinished checks is moved to.
 pub const IN_PROGRESS_STATE: &str = "In Progress";
@@ -315,6 +316,7 @@ impl Reviews {
         };
         if let Err(e) = store::upsert_watch(pool, &watch).await {
             tracing::error!(issue = %issue.identifier, error = %e, "cannot record the CI watch");
+            return TriggerOutcome::DatabaseError;
         }
         self.publish_watch_gauge().await;
         let moved = self
@@ -413,34 +415,37 @@ impl Reviews {
         repo: &str,
         head_sha: &str,
         pr_numbers: &[u64],
-        delivery_id: Option<String>,
-    ) {
-        if self.stopping() || !self.first_delivery(delivery_id.as_deref()).await {
-            return;
+    ) -> Accepted {
+        if self.stopping() {
+            return Accepted::Deferred;
         }
-        self.reevaluate_watches(repo, head_sha).await;
+        let mut accepted = self.reevaluate_watches(repo, head_sha).await;
         for number in pr_numbers {
-            self.check_pr(repo, *number, Some(head_sha), false).await;
+            let outcome = self.check_pr(repo, *number, Some(head_sha), false).await;
+            accepted = accepted.max(outcome.accepted());
         }
+        accepted
     }
 
-    async fn reevaluate_watches(&self, repo: &str, head_sha: &str) {
+    async fn reevaluate_watches(&self, repo: &str, head_sha: &str) -> Accepted {
         let watches = match store::watches(self.registry.pool()).await {
             Ok(w) => w,
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the CI watches");
-                return;
+                return Accepted::Retry;
             }
         };
+        let mut accepted = Accepted::Done;
         for watch in watches {
             let affected = watch.prs.iter().any(|p| {
                 p.repo.eq_ignore_ascii_case(repo)
                     && (p.head_sha.is_empty() || p.head_sha.eq_ignore_ascii_case(head_sha))
             });
             if affected {
-                self.evaluate_watch(&watch.issue_id).await;
+                accepted = accepted.max(self.evaluate_watch(&watch.issue_id).await);
             }
         }
+        accepted
     }
 
     /// A push: the watch moves to the new head and its wait starts over.
@@ -449,17 +454,13 @@ impl Reviews {
         repo: &str,
         pr_number: u64,
         head_sha: &str,
-        delivery_id: Option<String>,
-    ) {
-        if !self.first_delivery(delivery_id.as_deref()).await {
-            return;
-        }
+    ) -> Accepted {
         let pool = self.registry.pool();
         let watches = match store::watches(pool).await {
             Ok(w) => w,
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the CI watches");
-                return;
+                return Accepted::Retry;
             }
         };
         for mut watch in watches {
@@ -477,9 +478,11 @@ impl Reviews {
                         .await
                 {
                     tracing::error!(error = %e, "cannot update the CI watch");
+                    return Accepted::Retry;
                 }
             }
         }
+        Accepted::Done
     }
 
     /// Checks every watched issue every `CONDUCTOR_CI_POLL_INTERVAL`, in case
@@ -516,38 +519,38 @@ impl Reviews {
     /// Acts on one watched issue: promotes it on green, sends it to Todo on a
     /// failure, gives up after the maximum wait, and leaves it alone when it
     /// was moved by hand. Does nothing once the pod shuts down.
-    pub async fn evaluate_watch(&self, issue_id: &str) {
+    pub async fn evaluate_watch(&self, issue_id: &str) -> Accepted {
         let Some(_claim) = InFlight::claim(&self.watching, issue_id) else {
-            return;
+            return Accepted::Done;
         };
         let pool = self.registry.pool();
         let watch = match store::watch(pool, issue_id).await {
             Ok(Some(w)) => w,
-            Ok(None) => return,
+            Ok(None) => return Accepted::Done,
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the CI watch");
-                return;
+                return Accepted::Retry;
             }
         };
         let issue = match self.linear.issue(issue_id).await {
             Ok(Some(i)) => i,
-            Ok(None) if self.stopping() => return,
+            Ok(None) if self.stopping() => return Accepted::Deferred,
             Ok(None) => {
                 self.drop_watch(issue_id, "the issue no longer exists")
                     .await;
-                return;
+                return Accepted::Done;
             }
             Err(e) => {
                 tracing::warn!(issue = %watch.identifier, error = %e, "cannot read the issue; will retry");
-                return;
+                return Accepted::Done;
             }
         };
         if self.stopping() {
-            return;
+            return Accepted::Deferred;
         }
         if closed_state(&issue.state_name) {
             self.drop_watch(issue_id, "the issue was closed").await;
-            return;
+            return Accepted::Done;
         }
         if !issue.state_name.eq_ignore_ascii_case(IN_PROGRESS_STATE) {
             let waited = (Utc::now() - watch.created_at).to_std().unwrap_or_default();
@@ -557,7 +560,7 @@ impl Reviews {
             } else {
                 tracing::info!(issue = %watch.identifier, state = %issue.state_name, "watched issue is not in progress; left alone");
             }
-            return;
+            return Accepted::Done;
         }
         let refs: Vec<(String, u64)> = watch
             .prs
@@ -567,11 +570,11 @@ impl Reviews {
         let (gate, prs) = match self.read_prs(&refs).await {
             Ok(prs) if prs.is_empty() => {
                 if self.stopping() {
-                    return;
+                    return Accepted::Deferred;
                 }
                 self.drop_watch(issue_id, "its pull requests are closed")
                     .await;
-                return;
+                return Accepted::Done;
             }
             Ok(prs) => (self.check_prs(&prs).await, prs),
             Err(reason) => {
@@ -586,13 +589,16 @@ impl Reviews {
             }
         };
         if self.stopping() {
-            return;
+            return Accepted::Deferred;
         }
         match gate {
-            Gate::Green => self.promote(&issue, &watch).await,
+            Gate::Green => return self.promote(&issue, &watch).await,
             Gate::Failed(failed) => {
                 count_gate("failed");
-                let _ = self.send_to_todo(&issue, &failed).await;
+                if let Err(LinearApiError::ShuttingDown) = self.send_to_todo(&issue, &failed).await
+                {
+                    return Accepted::Deferred;
+                }
             }
             Gate::Pending {
                 unfinished,
@@ -607,7 +613,7 @@ impl Reviews {
                     self.drop_watch(issue_id, "the wait for CI timed out").await;
                     self.post_or_log(issue_id, &timeout_comment(&unfinished, waited))
                         .await;
-                    return;
+                    return Accepted::Done;
                 }
                 if prs != watch.prs && !errored {
                     if let Err(e) = store::update_watch_prs(pool, issue_id, &prs, None).await {
@@ -616,6 +622,7 @@ impl Reviews {
                 }
             }
         }
+        Accepted::Done
     }
 
     /// Moves a watched issue into review; the move's webhook runs the gate again.
@@ -623,10 +630,10 @@ impl Reviews {
     /// Holds the lock of the pull request checks: between the end of the watch
     /// and the move they would find the issue unwatched and not in review, and
     /// move it a second time.
-    async fn promote(&self, issue: &ReviewIssue, watch: &CiWatch) {
+    async fn promote(&self, issue: &ReviewIssue, watch: &CiWatch) -> Accepted {
         let _guard = self.pr_checks_lock.lock().await;
         if self.stopping() {
-            return;
+            return Accepted::Deferred;
         }
         let pool = self.registry.pool();
         let _ = store::delete_watch(pool, &issue.id).await;
@@ -634,19 +641,23 @@ impl Reviews {
         let moved: Result<(), LinearApiError> = self
             .write_linear("promote to review", || self.move_for_ci(issue, &state))
             .await;
+        let mut accepted = Accepted::Done;
         match moved {
             Ok(()) => {
                 count_gate("promoted");
                 tracing::info!(issue = %issue.identifier, "CI green; issue moved to review");
             }
             Err(e) => {
-                if !matches!(e, LinearApiError::ShuttingDown) {
+                if matches!(e, LinearApiError::ShuttingDown) {
+                    accepted = Accepted::Deferred;
+                } else {
                     tracing::error!(issue = %issue.identifier, error = %e, "cannot move the issue to review; keeps watching");
                 }
                 let _ = store::upsert_watch(pool, watch).await;
             }
         }
         self.publish_watch_gauge().await;
+        accepted
     }
 }
 

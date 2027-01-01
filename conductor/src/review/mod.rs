@@ -25,6 +25,7 @@ pub mod app;
 mod catch_up;
 pub mod ci_gate;
 pub mod cli;
+mod deliveries;
 pub mod dependency;
 mod feedback;
 pub mod main_ci;
@@ -51,7 +52,7 @@ use crate::linear::IssueStateChange;
 use crate::linear_api::LinearApiError;
 use crate::registry::{Group, GroupKey, GroupState, Registry, RunResult};
 use crate::tmux::SessionRuntime;
-use crate::InboundEvent;
+use crate::{Accepted, InboundEvent};
 
 use store::ReviewRun;
 
@@ -898,6 +899,15 @@ pub enum TriggerOutcome {
     /// The checks are not green and the issue was left where it is: the
     /// catch-up asked, or conductor is shutting down.
     NotGreen,
+    /// The database could not be read or written; the trigger must be handled
+    /// again.
+    DatabaseError,
+}
+
+/// What a trigger leaves out of the review, told once it is decided.
+struct LeftOut {
+    issue: ReviewIssue,
+    skipped: Vec<SkippedPr>,
 }
 
 /// How a finished review is handled.
@@ -961,6 +971,8 @@ pub struct Reviews {
     triggering: StdMutex<HashSet<String>>,
     /// Issues whose finished review is being handled.
     finishing: StdMutex<HashSet<String>>,
+    /// Deliveries being handled, so two copies never run at once.
+    deliveries: deliveries::Deliveries,
     /// Watched issues being evaluated, so an event and the poll never both act.
     watching: StdMutex<HashSet<String>>,
     /// Set while a pass runs, so passes never overlap.
@@ -1002,6 +1014,7 @@ impl Reviews {
             wake,
             triggering: StdMutex::new(HashSet::new()),
             finishing: StdMutex::new(HashSet::new()),
+            deliveries: deliveries::Deliveries::default(),
             watching: StdMutex::new(HashSet::new()),
             passing: AtomicBool::new(false),
             pr_checks_lock: tokio::sync::Mutex::new(()),
@@ -1021,20 +1034,27 @@ impl Reviews {
         &self.config
     }
 
-    /// Handles an event the HTTP layer produced for reviews. Spawned by the
-    /// dispatcher, so Linear and GitHub calls never hold up ingest.
-    pub async fn handle(self: Arc<Self>, event: InboundEvent) {
+    /// Handles a webhook event for reviews and reports whether its work is
+    /// done. Can take minutes: Linear writes are retried.
+    pub async fn handle(&self, event: InboundEvent) -> Accepted {
         match event {
             InboundEvent::LinearIssueStateChanged {
                 change,
                 delivery_id,
-            } => self.on_state_change(change, delivery_id).await,
+            } => {
+                self.once(delivery_id.as_deref(), self.on_state_change(&change))
+                    .await
+            }
             InboundEvent::ReviewCommand {
                 command,
                 delivery_id,
-            } => self.on_command(command, delivery_id).await,
+            } => {
+                self.once(delivery_id.as_deref(), self.on_command(&command))
+                    .await
+            }
             InboundEvent::DependencyReviewLabelled { label, delivery_id } => {
-                self.on_dependency_label(label, delivery_id).await
+                self.once(delivery_id.as_deref(), self.on_dependency_label(&label))
+                    .await
             }
             InboundEvent::GithubChecksCompleted {
                 repo,
@@ -1042,8 +1062,8 @@ impl Reviews {
                 pr_numbers,
                 delivery_id,
             } => {
-                self.on_checks_completed(&repo, &head_sha, &pr_numbers, delivery_id)
-                    .await
+                let work = self.on_checks_completed(&repo, &head_sha, &pr_numbers);
+                self.once(delivery_id.as_deref(), work).await
             }
             InboundEvent::GithubMainChecksCompleted { repo } => self.on_main_checks(&repo).await,
             InboundEvent::GithubPrReady {
@@ -1052,8 +1072,8 @@ impl Reviews {
                 head_sha,
                 delivery_id,
             } => {
-                self.on_pr_ready(&repo, pr_number, &head_sha, delivery_id)
-                    .await
+                let work = self.on_pr_ready(&repo, pr_number, &head_sha);
+                self.once(delivery_id.as_deref(), work).await
             }
             InboundEvent::DependabotPrClosed {
                 repo,
@@ -1062,76 +1082,49 @@ impl Reviews {
                 delivery_id,
             } => {
                 let Some(architect) = &self.architect else {
-                    return;
+                    return Accepted::Done;
                 };
-                if self.first_delivery(delivery_id.as_deref()).await {
-                    architect.on_closed(&repo, pr_number, merged).await;
-                }
+                let work = architect.on_closed(&repo, pr_number, merged);
+                self.once(delivery_id.as_deref(), work).await
             }
-            InboundEvent::WorkflowRunCompleted { repo, run, .. } => {
-                if let Some(architect) = &self.architect {
-                    architect.on_run(&repo, &run).await;
-                }
-            }
+            // Not deduplicated by delivery: the run and attempt are recorded.
+            InboundEvent::WorkflowRunCompleted { repo, run, .. } => match &self.architect {
+                Some(architect) => architect.on_run(&repo, &run).await,
+                None => Accepted::Done,
+            },
             InboundEvent::GithubPrPushed {
                 repo,
                 pr_number,
                 head_sha,
                 delivery_id,
             } => {
-                self.on_pr_pushed(&repo, pr_number, &head_sha, delivery_id)
-                    .await
+                let work = self.on_pr_pushed(&repo, pr_number, &head_sha);
+                self.once(delivery_id.as_deref(), work).await
             }
-            _ => {}
+            _ => Accepted::Done,
         }
     }
 
-    /// Whether this delivery is new to the review path. Keyed apart from the
-    /// dispatcher's own record of the same delivery, which handles it too.
-    async fn first_delivery(&self, delivery_id: Option<&str>) -> bool {
-        let key = delivery_id.map(|d| format!("review:{d}"));
-        match self.registry.mark_delivery_seen(key.as_deref()).await {
-            Ok(new) => {
-                if !new {
-                    tracing::info!(delivery_id = ?delivery_id, "duplicate delivery ignored by reviews");
-                }
-                new
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "cannot record the delivery; review trigger dropped");
-                false
-            }
-        }
-    }
-
-    async fn on_state_change(&self, change: IssueStateChange, delivery_id: Option<String>) {
-        if !self.first_delivery(delivery_id.as_deref()).await {
-            return;
-        }
-        if let Err(e) = store::record_state_entered(
-            self.registry.pool(),
-            &change.issue_id,
-            &change.state_name,
-            change
-                .changed_at
-                .map_or_else(Utc::now, |at| at.min(Utc::now())),
-        )
-        .await
+    async fn on_state_change(&self, change: &IssueStateChange) -> Accepted {
+        let now = Utc::now();
+        let changed_at = change.changed_at.map_or(now, |at| at.min(now));
+        let pool = self.registry.pool();
+        if let Err(e) =
+            store::record_state_entered(pool, &change.issue_id, &change.state_name, changed_at)
+                .await
         {
             tracing::error!(issue = %change.identifier, error = %e, "cannot record the state change");
+            return Accepted::after_write_error(&e);
         }
-        if matches!(change.state_type.as_str(), "completed" | "canceled") && !self.stopping() {
+        let closed = matches!(change.state_type.as_str(), "completed" | "canceled");
+        if closed && !self.stopping() {
             self.drop_watch(&change.issue_id, "the issue was closed")
                 .await;
         }
         if change.state_name.eq_ignore_ascii_case(&self.config.state) {
-            let outcome = self
-                .trigger(&change.issue_id, Trigger::Automatic, false, None)
-                .await;
-            tracing::info!(issue = %change.identifier, ?outcome, "automatic review trigger handled");
-            return;
+            return self.on_entered_review(change).await;
         }
-        match store::cancel_run(self.registry.pool(), &change.issue_id, Utc::now()).await {
+        match store::cancel_run(pool, &change.issue_id, changed_at, now).await {
             Ok(true) => {
                 tracing::info!(
                     issue = %change.identifier,
@@ -1142,16 +1135,50 @@ impl Reviews {
             }
             Ok(false) => {}
             Err(e) => {
-                tracing::error!(issue = %change.identifier, error = %e, "cannot cancel the review")
+                tracing::error!(issue = %change.identifier, error = %e, "cannot cancel the review");
+                return Accepted::Retry;
             }
+        }
+        if closed && self.stopping() {
+            return Accepted::Deferred;
+        }
+        Accepted::Done
+    }
+
+    /// Triggers the automatic review of an issue that entered review, unless
+    /// one was queued since that entry: by an earlier copy of this webhook, or
+    /// by the catch-up while the webhook waited.
+    async fn on_entered_review(&self, change: &IssueStateChange) -> Accepted {
+        if let Some(entered_at) = change.changed_at {
+            match store::state(self.registry.pool(), &change.issue_id).await {
+                Ok(state) => {
+                    let queued_at = state.and_then(|s| s.last_queued_at);
+                    if queued_at.is_some_and(|at| at >= entered_at) {
+                        tracing::info!(issue = %change.identifier, "a review was already queued since the issue entered review; no automatic review");
+                        return Accepted::Done;
+                    }
+                }
+                Err(e) => {
+                    tracing::error!(issue = %change.identifier, error = %e, "cannot read the review state");
+                    return Accepted::Retry;
+                }
+            }
+        }
+        let outcome = self
+            .trigger(&change.issue_id, Trigger::Automatic, false, None)
+            .await;
+        tracing::info!(issue = %change.identifier, ?outcome, "automatic review trigger handled");
+        match outcome {
+            TriggerOutcome::DatabaseError => Accepted::Retry,
+            TriggerOutcome::NotGreen => Accepted::Deferred,
+            _ => Accepted::Done,
         }
     }
 
-    async fn on_command(&self, command: ReviewCommand, delivery_id: Option<String>) {
-        if !self.first_delivery(delivery_id.as_deref()).await {
-            return;
+    async fn on_command(&self, command: &ReviewCommand) -> Accepted {
+        if self.run_command(command).await == Some(TriggerOutcome::DatabaseError) {
+            return Accepted::Retry;
         }
-        self.run_command(&command).await;
         if let Some(label) = command.label.as_deref() {
             if let Err(e) = self
                 .label_remove(&command.repo, command.pr_number, label)
@@ -1161,9 +1188,12 @@ impl Reviews {
                 metrics::counter!("conductor_review_label_remove_failures_total").increment(1);
             }
         }
+        Accepted::Done
     }
 
-    async fn run_command(&self, command: &ReviewCommand) {
+    /// Triggers the review a command asks for; `None` when its pull request
+    /// cannot be read or has no issue.
+    async fn run_command(&self, command: &ReviewCommand) -> Option<TriggerOutcome> {
         let pr = match self
             .github
             .pull_request(&command.repo, command.pr_number)
@@ -1172,7 +1202,7 @@ impl Reviews {
             Ok(pr) => pr,
             Err(e) => {
                 tracing::error!(repo = %command.repo, pr = command.pr_number, error = %e, "cannot read the pull request for /review");
-                return;
+                return None;
             }
         };
         let Some(identifier) = issue_key_from_pr(&pr.head_ref, &pr.body) else {
@@ -1187,7 +1217,7 @@ impl Reviews {
             {
                 tracing::error!(error = %e, "cannot answer the /review comment");
             }
-            return;
+            return None;
         };
         let outcome = self
             .trigger(
@@ -1203,6 +1233,7 @@ impl Reviews {
                 tracing::warn!(error = %e, "cannot react to the /review comment");
             }
         }
+        Some(outcome)
     }
 
     /// Queues a review for an issue, unless one is queued or running, the
@@ -1220,8 +1251,10 @@ impl Reviews {
     }
 
     /// [`Reviews::trigger`]; with `quiet` an issue that gets no review is left
-    /// alone, without a comment or a move; what a review leaves out is then said
-    /// only once it is queued.
+    /// alone, without a comment or a move.
+    ///
+    /// What the review leaves out is told last, and not at all when the
+    /// trigger will be handled again, which would tell it twice.
     async fn run_trigger(
         &self,
         issue_ref: &str,
@@ -1229,6 +1262,47 @@ impl Reviews {
         bypass_limit: bool,
         extra: Option<(String, u64)>,
         quiet: bool,
+    ) -> TriggerOutcome {
+        let mut left_out = None;
+        let outcome = self
+            .decide_trigger(
+                issue_ref,
+                trigger,
+                bypass_limit,
+                extra.clone(),
+                quiet,
+                &mut left_out,
+            )
+            .await;
+        let tell = match outcome {
+            TriggerOutcome::Queued => true,
+            TriggerOutcome::DatabaseError | TriggerOutcome::NotGreen => false,
+            _ => !quiet,
+        };
+        if let Some(LeftOut { issue, skipped }) = left_out.filter(|_| tell) {
+            if let Some(body) = self.foreign_comment(&issue, extra) {
+                self.post_or_log(&issue.id, &body).await;
+            }
+            let told = matches!(
+                outcome,
+                TriggerOutcome::NoAllowedAuthor | TriggerOutcome::IdentityNotReady
+            );
+            if !skipped.is_empty() && !told {
+                self.post_or_log(&issue.id, &skipped_authors_comment(&skipped))
+                    .await;
+            }
+        }
+        outcome
+    }
+
+    async fn decide_trigger(
+        &self,
+        issue_ref: &str,
+        trigger: Trigger,
+        bypass_limit: bool,
+        extra: Option<(String, u64)>,
+        quiet: bool,
+        left_out: &mut Option<LeftOut>,
     ) -> TriggerOutcome {
         let issue = match self.linear.issue(issue_ref).await {
             Ok(Some(issue)) => issue,
@@ -1262,14 +1336,14 @@ impl Reviews {
             Ok(None) => {}
             Err(e) => {
                 tracing::error!(error = %e, "cannot read review runs; no review");
-                return TriggerOutcome::Unavailable;
+                return TriggerOutcome::DatabaseError;
             }
         }
         let state = match store::state(pool, &issue.id).await {
             Ok(s) => s.unwrap_or_default(),
             Err(e) => {
                 tracing::error!(error = %e, "cannot read review state; no review");
-                return TriggerOutcome::Unavailable;
+                return TriggerOutcome::DatabaseError;
             }
         };
 
@@ -1284,7 +1358,7 @@ impl Reviews {
             return TriggerOutcome::LimitReached;
         }
 
-        let (prs, skipped) = match self.open_prs(&issue, extra.clone(), quiet).await {
+        let (prs, skipped) = match self.open_prs(&issue, extra.clone()).await {
             Ok(found) => found,
             Err(reason) => {
                 if trigger == Trigger::Automatic {
@@ -1302,6 +1376,10 @@ impl Reviews {
             metrics::counter!("conductor_review_skipped_total", "reason" => "author_not_allowed")
                 .increment(1);
         }
+        *left_out = Some(LeftOut {
+            issue: issue.clone(),
+            skipped: skipped.clone(),
+        });
         if prs.is_empty() {
             if !skipped.is_empty() {
                 if !quiet {
@@ -1326,10 +1404,6 @@ impl Reviews {
             }
             return TriggerOutcome::IdentityNotReady;
         }
-        if !skipped.is_empty() && !quiet {
-            self.post_or_log(&issue.id, &skipped_authors_comment(&skipped))
-                .await;
-        }
         if trigger == Trigger::Automatic {
             if let Err(outcome) = self.require_green(&issue, &prs, quiet).await {
                 return outcome;
@@ -1337,7 +1411,14 @@ impl Reviews {
         }
 
         let slug = key.slug();
-        if let Ok(Some(existing)) = self.registry.group_by_slug(&slug).await {
+        let existing = match self.registry.group_by_slug(&slug).await {
+            Ok(existing) => existing,
+            Err(e) => {
+                tracing::error!(group = %slug, error = %e, "cannot read the review set; no review");
+                return TriggerOutcome::DatabaseError;
+            }
+        };
+        if let Some(existing) = existing {
             if existing.key != key {
                 tracing::error!(group = %slug, found = ?existing.key, "a set that is not a review set holds the review set's name; no review");
                 if !quiet {
@@ -1391,15 +1472,6 @@ impl Reviews {
             Ok(true) => {
                 tracing::info!(issue = %issue.identifier, group = %slug, trigger = trigger.as_str(), "review queued");
                 self.wake.notify_one();
-                if quiet {
-                    if let Some(body) = self.foreign_comment(&issue, extra) {
-                        self.post_or_log(&issue.id, &body).await;
-                    }
-                    if !skipped.is_empty() {
-                        self.post_or_log(&issue.id, &skipped_authors_comment(&skipped))
-                            .await;
-                    }
-                }
                 TriggerOutcome::Queued
             }
             Ok(false) => {
@@ -1408,7 +1480,7 @@ impl Reviews {
             }
             Err(e) => {
                 tracing::error!(issue = %issue.identifier, error = %e, "cannot queue the review");
-                TriggerOutcome::Unavailable
+                TriggerOutcome::DatabaseError
             }
         }
     }
@@ -1531,22 +1603,14 @@ impl Reviews {
     }
 
     /// The issue's open pull requests by allowed authors, with their current
-    /// heads, and those left out because of their author. Comments on those in
-    /// another repository, unless `quiet`.
+    /// heads, and those left out because of their author.
     async fn open_prs(
         &self,
         issue: &ReviewIssue,
         extra: Option<(String, u64)>,
-        quiet: bool,
     ) -> Result<(Vec<PrUnderReview>, Vec<SkippedPr>), String> {
-        let (refs, _) = self.split_refs(issue, extra.clone());
-        let out = self.read_pr_set(&refs).await?;
-        if !quiet {
-            if let Some(body) = self.foreign_comment(issue, extra) {
-                self.post_or_log(&issue.id, &body).await;
-            }
-        }
-        Ok(out)
+        let (refs, _) = self.split_refs(issue, extra);
+        self.read_pr_set(&refs).await
     }
 
     /// The comment on the issue's pull requests in another repository, which
@@ -1581,8 +1645,11 @@ impl Reviews {
         }
         metrics::counter!("conductor_review_limit_reached_total").increment(1);
         tracing::info!(issue = %issue.identifier, send_backs, "automatic review limit reached");
-        match self.open_prs(issue, None, false).await {
+        match self.open_prs(issue, None).await {
             Ok((prs, _)) => {
+                if let Some(body) = self.foreign_comment(issue, None) {
+                    self.post_or_log(&issue.id, &body).await;
+                }
                 for pr in prs {
                     if let Err(e) = self.label_add(&pr.repo, pr.number, NEEDS_HUMAN_LABEL).await {
                         tracing::error!(repo = %pr.repo, pr = pr.number, error = %e, "cannot label the pull request");

@@ -200,6 +200,9 @@ COPY --from=builder  /build/target/release/conductor     /usr/local/bin/conducto
 # this same commit, so its pinned version is the image's. The chart's CronJob
 # runs it from the conductor image at the chart's pinned tag.
 COPY --from=builder  /build/target/release/conductor-cache-sweep /usr/local/bin/conductor-cache-sweep
+# The webhook relay beside Hookdeck's listeners (NEX-405): writes each webhook
+# to Kafka, where conductor reads it.
+COPY --from=builder  /build/target/release/conductor-relay /usr/local/bin/conductor-relay
 
 # Builds the agents' environment on /data at every start, then execs
 # `conductor serve`. The chart sets this as the container command; the image's
