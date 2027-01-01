@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{git, linear_event, Harness};
-use conductor::architect::github::{ArchitectGithub, ChangedFile, CommitInfo, PullDetail, Step};
+use conductor::architect::github::ArchitectGithub;
 use conductor::architect::linear::{ArchitectLinear, Setup as TicketSetup, Ticket};
 use conductor::architect::session::{ArchitectSession, Outcome};
 use conductor::architect::{Architect, ArchitectConfig};
 use conductor::dispatcher::{ensure_review_checkout, remove_review_checkout};
 use conductor::github::{DependencyReviewLabel, ReviewCommand};
+use conductor::github_api::types::{ChangedFile, CommitInfo, PullDetail, Step};
 use conductor::github_api::GithubApiError;
 use conductor::linear::IssueStateChange;
 use conductor::linear_api::LinearApiError;
@@ -287,6 +288,7 @@ fn setup(h: Harness) -> Setup {
         state_name: "In Review".into(),
         team_id: "team-1".into(),
         updated_at: None,
+        trashed: false,
         attachment_urls: vec![
             format!("https://github.com/{REPO}/pull/316"),
             format!("https://github.com/{REPO}/pull/300"),
@@ -1139,6 +1141,7 @@ async fn a_review_waiting_for_a_slot_is_not_failed_as_stuck(pool: PgPool) {
         state_name: "In Review".into(),
         team_id: "team-1".into(),
         updated_at: None,
+        trashed: false,
         attachment_urls: vec![format!("https://github.com/{REPO}/pull/316")],
         labels: vec![],
     };
@@ -3649,6 +3652,7 @@ fn start_with_architect(
         threads: None,
         notices: Some(s.linear.clone()),
         architect: Some(Arc::new(architect)),
+        main_ci: None,
     });
     (d, sink, fakes)
 }

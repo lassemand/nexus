@@ -7,12 +7,13 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::dependabot::DEPENDABOT;
-use super::github::{ArchitectGithub, ChangedFile, CommitInfo, PullDetail, Step};
+use super::github::ArchitectGithub;
 use super::linear::{ArchitectLinear, Setup, Ticket};
 use super::prompt::{LabelRef, Plan};
 use super::session::{ArchitectSession, Outcome};
 use super::store::Job;
 use super::Kind;
+use crate::github_api::types::{ChangedFile, CommitInfo, PullDetail, Step};
 use crate::github_api::GithubApiError;
 use crate::linear_api::LinearApiError;
 use crate::review::ci_gate::CheckRun;

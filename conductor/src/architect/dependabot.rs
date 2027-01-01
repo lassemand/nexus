@@ -3,8 +3,8 @@
 //! `scripts/ci/dependabot-automerge.py`, so the auto-merge and the tickets
 //! agree on what a major update is.
 
-use super::github::CommitInfo;
 use super::Kind;
+use crate::github_api::types::CommitInfo;
 
 /// Dependabot's GitHub login.
 pub const DEPENDABOT: &str = "dependabot[bot]";
