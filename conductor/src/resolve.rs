@@ -209,9 +209,11 @@ impl GroupResolver for BranchResolver {
             // Linear events already carry their own key.
             InboundEvent::LinearIssueTodo { .. }
             | InboundEvent::LinearIssueClosed { .. }
-            | InboundEvent::ReviewRequested { .. } => return Some(group_key_for(event)),
+            | InboundEvent::ReviewRequested { .. }
+            | InboundEvent::DependencyReviewRequested { .. } => return Some(group_key_for(event)),
             InboundEvent::LinearIssueStateChanged { .. }
             | InboundEvent::ReviewCommand { .. }
+            | InboundEvent::DependencyReviewLabelled { .. }
             | InboundEvent::GithubChecksCompleted { .. }
             | InboundEvent::GithubMainChecksCompleted { .. }
             | InboundEvent::MainChecksFailed { .. }

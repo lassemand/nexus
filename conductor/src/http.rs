@@ -12,10 +12,10 @@ use axum::{
 
 use crate::{
     github::{
-        checks_completed, dispatchable_issue_comment, dispatchable_review_comment, is_review_bot,
-        is_review_command, pr_push, review_command, review_label, verify_github_signature,
-        CheckEventPayload, IssueCommentPayload, PrCommentKind, PullRequestEventPayload,
-        ReviewCommentPayload,
+        checks_completed, dependency_review_label, dispatchable_issue_comment,
+        dispatchable_review_comment, is_review_bot, is_review_command, pr_push, review_command,
+        review_label, verify_github_signature, CheckEventPayload, IssueCommentPayload,
+        PrCommentKind, PullRequestEventPayload, ReviewCommentPayload,
     },
     linear::{closed_issue, dispatchable_issue, state_change, LinearWebhook},
     EventSink, InboundEvent,
@@ -329,6 +329,21 @@ async fn handle_github(
                         repo: closed.repo,
                         pr_number: closed.pr_number,
                         merged: closed.merged,
+                        delivery_id: delivery,
+                    },
+                );
+                return StatusCode::OK;
+            }
+            if let Some(label) = dependency_review_label(
+                &payload,
+                &state.watched_github_users,
+                &state.review_label,
+            ) {
+                metrics::counter!("conductor_webhooks_total", "source" => "github", "outcome" => "accepted").increment(1);
+                submit(
+                    &state.sink,
+                    InboundEvent::DependencyReviewLabelled {
+                        label,
                         delivery_id: delivery,
                     },
                 );

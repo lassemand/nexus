@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::review::ci_gate::CheckRun;
-use crate::review::{PostedReview, PullRequest, ReviewGithub};
+use crate::review::{PostedReview, PrComment, PullRequest, ReviewGithub};
 
 /// How long a minted installation token is reused; GitHub issues them for an hour.
 const APP_TOKEN_TTL: Duration = Duration::from_secs(50 * 60);
@@ -391,6 +391,38 @@ impl ReviewGithub for GithubRest {
             }
         }
         Ok(out)
+    }
+
+    async fn commit_authors(&self, repo: &str, number: u64) -> Result<Vec<String>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Commit {
+            author: Option<PrUser>,
+        }
+        let commits: Vec<Commit> = self
+            .get_pages(&format!("/repos/{repo}/pulls/{number}/commits"))
+            .await?;
+        Ok(commits
+            .into_iter()
+            .map(|c| c.author.map(|a| a.login).unwrap_or_default())
+            .collect())
+    }
+
+    async fn pr_comments(&self, repo: &str, number: u64) -> Result<Vec<PrComment>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Comment {
+            user: Option<PrUser>,
+            body: Option<String>,
+        }
+        let comments: Vec<Comment> = self
+            .get_pages(&format!("/repos/{repo}/issues/{number}/comments"))
+            .await?;
+        Ok(comments
+            .into_iter()
+            .map(|c| PrComment {
+                author: c.user.map(|u| u.login).unwrap_or_default(),
+                body: c.body.unwrap_or_default(),
+            })
+            .collect())
     }
 
     async fn add_label(&self, repo: &str, number: u64, label: &str) -> Result<(), GithubApiError> {

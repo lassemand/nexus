@@ -6,6 +6,9 @@ name: Dependabot auto-merge
 # docs/guides/releases.md, "Dependency updates"). The merge starts CI on main
 # and then release-auto.yml, so it is an unattended release.
 #
+# A green major update by Dependabot gets a comment and the label `review` instead,
+# which conductor answers with a review (NEX-395).
+#
 # `workflow_run` runs on main with the secrets available: the pull request's
 # code is never checked out here, and its data is read only through the API.
 #

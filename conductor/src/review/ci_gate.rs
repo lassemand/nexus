@@ -161,7 +161,7 @@ fn count_gate(outcome: &'static str) {
 
 impl Reviews {
     /// Reads the checks on the head of each pull request.
-    async fn check_prs(&self, prs: &[PrUnderReview]) -> Gate {
+    pub(super) async fn check_prs(&self, prs: &[PrUnderReview]) -> Gate {
         let mut unfinished = Vec::new();
         let mut failed = Vec::new();
         let mut errored = false;

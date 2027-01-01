@@ -786,9 +786,15 @@ impl Dispatcher {
                 | InboundEvent::PrChecksPassed { .. }
                 | InboundEvent::ReviewFeedback { .. }
                 | InboundEvent::ReviewRequested { .. }
+                | InboundEvent::DependencyReviewLabelled { .. }
+                | InboundEvent::DependencyReviewRequested { .. }
         ) {
             match (&self.reviews, &event) {
-                (_, InboundEvent::ReviewRequested { .. }) => {
+                (
+                    _,
+                    InboundEvent::ReviewRequested { .. }
+                    | InboundEvent::DependencyReviewRequested { .. },
+                ) => {
                     tracing::warn!("a review request arrived from outside; ignored")
                 }
                 (
@@ -810,6 +816,12 @@ impl Dispatcher {
                     pr = command.pr_number,
                     "reviews are disabled; /review and the review label ignored"
                 ),
+                (None, InboundEvent::DependencyReviewLabelled { label, .. }) => {
+                    crate::review::dependency::record_drop(
+                        label,
+                        crate::review::dependency::DropReason::Disabled,
+                    )
+                }
                 (None, _) => {}
             }
             return;
@@ -2627,6 +2639,8 @@ fn event_name(event: &InboundEvent) -> &'static str {
         InboundEvent::LinearIssueStateChanged { .. } => "issue_state_changed",
         InboundEvent::ReviewCommand { .. } => "review_command",
         InboundEvent::ReviewRequested { .. } => "review_requested",
+        InboundEvent::DependencyReviewLabelled { .. } => "dependency_review_labelled",
+        InboundEvent::DependencyReviewRequested { .. } => "dependency_review_requested",
         InboundEvent::GithubChecksCompleted { .. } => "checks_completed",
         InboundEvent::GithubMainChecksCompleted { .. } => "main_checks_completed",
         InboundEvent::MainChecksFailed { .. } => "main_checks_failed",
@@ -2647,6 +2661,8 @@ fn event_name(event: &InboundEvent) -> &'static str {
 fn prompt_for(event: &InboundEvent, branch: Option<&str>) -> String {
     let body = match event {
         InboundEvent::ReviewRequested { request } => return request.prompt(),
+        InboundEvent::DependencyReviewRequested { request } => return request.prompt(),
+        InboundEvent::DependencyReviewLabelled { label, .. } => serde_json::to_string(label),
         InboundEvent::ResumeLost {
             original,
             issue,
@@ -2792,6 +2808,8 @@ fn issue_identifier(event: &InboundEvent) -> Option<String> {
         InboundEvent::ResumeLost { issue, .. } => issue.clone(),
         InboundEvent::GithubPrComment { .. }
         | InboundEvent::ReviewCommand { .. }
+        | InboundEvent::DependencyReviewLabelled { .. }
+        | InboundEvent::DependencyReviewRequested { .. }
         | InboundEvent::GithubChecksCompleted { .. }
         | InboundEvent::GithubMainChecksCompleted { .. }
         | InboundEvent::MainChecksFailed { .. }
@@ -2812,10 +2830,12 @@ fn delivery_id(event: &InboundEvent) -> Option<&str> {
         | InboundEvent::GithubChecksCompleted { delivery_id, .. }
         | InboundEvent::GithubPrPushed { delivery_id, .. }
         | InboundEvent::GithubPrReady { delivery_id, .. }
+        | InboundEvent::DependencyReviewLabelled { delivery_id, .. }
         | InboundEvent::DependabotPrClosed { delivery_id, .. } => delivery_id.as_deref(),
         InboundEvent::ReviewRequested { .. }
         | InboundEvent::GithubMainChecksCompleted { .. }
         | InboundEvent::MainChecksFailed { .. }
+        | InboundEvent::DependencyReviewRequested { .. }
         | InboundEvent::PrChecksFailed { .. }
         | InboundEvent::PrChecksPassed { .. }
         | InboundEvent::ReviewFeedback { .. }
@@ -3409,6 +3429,7 @@ mod config_tests {
                 review_timeout: Duration::from_secs(45 * 60),
                 review_bot_login: None,
                 review_label: "review".into(),
+                dependency_review_bots: Vec::new(),
                 author_bot_login: None,
                 review_repo: None,
                 ci_poll_interval: Duration::from_secs(60),

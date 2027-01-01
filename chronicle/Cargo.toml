@@ -42,6 +42,10 @@ name = "nordic-calendar"
 path = "src/nordic_calendar.rs"
 
 [[bin]]
+name = "cision-probe"
+path = "src/bin/cision_probe.rs"
+
+[[bin]]
 name = "saxo_stream"
 path = "src/saxo_stream.rs"
 

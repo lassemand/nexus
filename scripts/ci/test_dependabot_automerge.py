@@ -11,6 +11,8 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
+import re
 import sys
 import unittest
 import urllib.error
@@ -125,6 +127,8 @@ class FakeGitHub:
         self.after: dict[str, str] = {}
         self.extra_files: list[dict] = []
         self.posted: list[str] = []
+        self.labelled: list[str] = []
+        self.refuse_label = False
         self.merged: list[tuple] = []
         self.refuse: list[Exception] = []
         self.reads = 0
@@ -142,7 +146,7 @@ class FakeGitHub:
         return self.commit_list
 
     def check_runs(self, sha, name):
-        assert sha == SHA
+        assert sha == self.fields["head"]["sha"]
         return {"ci-ok": self.checks, "image smoke": self.smoke}[name]
 
     def compare(self, base, head):
@@ -158,6 +162,18 @@ class FakeGitHub:
 
     def comment(self, number, body):
         self.posted.append(body)
+        return len(self.posted) - 1
+
+    def delete_comment(self, comment):
+        del self.posted[comment]
+
+    def add_label(self, number, label):
+        if self.refuse_label:
+            raise d.AutomergeError("label")
+        self.labelled.append(f"+{label}")
+
+    def remove_label(self, number, label):
+        self.labelled.append(f"-{label}")
 
     def merge(self, number, sha, title):
         if self.refuse:
@@ -358,6 +374,67 @@ class Skips(Base):
         self.assertEqual(self.slept, [])
         self.assertSkips(FakeGitHub(states=["unknown"]), "mergeable_state is unknown")
         self.assertEqual(self.slept, [5] * 5)
+
+
+class AsksForAReview(Base):
+    def updates(self, gh):
+        found = re.findall(r"<!-- dependabot-automerge updates ([0-9a-f]+) -->", gh.posted[-1])
+        self.assertEqual(len(found), 1)
+        return json.loads(bytes.fromhex(found[0]))
+
+    def test_a_major_is_labelled_once_per_head(self):
+        gh = FakeGitHub(GROUPED_MAJOR)
+        self.assertSkips(gh, "major update of actions/checkout")
+        self.assertSkips(gh, "major update of actions/checkout")
+        self.assertEqual(gh.labelled, ["+review"])
+        self.assertIn(f"<!-- dependabot-automerge major {SHA} -->", gh.posted[0])
+        self.assertEqual(self.updates(gh), [
+            {"name": "actions/checkout", "old": "6", "new": "7", "update": "major"},
+            {"name": "moonrepo/setup-toolchain", "old": "0.6.4", "new": "0.6.5", "update": "patch"}])
+        gh.fields["head"] = {"sha": "b" * 40, "repo": {"full_name": REPO}}
+        self.assertSkips(gh, "major update", ci_run(head_sha="b" * 40))
+        self.assertEqual(gh.labelled, ["+review", "+review"])
+
+    def test_a_label_left_from_an_earlier_head_is_put_on_again(self):
+        gh = FakeGitHub(single("major"), labels=[{"name": "Review"}])
+        self.assertSkips(gh, "major update of x")
+        self.assertEqual(gh.labelled, ["-review", "+review"])
+
+    def test_a_major_that_opted_out_of_the_merge_is_reviewed(self):
+        gh = FakeGitHub(single("major"), labels=[{"name": "no-automerge"}])
+        self.assertSkips(gh, "major update of x")
+        self.assertEqual(gh.labelled, ["+review"])
+
+    def test_nothing_else_is_labelled(self):
+        human = commit(author="human", committer="human")
+        for gh, run in ((FakeGitHub(single("patch")), None),
+                        (FakeGitHub(single("minor", "0.36.2", "0.40.0")), None),
+                        (FakeGitHub(single("minor"), labels=[{"name": "no-automerge"}]), None),
+                        (FakeGitHub(single("strange")), None),
+                        (FakeGitHub(single("major"), extra=[human]), None),
+                        (FakeGitHub(single("major"), user={"login": "human"}), None),
+                        (FakeGitHub(single("major"), state="closed"), None),
+                        (FakeGitHub(single("major")), ci_run(conclusion="failure")),
+                        (moon(new="3.0.0"), None)):
+            self.go(gh, run)
+            self.assertEqual(gh.labelled, [], self.log)
+
+    def test_ci_ok_must_be_green_on_the_head(self):
+        for check in ({"status": "completed", "conclusion": "failure"}, {"status": "in_progress", "conclusion": None}):
+            gh = FakeGitHub(single("major"))
+            gh.checks = [check]
+            self.assertSkips(gh, "major update of x, and ci-ok on the head is")
+            self.assertEqual((gh.posted, gh.labelled), ([], []))
+
+    def test_a_refused_label_takes_the_comment_back_so_a_rerun_asks_again(self):
+        gh = FakeGitHub(single("major"))
+        gh.refuse_label = True
+        with self.assertRaises(d.AutomergeError):
+            self.go(gh)
+        self.assertEqual(gh.posted, [])
+        gh.refuse_label = False
+        self.assertSkips(gh, "major update of x")
+        self.assertEqual((len(gh.posted), gh.labelled), (1, ["+review"]))
 
 
 class AppUpdates(Base):

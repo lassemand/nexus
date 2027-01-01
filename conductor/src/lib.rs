@@ -33,8 +33,9 @@ pub mod tmux;
 
 use serde::{Deserialize, Serialize};
 
-use github::{GithubPrComment, PrCommentKind, ReviewCommand};
+use github::{DependencyReviewLabel, GithubPrComment, PrCommentKind, ReviewCommand};
 use linear::{ClosedIssue, IssueStateChange, LinearIssue};
+use review::dependency::DependencyReviewRequest;
 use review::main_ci::RangePull;
 use review::pr_checks::FailedRun;
 use review::ReviewRequest;
@@ -156,6 +157,15 @@ pub enum InboundEvent {
     },
     /// A review to run, queued in a review set. Never comes from a webhook.
     ReviewRequested { request: ReviewRequest },
+    /// The review label, added to a pull request by someone who is not a
+    /// watched user. Starts a dependency review when it qualifies.
+    DependencyReviewLabelled {
+        label: DependencyReviewLabel,
+        delivery_id: Option<String>,
+    },
+    /// A dependency review to run, queued in its review set. Never comes from
+    /// a webhook.
+    DependencyReviewRequested { request: DependencyReviewRequest },
     /// A turn lost to a pod restart or a vanished session, queued again by
     /// conductor at the front of its set's queue (NEX-323). Never comes from a
     /// webhook.
@@ -315,6 +325,12 @@ impl EventSink for LogSink {
             }
             InboundEvent::ReviewRequested { request } => {
                 tracing::info!(identifier = %request.identifier, "review queued");
+            }
+            InboundEvent::DependencyReviewLabelled { label, delivery_id } => {
+                tracing::info!(repo = %label.repo, pr_number = label.pr_number, sender = %label.sender, delivery_id = ?delivery_id, "review label added");
+            }
+            InboundEvent::DependencyReviewRequested { request } => {
+                tracing::info!(repo = %request.pr.repo, pr_number = request.pr.number, "dependency review queued");
             }
             InboundEvent::ResumeLost { issue, attempt, .. } => {
                 tracing::info!(issue = ?issue, attempt, "lost turn queued to resume");

@@ -536,6 +536,14 @@ Dashboard "Conductor": panels "Pull request CI results (per hour)", "CI wake-ups
 
 Dashboard "Conductor": panels "Review feedback to the author (per hour)" and "Review label calls on the author app (per hour)".
 
+## conductor dependency reviews
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `conductor_dependency_reviews_total` | `outcome` | Reviews of Dependabot's major updates (NEX-395; conductor chart README, "Dependency reviews"). `approve` / `changes_requested`: the verdict. `failed`: no valid verdict, or the review never started; not run again, the pull request gets `needs-human` unless a newer head replaced it. `dropped`: a `review` label that starts none; the log line has the `reason`. Registered at 0 at start. |
+
+Dashboard "Conductor", row "Dependency reviews".
+
 ## conductor architect jobs
 
 Jobs that write a Linear ticket for a Dependabot pull request (NEX-386,

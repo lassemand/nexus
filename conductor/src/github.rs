@@ -470,6 +470,40 @@ pub fn review_label(
     })
 }
 
+/// The review label added by someone who is not a watched user. Conductor
+/// answers it with a dependency review when the sender and the pull request
+/// qualify, and leaves it alone otherwise.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DependencyReviewLabel {
+    pub repo: String,
+    pub pr_number: u64,
+    /// Who added the label.
+    pub sender: String,
+}
+
+/// Reduces a `pull_request` event to the review label added by anyone but a
+/// watched user, whose label is a manual review ([`review_label`]).
+pub fn dependency_review_label(
+    payload: &PullRequestEventPayload,
+    watched: &[String],
+    label: &str,
+) -> Option<DependencyReviewLabel> {
+    if label.is_empty() || payload.action.as_deref() != Some("labeled") {
+        return None;
+    }
+    let sender = payload.sender.as_ref()?;
+    if !payload.label.as_ref()?.name.eq_ignore_ascii_case(label)
+        || is_watched_user(watched, &sender.login)
+    {
+        return None;
+    }
+    Some(DependencyReviewLabel {
+        repo: payload.repository.as_ref()?.full_name.clone(),
+        pr_number: payload.number?,
+        sender: sender.login.clone(),
+    })
+}
+
 /// Whether `login` is the reviewer bot, whose comments never reach a session.
 pub fn is_review_bot(bot_login: Option<&str>, login: &str) -> bool {
     bot_login.is_some_and(|bot| !bot.is_empty() && bot.eq_ignore_ascii_case(login))
@@ -694,6 +728,29 @@ mod tests {
         ] {
             assert!(
                 review_label(&label_event(action, label, sender), &w, "review").is_none(),
+                "{action} {label} {sender}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_label_from_anyone_else_may_ask_for_a_dependency_review() {
+        let ask = |action, label, sender, configured| {
+            dependency_review_label(&label_event(action, label, sender), &watched(), configured)
+        };
+        let got = ask("labeled", "Review", "updater[bot]", "review").expect("a request");
+        assert_eq!(
+            (got.repo.as_str(), got.pr_number, got.sender.as_str()),
+            ("lassemand/nexus", 318, "updater[bot]")
+        );
+        for (action, label, sender, configured) in [
+            ("labeled", "review", "lassemand", "review"),
+            ("labeled", "needs-human", "updater[bot]", "review"),
+            ("unlabeled", "review", "updater[bot]", "review"),
+            ("labeled", "", "updater[bot]", ""),
+        ] {
+            assert!(
+                ask(action, label, sender, configured).is_none(),
                 "{action} {label} {sender}"
             );
         }

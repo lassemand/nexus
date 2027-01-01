@@ -19,6 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
+use crate::architect::linear::{tickets_from, tickets_request, Ticket};
 use crate::linear_oauth::AppTokenSource;
 use crate::registry::GroupKey;
 use crate::review::{ReviewIssue, ReviewLinear};
@@ -600,19 +601,38 @@ impl LinearWriter {
         .await
     }
 
+    /// The open tickets whose description carries `marker`, read under the same
+    /// identity as the writes.
+    pub async fn open_tickets(&self, marker: &str) -> Result<Vec<Ticket>, LinearApiError> {
+        let (query, variables) = tickets_request(marker);
+        tickets_from(self.request(query, variables).await?)
+    }
+
     async fn mutate(
         &self,
         query: &str,
         variables: Value,
         field: &str,
     ) -> Result<(), LinearApiError> {
-        let first = self.mutate_once(query, &variables, field).await;
+        let data = self.request(query, variables).await?;
+        let result = match data[field]["success"].as_bool() {
+            Some(true) => return Ok(()),
+            Some(false) => LinearApiError::Unsuccessful,
+            None => LinearApiError::Malformed(format!("no {field}.success")),
+        };
+        metrics::counter!("conductor_linear_api_errors_total").increment(1);
+        Err(result)
+    }
+
+    /// Sends one query or mutation and returns its `data`, `null` without any.
+    async fn request(&self, query: &str, variables: Value) -> Result<Value, LinearApiError> {
+        let first = self.request_once(query, &variables).await;
         let result = match (&first, &self.identity) {
             (Err(LinearApiError::Unauthorized), LinearIdentity::App(source)) => {
                 metrics::counter!("conductor_review_linear_auth_failures_total").increment(1);
                 tracing::warn!("Linear rejected the reviewer's app token; renewing it once");
                 source.invalidate().await;
-                self.mutate_once(query, &variables, field).await
+                self.request_once(query, &variables).await
             }
             _ => first,
         };
@@ -625,12 +645,7 @@ impl LinearWriter {
         result
     }
 
-    async fn mutate_once(
-        &self,
-        query: &str,
-        variables: &Value,
-        field: &str,
-    ) -> Result<(), LinearApiError> {
+    async fn request_once(&self, query: &str, variables: &Value) -> Result<Value, LinearApiError> {
         let authorization = self.identity.authorization().await?;
         let response = self
             .http
@@ -669,16 +684,7 @@ impl LinearWriter {
         if let Some(errors) = errors {
             return Err(LinearApiError::GraphQl(Value::Array(errors).to_string()));
         }
-        let success = envelope.and_then(|e| e.data).and_then(|d| {
-            d.get(field)
-                .and_then(|f| f.get("success"))
-                .and_then(Value::as_bool)
-        });
-        match success {
-            Some(true) => Ok(()),
-            Some(false) => Err(LinearApiError::Unsuccessful),
-            None => Err(LinearApiError::Malformed(format!("no {field}.success"))),
-        }
+        Ok(envelope.and_then(|e| e.data).unwrap_or(Value::Null))
     }
 }
 
@@ -732,6 +738,10 @@ impl ReviewLinear for LinearReviewApi {
 
     async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError> {
         self.writer.comment(issue_id, body).await
+    }
+
+    async fn open_tickets(&self, marker: &str) -> Result<Vec<Ticket>, LinearApiError> {
+        self.writer.open_tickets(marker).await
     }
 
     async fn move_to_todo(&self, issue: &ReviewIssue) -> Result<(), LinearApiError> {
@@ -1217,6 +1227,24 @@ mod tests {
         let moved: Value = serde_json::from_slice(&writes[1].body).unwrap();
         assert_eq!(moved["variables"]["stateId"], "todo-1");
         assert_eq!(moved["variables"]["id"], "uuid-1");
+    }
+
+    #[tokio::test]
+    async fn open_tickets_are_searched_as_the_reviewer() {
+        let api = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "issues": { "nodes": [] } }
+            })))
+            .mount(&api)
+            .await;
+        let identity = LinearIdentity::for_reviews(None, None, "reviewer-key", None).unwrap();
+        let writer = LinearWriter::new(identity, Some(api.uri())).unwrap();
+        assert!(writer.open_tickets("<!-- m -->").await.unwrap().is_empty());
+        let requests = api.received_requests().await.unwrap();
+        assert_eq!(auth_of(&requests[0]), "reviewer-key");
+        let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(sent["variables"]["marker"], "<!-- m -->");
     }
 
     #[tokio::test]

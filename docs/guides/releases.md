@@ -273,8 +273,8 @@ Every title starts with `chore(deps)` or `chore(claude-code)`, so a merge
 releases the images it touches as a patch: a Claude Code bump releases
 `nexus-conductor` and `nexus-analyst-prep`, a cargo bump whatever image holds a
 crate it touches, a Docker bump the images whose Dockerfile it changes. Helm,
-Hookdeck and moon bumps release nothing. Conductor neither reviews these pull
-requests (the author is not allowed) nor owns them (no Linear issue). Helm and
+Hookdeck and moon bumps release nothing. Conductor does not own these pull
+requests (no Linear issue), and reviews only the major ones (below). Helm and
 Hookdeck bumps and every major update are merged by hand; the other minor and
 patch updates, Claude Code's and moon's included, merge themselves:
 
@@ -332,6 +332,15 @@ the merge retried, up to 4 attempts. **GitHub Actions updates are expected to fa
 way**: they edit `.github/workflows/`, which GitHub should refuse from an App token
 without `workflows: write`. Merge them by hand, or give that permission to both the
 App and the token the workflow mints.
+
+**Reviews of major updates (NEX-395).** When `ci-ok` is green on a Dependabot pull
+request with a major update, the same script adds the label `review` right after that
+comment, once per head, also when the pull request has `no-automerge`. The comment
+also carries the updates in a hidden marker. Conductor answers with a review by
+Annette (conductor chart README, "Dependency reviews"): an approval means it is safe to
+merge as it is, by hand; `needs-human` means it needs a change, or that the review
+failed. If adding the label fails, the comment is deleted and the run fails; re-run it.
+The App's own majors (moon, Claude Code) get the comment but no review.
 
 **Tickets (NEX-386).** For a Dependabot pull request that does not merge itself
 because a check failed, or because it holds a major update and is green, conductor
