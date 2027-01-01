@@ -197,6 +197,14 @@ jobs:
           MESSAGE: ${{ inputs.image }} ${{ needs.plan.outputs.version }}
         run: |
           set -euo pipefail
+          remote="https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          # A re-run after a later step failed finds its own tag.
+          existing="$(git ls-remote "$remote" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f 1)"
+          if [[ "$existing" == "$SHA" ]]; then
+            echo "$TAG is already on $SHA"
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" "$SHA" -m "$MESSAGE"
@@ -204,7 +212,7 @@ jobs:
           # asks for when main's workflow files differ from the tagged commit's.
           # An App's push starts the tag workflow, which builds nothing: the
           # image exists.
-          git push "https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$TAG"
+          git push "$remote" "refs/tags/$TAG"
           echo "tagged=true" >> "$GITHUB_OUTPUT"
 
       - name: GitHub Release
@@ -215,6 +223,10 @@ jobs:
           NOTES: ${{ needs.plan.outputs.notes }}
           LATEST: ${{ inputs.image == 'nexus' }}
         run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "the GitHub Release $TAG already exists"
+            exit 0
+          fi
           printf '%s\n' "$NOTES" > notes.md
           gh release create "$TAG" --verify-tag --title "$TITLE" --notes-file notes.md --latest="$LATEST"
 

@@ -201,7 +201,9 @@ release that builds) closes the issue. When the image was already pushed, the
 issue says so and gives the commands that tag it and create its GitHub Release
 by hand; those build nothing, so close the issue yourself afterwards.
 
-1. Open the run linked in the issue and read the failed job.
+1. Open the run linked in the issue and read the failed job. If only `tag and
+   GitHub Release` failed, "Re-run failed jobs" finishes the release: it keeps
+   a tag that is already on the commit and a GitHub Release that exists.
 2. A broken build or smoke check: fix it in a pull request; its merge releases
    everything that was waiting.
 3. A flaky failure: Actions → Release → Run workflow with that image.
