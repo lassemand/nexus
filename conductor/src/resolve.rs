@@ -213,6 +213,8 @@ impl GroupResolver for BranchResolver {
             InboundEvent::LinearIssueStateChanged { .. }
             | InboundEvent::ReviewCommand { .. }
             | InboundEvent::GithubChecksCompleted { .. }
+            | InboundEvent::GithubMainChecksCompleted { .. }
+            | InboundEvent::MainChecksFailed { .. }
             | InboundEvent::GithubPrPushed { .. }
             | InboundEvent::GithubPrReady { .. }
             | InboundEvent::DependabotPrClosed { .. }

@@ -563,6 +563,67 @@ gets an owner costs few Linear reads.
   `conductor_pr_checks_in_review_total{outcome}` (`woken_failed`,
   `woken_passed`); panel "CI wake-ups while In Review (per hour)".
 
+### CI on main (NEX-398)
+
+A red `CI` run on `main` belongs to no open pull request, so nothing above sees
+it, and no image is released until `main` is green. Conductor watches the
+workflow file `ci.yml` on `main` (runs for a `push` or a `schedule`) of
+`CONDUCTOR_REVIEW_REPO`. Code: `conductor/src/review/main_ci/`.
+
+1. **Which run counts.** Only the newest run that finished red or green. A
+   cancelled run and a newer run that is still going are skipped, so a red
+   commit with a newer green one causes nothing.
+2. **Re-run once.** A red first attempt has its failed jobs re-run. A green
+   re-run was a flaky failure: counted, the failed job names logged, nothing
+   else. A red later attempt (this re-run, or one somebody started by hand) is
+   forwarded.
+3. **Who gets it.** Conductor collects the pull requests merged after the last
+   green push run, with their issues and sets (the set that recorded the branch,
+   else the one the issue is dispatched to, also when the issue is Done).
+   - **Exactly one of them has a set that still exists:** that set is queued
+     one `main_checks_failed` event with `repo`, `sha`, `run_url`,
+     `failed_runs` (`name`, `html_url`) and `prs` (`number`, `title`, `issue`;
+     every pull request in the range).
+   - **Otherwise** (none, several, a nightly run, a commit without a pull
+     request, Dependabot): one Linear issue `CI red on main: <failed checks>`,
+     label `Bug`, no `session:` label, in `mainCi.issueState`. `Todo` dispatches
+     it to a session of its own.
+4. **One open issue.** While it is open, another red commit comments on it (the
+   commit and the checks not reported before). A set is not woken again for
+   checks it was already woken for. When `main` turns green the open issue gets
+   one comment `main is green again at <sha>`; its pull request closes it.
+
+- **Latency:** the failure reaches a session about one CI duration (the re-run)
+  plus at most a minute after the first red run. A `check_suite` event for
+  `main` triggers a look at once; the poll (`review.ci.pollInterval`) is the
+  fallback.
+- **Once per attempt:** table `main_ci_runs` (`repo`, `run_id`, `run_attempt`);
+  the open failure is in `main_ci_failures`. The issue's id is stored before
+  the issue is created, so a lost answer or a restart does not create a second
+  one. A GitHub, Linear or database error records nothing and the next poll
+  tries again.
+- **Metric** `conductor_main_ci_total{outcome}`: `flaky`, `woken`,
+  `issue_created`, `issue_commented`, `github_error`, `linear_error`; panel "CI
+  on main (per hour)".
+- **Not covered:** failures of the `Release` workflow and Dependabot's own jobs.
+
+| Value | Variable | Default | Meaning |
+|---|---|---|---|
+| `mainCi.assignee` | `CONDUCTOR_MAIN_CI_ASSIGNEE` | empty | Name or email of the issue's assignee. Empty turns the watch off. |
+| `mainCi.team` | `CONDUCTOR_MAIN_CI_TEAM` | `NEX` | Key of the issue's team. |
+| `mainCi.issueState` | `CONDUCTOR_MAIN_CI_ISSUE_STATE` | `Todo` | State the issue is created in; `Backlog` only files it. |
+
+**Turning it on**, in this order:
+
+1. Release and deploy a conductor image that has NEX-398.
+2. Give the **author** GitHub App the repository permission **Actions: Read and
+   write**, and accept it on the installation. Without it GitHub refuses every
+   re-run (403): each poll logs an error and counts `github_error`, and nothing
+   is forwarded.
+3. Subscribe the webhook behind the Hookdeck source `github` to `check_suite`.
+   Without it only the poll runs, which adds up to `review.ci.pollInterval`.
+4. Set `mainCi.assignee`. Reviews must be on and `LINEAR_API_KEY` set.
+
 ### Tokens and the private key
 
 Both GitHub App private keys are mounted read-only from `conductor-secret`, in

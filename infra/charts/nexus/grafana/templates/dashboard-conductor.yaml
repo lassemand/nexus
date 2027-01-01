@@ -1036,7 +1036,7 @@ data:
           "gridPos": {
             "x": 6,
             "y": 65,
-            "w": 9,
+            "w": 6,
             "h": 7
           },
           "datasource": {
@@ -1074,9 +1074,9 @@ data:
           "type": "timeseries",
           "title": "CI wake-ups while In Review (per hour)",
           "gridPos": {
-            "x": 15,
+            "x": 12,
             "y": 65,
-            "w": 9,
+            "w": 6,
             "h": 7
           },
           "datasource": {
@@ -1108,6 +1108,46 @@ data:
             }
           ],
           "description": "Wake-ups for a new head of a pull request whose issue was in In Review: woken_failed = red, the issue was moved to In Progress; woken_passed = a green draft, nothing moved. Also counted in the panel to the left."
+        },
+        {
+          "id": 42,
+          "type": "timeseries",
+          "title": "CI on main (per hour)",
+          "gridPos": {
+            "x": 18,
+            "y": 65,
+            "w": 6,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (outcome) (increase(conductor_main_ci_total{job=\"conductor\"}[1h]))",
+              "legendFormat": "{{ "{{" }}outcome{{ "}}" }}"
+            }
+          ],
+          "description": "What conductor did about a red CI run on main: flaky = the one re-run passed; woken = the re-run failed too and the set of the breaking pull request was woken; issue_created / issue_commented = Linear issue instead; github_error / linear_error = a pass stopped, the next poll retries (a steady github_error usually means the author app lacks Actions: write)."
         },
         {
           "id": 26,

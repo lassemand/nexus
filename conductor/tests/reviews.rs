@@ -3629,6 +3629,7 @@ fn start_with_architect(
         threads: None,
         notices: Some(s.linear.clone()),
         architect: Some(Arc::new(architect)),
+        main_ci: None,
     });
     (d, sink, fakes)
 }

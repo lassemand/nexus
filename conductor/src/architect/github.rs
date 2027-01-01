@@ -75,7 +75,7 @@ pub trait ArchitectGithub: Send + Sync {
 }
 
 impl GithubRest {
-    async fn get_json<T: for<'de> Deserialize<'de>>(
+    pub(crate) async fn get_json<T: for<'de> Deserialize<'de>>(
         &self,
         path: &str,
     ) -> Result<T, GithubApiError> {
