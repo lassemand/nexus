@@ -287,6 +287,7 @@ fn setup(h: Harness) -> Setup {
         state_name: "In Review".into(),
         team_id: "team-1".into(),
         updated_at: None,
+        trashed: false,
         attachment_urls: vec![
             format!("https://github.com/{REPO}/pull/316"),
             format!("https://github.com/{REPO}/pull/300"),
@@ -1139,6 +1140,7 @@ async fn a_review_waiting_for_a_slot_is_not_failed_as_stuck(pool: PgPool) {
         state_name: "In Review".into(),
         team_id: "team-1".into(),
         updated_at: None,
+        trashed: false,
         attachment_urls: vec![format!("https://github.com/{REPO}/pull/316")],
         labels: vec![],
     };

@@ -36,6 +36,8 @@ pub struct Failure {
     pub run_number: i64,
     pub failed_checks: Vec<String>,
     pub owner: Owner,
+    /// When it was handed to the owner.
+    pub created_at: DateTime<Utc>,
     pub green_at: Option<DateTime<Utc>>,
 }
 
@@ -113,7 +115,7 @@ pub async fn settle_rerun(pool: &PgPool, repo: &str, rerun: &Rerun) -> Result<bo
 pub async fn open_failure(pool: &PgPool, repo: &str) -> Result<Option<Failure>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT id, sha, run_id, run_number, failed_checks, set_slug, issue_id, \
-                issue_identifier, green_at \
+                issue_identifier, created_at, green_at \
          FROM main_ci_failures WHERE repo = $1 AND closed_at IS NULL",
     )
     .bind(repo)
@@ -134,6 +136,7 @@ pub async fn open_failure(pool: &PgPool, repo: &str) -> Result<Option<Failure>, 
             run_number: r.try_get("run_number")?,
             failed_checks: r.try_get("failed_checks")?,
             owner,
+            created_at: r.try_get("created_at")?,
             green_at: r.try_get("green_at")?,
         })
     })

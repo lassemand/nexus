@@ -37,6 +37,7 @@ struct FakeGithub {
     reruns: Mutex<Vec<i64>>,
     ranges: Mutex<Vec<(String, String)>>,
     refuse_rerun: AtomicBool,
+    refusals: AtomicUsize,
     passes: AtomicUsize,
 }
 
@@ -68,6 +69,9 @@ impl MainCiGithub for FakeGithub {
 
     async fn run_jobs(&self, _repo: &str, run_id: i64) -> Result<Vec<CheckRun>, GithubApiError> {
         let failed = self.jobs.lock().unwrap().get(&run_id).cloned();
+        if failed.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(vec![]);
+        }
         let job = |name: String, conclusion: &str| CheckRun {
             url: format!("https://github.com/{REPO}/job/{}", name.len()),
             name,
@@ -87,6 +91,7 @@ impl MainCiGithub for FakeGithub {
 
     async fn rerun_failed_jobs(&self, _repo: &str, run_id: i64) -> Result<(), GithubApiError> {
         if self.refuse_rerun.load(Ordering::SeqCst) {
+            self.refusals.fetch_add(1, Ordering::SeqCst);
             return Err(GithubApiError::Status(403));
         }
         self.reruns.lock().unwrap().push(run_id);
@@ -183,6 +188,7 @@ fn issue(id: &str, identifier: &str, state: &str, labels: &[&str]) -> ReviewIssu
         state_name: state.into(),
         team_id: "team-1".into(),
         updated_at: None,
+        trashed: false,
         attachment_urls: vec![],
         labels: labels.iter().map(|l| l.to_string()).collect(),
     }
@@ -355,6 +361,7 @@ impl Setup {
                     body: String::new(),
                     head_ref: head_ref.to_string(),
                     head_repo: Some(REPO.into()),
+                    merged_at: chrono::Utc::now(),
                 })
                 .collect(),
         );
@@ -650,12 +657,12 @@ async fn a_webhook_alone_is_enough_and_another_repository_is_ignored(pool: PgPoo
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn a_refused_re_run_is_tried_again_and_forwards_nothing(pool: PgPool) {
+async fn a_re_run_refused_once_is_tried_again_and_forwards_nothing(pool: PgPool) {
     let s = setup(pool);
     s.github.refuse_rerun.store(true, Ordering::SeqCst);
     s.github.set(run(2, 1, "failure"));
     let _keep = s.start();
-    s.passes().await;
+    assert!(wait(|| s.github.refusals.load(Ordering::SeqCst) == 1).await);
     assert!(s.linear.created().is_empty());
 
     s.github.refuse_rerun.store(false, Ordering::SeqCst);
@@ -736,4 +743,125 @@ async fn a_wake_up_that_cannot_be_queued_is_tried_again(pool: PgPool) {
     s.passes().await;
     assert_eq!(s.events().len(), 1);
     assert!(s.linear.created().is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_github_keeps_refusing_to_re_run_is_forwarded_once(pool: PgPool) {
+    let s = setup(pool);
+    let tally = Tally::default();
+    let _metrics = metrics::set_default_local_recorder(&tally);
+    s.github.refuse_rerun.store(true, Ordering::SeqCst);
+    s.github.set(run(2, 1, "failure"));
+    let _keep = s.start();
+
+    assert!(wait(|| s.linear.created().len() == 1).await);
+    s.passes().await;
+    assert_eq!(s.github.refusals.load(Ordering::SeqCst), 3);
+    let body = s.linear.created().remove(0).description;
+    assert!(
+        body.contains("GitHub refused to re-run its failed jobs"),
+        "{body}"
+    );
+    assert!(!body.contains("failed again"), "{body}");
+    assert_eq!(
+        tally.outcomes(),
+        [("github_error", 3), ("issue_created", 1)]
+    );
+
+    s.github.set(run(2, 2, "failure"));
+    s.passes().await;
+    assert_eq!(s.linear.created().len(), 1);
+    assert!(s.linear.comments().is_empty(), "nothing new to say");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_without_a_job_to_re_run_is_forwarded_at_once(pool: PgPool) {
+    let s = setup(pool);
+    s.github.refuse_rerun.store(true, Ordering::SeqCst);
+    s.github.fail_jobs(200, &[]);
+    s.github.fail_jobs(300, &[]);
+    s.github.set(run(2, 1, "startup_failure"));
+    let _keep = s.start();
+
+    assert!(wait(|| s.linear.created().len() == 1).await);
+    let created = s.linear.created().remove(0);
+    assert_eq!(created.title, "CI red on main: CI");
+    assert!(created.description.contains("check the workflow file"));
+
+    s.github.set(run(3, 1, "failure"));
+    assert!(wait(|| s.linear.comments().len() == 1).await);
+    assert!(s.linear.comments()[0].contains("without a failed job to re-run"));
+    assert_eq!(s.github.refusals.load(Ordering::SeqCst), 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_lasting_linear_error_does_not_read_the_range_on_every_poll(pool: PgPool) {
+    let s = setup(pool);
+    s.linear.fail_create.store(true, Ordering::SeqCst);
+    let (_d, sink) = s.start();
+    s.confirmed_red(2).await;
+    let ranges = || s.github.ranges.lock().unwrap().len();
+    assert!(wait(|| ranges() == 1).await);
+
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        sink.submit(InboundEvent::GithubMainChecksCompleted { repo: REPO.into() });
+    }
+    assert!((2..=7).contains(&ranges()), "{} reads", ranges());
+
+    s.linear.fail_create.store(false, Ordering::SeqCst);
+    assert!(wait(|| s.linear.created().len() == 1).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn an_issue_in_the_trash_counts_as_closed(pool: PgPool) {
+    let s = setup(pool);
+    let trash = || {
+        for issue in s.linear.issues.lock().unwrap().iter_mut() {
+            issue.trashed = true;
+        }
+    };
+    let _keep = s.start();
+    s.confirmed_red(2).await;
+    assert!(wait(|| s.linear.created().len() == 1).await);
+    s.passes().await;
+    trash();
+
+    s.confirmed_red(3).await;
+    assert!(wait(|| s.linear.created().len() == 2).await);
+    s.passes().await;
+    trash();
+
+    s.github.set(run(4, 1, "success"));
+    s.passes().await;
+    assert!(s.linear.comments().is_empty());
+    let open: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM main_ci_failures WHERE closed_at IS NULL")
+            .fetch_one(&s.h.pool)
+            .await
+            .unwrap();
+    assert_eq!(open, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_fix_by_the_woken_set_that_leaves_main_red_gets_an_issue(pool: PgPool) {
+    let s = setup(pool);
+    s.live_set("alpha", "feature/NEX-7-x").await;
+    s.merged("sha2", &[(477, "feature/NEX-7-x")]);
+    let _keep = s.start();
+    s.confirmed_red(2).await;
+    assert!(wait(|| s.events().len() == 1).await);
+
+    s.merged("sha3", &[(480, "feature/someone-else")]);
+    s.confirmed_red(3).await;
+    s.passes().await;
+    assert!(s.linear.created().is_empty(), "not the set's pull request");
+
+    s.live_set("alpha", "bug/NEX-7-fix").await;
+    s.merged("sha4", &[(481, "bug/NEX-7-fix")]);
+    s.confirmed_red(4).await;
+    assert!(wait(|| s.linear.created().len() == 1).await);
+    s.passes().await;
+    assert_eq!(s.linear.created().len(), 1);
+    assert_eq!(s.events().len(), 1, "the set is not woken again");
 }

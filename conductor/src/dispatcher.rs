@@ -3601,6 +3601,7 @@ mod resume_tests {
                 attachment_urls: vec![],
                 labels: vec![],
                 updated_at: None,
+                trashed: false,
             }))
         }
         async fn comment(&self, issue_id: &str, body: &str) -> Result<(), LinearApiError> {

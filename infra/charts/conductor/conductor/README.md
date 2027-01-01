@@ -632,7 +632,10 @@ workflow file `ci.yml` on `main` (runs for a `push` or a `schedule`) of
 2. **Re-run once.** A red first attempt has its failed jobs re-run. A green
    re-run was a flaky failure: counted, the failed job names logged, nothing
    else. A red later attempt (this re-run, or one somebody started by hand) is
-   forwarded.
+   forwarded. Two kinds of first attempt are forwarded without a re-run, and
+   the issue says so: a run without a failed job (a broken workflow file, for
+   example), at once, and a run GitHub refused to re-run three times, after
+   about 3 minutes.
 3. **Who gets it.** Conductor collects the pull requests merged after the last
    green push run, with their issues and sets (the set that recorded the branch,
    else the one the issue is dispatched to, also when the issue is Done).
@@ -646,7 +649,9 @@ workflow file `ci.yml` on `main` (runs for a `push` or a `schedule`) of
      it to a session of its own.
 4. **One open issue.** While it is open, another red commit comments on it (the
    commit and the checks not reported before). A set is not woken again for
-   checks it was already woken for. When `main` turns green the open issue gets
+   checks it was already woken for; if a pull request it merged after the
+   wake-up left them red, the Linear issue is created instead. An issue in
+   Linear's trash counts as closed. When `main` turns green the open issue gets
    one comment `main is green again at <sha>`; its pull request closes it.
 
 - **Latency:** the failure reaches a session about one CI duration (the re-run)
@@ -656,8 +661,12 @@ workflow file `ci.yml` on `main` (runs for a `push` or a `schedule`) of
 - **Once per attempt:** table `main_ci_runs` (`repo`, `run_id`, `run_attempt`);
   the open failure is in `main_ci_failures`. The issue's id is stored before
   the issue is created, so a lost answer or a restart does not create a second
-  one. A GitHub, Linear or database error records nothing and the next poll
-  tries again.
+  one. A GitHub, Linear or database error records nothing and is retried, with
+  a wait that starts at `review.ci.pollInterval` and doubles with every failure
+  in a row up to 15 minutes, for webhooks too: a pass reads one page per commit
+  since the last green run and shares the author app's rate limit with the CI
+  gate. So after a long outage it can take up to 15 minutes to notice that the
+  error is gone.
 - **Metric** `conductor_main_ci_total{outcome}`: `flaky`, `woken`,
   `issue_created`, `issue_commented`, `github_error`, `linear_error`; panel "CI
   on main (per hour)".
@@ -674,8 +683,8 @@ workflow file `ci.yml` on `main` (runs for a `push` or a `schedule`) of
 1. Release and deploy a conductor image that has NEX-398.
 2. Give the **author** GitHub App the repository permission **Actions: Read and
    write**, and accept it on the installation. Without it GitHub refuses every
-   re-run (403): each poll logs an error and counts `github_error`, and nothing
-   is forwarded.
+   re-run (403): each red run is forwarded without one after three refusals, so
+   flaky failures are forwarded too, and each refusal counts `github_error`.
 3. Subscribe the webhook behind the Hookdeck source `github` to `check_suite`.
    Without it only the poll runs, which adds up to `review.ci.pollInterval`.
 4. Set `mainCi.assignee`. Reviews must be on and `LINEAR_API_KEY` set.

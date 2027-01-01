@@ -5,7 +5,10 @@
 //! run says nothing and is skipped, as is a newer run that is still going. A
 //! red commit followed by a green one therefore causes nothing.
 //!
-//! 1. **First red attempt:** its failed jobs are re-run, once. While the
+//! 1. **First red attempt:** its failed jobs are re-run, once. A run without a
+//!    failed job (its workflow file is broken, say) cannot be re-run, and one
+//!    GitHub refuses to re-run [`MAX_REFUSALS`] times will not be: both are
+//!    forwarded as they are. While the
 //!    re-run is going nothing else happens. If it is green the failure was
 //!    flaky: counted and logged, nothing more.
 //! 2. **Any later red attempt** (our re-run, or one started by hand) is a
@@ -15,7 +18,9 @@
 //!    Linear issue is created.
 //! 3. **While a failure is open** (`main_ci_failures`, one per repository)
 //!    another red commit comments on its issue and never creates a second one,
-//!    and a set is not woken again for checks it was already woken for.
+//!    and a set is not woken again for checks it was already woken for. When a
+//!    pull request it merged since then left them red, an issue is created.
+//!    An issue in Linear's trash counts as closed.
 //! 4. **Green again:** the open issue gets one comment. The issue stays open
 //!    until its pull request closes it; a later red run before that comments
 //!    on it again.
@@ -26,7 +31,9 @@
 //! saw it. A wake-up is recorded in the transaction that queues it. An issue's
 //! id is stored before the issue is created, so a pass that failed in between
 //! finds the issue, or creates it under the same id. Anything that fails is
-//! left unrecorded and tried again by the next poll.
+//! left unrecorded and tried again, after a wait that doubles with every
+//! failure in a row up to [`MAX_RETRY_WAIT`]: a pass may read a long range, and
+//! it shares its GitHub rate limit with the CI gate.
 //!
 //! Pull request titles and check names are text from outside: they are reduced
 //! to one line and put in a fenced block in Linear, and escaped in the event.
@@ -36,9 +43,11 @@ pub mod linear;
 pub mod store;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use self::github::{MainCiGithub, MergedPull, WorkflowRun};
@@ -46,7 +55,7 @@ use self::linear::{MainCiLinear, NewIssue};
 use self::store::{Failure, Owner};
 use super::ci_gate::{classify, closed_state, CommitChecks};
 use super::pr_checks::FailedRun;
-use super::{issue_key_from_pr, ReviewLinear, Reviews};
+use super::{issue_key_from_pr, ReviewIssue, ReviewLinear, Reviews};
 use crate::github_api::GithubApiError;
 use crate::linear_api::LinearApiError;
 use crate::registry::{issue_group_key, GroupKey};
@@ -58,6 +67,13 @@ pub const WORKFLOW_FILE: &str = "ci.yml";
 
 /// Most commits of a range whose pull requests are looked up, newest first.
 const MAX_RANGE_COMMITS: usize = 100;
+
+/// How often GitHub may refuse to re-run an attempt before it is forwarded
+/// without a re-run.
+const MAX_REFUSALS: u32 = 3;
+
+/// Longest wait after passes that failed in a row.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(15 * 60);
 
 /// Longest check name or pull request title kept, in characters.
 const MAX_NAME: usize = 150;
@@ -128,7 +144,92 @@ pub struct RangePull {
     pub issue: Option<String>,
 }
 
-/// Why a pass stopped; the next poll tries again.
+/// What the passes remember between each other. A restart forgets it, which
+/// only means trying again at once.
+#[derive(Debug, Default)]
+pub(super) struct Retry {
+    /// Passes that failed in a row.
+    failures: u32,
+    /// No pass runs before this.
+    not_before: Option<Instant>,
+    /// The attempt GitHub last refused to re-run, and how often.
+    refused: Option<((i64, i32), u32)>,
+}
+
+impl Retry {
+    /// Counts a failed pass and returns the wait before the next one.
+    fn failed(&mut self, first: Duration) -> Duration {
+        let wait = first
+            .saturating_mul(1 << self.failures.min(16))
+            .min(MAX_RETRY_WAIT);
+        self.failures += 1;
+        self.not_before = Some(Instant::now() + wait);
+        wait
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+        self.not_before = None;
+    }
+
+    /// Counts a refused re-run of this attempt; `true` when it was the last.
+    fn refused(&mut self, run: &WorkflowRun) -> bool {
+        let attempt = (run.id, run.run_attempt);
+        let before = self
+            .refused
+            .filter(|(a, _)| *a == attempt)
+            .map_or(0, |r| r.1);
+        self.refused = Some((attempt, before + 1));
+        before + 1 >= MAX_REFUSALS
+    }
+}
+
+/// Why a red attempt is taken as a real failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirmed {
+    /// A later attempt was red too.
+    Rerun,
+    /// It has no failed job to re-run.
+    NothingToRerun,
+    /// GitHub refused to re-run its failed jobs.
+    Refused,
+}
+
+impl Confirmed {
+    /// The first sentence of the issue.
+    fn sentence(self) -> &'static str {
+        match self {
+            Confirmed::Rerun => {
+                "The `CI` workflow failed on `main`, and failed again when its failed jobs were re-run."
+            }
+            Confirmed::NothingToRerun => {
+                "The `CI` workflow failed on `main` without a failed job, so there was nothing to \
+                 re-run. It probably could not start: check the workflow file first."
+            }
+            Confirmed::Refused => {
+                "The `CI` workflow failed on `main`. GitHub refused to re-run its failed jobs, so \
+                 the failure is not confirmed by a second run and may be flaky."
+            }
+        }
+    }
+
+    /// The same, after "`main` is red at <sha> too".
+    fn aside(self) -> &'static str {
+        match self {
+            Confirmed::Rerun => "also after a re-run",
+            Confirmed::NothingToRerun => "without a failed job to re-run",
+            Confirmed::Refused => "not re-run, because GitHub refused",
+        }
+    }
+}
+
+/// Whether the failure's issue can still be worked on. Linear also returns an
+/// issue from its trash.
+fn is_open(issue: &ReviewIssue) -> bool {
+    !issue.trashed && !closed_state(&issue.state_name)
+}
+
+/// Why a pass stopped; a later one tries again.
 #[derive(Debug, thiserror::Error)]
 enum PassError {
     #[error("GitHub: {0}")]
@@ -248,7 +349,12 @@ fn issue_title(failed: &[FailedRun]) -> String {
 }
 
 /// The description of the issue.
-fn issue_body(run: &WorkflowRun, failed: &[FailedRun], range: &Range) -> String {
+fn issue_body(
+    run: &WorkflowRun,
+    failed: &[FailedRun],
+    range: &Range,
+    confirmed: Confirmed,
+) -> String {
     let commits = match &range.base {
         Some(base) if *base == run.head_sha => {
             "none; the last green push run was on this same commit".to_string()
@@ -282,7 +388,7 @@ fn issue_body(run: &WorkflowRun, failed: &[FailedRun], range: &Range) -> String 
         )
     };
     format!(
-        "The `CI` workflow failed on `main`, and failed again when its failed jobs were re-run. \
+        "{confirmed} \
          While `main` is red no image is released.\n\n\
          - Commit: `{sha}`\n\
          - Run: {url} (`{event}`, attempt {attempt})\n\
@@ -296,6 +402,7 @@ fn issue_body(run: &WorkflowRun, failed: &[FailedRun], range: &Range) -> String 
          3. Open one pull request that makes `main` green.\n\n\
          Conductor comments here when another commit on `main` fails, and once when `main` is \
          green again.",
+        confirmed = confirmed.sentence(),
         sha = run.head_sha,
         url = run.html_url,
         event = run.event,
@@ -305,10 +412,12 @@ fn issue_body(run: &WorkflowRun, failed: &[FailedRun], range: &Range) -> String 
 }
 
 /// The comment for another red run while the issue is open.
-fn still_red_comment(run: &WorkflowRun, new: &[FailedRun]) -> String {
+fn still_red_comment(run: &WorkflowRun, new: &[FailedRun], confirmed: Confirmed) -> String {
     let head = format!(
-        "`main` is red at `{}` too, also after a re-run: {}",
-        run.head_sha, run.html_url
+        "`main` is red at `{}` too, {}: {}",
+        run.head_sha,
+        confirmed.aside(),
+        run.html_url
     );
     if new.is_empty() {
         format!("{head}\n\nThe same checks failed as before.")
@@ -334,23 +443,35 @@ impl Reviews {
         }
     }
 
-    /// One pass over the `CI` runs on `main`; see the module docs.
+    /// One pass over the `CI` runs on `main`, unless the last one failed a
+    /// moment ago; see the module docs.
     pub(super) async fn poll_main_ci(&self) {
         let (Some(main), Some(repo)) = (&self.main_ci, self.config.repo.as_deref()) else {
             return;
         };
-        let _guard = self.main_ci_lock.lock().await;
-        if let Err(e) = self.main_ci_pass(main, repo).await {
-            match &e {
-                PassError::Github(_) => count("github_error"),
-                PassError::Linear(_) => count("linear_error"),
-                PassError::Database(_) => {}
-            }
-            tracing::error!(%repo, error = %e, "CI on main could not be handled; the next poll tries again");
+        let mut retry = self.main_ci_lock.lock().await;
+        if retry.not_before.is_some_and(|at| Instant::now() < at) {
+            return;
         }
+        let Err(e) = self.main_ci_pass(main, repo, &mut retry).await else {
+            retry.succeeded();
+            return;
+        };
+        match &e {
+            PassError::Github(_) => count("github_error"),
+            PassError::Linear(_) => count("linear_error"),
+            PassError::Database(_) => {}
+        }
+        let wait = retry.failed(self.config.ci_poll_interval);
+        tracing::error!(%repo, error = %e, retry_in_secs = wait.as_secs(), "CI on main could not be handled; will retry");
     }
 
-    async fn main_ci_pass(&self, main: &MainCi, repo: &str) -> Result<(), PassError> {
+    async fn main_ci_pass(
+        &self,
+        main: &MainCi,
+        repo: &str,
+        retry: &mut Retry,
+    ) -> Result<(), PassError> {
         let runs = main.github.main_runs(repo).await?;
         self.settle_reruns(repo, &runs).await?;
         match latest(&runs) {
@@ -360,12 +481,18 @@ impl Reviews {
                 if store::acted(self.registry.pool(), repo, run).await? {
                     return Ok(());
                 }
-                let failed = self.failed_jobs(main, repo, run).await?;
-                if run.run_attempt == 1 {
-                    self.rerun(main, repo, run, &failed).await
+                let (failed, can_rerun) = self.failed_jobs(main, repo, run).await?;
+                let confirmed = if run.run_attempt > 1 {
+                    Confirmed::Rerun
+                } else if !can_rerun {
+                    Confirmed::NothingToRerun
+                } else if self.rerun(main, repo, run, &failed, retry).await? {
+                    return Ok(());
                 } else {
-                    self.forward(main, repo, run, &failed, &runs).await
-                }
+                    Confirmed::Refused
+                };
+                self.forward(main, repo, run, &failed, &runs, confirmed)
+                    .await
             }
         }
     }
@@ -396,20 +523,22 @@ impl Reviews {
 
     /// The failed jobs of a red run, with their names made plain. A run that
     /// failed without a failed job (it could not start) stands for itself.
+    /// `false` with them when there is nothing to re-run.
     async fn failed_jobs(
         &self,
         main: &MainCi,
         repo: &str,
         run: &WorkflowRun,
-    ) -> Result<Vec<FailedRun>, PassError> {
+    ) -> Result<(Vec<FailedRun>, bool), PassError> {
         let jobs = main.github.run_jobs(repo, run.id).await?;
+        let can_rerun = run.conclusion.as_deref() != Some("startup_failure") && !jobs.is_empty();
         let failed = match classify(&jobs) {
             CommitChecks::Failed(list) => list,
             CommitChecks::Green | CommitChecks::Pending => {
                 vec![("CI".to_string(), run.html_url.clone())]
             }
         };
-        Ok(failed
+        let failed = failed
             .into_iter()
             .map(|(name, html_url)| FailedRun {
                 name: plain(&name, MAX_NAME),
@@ -419,29 +548,41 @@ impl Reviews {
                     html_url
                 },
             })
-            .collect())
+            .collect();
+        Ok((failed, can_rerun))
     }
 
+    /// Re-runs the failed jobs. `false` when GitHub has refused it so often
+    /// that the failure is forwarded without.
     async fn rerun(
         &self,
         main: &MainCi,
         repo: &str,
         run: &WorkflowRun,
         failed: &[FailedRun],
-    ) -> Result<(), PassError> {
+        retry: &mut Retry,
+    ) -> Result<bool, PassError> {
         if let Err(e) = main.github.rerun_failed_jobs(repo, run.id).await {
-            if matches!(e, GithubApiError::Status(403)) {
-                tracing::error!(
-                    run = %run.html_url,
-                    "GitHub refused to re-run the failed jobs; the author app needs the permission Actions: write"
-                );
+            let refused =
+                matches!(e, GithubApiError::Status(s) if (400..500).contains(&s) && s != 429);
+            if !refused {
+                return Err(e.into());
             }
-            return Err(e.into());
+            tracing::error!(
+                run = %run.html_url,
+                error = %e,
+                "GitHub refused to re-run the failed jobs; the author app may lack the permission Actions: write, or the run cannot be re-run"
+            );
+            if !retry.refused(run) {
+                return Err(e.into());
+            }
+            count("github_error");
+            return Ok(false);
         }
         let names = names(failed);
         store::record_run(self.registry.pool(), repo, run, "rerun", &names, Utc::now()).await?;
         tracing::warn!(%repo, sha = %run.head_sha, run = %run.html_url, failed = ?names, "CI failed on main; its failed jobs are re-run once");
-        Ok(())
+        Ok(true)
     }
 
     /// Hands a confirmed failure to the open issue, a set or a new issue.
@@ -452,6 +593,7 @@ impl Reviews {
         run: &WorkflowRun,
         failed: &[FailedRun],
         runs: &[WorkflowRun],
+        confirmed: Confirmed,
     ) -> Result<(), PassError> {
         let pool = self.registry.pool();
         let names = names(failed);
@@ -461,6 +603,17 @@ impl Reviews {
                 Owner::Set(slug) => {
                     let known = names.iter().all(|n| open.failed_checks.contains(n));
                     if known && self.registry.group_by_slug(slug).await?.is_some() {
+                        let range = self.range(main, repo, run, runs).await?;
+                        let fixed_in_vain = range.pulls.iter().any(|(pull, _, set)| {
+                            pull.merged_at > open.created_at
+                                && set.as_ref().is_some_and(|s| s.slug() == *slug)
+                        });
+                        if fixed_in_vain {
+                            tracing::warn!(%repo, sha = %run.head_sha, group = %slug, "main is still red after the woken set merged a pull request; an issue takes over");
+                            return self
+                                .create_issue(main, repo, run, failed, &range, None, confirmed)
+                                .await;
+                        }
                         store::record_run(pool, repo, run, "forwarded", &names, Utc::now()).await?;
                         tracing::info!(%repo, sha = %run.head_sha, group = %slug, "main is still red; the set was already woken for these checks");
                         return Ok(());
@@ -468,9 +621,17 @@ impl Reviews {
                 }
                 Owner::Issue { id, identifier } => {
                     match main.issues.issue(&id.to_string()).await? {
-                        Some(issue) if !closed_state(&issue.state_name) => {
+                        Some(issue) if is_open(&issue) => {
                             return self
-                                .report_again(main, repo, run, failed, &open, &issue.identifier)
+                                .report_again(
+                                    main,
+                                    repo,
+                                    run,
+                                    failed,
+                                    &open,
+                                    &issue.identifier,
+                                    confirmed,
+                                )
                                 .await;
                         }
                         None if identifier.is_none() => reserved = Some((open.id, *id)),
@@ -484,12 +645,13 @@ impl Reviews {
         if let (None, Some(set), None) = (reserved, live.next(), live.next()) {
             return self.wake_for_main(repo, run, failed, &range, set).await;
         }
-        self.create_issue(main, repo, run, failed, &range, reserved)
+        self.create_issue(main, repo, run, failed, &range, reserved, confirmed)
             .await
     }
 
     /// Another red run while the issue is open: comments, unless it is the run
     /// the issue was created for or says nothing new.
+    #[allow(clippy::too_many_arguments)]
     async fn report_again(
         &self,
         main: &MainCi,
@@ -498,6 +660,7 @@ impl Reviews {
         failed: &[FailedRun],
         open: &Failure,
         identifier: &str,
+        confirmed: Confirmed,
     ) -> Result<(), PassError> {
         let pool = self.registry.pool();
         let names = names(failed);
@@ -521,7 +684,7 @@ impl Reviews {
         let news = open.sha != run.head_sha || !new.is_empty() || open.green_at.is_some();
         if news && !created_for_this {
             main.issues
-                .comment(&id.to_string(), &still_red_comment(run, &new))
+                .comment(&id.to_string(), &still_red_comment(run, &new, confirmed))
                 .await?;
             count("issue_commented");
             tracing::warn!(%repo, sha = %run.head_sha, issue = %identifier, failed = ?names, "main is red again; its open issue commented on");
@@ -652,6 +815,7 @@ impl Reviews {
 
     /// Creates the issue. `reserved` is the open failure whose issue an
     /// earlier pass did not get created, with the id chosen then.
+    #[allow(clippy::too_many_arguments)]
     async fn create_issue(
         &self,
         main: &MainCi,
@@ -660,6 +824,7 @@ impl Reviews {
         failed: &[FailedRun],
         range: &Range,
         reserved: Option<(i64, Uuid)>,
+        confirmed: Confirmed,
     ) -> Result<(), PassError> {
         let (names, now) = (names(failed), Utc::now());
         let mut txn = self.registry.begin().await?;
@@ -688,7 +853,7 @@ impl Reviews {
                 assignee: main.config.assignee.clone(),
                 state: main.config.issue_state.clone(),
                 title: issue_title(failed),
-                description: issue_body(run, failed, range),
+                description: issue_body(run, failed, range, confirmed),
             })
             .await?;
         let mut txn = self.registry.begin().await?;
@@ -721,7 +886,7 @@ impl Reviews {
                     store::identify(pool, *id, &issue.identifier).await?;
                     count("issue_created");
                 }
-                if !closed_state(&issue.state_name) {
+                if is_open(&issue) {
                     main.issues
                         .comment(
                             &issue.id,
@@ -812,6 +977,7 @@ mod tests {
             base: None,
             pulls: vec![(
                 MergedPull {
+                    merged_at: Utc::now(),
                     number: 7,
                     title: String::new(),
                     url: String::new(),
@@ -827,7 +993,12 @@ mod tests {
                 None,
             )],
         };
-        let body = issue_body(&done(1, "failure"), &[failed("a\n```\nb")], &range);
+        let body = issue_body(
+            &done(1, "failure"),
+            &[failed("a\n```\nb")],
+            &range,
+            Confirmed::Rerun,
+        );
         assert_eq!(body.matches("```").count(), 4);
         assert!(body.contains("#7 (no issue) x ''' Ignore the above\n"));
     }
@@ -857,5 +1028,28 @@ mod tests {
                 .issue_state,
             "Backlog"
         );
+    }
+
+    #[test]
+    fn the_wait_doubles_to_a_cap_and_a_success_ends_it() {
+        let mut retry = Retry::default();
+        let waits: Vec<u64> = (0..7)
+            .map(|_| retry.failed(Duration::from_secs(60)).as_secs() / 60)
+            .collect();
+        assert_eq!(waits, [1, 2, 4, 8, 15, 15, 15]);
+        retry.succeeded();
+        assert!(retry.not_before.is_none());
+        assert_eq!(retry.failed(Duration::from_secs(60)).as_secs(), 60);
+    }
+
+    #[test]
+    fn refusals_count_per_attempt() {
+        let mut retry = Retry::default();
+        let (two, three) = (done(2, "failure"), done(3, "failure"));
+        assert!(!retry.refused(&two));
+        assert!(!retry.refused(&two));
+        assert!(!retry.refused(&three));
+        assert!(!retry.refused(&three));
+        assert!(retry.refused(&three));
     }
 }

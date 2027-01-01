@@ -371,6 +371,8 @@ pub struct ReviewIssue {
     /// When Linear last updated the issue; a lower bound of when it entered
     /// its state for an issue conductor has not seen move.
     pub updated_at: Option<chrono::DateTime<Utc>>,
+    /// Whether the issue is in Linear's trash, which Linear still returns.
+    pub trashed: bool,
 }
 
 /// A pull request as GitHub reports it now.
@@ -949,7 +951,7 @@ pub struct Reviews {
     /// poll never both act on one head.
     pr_checks_lock: tokio::sync::Mutex<()>,
     /// Held while CI on `main` is acted on, for the same reason.
-    main_ci_lock: tokio::sync::Mutex<()>,
+    main_ci_lock: tokio::sync::Mutex<main_ci::Retry>,
 }
 
 impl Reviews {
@@ -982,7 +984,7 @@ impl Reviews {
             watching: StdMutex::new(HashSet::new()),
             passing: AtomicBool::new(false),
             pr_checks_lock: tokio::sync::Mutex::new(()),
-            main_ci_lock: tokio::sync::Mutex::new(()),
+            main_ci_lock: tokio::sync::Mutex::default(),
         }
     }
 

@@ -38,6 +38,7 @@ pub struct MergedPull {
     pub head_ref: String,
     /// Repository the head branch lives in, when GitHub says.
     pub head_repo: Option<String>,
+    pub merged_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// The GitHub calls of the main CI watch.
@@ -164,7 +165,7 @@ impl MainCiGithub for GithubRest {
             title: Option<String>,
             html_url: String,
             body: Option<String>,
-            merged_at: Option<String>,
+            merged_at: Option<chrono::DateTime<chrono::Utc>>,
             head: Side,
             base: Side,
         }
@@ -183,14 +184,17 @@ impl MainCiGithub for GithubRest {
             .await?;
         Ok(pulls
             .into_iter()
-            .filter(|p| p.merged_at.is_some() && p.base.branch == "main")
-            .map(|p| MergedPull {
-                number: p.number,
-                title: p.title.unwrap_or_default(),
-                url: p.html_url,
-                body: p.body.unwrap_or_default(),
-                head_ref: p.head.branch,
-                head_repo: p.head.repo.map(|r| r.full_name),
+            .filter(|p| p.base.branch == "main")
+            .filter_map(|p| {
+                Some(MergedPull {
+                    merged_at: p.merged_at?,
+                    number: p.number,
+                    title: p.title.unwrap_or_default(),
+                    url: p.html_url,
+                    body: p.body.unwrap_or_default(),
+                    head_ref: p.head.branch,
+                    head_repo: p.head.repo.map(|r| r.full_name),
+                })
             })
             .collect())
     }
