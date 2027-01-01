@@ -477,7 +477,7 @@ tests:
               outcome: failed
             exp_annotations:
               summary: "Conductor could not file the ticket for a dependabot-major job"
-              description: "An architect job failed after its last attempt: no ticket was filed, or what was written is not as it should be. See `scripts/conductor architect list` for the pull request and the reason, and the \"Architect\" row on the Conductor dashboard."
+              description: "An architect job failed after its last attempt: no ticket was filed, or what was written is not as it should be. See `scripts/conductor architect list` for what the job was about and the reason, and the \"Architect\" row on the Conductor dashboard."
       - eval_time: 2h30m
         alertname: ConductorArchitectFailing
         exp_alerts: []

@@ -900,6 +900,9 @@ fn summarise(queued: &QueuedEvent) -> String {
         InboundEvent::DependabotPrClosed {
             repo, pr_number, ..
         } => format!("{received}  dependabot pull request closed {repo}#{pr_number}"),
+        InboundEvent::WorkflowRunCompleted { repo, run, .. } => {
+            format!("{received}  workflow run completed {repo} {}", run.id)
+        }
         InboundEvent::PrChecksFailed {
             repo, pr_number, ..
         } => format!("{received}  checks failed {repo}#{pr_number}"),

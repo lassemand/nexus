@@ -113,6 +113,16 @@ jobs:
           VERSION: ${{ steps.plan.outputs.version }}
         run: echo "::notice::dry run of $IMAGE, release=$RELEASE version=$VERSION; nothing is built"
 
+      # Conductor reads this line to know what the run releases (NEX-387,
+      # conductor/src/architect/release.rs). No line: nothing to release.
+      - name: Name the release
+        if: ${{ !cancelled() && !inputs.dry_run && (failure() || steps.plan.outputs.release == 'true') }}
+        env:
+          IMAGE: ${{ inputs.image }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          TAG: ${{ steps.plan.outputs.tag }}
+        run: echo "::notice title=release-plan::image=$IMAGE version=${VERSION:-unknown} tag=$TAG"
+
   build-nexus:
     name: build nexus
     needs: plan

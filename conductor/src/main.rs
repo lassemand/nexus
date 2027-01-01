@@ -509,6 +509,8 @@ fn build_architect(
             jobs_dir: args.architect_jobs,
             max_sessions: usize::from(args.max_architect_sessions),
             search_wait: std::time::Duration::from_secs(3),
+            release_workflows: args.release_workflows,
+            release_poll_interval: args.release_poll_interval,
         },
         pool,
         github,

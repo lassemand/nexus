@@ -256,6 +256,8 @@ Keys: `username`, `password`.
 
 Conductor (NEX-386) files a Linear ticket when a Dependabot pull request's checks have all completed and one failed, or all passed with a major update; no set and no agent PR work is involved, and such a PR is never counted `no_owner` (one a set already works on stays that set's). One ticket per PR (marker `<!-- architect-ticket:dependabot-pr-<n> -->`), Backlog, assignee `Backend`, label `dependabot`; new heads comment on it, and a merge or close is noted on it by conductor. Each job is one fresh Claude Code session, agent `architect`, as its own uid (1002) with no shell and no GitHub token, held to one Linear write by `conductor architect guard`; conductor collects its context, decides create or comment, and checks the result (`conductor/src/architect/`). `scripts/conductor architect list` shows the queue; alert `ConductorArchitectFailing`; details in the conductor chart README, "Architect tickets".
 
+A failed image release gets a ticket the same way (NEX-387, `conductor/src/architect/release.rs`): one per image (`release-<image>`, label `release-failure`), from completed runs of `CONDUCTOR_RELEASE_WORKFLOWS` seen through the `workflow_run` webhook or a poll every `CONDUCTOR_RELEASE_POLL_INTERVAL` (10m); the image and version come from the `release-plan` notice of `release-image.yml`, which must stay. A later failure or rerun comments on the open ticket, a later release is noted on it by conductor without a session.
+
 ### Who changes an issue's state
 
 Agents keep exactly one state change: Todo -> In Progress when they start a task or a send-back. They tell conductor their work is finished through the pull request's draft / ready for review flag (GitHub MCP, never `gh`). Conductor does every later move.

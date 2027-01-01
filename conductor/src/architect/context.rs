@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 
 use super::dependabot::{self, Dependency};
 use super::github::{ArchitectGithub, ChangedFile, PullDetail, Step};
+use super::release::{is_plan, Release};
 use super::store::Job;
 use super::Kind;
 use crate::github_api::GithubApiError;
@@ -173,7 +174,7 @@ pub fn trim_log(log: &str, steps: &[&Step], limit: usize) -> String {
         tail.iter().rev().map(|&i| lines[i].1.as_str()),
         limit * 2 / 3,
     );
-    let mut out = format!("== last {kept} lines of the failing step\n");
+    let mut out = format!("== last {kept} lines of the step\n");
     for &i in &tail[tail.len() - kept..] {
         out += &lines[i].1;
         out.push('\n');
@@ -248,8 +249,11 @@ fn failed_checks(runs: &[CheckRun]) -> Vec<(String, String)> {
 
 /// The failed checks and their trimmed logs. A log that cannot be read is
 /// named as such: the ticket matters more than the excerpt.
-async fn failures(github: &dyn ArchitectGithub, job: &Job) -> Result<Vec<Block>, GithubApiError> {
-    let failed = failed_checks(&github.checks(&job.repo, &job.subject).await?);
+async fn failures(
+    github: &dyn ArchitectGithub,
+    repo: &str,
+    failed: &[(String, String)],
+) -> Vec<Block> {
     let limit = MAX_LOG_BYTES.min(MAX_LOGS_BYTES / failed.len().clamp(1, MAX_LOGS));
     let mut list = String::new();
     let mut logs = Vec::new();
@@ -258,10 +262,10 @@ async fn failures(github: &dyn ArchitectGithub, job: &Job) -> Result<Vec<Block>,
         if n >= MAX_LOGS {
             continue;
         }
-        let Some(id) = actions_job_id(url, &job.repo) else {
+        let Some(id) = actions_job_id(url, repo) else {
             continue;
         };
-        let steps = github.job_steps(&job.repo, id).await.unwrap_or_default();
+        let steps = github.job_steps(repo, id).await.unwrap_or_default();
         let failing: Vec<&Step> = steps
             .iter()
             .filter(|s| {
@@ -274,7 +278,7 @@ async fn failures(github: &dyn ArchitectGithub, job: &Job) -> Result<Vec<Block>,
         for step in &failing {
             list += &format!("  failing step: {}\n", step.name);
         }
-        let text = match github.job_log(&job.repo, id).await {
+        let text = match github.job_log(repo, id).await {
             Ok(log) => trim_log(&log, &failing, limit),
             Err(e) => format!("the log could not be read: {e}\n"),
         };
@@ -285,7 +289,7 @@ async fn failures(github: &dyn ArchitectGithub, job: &Job) -> Result<Vec<Block>,
     }
     let mut out = vec![block("2-failed-checks.txt", list)];
     out.append(&mut logs);
-    Ok(out)
+    out
 }
 
 /// Everything the session reads about a job, in the order it is shown.
@@ -303,7 +307,8 @@ pub async fn collect(
     let text = format!("Title: {}\n\n{}\n", pull.title, pull.body);
     match job.kind {
         Kind::DependabotCiFailed => {
-            out.append(&mut failures(github, job).await?);
+            let failed = failed_checks(&github.checks(&job.repo, &job.subject).await?);
+            out.append(&mut failures(github, &job.repo, &failed).await);
             out.push(block("4-diff.txt", diff(files)));
             out.push(block("5-pull-request.txt", text));
         }
@@ -311,8 +316,47 @@ pub async fn collect(
             out.push(block("4-pull-request.txt", text));
             out.push(block("5-diff.txt", diff(files)));
         }
+        Kind::ReleaseFailed => {}
     }
     Ok(out)
+}
+
+/// Everything the session reads about a failed release: the release plan
+/// (version, bump, base tag and the titles of the pull requests it holds), then
+/// the failed jobs and their logs. A plan that failed is among those.
+pub async fn collect_release(
+    github: &dyn ArchitectGithub,
+    repo: &str,
+    release: &Release,
+) -> Vec<Block> {
+    let failed: Vec<(String, String)> = release
+        .jobs
+        .iter()
+        .filter(|j| {
+            matches!(
+                j.conclusion.as_deref(),
+                Some("failure" | "timed_out" | "startup_failure")
+            )
+        })
+        .map(|j| (j.name.clone(), j.html_url.clone()))
+        .collect();
+    let mut out = Vec::new();
+    let plan = release.jobs.iter().find(|j| is_plan(j));
+    if let Some(plan) = plan.filter(|j| j.conclusion.as_deref() == Some("success")) {
+        let steps = github.job_steps(repo, plan.id).await.unwrap_or_default();
+        let planning: Vec<&Step> = steps.iter().filter(|s| s.name == "Plan").collect();
+        let text = match github.job_log(repo, plan.id).await {
+            Ok(log) => trim_log(&log, &planning, MAX_LOG_BYTES),
+            Err(e) => format!("the plan could not be read: {e}\n"),
+        };
+        let range = format!(
+            "Commits: from the plan's base tag to {}, the head of the run\n",
+            plan.head_sha
+        );
+        out.push(block("1-release-plan.txt", range + &text));
+    }
+    out.append(&mut failures(github, repo, &failed).await);
+    out
 }
 
 #[cfg(test)]

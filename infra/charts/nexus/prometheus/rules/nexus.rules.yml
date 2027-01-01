@@ -679,7 +679,7 @@ groups:
           description: >-
             An architect job failed after its last attempt: no ticket was filed,
             or what was written is not as it should be. See `scripts/conductor
-            architect list` for the pull request and the reason, and the
+            architect list` for what the job was about and the reason, and the
             "Architect" row on the Conductor dashboard.
 
       # The nightly cargo cache sweep (NEX-324, conductor chart README "Disk")

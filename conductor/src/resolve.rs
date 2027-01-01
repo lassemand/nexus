@@ -218,6 +218,7 @@ impl GroupResolver for BranchResolver {
             | InboundEvent::GithubPrPushed { .. }
             | InboundEvent::GithubPrReady { .. }
             | InboundEvent::DependabotPrClosed { .. }
+            | InboundEvent::WorkflowRunCompleted { .. }
             | InboundEvent::PrChecksFailed { .. }
             | InboundEvent::PrChecksPassed { .. }
             | InboundEvent::ReviewFeedback { .. }

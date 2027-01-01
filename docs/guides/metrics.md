@@ -544,14 +544,15 @@ Dashboard "Conductor", row "Dependency reviews".
 
 ## conductor architect jobs
 
-Jobs that write a Linear ticket for a Dependabot pull request (NEX-386,
-conductor chart README, "Architect tickets").
+Jobs that write a Linear ticket for a Dependabot pull request (NEX-386) or a
+failed image release (NEX-387, conductor chart README, "Architect tickets").
 
 | Metric | Labels | Meaning |
 |---|---|---|
-| `conductor_architect_jobs_total` | `kind` = `dependabot-ci-failed`, `dependabot-major`; `outcome` | `created`: a new ticket. `commented`: a comment on the open one. `failed`: the last attempt failed, or what was written is not as it should be. `rate_limited`: Claude's usage limit, the job waits. Registered at 0 at start. |
+| `conductor_architect_jobs_total` | `kind` = `dependabot-ci-failed`, `dependabot-major`, `release-failed`; `outcome` | `created`: a new ticket. `commented`: a comment on the open one. `failed`: the last attempt failed, or what was written is not as it should be. `rate_limited`: Claude's usage limit, the job waits. Registered at 0 at start. |
 | `conductor_architect_queue_depth` | none | Jobs queued or running. |
 | `conductor_architect_job_seconds` | none | Summary: one attempt, context, session and check. |
+| `conductor_release_runs_seen_total` | `conclusion` | Completed release runs handled, by GitHub's conclusion of the run (`success`, `failure`, `skipped`, ...). Once per attempt. |
 
 Alert `ConductorArchitectFailing`: a job ended `failed` in the last hour.
 Dashboard "Conductor", row "Architect".

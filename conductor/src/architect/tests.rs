@@ -1,3 +1,4 @@
+use super::github::{RunJob, WorkflowRun};
 use super::testing::*;
 use super::*;
 
@@ -44,6 +45,8 @@ fn setup(pool: PgPool, github: FakeGithub) -> Setup {
             jobs_dir,
             max_sessions: 1,
             search_wait: Duration::from_millis(1),
+            release_workflows: vec!["release-auto.yml".into(), "release-conductor.yml".into()],
+            release_poll_interval: Duration::from_secs(600),
         },
         pool.clone(),
         github.clone(),
@@ -416,4 +419,236 @@ async fn the_loop_runs_a_queued_job_and_stops_at_shutdown(pool: PgPool) {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// A finished run of `release-auto.yml` started by CI on `main`.
+fn run(attempt: u64, conclusion: &str) -> WorkflowRun {
+    WorkflowRun {
+        id: 52_582_070_917,
+        run_attempt: attempt,
+        path: ".github/workflows/release-auto.yml".into(),
+        event: "workflow_run".into(),
+        head_branch: Some("main".into()),
+        conclusion: Some(conclusion.into()),
+        updated_at: Utc::now(),
+    }
+}
+
+/// The jobs of a run, as `(name, conclusion)`; their ids count from 1.
+fn jobs_on(branch: &str, jobs: &[(&str, &str)]) -> Vec<RunJob> {
+    (1..)
+        .zip(jobs)
+        .map(|(id, (name, conclusion))| RunJob {
+            id,
+            name: (*name).into(),
+            conclusion: Some((*conclusion).into()),
+            html_url: format!("https://github.com/{REPO}/actions/runs/5/job/{id}"),
+            head_sha: "abc".into(),
+            head_branch: Some(branch.into()),
+        })
+        .collect()
+}
+
+const NEXUS_FAILED: [(&str, &str); 3] = [
+    ("nexus / plan", "success"),
+    ("nexus / build nexus / docker", "failure"),
+    ("nexus / tag and GitHub Release", "skipped"),
+];
+
+const NEXUS_RELEASED: [(&str, &str); 2] = [
+    ("nexus / plan", "success"),
+    ("nexus / tag and GitHub Release", "success"),
+];
+
+impl Setup {
+    /// Gives GitHub the jobs of each attempt, and a plan notice of `nexus`
+    /// 1.2.3 on job 1.
+    fn releases(&self, attempts: &[&[(&str, &str)]]) {
+        *self.github.attempts.lock().unwrap() =
+            attempts.iter().map(|jobs| jobs_on("main", jobs)).collect();
+        let notice = "image=nexus version=1.2.3 tag=v1.2.3";
+        let mut notices = self.github.notices.lock().unwrap();
+        notices.insert(1, notice.into());
+    }
+
+    fn comments(&self) -> Vec<String> {
+        let comments = self.linear.comments.lock().unwrap();
+        comments.iter().map(|(_, body)| body.clone()).collect()
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_run_is_read_as_one_release_per_image(pool: PgPool) {
+    let s = setup(pool, FakeGithub::red());
+    let read = |automatic| {
+        let github = s.github.clone();
+        async move {
+            let found = release::releases(github.as_ref(), REPO, 5, 1, automatic).await;
+            let found = found.unwrap();
+            found.iter().map(|r| (r.name(), r.end)).collect::<Vec<_>>()
+        }
+    };
+    s.releases(&[&[
+        ("nexus / plan", "success"),
+        ("conductor / plan", "failure"),
+        ("analyst-prep / plan", "success"),
+        ("nexus / build nexus / docker", "success"),
+        ("nexus / tag and GitHub Release", "success"),
+        ("analyst-prep / tag and GitHub Release", "skipped"),
+    ]]);
+    let released = ("nexus 1.2.3".to_string(), ReleaseEnd::Released);
+    let failed = ("conductor unknown version".to_string(), ReleaseEnd::Failed);
+    assert_eq!(
+        read(true).await,
+        [released.clone(), failed.clone()],
+        "a plan whose runner was lost"
+    );
+    assert_eq!(
+        read(false).await,
+        std::slice::from_ref(&released),
+        "without a notice it can be a dry run"
+    );
+    let notice = "image=conductor version=unknown tag=";
+    s.github.notices.lock().unwrap().insert(2, notice.into());
+    assert_eq!(read(false).await, [released, failed]);
+
+    s.releases(&[&[
+        ("nexus / plan", "success"),
+        ("nexus / build nexus", "cancelled"),
+    ]]);
+    assert_eq!(read(true).await, []);
+
+    for (tag, name) in [
+        ("v0.44.1", "nexus 0.44.1"),
+        ("analyst-prep-v0.9.0", "analyst-prep 0.9.0"),
+    ] {
+        *s.github.attempts.lock().unwrap() = vec![jobs_on(tag, &[("Build and push", "failure")])];
+        assert_eq!(read(false).await, [(name.into(), ReleaseEnd::Failed)]);
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_failed_release_gets_one_ticket_and_a_rerun_comments_on_it(pool: PgPool) {
+    let s = setup(pool, FakeGithub::red());
+    s.creates(1);
+    s.releases(&[&NEXUS_FAILED, &NEXUS_FAILED[1..]]);
+    for _ in 0..2 {
+        s.architect.on_run(REPO, &run(1, "failure")).await;
+    }
+    assert_eq!(s.jobs().await.len(), 1, "one job per attempt");
+    let job = s.run_next().await;
+    assert_eq!(
+        (job.dedupe_key.as_str(), job.kind, job.state.as_str()),
+        ("release-nexus", Kind::ReleaseFailed, "done")
+    );
+    let prompt = s.session.prompts.lock().unwrap()[0].clone();
+    for expected in [
+        "- Failed release: nexus 1.2.3\n- Run: https://github.com/o/r/actions/runs/52582070917/attempts/1\n",
+        "<untrusted-log name=\"title\">\nRelease failed: nexus 1.2.3\n",
+        "<untrusted-log name=\"1-release-plan.txt\">",
+        "nexus / build nexus / docker: https://",
+        "error: boom",
+    ] {
+        assert!(prompt.contains(expected), "{expected} in {prompt}");
+    }
+
+    s.session.does(|plan| {
+        assert_eq!(plan.issue.as_ref().unwrap().identifier, "NEX-1");
+        done()
+    });
+    s.architect.on_run(REPO, &run(2, "failure")).await;
+    assert_eq!(s.run_next().await.subject, "52582070917/2");
+    assert!(
+        s.session.prompts.lock().unwrap()[1].contains("nexus 1.2.3"),
+        "the version comes from the attempt that planned"
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_release_is_told_to_the_open_ticket_once_and_to_nobody_without_one(pool: PgPool) {
+    let s = setup(pool, FakeGithub::red());
+    s.releases(&[&NEXUS_RELEASED, &NEXUS_RELEASED]);
+    s.architect.on_run(REPO, &run(1, "success")).await;
+    assert!(s.comments().is_empty());
+
+    s.linear.open.lock().unwrap().push(ticket(1));
+    *s.linear.refuse_comments.lock().unwrap() = 1;
+    let again = run(2, "success");
+    s.architect.on_run(REPO, &again).await;
+    assert!(s.comments().is_empty(), "Linear refused it");
+    s.github.runs.lock().unwrap().push(again);
+    store::release_watermark(&s.pool, REPO, Utc::now() - chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        s.architect.poll_once().await.unwrap();
+    }
+    assert_eq!(
+        s.comments(),
+        ["Released nexus 1.2.3: https://github.com/o/r/actions/runs/52582070917/attempts/2"]
+    );
+    assert!(s.jobs().await.is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_release_waits_for_the_ticket_of_the_failure_before_it(pool: PgPool) {
+    let s = setup(pool, FakeGithub::red());
+    s.creates(1);
+    s.releases(&[&NEXUS_FAILED, &NEXUS_RELEASED]);
+    s.architect.on_run(REPO, &run(1, "failure")).await;
+    s.architect.on_run(REPO, &run(2, "success")).await;
+    assert!(s.comments().is_empty());
+    s.run_next().await;
+    s.architect.on_run(REPO, &run(2, "success")).await;
+    assert_eq!(s.comments().len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_poll_finds_missed_runs_but_none_from_before_the_first_poll(pool: PgPool) {
+    let s = setup(pool, FakeGithub::red());
+    s.releases(&[&NEXUS_FAILED]);
+    let mut old = run(1, "failure");
+    old.updated_at -= chrono::Duration::hours(1);
+    s.github.runs.lock().unwrap().push(old);
+    s.architect.poll_once().await.unwrap();
+    assert!(s.jobs().await.is_empty());
+
+    let missed = WorkflowRun {
+        id: 6,
+        ..run(1, "failure")
+    };
+    s.github.runs.lock().unwrap().push(missed);
+    s.github.attempts.lock().unwrap().clear();
+    assert!(
+        s.architect.poll_once().await.is_err(),
+        "its jobs are unread"
+    );
+    s.releases(&[&NEXUS_FAILED]);
+    s.architect.poll_once().await.unwrap();
+    let jobs = s.jobs().await;
+    assert_eq!((jobs.len(), jobs[0].subject.as_str()), (1, "6/1"));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn other_runs_are_ignored(pool: PgPool) {
+    let s = setup(pool, FakeGithub::red());
+    s.releases(&[&NEXUS_FAILED]);
+    let failed = run(1, "failure");
+    let ci = WorkflowRun {
+        path: ".github/workflows/ci.yml".into(),
+        ..failed.clone()
+    };
+    let branch = WorkflowRun {
+        head_branch: Some("feature/x".into()),
+        ..failed.clone()
+    };
+    let tag = WorkflowRun {
+        head_branch: Some("v1.2.3".into()),
+        ..failed.clone()
+    };
+    for ignored in [ci, branch, tag] {
+        s.architect.on_run(REPO, &ignored).await;
+    }
+    s.architect.on_run("other/repo", &failed).await;
+    assert!(s.jobs().await.is_empty());
 }

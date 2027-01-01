@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::github_api::{GithubApiError, GithubRest};
 use crate::review::ci_gate::CheckRun;
@@ -57,6 +57,40 @@ pub struct Step {
     pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// A run of a workflow, as the `workflow_run` webhook and the API describe it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRun {
+    pub id: u64,
+    pub run_attempt: u64,
+    /// The workflow's file, `.github/workflows/<file>`.
+    pub path: String,
+    /// What started it: `push`, `workflow_run`, `workflow_dispatch`, ...
+    pub event: String,
+    /// The branch or tag it ran on.
+    pub head_branch: Option<String>,
+    pub conclusion: Option<String>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// One job of a run.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RunJob {
+    pub id: u64,
+    /// With the calling jobs in front: `nexus / build nexus / docker`.
+    pub name: String,
+    pub conclusion: Option<String>,
+    pub html_url: String,
+    pub head_sha: String,
+    pub head_branch: Option<String>,
+}
+
+/// A message a job left on its check run (`::notice title=...::...`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Annotation {
+    pub title: Option<String>,
+    pub message: Option<String>,
+}
+
 /// The GitHub reads of an architect job.
 #[async_trait::async_trait]
 pub trait ArchitectGithub: Send + Sync {
@@ -72,6 +106,23 @@ pub trait ArchitectGithub: Send + Sync {
     async fn job_steps(&self, repo: &str, job: u64) -> Result<Vec<Step>, GithubApiError>;
     /// The log of an Actions job.
     async fn job_log(&self, repo: &str, job: u64) -> Result<String, GithubApiError>;
+    /// The completed runs of a workflow file that can have finished after
+    /// `since`.
+    async fn runs(
+        &self,
+        repo: &str,
+        workflow: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<WorkflowRun>, GithubApiError>;
+    /// The jobs of one attempt of a run.
+    async fn run_jobs(
+        &self,
+        repo: &str,
+        run: u64,
+        attempt: u64,
+    ) -> Result<Vec<RunJob>, GithubApiError>;
+    /// The annotations of a job.
+    async fn annotations(&self, repo: &str, job: u64) -> Result<Vec<Annotation>, GithubApiError>;
 }
 
 impl GithubRest {
@@ -96,6 +147,31 @@ impl GithubRest {
             let got: Vec<T> = self
                 .get_json(&format!("{path}?per_page={PER_PAGE}&page={page}"))
                 .await?;
+            let last = got.len() < PER_PAGE;
+            out.extend(got);
+            if last {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl GithubRest {
+    /// The items GitHub lists under `field` of a paged object.
+    async fn get_listed<T: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        query: &str,
+        field: &str,
+    ) -> Result<Vec<T>, GithubApiError> {
+        let mut out = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let mut body: serde_json::Value = self
+                .get_json(&format!("{path}?{query}per_page={PER_PAGE}&page={page}"))
+                .await?;
+            let got: Vec<T> = serde_json::from_value(body[field].take())
+                .map_err(|e| GithubApiError::Malformed(e.to_string()))?;
             let last = got.len() < PER_PAGE;
             out.extend(got);
             if last {
@@ -208,6 +284,38 @@ impl ArchitectGithub for GithubRest {
         }
         Ok(String::from_utf8_lossy(&log).into_owned())
     }
+
+    /// GitHub filters by creation only, so runs created up to a day earlier
+    /// are read too: they can have finished, or been run again, since.
+    async fn runs(
+        &self,
+        repo: &str,
+        workflow: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<WorkflowRun>, GithubApiError> {
+        let created = (since - chrono::Duration::days(1)).format("%Y-%m-%dT%H:%M:%SZ");
+        self.get_listed(
+            &format!("/repos/{repo}/actions/workflows/{workflow}/runs"),
+            &format!("status=completed&created=%3E%3D{created}&"),
+            "workflow_runs",
+        )
+        .await
+    }
+
+    async fn run_jobs(
+        &self,
+        repo: &str,
+        run: u64,
+        attempt: u64,
+    ) -> Result<Vec<RunJob>, GithubApiError> {
+        let path = format!("/repos/{repo}/actions/runs/{run}/attempts/{attempt}/jobs");
+        self.get_listed(&path, "", "jobs").await
+    }
+
+    async fn annotations(&self, repo: &str, job: u64) -> Result<Vec<Annotation>, GithubApiError> {
+        self.get_pages(&format!("/repos/{repo}/check-runs/{job}/annotations"))
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -280,5 +388,36 @@ mod tests {
         assert_eq!(commits[1].author, "dependabot[bot]");
         assert_eq!(gh.files("o/r", 7).await.unwrap()[0].patch, None);
         assert_eq!(gh.job_steps("o/r", 9).await.unwrap()[0].name, "test");
+    }
+    #[tokio::test]
+    async fn reads_the_runs_and_jobs_of_a_workflow() {
+        let api = MockServer::start().await;
+        let run = json!({"id": 5, "run_attempt": 2, "path": ".github/workflows/release-auto.yml", "event": "workflow_run",
+                         "head_branch": "main", "conclusion": "failure", "updated_at": "2027-01-01T10:00:00Z"});
+        let job = json!({"id": 9, "name": "nexus / plan", "conclusion": "success", "html_url": "u", "head_sha": "abc", "head_branch": "main"});
+        for (at, body) in [
+            (
+                "/repos/o/r/actions/workflows/release-auto.yml/runs",
+                json!({"total_count": 1, "workflow_runs": [run]}),
+            ),
+            (
+                "/repos/o/r/actions/runs/5/attempts/2/jobs",
+                json!({"total_count": 1, "jobs": [job]}),
+            ),
+        ] {
+            Mock::given(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&api)
+                .await;
+        }
+        let gh = client(&api);
+        let since = "2027-01-01T09:00:00Z".parse().unwrap();
+        let runs = gh.runs("o/r", "release-auto.yml", since).await.unwrap();
+        assert_eq!((runs[0].id, runs[0].run_attempt), (5, 2));
+        let asked = &api.received_requests().await.unwrap()[0];
+        let created = asked.url.query_pairs().find(|(k, _)| k == "created");
+        assert_eq!(created.unwrap().1, ">=2026-12-31T09:00:00Z");
+        let jobs = gh.run_jobs("o/r", 5, 2).await.unwrap();
+        assert_eq!(jobs[0].name, "nexus / plan");
     }
 }

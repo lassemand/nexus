@@ -8,6 +8,9 @@
 //! ticket is found again by the marker in its description,
 //! `<!-- architect-ticket:<dedupe_key> -->`.
 //!
+//! A failed release of an image gets a ticket the same way (NEX-387,
+//! [`release`]).
+//!
 //! The session reads logs and text that anyone upstream may have written, so
 //! everything that must hold is done by conductor or enforced by [`guard`]:
 //! conductor collects the context, decides between a new ticket and a comment,
@@ -21,6 +24,7 @@ pub mod github;
 pub mod guard;
 pub mod linear;
 pub mod prompt;
+pub mod release;
 pub mod session;
 pub mod store;
 
@@ -43,6 +47,7 @@ use dependabot::DEPENDABOT;
 use github::{ArchitectGithub, PullDetail};
 use linear::{ArchitectLinear, Setup, Ticket};
 use prompt::{IssueRef, Plan};
+use release::{Release, ReleaseEnd};
 use session::{ArchitectSession, Outcome};
 use store::{Job, NewJob};
 
@@ -78,17 +83,24 @@ pub enum Kind {
     DependabotCiFailed,
     /// A Dependabot pull request with a major update passed.
     DependabotMajor,
+    /// The release of an image failed.
+    ReleaseFailed,
 }
 
 impl Kind {
     /// Every kind.
-    pub const ALL: [Kind; 2] = [Kind::DependabotCiFailed, Kind::DependabotMajor];
+    pub const ALL: [Kind; 3] = [
+        Kind::DependabotCiFailed,
+        Kind::DependabotMajor,
+        Kind::ReleaseFailed,
+    ];
 
     /// The name in the database, the prompt and the metrics.
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::DependabotCiFailed => "dependabot-ci-failed",
             Kind::DependabotMajor => "dependabot-major",
+            Kind::ReleaseFailed => "release-failed",
         }
     }
 
@@ -101,6 +113,7 @@ impl Kind {
     fn labels(self) -> &'static [&'static str] {
         match self {
             Kind::DependabotCiFailed | Kind::DependabotMajor => &["dependabot"],
+            Kind::ReleaseFailed => &["release-failure"],
         }
     }
 }
@@ -119,6 +132,19 @@ pub struct ArchitectArgs {
     /// Model of the architect sessions.
     #[arg(long, env = "CONDUCTOR_ARCHITECT_MODEL", default_value = "opus", value_parser = crate::dispatcher::parse_model)]
     pub architect_model: String,
+
+    /// The workflow files whose runs release images.
+    #[arg(
+        long,
+        env = "CONDUCTOR_RELEASE_WORKFLOWS",
+        value_delimiter = ',',
+        default_value = "release-auto.yml,release.yml,release-conductor.yml,release-analyst-prep.yml"
+    )]
+    pub release_workflows: Vec<String>,
+
+    /// How often release runs the webhook missed are looked for.
+    #[arg(long, env = "CONDUCTOR_RELEASE_POLL_INTERVAL", default_value = "10m", value_parser = parse_duration)]
+    pub release_poll_interval: Duration,
 
     /// The uid switch that starts a session.
     #[arg(
@@ -160,6 +186,10 @@ pub struct ArchitectConfig {
     pub max_sessions: usize,
     /// Wait between two searches for a ticket.
     pub search_wait: Duration,
+    /// The workflow files whose runs release images.
+    pub release_workflows: Vec<String>,
+    /// How often release runs are polled.
+    pub release_poll_interval: Duration,
 }
 
 /// What [`Architect::on_checks`] made of a head with finished checks.
@@ -186,6 +216,39 @@ enum End {
     Failed(String),
     /// Claude's usage limit, with its reset time if known.
     Limited(Option<DateTime<Utc>>),
+}
+
+/// What a job is about, as it is when the job runs.
+enum About {
+    Pull(PullDetail),
+    Release(Release),
+}
+
+impl About {
+    fn title(&self) -> String {
+        match self {
+            About::Pull(pull) => pull.title.clone(),
+            About::Release(release) => format!("Release failed: {}", release.name()),
+        }
+    }
+
+    /// The lines of [`Plan::facts`].
+    fn facts(&self, job: &Job) -> String {
+        match self {
+            About::Pull(pull) => format!(
+                "- Pull request: #{} {}\n- Head commit: {}",
+                job.pr_number, pull.url, job.subject
+            ),
+            About::Release(release) => {
+                let (run, attempt) = release::run_of(job).unwrap_or_default();
+                format!(
+                    "- Failed release: {}\n- Run: {}",
+                    release.name(),
+                    release::run_url(&job.repo, run, attempt)
+                )
+            }
+        }
+    }
 }
 
 /// The ticket key of a Dependabot pull request.
@@ -222,6 +285,9 @@ pub struct Architect {
     /// Heads that passed without a major update, by pull request, so the poll
     /// reads their commits once.
     settled: Mutex<HashMap<u64, String>>,
+    /// Held while a release run is handled: the webhook and the poll can see
+    /// the same one.
+    handling_run: tokio::sync::Mutex<()>,
 }
 
 impl Architect {
@@ -246,6 +312,7 @@ impl Architect {
             slots,
             paused_until: Mutex::new(None),
             settled: Mutex::new(HashMap::new()),
+            handling_run: tokio::sync::Mutex::default(),
         }
     }
 
@@ -325,7 +392,7 @@ impl Architect {
             }
             Err(e) => tracing::error!(error = %e, "cannot drop the architect jobs"),
         }
-        match store::is_running(&self.pool, &key).await {
+        match store::is_open(&self.pool, &key).await {
             Ok(true) => return,
             Ok(false) => {}
             Err(e) => tracing::error!(error = %e, "cannot read the architect jobs"),
@@ -373,6 +440,7 @@ impl Architect {
             }
         }
         self.recover().await;
+        tokio::spawn(Arc::clone(&self).poll_releases());
         while !self.shutting_down.load(Ordering::SeqCst) {
             self.start_due().await;
             tokio::select! {
@@ -447,9 +515,12 @@ impl Architect {
         let end = self.attempt(&job).await;
         metrics::histogram!("conductor_architect_job_seconds")
             .record(started.elapsed().as_secs_f64());
-        let closed = match self.github.pull(&job.repo, job.pr_number).await {
-            Ok(pull) if !pull.open => Some(pull.merged),
-            _ => None,
+        let closed = match job.kind {
+            Kind::ReleaseFailed => None,
+            _ => match self.github.pull(&job.repo, job.pr_number).await {
+                Ok(pull) if !pull.open => Some(pull.merged),
+                _ => None,
+            },
         };
         let end = match (end, closed) {
             (End::Retry(_) | End::Limited(_), Some(_)) => {
@@ -511,17 +582,42 @@ impl Architect {
         }
     }
 
-    async fn attempt(&self, job: &Job) -> End {
-        let pull = match self.github.pull(&job.repo, job.pr_number).await {
-            Ok(pull) => pull,
-            Err(e) => return End::Retry(format!("the pull request could not be read: {e}")),
-        };
+    /// What the job is about now, or how it ends because that is gone.
+    async fn about(&self, job: &Job) -> Result<About, End> {
+        if job.kind == Kind::ReleaseFailed {
+            let (run, attempt) = release::run_of(job)
+                .ok_or_else(|| End::Failed(format!("{} is not a run", job.subject)))?;
+            let found = release::releases(self.github.as_ref(), &job.repo, run, attempt, true)
+                .await
+                .map_err(|e| End::Retry(format!("the release run could not be read: {e}")))?;
+            return found
+                .into_iter()
+                .find(|r| {
+                    r.end == ReleaseEnd::Failed && release::release_key(&r.image) == job.dedupe_key
+                })
+                .map(About::Release)
+                .ok_or_else(|| End::Retry("the run does not name the failed release".into()));
+        }
+        let pull = self
+            .github
+            .pull(&job.repo, job.pr_number)
+            .await
+            .map_err(|e| End::Retry(format!("the pull request could not be read: {e}")))?;
         if !pull.open {
-            return End::Moot("the pull request was closed".into());
+            return Err(End::Moot("the pull request was closed".into()));
         }
         if !pull.head_sha.eq_ignore_ascii_case(&job.subject) {
-            return End::Moot(format!("the pull request moved on to {}", pull.head_sha));
+            let why = format!("the pull request moved on to {}", pull.head_sha);
+            return Err(End::Moot(why));
         }
+        Ok(About::Pull(pull))
+    }
+
+    async fn attempt(&self, job: &Job) -> End {
+        let about = match self.about(job).await {
+            Ok(about) => about,
+            Err(end) => return end,
+        };
         let marker = match prompt::marker_for(&job.dedupe_key) {
             Ok(marker) => marker,
             Err(e) => return End::Failed(e),
@@ -549,7 +645,7 @@ impl Architect {
         let name = format!("job-{}-{}", job.id, job.attempts);
         let dir = self.config.jobs_dir.join(&name);
         let end = match self
-            .prepare(job, &pull, &marker, open.as_ref(), &setup, &dir)
+            .prepare(job, &about, &marker, open.as_ref(), &setup, &dir)
             .await
         {
             Ok(()) => match self.session.run(&name).await {
@@ -585,21 +681,23 @@ impl Architect {
     async fn prepare(
         &self,
         job: &Job,
-        pull: &PullDetail,
+        about: &About,
         marker: &str,
         open: Option<&Ticket>,
         setup: &Setup,
         dir: &Path,
     ) -> Result<(), String> {
-        let blocks = context::collect(self.github.as_ref(), job, pull)
-            .await
-            .map_err(|e| format!("the context could not be read from GitHub: {e}"))?;
+        let github = self.github.as_ref();
+        let blocks = match about {
+            About::Pull(pull) => context::collect(github, job, pull)
+                .await
+                .map_err(|e| format!("the context could not be read from GitHub: {e}"))?,
+            About::Release(release) => context::collect_release(github, &job.repo, release).await,
+        };
         let plan = Plan {
             kind: job.kind,
             marker: marker.to_string(),
-            pr_number: job.pr_number,
-            pr_url: pull.url.clone(),
-            head_sha: job.subject.clone(),
+            facts: about.facts(job),
             issue: open.map(|t| IssueRef {
                 id: t.id.clone(),
                 identifier: t.identifier.clone(),
@@ -616,7 +714,7 @@ impl Architect {
             tokio::fs::create_dir_all(dir.join("context")).await?;
             tokio::fs::create_dir(dir.join("repo")).await?;
             tokio::fs::write(dir.join("plan.json"), serde_json::to_vec(&plan)?).await?;
-            let text = prompt::prompt_for(&plan, &pull.title, &blocks);
+            let text = prompt::prompt_for(&plan, &about.title(), &blocks);
             tokio::fs::write(dir.join("prompt.md"), text).await?;
             for block in &blocks {
                 let name = prompt::safe_name(&block.name).replace(' ', "-");

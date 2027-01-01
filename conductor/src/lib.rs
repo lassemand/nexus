@@ -99,6 +99,13 @@ pub enum InboundEvent {
         merged: bool,
         delivery_id: Option<String>,
     },
+    /// A run of a workflow finished. The architect looks at those that
+    /// release images.
+    WorkflowRunCompleted {
+        repo: String,
+        run: architect::github::WorkflowRun,
+        delivery_id: Option<String>,
+    },
     /// Every check on a pull request's head finished and at least one failed.
     /// Queued by conductor for the set that owns the branch.
     PrChecksFailed {
@@ -276,6 +283,13 @@ impl EventSink for LogSink {
                 delivery_id,
             } => {
                 tracing::info!(%repo, pr_number, merged, delivery_id = ?delivery_id, "dependabot pull request closed");
+            }
+            InboundEvent::WorkflowRunCompleted {
+                repo,
+                run,
+                delivery_id,
+            } => {
+                tracing::info!(%repo, run = run.id, path = %run.path, delivery_id = ?delivery_id, "workflow run completed");
             }
             InboundEvent::PrChecksFailed {
                 repo, pr_number, ..

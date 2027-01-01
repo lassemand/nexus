@@ -138,6 +138,7 @@ pub fn resume_target(event: &InboundEvent) -> Option<ResumeTarget> {
         | InboundEvent::GithubChecksCompleted { .. }
         | InboundEvent::GithubPrReady { .. }
         | InboundEvent::DependabotPrClosed { .. }
+        | InboundEvent::WorkflowRunCompleted { .. }
         | InboundEvent::GithubPrPushed { .. }
         | InboundEvent::ReviewRequested { .. }
         | InboundEvent::DependencyReviewLabelled { .. }
