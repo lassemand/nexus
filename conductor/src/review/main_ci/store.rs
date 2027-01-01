@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgExecutor, PgPool, Row};
 use uuid::Uuid;
 
-use super::github::WorkflowRun;
+use crate::github_api::types::WorkflowRun;
 
 /// A re-run whose result has not been seen yet.
 #[derive(Debug, Clone, PartialEq, Eq)]

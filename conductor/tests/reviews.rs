@@ -10,12 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{git, linear_event, Harness};
-use conductor::architect::github::{ArchitectGithub, ChangedFile, CommitInfo, PullDetail, Step};
+use conductor::architect::github::ArchitectGithub;
 use conductor::architect::linear::{ArchitectLinear, Setup as TicketSetup, Ticket};
 use conductor::architect::session::{ArchitectSession, Outcome};
 use conductor::architect::{Architect, ArchitectConfig};
 use conductor::dispatcher::{ensure_review_checkout, remove_review_checkout};
 use conductor::github::{DependencyReviewLabel, ReviewCommand};
+use conductor::github_api::types::{ChangedFile, CommitInfo, PullDetail, Step};
 use conductor::github_api::GithubApiError;
 use conductor::linear::IssueStateChange;
 use conductor::linear_api::LinearApiError;

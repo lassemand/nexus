@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use common::Harness;
 use conductor::dispatcher::{DispatchSink, Dispatcher};
+use conductor::github_api::types::{MergedPull, WorkflowRun};
 use conductor::github_api::GithubApiError;
 use conductor::linear_api::LinearApiError;
 use conductor::registry::GroupKey;
 use conductor::review::ci_gate::CheckRun;
-use conductor::review::main_ci::github::{MainCiGithub, MergedPull, WorkflowRun};
+use conductor::review::main_ci::github::MainCiGithub;
 use conductor::review::main_ci::linear::{MainCiLinear, NewIssue};
 use conductor::review::main_ci::{MainCi, MainCiConfig};
 use conductor::review::{

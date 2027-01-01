@@ -4,42 +4,9 @@
 use serde::Deserialize;
 
 use super::WORKFLOW_FILE;
-use crate::github_api::{GithubApiError, GithubRest};
+use crate::github_api::types::{MergedPull, WorkflowRun};
+use crate::github_api::{GithubApiError, GithubRest, PER_PAGE};
 use crate::review::ci_gate::CheckRun;
-
-/// Pages of 100 read of a run's jobs or a range's commits.
-const MAX_PAGES: usize = 5;
-
-const PER_PAGE: usize = 100;
-
-/// One run of the `CI` workflow on `main`, in its latest attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct WorkflowRun {
-    pub id: i64,
-    /// Rises with every run of the workflow; a re-run keeps it.
-    pub run_number: i64,
-    pub run_attempt: i32,
-    /// `push`, `schedule`, and so on.
-    pub event: String,
-    /// `queued`, `in_progress`, `completed`, and so on.
-    pub status: String,
-    pub conclusion: Option<String>,
-    pub head_sha: String,
-    pub html_url: String,
-}
-
-/// A merged pull request a commit on `main` came from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergedPull {
-    pub number: u64,
-    pub title: String,
-    pub url: String,
-    pub body: String,
-    pub head_ref: String,
-    /// Repository the head branch lives in, when GitHub says.
-    pub head_repo: Option<String>,
-    pub merged_at: chrono::DateTime<chrono::Utc>,
-}
 
 /// The GitHub calls of the main CI watch.
 #[async_trait::async_trait]
@@ -95,26 +62,22 @@ impl MainCiGithub for GithubRest {
             html_url: Option<String>,
             completed_at: Option<chrono::DateTime<chrono::Utc>>,
         }
-        let mut out = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let body: Body = self
-                .get_json(&format!(
-                    "/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page={PER_PAGE}&page={page}"
-                ))
-                .await?;
-            let last = body.jobs.len() < PER_PAGE;
-            out.extend(body.jobs.into_iter().map(|j| CheckRun {
+        let jobs = self
+            .get_pages_of(
+                &format!("/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest"),
+                |body: Body| body.jobs,
+            )
+            .await?;
+        Ok(jobs
+            .into_iter()
+            .map(|j| CheckRun {
                 name: j.name,
                 status: j.status,
                 conclusion: j.conclusion,
                 url: j.html_url.unwrap_or_default(),
                 completed_at: j.completed_at,
-            }));
-            if last {
-                break;
-            }
-        }
-        Ok(out)
+            })
+            .collect())
     }
 
     async fn rerun_failed_jobs(&self, repo: &str, run_id: i64) -> Result<(), GithubApiError> {
@@ -142,20 +105,13 @@ impl MainCiGithub for GithubRest {
         struct Commit {
             sha: String,
         }
-        let mut out = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let body: Body = self
-                .get_json(&format!(
-                    "/repos/{repo}/compare/{base}...{head}?per_page={PER_PAGE}&page={page}"
-                ))
-                .await?;
-            let last = body.commits.len() < PER_PAGE;
-            out.extend(body.commits.into_iter().map(|c| c.sha));
-            if last {
-                break;
-            }
-        }
-        Ok(out)
+        let commits = self
+            .get_pages_of(
+                &format!("/repos/{repo}/compare/{base}...{head}"),
+                |body: Body| body.commits,
+            )
+            .await?;
+        Ok(commits.into_iter().map(|c| c.sha).collect())
     }
 
     async fn merged_pulls(&self, repo: &str, sha: &str) -> Result<Vec<MergedPull>, GithubApiError> {

@@ -50,12 +50,13 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use self::github::{MainCiGithub, MergedPull, WorkflowRun};
+use self::github::MainCiGithub;
 use self::linear::{MainCiLinear, NewIssue};
 use self::store::{Failure, Owner};
 use super::ci_gate::{classify, closed_state, CommitChecks};
 use super::pr_checks::FailedRun;
 use super::{issue_key_from_pr, ReviewIssue, ReviewLinear, Reviews};
+use crate::github_api::types::{MergedPull, WorkflowRun};
 use crate::github_api::GithubApiError;
 use crate::linear_api::LinearApiError;
 use crate::registry::{issue_group_key, GroupKey};

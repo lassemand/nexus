@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::github_api::types::{ChangedFile, CommitInfo, PullDetail, Step};
 use crate::github_api::{GithubApiError, GithubRest};
 use crate::review::ci_gate::CheckRun;
 use crate::review::ReviewGithub;
@@ -14,48 +15,6 @@ const MAX_LOG_DOWNLOAD: usize = 32 * 1024 * 1024;
 
 /// How long a log download may take.
 const LOG_TIMEOUT: Duration = Duration::from_secs(60);
-
-const PER_PAGE: usize = 100;
-
-/// Pages read of a pull request's commits or files.
-const MAX_PAGES: usize = 5;
-
-/// A pull request with the text a ticket needs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PullDetail {
-    pub title: String,
-    pub body: String,
-    pub url: String,
-    pub head_sha: String,
-    pub open: bool,
-    pub merged: bool,
-}
-
-/// One commit: its author's login and its message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitInfo {
-    pub author: String,
-    pub message: String,
-}
-
-/// One changed file with its patch, which GitHub leaves out when it is large.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ChangedFile {
-    pub filename: String,
-    pub status: String,
-    pub additions: u64,
-    pub deletions: u64,
-    pub patch: Option<String>,
-}
-
-/// One step of an Actions job.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Step {
-    pub name: String,
-    pub conclusion: Option<String>,
-    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
-}
 
 /// The GitHub reads of an architect job.
 #[async_trait::async_trait]
@@ -72,38 +31,6 @@ pub trait ArchitectGithub: Send + Sync {
     async fn job_steps(&self, repo: &str, job: u64) -> Result<Vec<Step>, GithubApiError>;
     /// The log of an Actions job.
     async fn job_log(&self, repo: &str, job: u64) -> Result<String, GithubApiError>;
-}
-
-impl GithubRest {
-    pub(crate) async fn get_json<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-    ) -> Result<T, GithubApiError> {
-        let response = self.send(reqwest::Method::GET, path, None).await?;
-        Self::check(&response, &[])?;
-        response
-            .json()
-            .await
-            .map_err(|e| GithubApiError::Malformed(e.without_url().to_string()))
-    }
-
-    pub(crate) async fn get_pages<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-    ) -> Result<Vec<T>, GithubApiError> {
-        let mut out = Vec::new();
-        for page in 1..=MAX_PAGES {
-            let got: Vec<T> = self
-                .get_json(&format!("{path}?per_page={PER_PAGE}&page={page}"))
-                .await?;
-            let last = got.len() < PER_PAGE;
-            out.extend(got);
-            if last {
-                break;
-            }
-        }
-        Ok(out)
-    }
 }
 
 #[async_trait::async_trait]
