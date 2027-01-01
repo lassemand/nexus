@@ -88,7 +88,7 @@ build workflows push to (`DOCKERHUB_USERNAME`; `lmapwns` locally, or
 `DOCKERHUB_NAMESPACE`).
 
 If anything cannot be determined (moon fails, a ref or tag cannot be read,
-GitHub or Docker Hub fails), the run fails and opens an issue: never a guess.
+GitHub or Docker Hub fails), the run fails and gets a ticket: never a guess.
 
 The selection is proven by `scripts/ci/test-affected.sh` (cases
 `release, ...`: fixed touched-file lists, the same function the planner uses),
@@ -410,7 +410,7 @@ checks run there as on any pull request.
   and **`analyst-prep-v*`** for hand releases. Without `main` every automatic
   build is rejected before it starts; without `analyst-prep-v*` a hand prep
   release is (that is why `analyst-prep-v0.1.0` never built).
-- Secrets: the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. The tag,
+- Secrets: the existing `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. The tag
   and the GitHub Release use `GITHUB_TOKEN` (`contents: write`).
 - Deployment: argocd-image-updater (`infra/charts/argocd/argocd-image-updater`)
   tracks `lmapwns/nexus` (semver) for signal, chronicle, market, insight and
