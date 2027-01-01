@@ -90,7 +90,7 @@ pub trait ArchitectLinear: Send + Sync {
 }
 
 impl LinearGraphql {
-    async fn ask<T: for<'de> Deserialize<'de>>(
+    pub(crate) async fn ask<T: for<'de> Deserialize<'de>>(
         &self,
         query: &str,
         variables: Value,
