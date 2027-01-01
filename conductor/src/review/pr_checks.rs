@@ -33,6 +33,12 @@
 //! never woken for: it is read again too, and acted on once it qualifies under
 //! "An issue in In Review" above, for example when a late check turns it red.
 //!
+//! A promotion is recorded as `promoting` before the Linear move and as
+//! `promoted` after it. A pass that finds `promoting` outside another pass was
+//! preceded by one that a crash cut short: it makes the move if the issue still
+//! qualifies, and otherwise (the move was made, or someone moved the issue)
+//! only records `promoted`.
+//!
 //! A head is promoted only when no review has sent it back and its checks
 //! completed after the issue entered its current state; see
 //! [`Reviews::promotable`]. The issue's other open pull requests must be ready
@@ -201,6 +207,9 @@ fn count_in_review(outcome: PrChecksOutcome) {
     }
 }
 
+/// Recorded before a promotion's Linear move; `promoted` replaces it after.
+const PROMOTING: &str = "promoting";
+
 fn may_promote(action: &str) -> bool {
     matches!(action, "woken_passed" | "woken_failed" | "not_promotable")
 }
@@ -245,7 +254,7 @@ impl Reviews {
         if let (Some(head), false) = (head_hint, ready_event) {
             if matches!(
                 store::head_action(self.registry.pool(), repo, number, head).await,
-                Ok(Some(a)) if !may_promote(&a) && !may_wake(&a)
+                Ok(Some(a)) if !may_promote(&a) && !may_wake(&a) && a != PROMOTING
             ) {
                 return count(PrChecksOutcome::Duplicate);
             }
@@ -261,7 +270,7 @@ impl Reviews {
     }
 
     /// Checks every open pull request of the reviewed repository whose head
-    /// has no recorded action, or is recorded `ignored`, or is not a draft and
+    /// has no recorded action, or is recorded `ignored` or `promoting`, or is not a draft and
     /// is recorded `woken_passed` or `woken_failed`: the fallback for a lost
     /// webhook, and the retry of an owner lookup that found none or failed on
     /// Linear. One list call per hundred open pull requests, then one check
@@ -288,6 +297,7 @@ impl Reviews {
                 Ok(None) => {}
                 Ok(Some(a))
                     if may_wake(&a)
+                        || a == PROMOTING
                         || (!pr.draft && matches!(a.as_str(), "woken_passed" | "woken_failed")) => {
                 }
                 Ok(Some(_)) | Err(_) => continue,
@@ -351,6 +361,8 @@ impl Reviews {
                 return PrChecksOutcome::DatabaseError;
             }
         };
+        let cut_short = prior.as_deref() == Some(PROMOTING);
+        let prior = prior.filter(|_| !cut_short);
         let may_promote_again = prior.as_deref().is_some_and(|a| {
             may_promote(a)
                 && (ready_event || (!pr.draft && matches!(a, "woken_passed" | "woken_failed")))
@@ -369,6 +381,13 @@ impl Reviews {
         let checks = classify(&runs);
         if checks == CommitChecks::Pending {
             return PrChecksOutcome::Idle;
+        }
+        let resuming = cut_short && !pr.draft && checks == CommitChecks::Green;
+        if cut_short && !resuming {
+            if let Err(e) = store::release_head(pool, &pr.repo, pr.number, &pr.head_sha).await {
+                tracing::error!(error = %e, "cannot forget the unfinished promotion");
+                return PrChecksOutcome::DatabaseError;
+            }
         }
         let settled = match checks {
             CommitChecks::Failed(_) => prior.is_some() && !left_alone,
@@ -404,11 +423,17 @@ impl Reviews {
         let in_review = self.in_review_state(&issue);
         let wakes_in_review = in_review
             && (pr.draft || matches!(checks, CommitChecks::Failed(_)))
-            && self.completed_in_state(&issue, &runs).await;
+            && match self.completed_in_state(&issue, &runs).await {
+                Ok(completed) => completed,
+                Err(_) => return PrChecksOutcome::DatabaseError,
+            };
         if left_alone && !wakes_in_review {
             return PrChecksOutcome::Duplicate;
         }
         if closed_state(&issue.state_name) || (in_review && !wakes_in_review) {
+            if resuming {
+                return self.promotion_over(pr).await;
+            }
             match prior.as_deref() {
                 None => {
                     if self.record_head(pr, "ignored").await.is_err() {
@@ -509,7 +534,7 @@ impl Reviews {
                 }
                 outcome
             }
-            CommitChecks::Green => self.promote_ready(pr, &issue, &runs, prior).await,
+            CommitChecks::Green => self.promote_ready(pr, &issue, &runs, prior, resuming).await,
         }
     }
 
@@ -740,9 +765,17 @@ impl Reviews {
         issue: &ReviewIssue,
         runs: &[CheckRun],
         prior: Option<String>,
+        resuming: bool,
     ) -> PrChecksOutcome {
         let pool = self.registry.pool();
-        if !self.promotable(issue, &pr.head_sha, runs).await {
+        let promotable = match self.promotable(issue, &pr.head_sha, runs).await {
+            Ok(promotable) => promotable,
+            Err(_) => return PrChecksOutcome::DatabaseError,
+        };
+        if !promotable {
+            if resuming {
+                return self.promotion_over(pr).await;
+            }
             match prior.as_deref() {
                 None => {
                     if self.record_head(pr, "not_promotable").await.is_err() {
@@ -786,12 +819,13 @@ impl Reviews {
                     &pr.repo,
                     pr.number,
                     &pr.head_sha,
-                    "promoted",
+                    PROMOTING,
                     Utc::now(),
                 )
                 .await
             }
-            None => self.record_head(pr, "promoted").await,
+            None if resuming => Ok(true),
+            None => self.record_head(pr, PROMOTING).await,
         };
         match claimed {
             Ok(true) => {}
@@ -807,6 +841,9 @@ impl Reviews {
         match moved {
             Ok(()) => {
                 tracing::info!(issue = %issue.identifier, repo = %pr.repo, pr = pr.number, "ready pull request is green; issue moved to review");
+                if self.promotion_over(pr).await == PrChecksOutcome::DatabaseError {
+                    tracing::warn!(issue = %issue.identifier, "the promotion is not recorded as made; the next poll records it");
+                }
                 PrChecksOutcome::Promoted
             }
             Err(e) => {
@@ -834,6 +871,26 @@ impl Reviews {
                     return PrChecksOutcome::ShuttingDown;
                 }
                 PrChecksOutcome::LinearError
+            }
+        }
+    }
+
+    /// Records that a head's promotion needs nothing more.
+    async fn promotion_over(&self, pr: &PullRequest) -> PrChecksOutcome {
+        match store::retarget_head(
+            self.registry.pool(),
+            &pr.repo,
+            pr.number,
+            &pr.head_sha,
+            "promoted",
+            Utc::now(),
+        )
+        .await
+        {
+            Ok(_) => PrChecksOutcome::Duplicate,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot record the promotion");
+                PrChecksOutcome::DatabaseError
             }
         }
     }
@@ -879,20 +936,25 @@ impl Reviews {
     ///   leaves the reviewed head green;
     /// * the head's latest check run completed after the issue entered its
     ///   current state; see [`Reviews::completed_in_state`].
-    async fn promotable(&self, issue: &ReviewIssue, head_sha: &str, runs: &[CheckRun]) -> bool {
+    async fn promotable(
+        &self,
+        issue: &ReviewIssue,
+        head_sha: &str,
+        runs: &[CheckRun],
+    ) -> Result<bool, sqlx::Error> {
         let state = issue.state_name.as_str();
         if !(state.eq_ignore_ascii_case(TODO_STATE)
             || state.eq_ignore_ascii_case(IN_PROGRESS_STATE))
         {
-            return false;
+            return Ok(false);
         }
         let pool = self.registry.pool();
         match store::head_sent_back(pool, &issue.id, head_sha).await {
             Ok(false) => {}
-            Ok(true) => return false,
+            Ok(true) => return Ok(false),
             Err(e) => {
                 tracing::error!(error = %e, "cannot read the sent-back heads");
-                return false;
+                return Err(e);
             }
         }
         self.completed_in_state(issue, runs).await
@@ -903,15 +965,23 @@ impl Reviews {
     /// state-change webhook; for an issue it has not seen move it is Linear's
     /// `updatedAt`, which is never earlier than the real entry, so an old head
     /// is never acted on by mistake.
-    async fn completed_in_state(&self, issue: &ReviewIssue, runs: &[CheckRun]) -> bool {
+    async fn completed_in_state(
+        &self,
+        issue: &ReviewIssue,
+        runs: &[CheckRun],
+    ) -> Result<bool, sqlx::Error> {
         let Some(completed) = runs.iter().filter_map(|r| r.completed_at).max() else {
-            return false;
+            return Ok(false);
         };
         let entered = match store::state_entered(self.registry.pool(), &issue.id).await {
             Ok(Some((name, at))) if name.eq_ignore_ascii_case(&issue.state_name) => Some(at),
-            _ => issue.updated_at,
+            Ok(_) => issue.updated_at,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read when the issue entered its state");
+                return Err(e);
+            }
         };
-        entered.is_some_and(|entered| completed > entered)
+        Ok(entered.is_some_and(|entered| completed > entered))
     }
 }
 

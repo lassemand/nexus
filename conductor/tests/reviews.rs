@@ -4413,6 +4413,13 @@ async fn a_lost_review_trigger_is_caught_up_once_and_not_again_after_a_push(pool
     assert!(s.linear.comments()[0].starts_with("Review approved"));
     catch_up_passes(&s, 2).await;
     assert_eq!(review_prompts(&s.h).len(), 1);
+    let entered = s.linear.entered.lock().unwrap()[ISSUE_ID];
+    let (state, recorded) = store::state_entered(&s.h.pool, ISSUE_ID)
+        .await
+        .unwrap()
+        .expect("the entry is recorded, so a late webhook cannot cancel its review");
+    assert_eq!(state, "In Review");
+    assert_eq!(recorded.timestamp_micros(), entered.timestamp_micros());
     assert!(review_prompts(&s.h)[0].contains("Trigger: automatic"));
 
     s.github.set_head(316, &"b".repeat(40));

@@ -262,22 +262,26 @@ pub async fn runs(pool: &PgPool) -> Result<Vec<ReviewRun>, sqlx::Error> {
         .collect()
 }
 
-/// Marks an issue's run as cancelled, unless it was created after `left_at`,
-/// when the issue left review: then it belongs to a later entry. Returns
-/// whether there was one.
+/// Marks an issue's run as cancelled because the issue left review at
+/// `left_at`, unless it is recorded as back in `review_state` since: then the
+/// run belongs to that later entry. Returns whether there was one.
 pub async fn cancel_run(
     pool: &PgPool,
     issue_id: &str,
+    review_state: &str,
     left_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query(
         "UPDATE review_runs SET cancelled_at = $2 \
-         WHERE issue_id = $1 AND cancelled_at IS NULL AND created_at <= $3",
+         WHERE issue_id = $1 AND cancelled_at IS NULL AND NOT EXISTS ( \
+           SELECT 1 FROM issue_state_entered s \
+           WHERE s.issue_id = $1 AND s.entered_at > $3 AND LOWER(s.state_name) = LOWER($4))",
     )
     .bind(issue_id)
     .bind(now)
     .bind(left_at)
+    .bind(review_state)
     .execute(pool)
     .await?
     .rows_affected()

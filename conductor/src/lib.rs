@@ -208,6 +208,8 @@ pub enum InboundEvent {
 pub enum Accepted {
     /// The work is done or safely queued, or there is nothing to do.
     Done,
+    /// The event can never be handled, so it is given up.
+    Dropped,
     /// The database could not be read or written; the event must be handed
     /// over again.
     Retry,
@@ -221,14 +223,14 @@ impl Accepted {
     /// refuses (SQLSTATE class 22, such as a NUL character in JSON) is refused
     /// every time, so handing the event over again would only hold up the ones
     /// behind it.
-    fn after_write_error(error: &sqlx::Error) -> Self {
+    pub(crate) fn after_write_error(error: &sqlx::Error) -> Self {
         let refused = error
             .as_database_error()
             .and_then(|e| e.code())
             .is_some_and(|code| code.starts_with("22"));
         if refused {
             tracing::error!(%error, "the database refuses this event's data; the event is dropped");
-            return Accepted::Done;
+            return Accepted::Dropped;
         }
         Accepted::Retry
     }

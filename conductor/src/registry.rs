@@ -28,9 +28,9 @@ pub const DATABASE_URL_ENV: &str = "DATABASE_URL";
 pub const IDLE_DAYS_ENV: &str = "CONDUCTOR_IDLE_DAYS";
 /// Days a group may sit idle before its session is considered expired.
 pub const DEFAULT_IDLE_DAYS: i64 = 7;
-/// How long a handled delivery is remembered: a day longer than the topic the
-/// webhooks are read from keeps them, so none is handled twice even if that is
-/// read from its start again.
+/// How long a handled delivery is remembered. Longer than the webhook topic can
+/// hold a message (its `retention.ms` plus `segment.ms`), so none is handled
+/// twice even if the topic is read from its start again.
 pub const SEEN_DELIVERY_DAYS: i64 = 8;
 /// Longest a named group key may be.
 const MAX_KEY_LEN: usize = 63;

@@ -523,6 +523,10 @@ enum Hold {
 struct World {
     issue: Mutex<ReviewIssue>,
     green: AtomicBool,
+    checks_done_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// How many more reads of a pull request GitHub answers with 502.
+    failing: AtomicUsize,
+    told_on_github: Mutex<Vec<String>>,
     hold: Mutex<Option<Hold>>,
     held: AtomicUsize,
     go: Notify,
@@ -545,6 +549,9 @@ impl World {
                 labels: vec![],
             }),
             green: AtomicBool::new(false),
+            checks_done_at: Mutex::default(),
+            failing: AtomicUsize::new(0),
+            told_on_github: Mutex::default(),
             hold: Mutex::new(None),
             held: AtomicUsize::new(0),
             go: Notify::new(),
@@ -603,6 +610,14 @@ impl ReviewLinear for World {
 #[async_trait::async_trait]
 impl ReviewGithub for World {
     async fn pull_request(&self, _: &str, number: u64) -> Result<PullRequest, GithubApiError> {
+        let fails = |left: usize| left.checked_sub(1);
+        if self
+            .failing
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, fails)
+            .is_ok()
+        {
+            return Err(GithubApiError::Status(502));
+        }
         Ok(PullRequest {
             repo: REPO.into(),
             number,
@@ -626,7 +641,8 @@ impl ReviewGithub for World {
     async fn react(&self, _: &str, _: u64, _: &str) -> Result<(), GithubApiError> {
         Ok(())
     }
-    async fn comment(&self, _: &str, _: u64, _: &str) -> Result<(), GithubApiError> {
+    async fn comment(&self, _: &str, _: u64, body: &str) -> Result<(), GithubApiError> {
+        self.told_on_github.lock().unwrap().push(body.into());
         Ok(())
     }
     async fn check_runs(&self, _: &str, _: &str) -> Result<Vec<CheckRun>, GithubApiError> {
@@ -636,7 +652,7 @@ impl ReviewGithub for World {
             status: if green { "completed" } else { "in_progress" }.into(),
             conclusion: green.then(|| "success".into()),
             url: "https://github.com/run/1".into(),
-            completed_at: None,
+            completed_at: *self.checks_done_at.lock().unwrap(),
         }])
     }
     async fn pull_request_review(
@@ -831,6 +847,190 @@ async fn a_review_event_cut_short_by_a_crash_is_completed_without_repeats(pool: 
     assert_eq!(world.moves(), ["In Progress"], "no second move");
     assert!(world.comments().len() <= 1, "no second comment");
     assert!(store::watch(&pool, ISSUE_ID).await.unwrap().is_some());
+}
+
+/// NEX-1 In Progress since a minute, its set owning #316's branch, and the
+/// pull request's checks green since.
+async fn ready_to_promote(h: &Harness, world: &World) {
+    let set = GroupKey::Named("hooks".into());
+    let mut txn = h.registry.begin().await.expect("begin");
+    txn.session_for_dispatch(&set).await.expect("the set");
+    txn.commit().await.expect("commit");
+    sqlx::query("UPDATE session_groups SET branches = ARRAY['feature/NEX-1-thing']")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let now = chrono::Utc::now();
+    world.issue.lock().unwrap().state_name = "In Progress".into();
+    store::record_state_entered(
+        &h.pool,
+        ISSUE_ID,
+        "In Progress",
+        now - chrono::Duration::minutes(1),
+    )
+    .await
+    .unwrap();
+    *world.checks_done_at.lock().unwrap() = Some(now);
+    world.green.store(true, Ordering::SeqCst);
+}
+
+fn suite(delivery: &str) -> Webhook {
+    Webhook::github(
+        "check_suite",
+        delivery,
+        json!({
+            "action": "completed",
+            "check_suite": {
+                "head_sha": "abc",
+                "head_branch": "feature/NEX-1-thing",
+                "pull_requests": [{ "number": 316 }]
+            },
+            "repository": { "full_name": REPO }
+        }),
+    )
+}
+
+async fn recorded_action(pool: &PgPool) -> Option<String> {
+    store::head_action(pool, REPO, 316, "abc").await.unwrap()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_promotion_cut_short_by_a_crash_is_made_by_the_next_process(pool: PgPool) {
+    let cluster = cluster();
+    let router = relay_router(&cluster, Duration::from_secs(10));
+    let mut h = Harness::new(pool.clone());
+    let world = World::new();
+    ready_to_promote(&h, &world).await;
+
+    world.hold(Some(Hold::Move));
+    let dispatcher = conductor(&mut h, &world);
+    send(&router, &suite("gh-1")).await;
+    let consuming = consume(&cluster, dispatcher, Arc::clone(&h.shutting_down));
+    wait_until(|| world.held.load(Ordering::SeqCst) == 1).await;
+    consuming.crash().await;
+    assert!(world.moves().is_empty());
+    assert_eq!(recorded_action(&pool).await.as_deref(), Some("promoting"));
+
+    world.release();
+    let dispatcher = conductor(&mut h, &world);
+    let consuming = consume(&cluster, dispatcher, Arc::clone(&h.shutting_down));
+    wait_committed(&cluster, 1).await;
+    assert_eq!(world.moves(), ["In Review"]);
+    assert_eq!(recorded_action(&pool).await.as_deref(), Some("promoted"));
+
+    send(&router, &suite("gh-2")).await;
+    wait_committed(&cluster, 2).await;
+    consuming.stop().await;
+    assert_eq!(world.moves(), ["In Review"], "promoted once");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_promotion_whose_move_was_made_before_the_crash_is_not_repeated(pool: PgPool) {
+    for state in ["In Review", "In Progress"] {
+        let mut h = Harness::new(pool.clone());
+        let world = World::new();
+        sqlx::query("TRUNCATE pr_checks_actions, issue_state_entered, session_groups CASCADE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        ready_to_promote(&h, &world).await;
+        let now = chrono::Utc::now();
+        store::claim_head(&pool, REPO, 316, "abc", "promoting", now)
+            .await
+            .unwrap();
+        world.issue.lock().unwrap().state_name = state.into();
+        store::record_state_entered(&pool, ISSUE_ID, state, now)
+            .await
+            .unwrap();
+
+        let webhook = suite(state);
+        let events = intake()
+            .events(Source::Github, &webhook.header_map(), &webhook.body)
+            .unwrap();
+        let dispatcher = conductor(&mut h, &world);
+        for event in events {
+            assert_eq!(dispatcher.accept(event).await, Accepted::Done);
+        }
+        assert!(world.moves().is_empty(), "{state}");
+        assert_eq!(recorded_action(&pool).await.as_deref(), Some("promoted"));
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_promotion_the_database_cannot_judge_is_retried_not_given_up(pool: PgPool) {
+    let mut h = Harness::new(pool.clone());
+    let world = World::new();
+    ready_to_promote(&h, &world).await;
+    let dispatcher = conductor(&mut h, &world);
+    let event = intake()
+        .events(
+            Source::Github,
+            &suite("gh-1").header_map(),
+            &suite("gh-1").body,
+        )
+        .unwrap()
+        .remove(0);
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        let pool = pool.clone();
+        async move { sqlx::query(&sql).execute(&pool).await.unwrap() }
+    };
+    rename("issue_state_entered", "gone").await;
+    assert_eq!(dispatcher.accept(event.clone()).await, Accepted::Retry);
+    assert_eq!(recorded_action(&pool).await, None);
+    rename("gone", "issue_state_entered").await;
+    assert_eq!(dispatcher.accept(event).await, Accepted::Done);
+    assert_eq!(world.moves(), ["In Review"]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_review_command_outlives_a_github_error_or_says_it_failed(pool: PgPool) {
+    let mut h = Harness::new(pool.clone());
+    let world = World::new();
+    let dispatcher = conductor(&mut h, &world);
+    let command = |delivery| {
+        let webhook = Webhook::comment("/review", delivery);
+        intake()
+            .events(Source::Github, &webhook.header_map(), &webhook.body)
+            .unwrap()
+            .remove(0)
+    };
+    let told = || world.told_on_github.lock().unwrap().clone();
+
+    world.failing.store(3, Ordering::SeqCst);
+    assert_eq!(dispatcher.accept(command("gh-1")).await, Accepted::Done);
+    assert_eq!(queued(&pool).await, 0);
+    assert_eq!(told().len(), 1);
+    assert!(told()[0].contains("could not be started"), "{:?}", told());
+
+    world.failing.store(1, Ordering::SeqCst);
+    assert_eq!(dispatcher.accept(command("gh-2")).await, Accepted::Done);
+    assert_eq!(queued(&pool).await, 1);
+    assert_eq!(told().len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn leaving_review_cancels_a_run_queued_just_after(pool: PgPool) {
+    let mut h = Harness::new(pool.clone());
+    let world = World::new();
+    world.green.store(true, Ordering::SeqCst);
+    let dispatcher = conductor(&mut h, &world);
+    let event = |state: &str| {
+        let webhook = Webhook::linear(state, "started", state);
+        intake()
+            .events(Source::Linear, &webhook.header_map(), &webhook.body)
+            .unwrap()
+            .remove(0)
+    };
+    let entered = event("In Review");
+    let left = event("In Progress");
+    assert_eq!(dispatcher.accept(entered).await, Accepted::Done);
+    assert_eq!(dispatcher.accept(left).await, Accepted::Done);
+    let run = store::run(&pool, ISSUE_ID).await.unwrap().expect("a run");
+    assert!(
+        run.cancelled_at.is_some(),
+        "queued after the issue had left"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

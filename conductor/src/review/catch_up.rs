@@ -9,6 +9,9 @@
 //! The rule is per entry into review, not per head: a push while the issue
 //! stays in review starts nothing. An issue that does not qualify is left
 //! alone without a comment or a move, and looked at again on the next pass.
+//!
+//! The entry is recorded before its review is queued, so the webhook of an
+//! earlier move out of review, read late, does not cancel that review.
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -60,6 +63,17 @@ impl Reviews {
                 .map(|p| format!("{}#{}@{}", p.repo, p.number, p.head_sha))
                 .collect::<Vec<_>>()
                 .join(", ");
+            if let Err(e) = store::record_state_entered(
+                self.registry.pool(),
+                &issue.id,
+                &issue.state_name,
+                found.entered_at,
+            )
+            .await
+            {
+                tracing::error!(issue = %issue.identifier, error = %e, "cannot record the entry into review; the next pass looks again");
+                continue;
+            }
             let outcome = self
                 .run_trigger(&issue.id, Trigger::Automatic, false, None, true)
                 .await;

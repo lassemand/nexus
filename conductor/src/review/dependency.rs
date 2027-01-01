@@ -248,7 +248,7 @@ fn ticket_comment(verdict: &Verdict, pr: &PrUnderReview) -> String {
 }
 
 /// Runs a GitHub call up to [`HEAD_LOOKUP_ATTEMPTS`] times, with backoff.
-async fn retried<T, F, Fut>(what: &str, mut call: F) -> Result<T, String>
+pub(super) async fn retried<T, F, Fut>(what: &str, mut call: F) -> Result<T, String>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, GithubApiError>>,

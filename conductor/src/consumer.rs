@@ -2,7 +2,7 @@
 //!
 //! A message goes through the same function as an HTTP request
 //! ([`Intake::events`]), and its offset is committed only once each of its
-//! events is safe to forget ([`Accepted::Done`]). So a webhook that arrives
+//! events is safe to forget ([`Accepted::Done`] or [`Accepted::Dropped`]). So a webhook that arrives
 //! while conductor is down, or whose work a shutdown or crash cut short, is
 //! handled by the next process.
 //!
@@ -64,8 +64,8 @@ pub struct ConsumerArgs {
 struct Open {
     /// Its events still being handled, over every copy that was read.
     events: usize,
-    /// Whether one of them was left to the next process.
-    deferred: bool,
+    /// The worst outcome of those that ended.
+    worst: Accepted,
 }
 
 /// The offsets of one partition that were read but may not be committed yet.
@@ -85,27 +85,25 @@ impl Progress {
                 .entry(offset)
                 .or_insert(Open {
                     events: 0,
-                    deferred: false,
+                    worst: Accepted::Done,
                 })
                 .events += events;
         }
     }
 
-    /// Records the end of one of a message's events. Returns whether the whole
-    /// message is finished by it. A message with a deferred event never is.
-    fn finished(&mut self, offset: i64, outcome: Accepted) -> bool {
-        let Some(open) = self.open.get_mut(&offset) else {
-            return false;
-        };
-        if outcome != Accepted::Done {
-            open.deferred = true;
-        }
+    /// Records the end of one of a message's events. Returns the message's
+    /// outcome once all of them are over. A message with a deferred event is
+    /// never over.
+    fn finished(&mut self, offset: i64, outcome: Accepted) -> Option<Accepted> {
+        let open = self.open.get_mut(&offset)?;
+        open.worst = open.worst.max(outcome);
         open.events = open.events.saturating_sub(1);
-        if open.events > 0 || open.deferred {
-            return false;
+        let worst = open.worst;
+        if open.events > 0 || worst > Accepted::Dropped {
+            return None;
         }
         self.open.remove(&offset);
-        true
+        Some(worst)
     }
 
     /// The offset to commit, if it changed: the lowest unfinished one.
@@ -297,7 +295,7 @@ impl WebhookConsumer {
     }
 
     fn event_ended(&mut self, at: At, outcome: Accepted) {
-        if outcome != Accepted::Done {
+        if outcome > Accepted::Dropped {
             tracing::info!(
                 offset = at.offset,
                 "webhook left to the next process; not committed"
@@ -305,8 +303,10 @@ impl WebhookConsumer {
             count(at.source, "deferred");
         }
         let progress = self.progress.entry(at.partition).or_default();
-        if progress.finished(at.offset, outcome) {
-            count(at.source, "done");
+        match progress.finished(at.offset, outcome) {
+            Some(Accepted::Dropped) => count(at.source, "dropped"),
+            Some(_) => count(at.source, "done"),
+            None => {}
         }
     }
 
@@ -401,7 +401,7 @@ async fn guarded(
         Some(Ok(outcome)) => outcome,
         Some(Err(error)) if error.is_panic() => {
             tracing::error!(%error, "handling a webhook panicked; it is skipped");
-            Accepted::Done
+            Accepted::Dropped
         }
         _ => Accepted::Deferred,
     }
@@ -423,10 +423,10 @@ mod tests {
         p.read(6, 0);
         p.read(7, 2);
         assert_eq!(p.next_commit(), Some(5));
-        assert!(!p.finished(7, Accepted::Done), "one event is left");
-        assert!(p.finished(7, Accepted::Done));
+        assert_eq!(p.finished(7, Accepted::Done), None, "one event is left");
+        assert_eq!(p.finished(7, Accepted::Done), Some(Accepted::Done));
         assert_eq!(p.next_commit(), None, "5 still holds the rest back");
-        assert!(p.finished(5, Accepted::Done));
+        assert_eq!(p.finished(5, Accepted::Done), Some(Accepted::Done));
         assert_eq!(p.next_commit(), Some(8));
         assert_eq!(p.next_commit(), None);
     }
@@ -436,9 +436,9 @@ mod tests {
         let mut p = Progress::default();
         p.read(1, 2);
         p.read(2, 1);
-        assert!(!p.finished(1, Accepted::Deferred));
-        assert!(!p.finished(1, Accepted::Done));
-        assert!(p.finished(2, Accepted::Done));
+        assert_eq!(p.finished(1, Accepted::Deferred), None);
+        assert_eq!(p.finished(1, Accepted::Done), None);
+        assert_eq!(p.finished(2, Accepted::Done), Some(Accepted::Done));
         assert_eq!(p.next_commit(), Some(1));
     }
 
@@ -449,8 +449,17 @@ mod tests {
         p.read(4, 1);
         p.read(3, 1);
         assert_eq!(p.next_commit(), Some(3));
-        assert!(!p.finished(3, Accepted::Done));
-        assert!(p.finished(3, Accepted::Done));
+        assert_eq!(p.finished(3, Accepted::Done), None);
+        assert_eq!(p.finished(3, Accepted::Done), Some(Accepted::Done));
         assert_eq!(p.next_commit(), Some(4));
+    }
+
+    #[test]
+    fn a_dropped_event_lets_its_message_go_and_is_told_apart() {
+        let mut p = Progress::default();
+        p.read(1, 2);
+        assert_eq!(p.finished(1, Accepted::Dropped), None);
+        assert_eq!(p.finished(1, Accepted::Done), Some(Accepted::Dropped));
+        assert_eq!(p.next_commit(), Some(2));
     }
 }

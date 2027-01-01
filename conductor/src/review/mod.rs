@@ -69,6 +69,11 @@ const ISSUE_KEY_PREFIX: &str = "nex-";
 /// enters only with a review slot, before the review is failed.
 pub const STUCK_GRACE: Duration = Duration::from_secs(10 * 60);
 
+/// Answers a review command that came to nothing.
+const COMMAND_FAILED_COMMENT: &str =
+    "The review could not be started: GitHub or Linear could not be \
+     read, or the review set could not be made. Comment `/review` to try again.";
+
 /// Longest pause between retries of a Linear or database write.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
@@ -1124,7 +1129,7 @@ impl Reviews {
         if change.state_name.eq_ignore_ascii_case(&self.config.state) {
             return self.on_entered_review(change).await;
         }
-        match store::cancel_run(pool, &change.issue_id, changed_at, now).await {
+        match store::cancel_run(pool, &change.issue_id, &self.config.state, changed_at, now).await {
             Ok(true) => {
                 tracing::info!(
                     issue = %change.identifier,
@@ -1176,8 +1181,9 @@ impl Reviews {
     }
 
     async fn on_command(&self, command: &ReviewCommand) -> Accepted {
-        if self.run_command(command).await == Some(TriggerOutcome::DatabaseError) {
-            return Accepted::Retry;
+        match self.run_command(command).await {
+            Accepted::Done => {}
+            unfinished => return unfinished,
         }
         if let Some(label) = command.label.as_deref() {
             if let Err(e) = self
@@ -1191,18 +1197,22 @@ impl Reviews {
         Accepted::Done
     }
 
-    /// Triggers the review a command asks for; `None` when its pull request
-    /// cannot be read or has no issue.
-    async fn run_command(&self, command: &ReviewCommand) -> Option<TriggerOutcome> {
-        let pr = match self
-            .github
-            .pull_request(&command.repo, command.pr_number)
-            .await
+    /// Triggers the review a command asks for. Nothing repeats a lost command,
+    /// so GitHub is asked a few times, and the pull request is told when the
+    /// review cannot start.
+    async fn run_command(&self, command: &ReviewCommand) -> Accepted {
+        let (repo, number) = (command.repo.as_str(), command.pr_number);
+        let pr = match dependency::retried("read the pull request", || {
+            self.github.pull_request(repo, number)
+        })
+        .await
         {
             Ok(pr) => pr,
-            Err(e) => {
-                tracing::error!(repo = %command.repo, pr = command.pr_number, error = %e, "cannot read the pull request for /review");
-                return None;
+            Err(_) if self.stopping() => return Accepted::Deferred,
+            Err(reason) => {
+                tracing::error!(%repo, pr = number, %reason, "cannot read the pull request for /review");
+                self.command_failed(command).await;
+                return Accepted::Done;
             }
         };
         let Some(identifier) = issue_key_from_pr(&pr.head_ref, &pr.body) else {
@@ -1217,7 +1227,7 @@ impl Reviews {
             {
                 tracing::error!(error = %e, "cannot answer the /review comment");
             }
-            return None;
+            return Accepted::Done;
         };
         let outcome = self
             .trigger(
@@ -1228,12 +1238,29 @@ impl Reviews {
             )
             .await;
         tracing::info!(issue = %identifier, by = %command.login, ?outcome, "manual review trigger handled");
+        match outcome {
+            TriggerOutcome::DatabaseError => return Accepted::Retry,
+            TriggerOutcome::Unavailable => self.command_failed(command).await,
+            _ => {}
+        }
         if let (TriggerOutcome::Queued, Some(comment_id)) = (outcome, command.comment_id) {
             if let Err(e) = self.github.react(&command.repo, comment_id, "eyes").await {
                 tracing::warn!(error = %e, "cannot react to the /review comment");
             }
         }
-        Some(outcome)
+        Accepted::Done
+    }
+
+    /// Says on the pull request that the review asked for did not start.
+    async fn command_failed(&self, command: &ReviewCommand) {
+        let told = dependency::retried("comment on the pull request", || {
+            self.github
+                .comment(&command.repo, command.pr_number, COMMAND_FAILED_COMMENT)
+        })
+        .await;
+        if let Err(reason) = told {
+            tracing::error!(repo = %command.repo, pr = command.pr_number, %reason, "cannot say that the review did not start");
+        }
     }
 
     /// Queues a review for an issue, unless one is queued or running, the
