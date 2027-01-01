@@ -293,10 +293,10 @@ impl Reviews {
         match gate {
             Gate::Green => TriggerOutcome::Queued,
             Gate::Pending { unfinished, .. } => self.bounce_pending(issue, prs, &unfinished).await,
-            Gate::Failed(failed) => {
-                self.send_to_todo(issue, &failed).await;
-                TriggerOutcome::CiFailed
-            }
+            Gate::Failed(failed) => match self.send_to_todo(issue, &failed).await {
+                Err(LinearApiError::ShuttingDown) => TriggerOutcome::NotGreen,
+                _ => TriggerOutcome::CiFailed,
+            },
         }
     }
 
@@ -360,26 +360,33 @@ impl Reviews {
         self.linear.move_to_state(issue, state).await
     }
 
-    async fn send_to_todo(&self, issue: &ReviewIssue, failed: &[FailedCheck]) -> bool {
+    /// Moves the issue to Todo with a comment and ends its watch, which is put
+    /// back when the move fails.
+    async fn send_to_todo(
+        &self,
+        issue: &ReviewIssue,
+        failed: &[FailedCheck],
+    ) -> Result<(), LinearApiError> {
         let pool = self.registry.pool();
         let watch = store::watch(pool, &issue.id).await.ok().flatten();
         let _ = store::delete_watch(pool, &issue.id).await;
-        if self
+        if let Err(e) = self
             .write_linear("move to Todo", || self.move_for_ci(issue, TODO_STATE))
             .await
-            .is_err()
         {
-            tracing::error!(issue = %issue.identifier, "the issue could not be moved to Todo after failed CI");
+            if !matches!(e, LinearApiError::ShuttingDown) {
+                tracing::error!(issue = %issue.identifier, error = %e, "the issue could not be moved to Todo after failed CI");
+            }
             if let Some(w) = watch {
                 let _ = store::upsert_watch(pool, &w).await;
             }
             self.publish_watch_gauge().await;
-            return false;
+            return Err(e);
         }
         tracing::info!(issue = %issue.identifier, failed = failed.len(), "CI failed; issue moved to Todo");
         self.publish_watch_gauge().await;
         self.post_or_log(&issue.id, &failed_comment(failed)).await;
-        true
+        Ok(())
     }
 
     async fn publish_watch_gauge(&self) {
@@ -584,7 +591,7 @@ impl Reviews {
             Gate::Green => self.promote(&issue, &watch).await,
             Gate::Failed(failed) => {
                 count_gate("failed");
-                self.send_to_todo(&issue, &failed).await;
+                let _ = self.send_to_todo(&issue, &failed).await;
             }
             Gate::Pending {
                 unfinished,
@@ -632,7 +639,9 @@ impl Reviews {
                 tracing::info!(issue = %issue.identifier, "CI green; issue moved to review");
             }
             Err(e) => {
-                tracing::error!(issue = %issue.identifier, error = %e, "cannot move the issue to review; keeps watching");
+                if !matches!(e, LinearApiError::ShuttingDown) {
+                    tracing::error!(issue = %issue.identifier, error = %e, "cannot move the issue to review; keeps watching");
+                }
                 let _ = store::upsert_watch(pool, watch).await;
             }
         }

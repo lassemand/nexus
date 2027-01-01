@@ -29,6 +29,7 @@ use conductor::review::{
 };
 use conductor::sessions::SessionsCommand;
 use conductor::{EventSink, InboundEvent};
+use metrics::{Counter, Gauge, Histogram, Key, KeyName, Metadata, SharedString, Unit};
 use sqlx::PgPool;
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -4517,17 +4518,25 @@ async fn with_reviews_disabled_nothing_is_caught_up(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn the_catch_up_retries_after_a_linear_and_a_github_error(pool: PgPool) {
     let s = missed_in(pool);
+    let tally = Tally("conductor_review_catchup_total", Mutex::default());
+    let _metrics = metrics::set_default_local_recorder(&tally);
     s.linear.fail_lists.store(true, Ordering::SeqCst);
     s.github.set_ci(Ci::Error);
     let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
     catch_up_passes(&s, 2).await;
+    assert!(tally.of("linear_error") >= 2);
+    assert_eq!(tally.of("github_error"), 0);
     s.linear.fail_lists.store(false, Ordering::SeqCst);
     catch_up_passes(&s, 2).await;
+    assert!(tally.of("github_error") >= 1);
+    assert_eq!(tally.of("queued"), 0);
     assert_no_review(&s).await;
     assert_linear_untouched(&s);
 
     s.github.set_ci(Ci::Green);
     assert!(wait_until(|| review_prompts(&s.h).len() == 1).await);
+    catch_up_passes(&s, 2).await;
+    assert_eq!(tally.of("queued"), 1);
 }
 
 /// NEX-1 in progress with #316 green and ready and #317 as given.
@@ -4696,6 +4705,8 @@ async fn a_move_being_retried_when_the_pod_shuts_down_is_given_up_without_a_trac
     seed_state(&s, "In Progress").await;
     s.linear.fail_writes.store(true, Ordering::SeqCst);
     let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    let tally = Tally("conductor_pr_checks_total", Mutex::default());
+    let _metrics = metrics::set_default_local_recorder(&tally);
     assert!(wait_until_async(|| async { head_action(&s, &s.sha).await.is_some() }).await);
 
     s.h.shutting_down.store(true, Ordering::SeqCst);
@@ -4705,6 +4716,7 @@ async fn a_move_being_retried_when_the_pod_shuts_down_is_given_up_without_a_trac
     settle().await;
     assert_linear_untouched(&s);
     assert_eq!(head_action(&s, &s.sha).await, None);
+    assert_eq!(tally.of("linear_error"), 0, "not a Linear failure");
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -4717,4 +4729,81 @@ async fn an_unfinished_entry_into_review_is_not_bounced_while_shutting_down(pool
     settle().await;
     assert_linear_untouched(&s);
     assert!(watch_of(&s.h).await.is_none());
+}
+
+/// Counts one metric by outcome. Every test runs on one thread, so a local
+/// recorder also sees the dispatcher's tasks.
+struct Tally(
+    &'static str,
+    Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU64>>>,
+);
+
+impl Tally {
+    fn of(&self, outcome: &str) -> u64 {
+        let counts = self.1.lock().unwrap();
+        counts.get(outcome).map_or(0, |c| c.load(Ordering::SeqCst))
+    }
+}
+
+impl metrics::Recorder for Tally {
+    fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+    fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+    fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+    fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+        match key.labels().find(|l| l.key() == "outcome") {
+            Some(outcome) if key.name() == self.0 => Counter::from_arc(
+                self.1
+                    .lock()
+                    .unwrap()
+                    .entry(outcome.value().to_string())
+                    .or_default()
+                    .clone(),
+            ),
+            _ => Counter::noop(),
+        }
+    }
+    fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+        Gauge::noop()
+    }
+    fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+        Histogram::noop()
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn the_catch_up_says_what_it_left_out_only_once_the_review_is_queued(pool: PgPool) {
+    let mut h = Harness::new(pool).with_fake(50, 0, None, false);
+    h.config.review.repo = Some(REPO.into());
+    let s = missed(h);
+    add_sibling(&s, Ci::Green, false);
+    set_author(&s.github, 317, "stranger");
+    s.linear.issues.lock().unwrap()[0]
+        .attachment_urls
+        .push("https://github.com/other/repo/pull/5".into());
+    s.h.fake.set_turn(50, Some(&verdict_cmd("approve", &s.sha)));
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused'; END $$; \
+         CREATE TRIGGER refuse BEFORE INSERT ON review_runs FOR EACH ROW \
+         EXECUTE FUNCTION refuse();",
+    )
+    .execute(&s.h.pool)
+    .await
+    .unwrap();
+    let (_d, _sink) = s.h.start_with_reviews(s.linear.clone(), s.github.clone());
+    catch_up_passes(&s, 3).await;
+    assert_linear_untouched(&s);
+
+    sqlx::raw_sql("DROP TRIGGER refuse ON review_runs")
+        .execute(&s.h.pool)
+        .await
+        .unwrap();
+    assert!(wait_for_closed(&s.h).await);
+    assert!(wait_until(|| s.linear.comments().len() == 3).await);
+    catch_up_passes(&s, 2).await;
+    let comments = s.linear.comments();
+    assert_eq!(comments.len(), 3, "{comments:?}");
+    let with = |part: &str| comments.iter().filter(|c| c.contains(part)).count();
+    assert_eq!((with("other/repo#5"), with("stranger")), (1, 1));
+    assert_eq!(review_prompts(&s.h).len(), 1);
 }

@@ -800,7 +800,10 @@ impl Reviews {
                 PrChecksOutcome::Promoted
             }
             Err(e) => {
-                tracing::error!(issue = %issue.identifier, error = %e, "cannot move the issue to review; the head stays open for the next try");
+                let stopping = matches!(e, LinearApiError::ShuttingDown);
+                if !stopping {
+                    tracing::error!(issue = %issue.identifier, error = %e, "cannot move the issue to review; the head stays open for the next try");
+                }
                 match prior {
                     Some(action) => {
                         let _ = store::retarget_head(
@@ -816,6 +819,9 @@ impl Reviews {
                     None => {
                         let _ = store::release_head(pool, &pr.repo, pr.number, &pr.head_sha).await;
                     }
+                }
+                if stopping {
+                    return PrChecksOutcome::ShuttingDown;
                 }
                 PrChecksOutcome::LinearError
             }

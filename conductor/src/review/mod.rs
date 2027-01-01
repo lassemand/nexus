@@ -1204,7 +1204,8 @@ impl Reviews {
     }
 
     /// [`Reviews::trigger`]; with `quiet` an issue that gets no review is left
-    /// alone, without a comment or a move.
+    /// alone, without a comment or a move; what a review leaves out is then said
+    /// only once it is queued.
     async fn run_trigger(
         &self,
         issue_ref: &str,
@@ -1267,7 +1268,7 @@ impl Reviews {
             return TriggerOutcome::LimitReached;
         }
 
-        let (prs, skipped) = match self.open_prs(&issue, extra.clone()).await {
+        let (prs, skipped) = match self.open_prs(&issue, extra.clone(), quiet).await {
             Ok(found) => found,
             Err(reason) => {
                 if trigger == Trigger::Automatic {
@@ -1309,7 +1310,7 @@ impl Reviews {
             }
             return TriggerOutcome::IdentityNotReady;
         }
-        if !skipped.is_empty() {
+        if !skipped.is_empty() && !quiet {
             self.post_or_log(&issue.id, &skipped_authors_comment(&skipped))
                 .await;
         }
@@ -1323,13 +1324,15 @@ impl Reviews {
         if let Ok(Some(existing)) = self.registry.group_by_slug(&slug).await {
             if existing.key != key {
                 tracing::error!(group = %slug, found = ?existing.key, "a set that is not a review set holds the review set's name; no review");
-                self.post_or_log(
-                    &issue.id,
-                    &failure_comment(&format!(
-                        "the set `{slug}` already exists and is not a review set"
-                    )),
-                )
-                .await;
+                if !quiet {
+                    self.post_or_log(
+                        &issue.id,
+                        &failure_comment(&format!(
+                            "the set `{slug}` already exists and is not a review set"
+                        )),
+                    )
+                    .await;
+                }
                 return TriggerOutcome::Unavailable;
             }
             tracing::warn!(group = %slug, "a stale review set exists; closing it first");
@@ -1372,6 +1375,15 @@ impl Reviews {
             Ok(true) => {
                 tracing::info!(issue = %issue.identifier, group = %slug, trigger = trigger.as_str(), "review queued");
                 self.wake.notify_one();
+                if quiet {
+                    if let Some(body) = self.foreign_comment(&issue, extra) {
+                        self.post_or_log(&issue.id, &body).await;
+                    }
+                    if !skipped.is_empty() {
+                        self.post_or_log(&issue.id, &skipped_authors_comment(&skipped))
+                            .await;
+                    }
+                }
                 TriggerOutcome::Queued
             }
             Ok(false) => {
@@ -1503,31 +1515,41 @@ impl Reviews {
     }
 
     /// The issue's open pull requests by allowed authors, with their current
-    /// heads, and those left out because of their author.
+    /// heads, and those left out because of their author. Comments on those in
+    /// another repository, unless `quiet`.
     async fn open_prs(
         &self,
         issue: &ReviewIssue,
         extra: Option<(String, u64)>,
+        quiet: bool,
     ) -> Result<(Vec<PrUnderReview>, Vec<SkippedPr>), String> {
-        let (refs, foreign) = self.split_refs(issue, extra);
+        let (refs, _) = self.split_refs(issue, extra.clone());
         let out = self.read_pr_set(&refs).await?;
-        if !foreign.is_empty() {
-            let list = foreign
-                .iter()
-                .map(|(repo, n)| format!("{repo}#{n}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let ours = self.config.repo.as_deref().unwrap_or_default();
-            tracing::warn!(issue = %issue.identifier, %list, "pull requests in another repository are not reviewed");
-            self.post_or_log(
-                &issue.id,
-                &format!(
-                    "Automatic review skipped {list}: only pull requests in {ours} are reviewed."
-                ),
-            )
-            .await;
+        if !quiet {
+            if let Some(body) = self.foreign_comment(issue, extra) {
+                self.post_or_log(&issue.id, &body).await;
+            }
         }
         Ok(out)
+    }
+
+    /// The comment on the issue's pull requests in another repository, which
+    /// are not reviewed; `None` when it has none.
+    fn foreign_comment(&self, issue: &ReviewIssue, extra: Option<(String, u64)>) -> Option<String> {
+        let (_, foreign) = self.split_refs(issue, extra);
+        if foreign.is_empty() {
+            return None;
+        }
+        let list = foreign
+            .iter()
+            .map(|(repo, n)| format!("{repo}#{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ours = self.config.repo.as_deref().unwrap_or_default();
+        tracing::warn!(issue = %issue.identifier, %list, "pull requests in another repository are not reviewed");
+        Some(format!(
+            "Automatic review skipped {list}: only pull requests in {ours} are reviewed."
+        ))
     }
 
     fn in_review_state(&self, issue: &ReviewIssue) -> bool {
@@ -1543,7 +1565,7 @@ impl Reviews {
         }
         metrics::counter!("conductor_review_limit_reached_total").increment(1);
         tracing::info!(issue = %issue.identifier, send_backs, "automatic review limit reached");
-        match self.open_prs(issue, None).await {
+        match self.open_prs(issue, None, false).await {
             Ok((prs, _)) => {
                 for pr in prs {
                     if let Err(e) = self.label_add(&pr.repo, pr.number, NEEDS_HUMAN_LABEL).await {
