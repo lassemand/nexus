@@ -35,7 +35,11 @@
 //!
 //! A head is promoted only when no review has sent it back and its checks
 //! completed after the issue entered its current state; see
-//! [`Reviews::promotable`].
+//! [`Reviews::promotable`]. The issue's other open pull requests must be ready
+//! and green too; until then nothing is recorded, so every poll looks again.
+//!
+//! Nothing is done once the pod shuts down: the webhook of a move would be
+//! lost, so the next pod acts.
 //!
 //! # The owning set
 //!
@@ -63,6 +67,7 @@ use super::ci_gate::{
 };
 use super::{issue_key_from_pr, store, PullRequest, ReviewIssue, Reviews};
 use crate::architect::{is_dependabot, Noted};
+use crate::linear_api::LinearApiError;
 use crate::registry::{issue_group_key, GroupKey};
 use crate::resolve::owning_set;
 use crate::InboundEvent;
@@ -132,6 +137,11 @@ pub enum PrChecksOutcome {
     LinearError,
     /// A Dependabot pull request without an owning set got an architect job.
     ArchitectQueued,
+    /// Green, but another pull request of the issue is a draft, is not green
+    /// or cannot be read. Nothing is recorded, so the poll tries again.
+    Waiting,
+    /// The pod is shutting down; the next one acts.
+    ShuttingDown,
     /// Nothing to do yet: checks unfinished, or the database could not be read.
     Idle,
 }
@@ -151,7 +161,9 @@ impl PrChecksOutcome {
             PrChecksOutcome::Ignored => "ignored",
             PrChecksOutcome::LinearError => "linear_error",
             PrChecksOutcome::ArchitectQueued => "architect_queued",
-            PrChecksOutcome::Idle => return None,
+            PrChecksOutcome::Waiting | PrChecksOutcome::ShuttingDown | PrChecksOutcome::Idle => {
+                return None
+            }
         })
     }
 }
@@ -196,7 +208,7 @@ impl Reviews {
         head_sha: &str,
         delivery_id: Option<String>,
     ) {
-        if !self.first_delivery(delivery_id.as_deref()).await {
+        if self.stopping() || !self.first_delivery(delivery_id.as_deref()).await {
             return;
         }
         let outcome = self.check_pr(repo, pr_number, Some(head_sha), true).await;
@@ -261,6 +273,9 @@ impl Reviews {
             }
         };
         for pr in prs {
+            if self.stopping() {
+                return;
+            }
             match store::head_action(self.registry.pool(), &pr.repo, pr.number, &pr.head_sha).await
             {
                 Ok(None) => {}
@@ -285,7 +300,11 @@ impl Reviews {
             }
             if !matches!(
                 outcome,
-                PrChecksOutcome::Idle | PrChecksOutcome::NoOwner | PrChecksOutcome::Duplicate
+                PrChecksOutcome::Idle
+                    | PrChecksOutcome::NoOwner
+                    | PrChecksOutcome::Duplicate
+                    | PrChecksOutcome::Waiting
+                    | PrChecksOutcome::ShuttingDown
             ) {
                 tracing::info!(repo = %pr.repo, pr = pr.number, ?outcome, "pull request checks handled by the poll");
             }
@@ -298,6 +317,9 @@ impl Reviews {
         head_hint: Option<&str>,
         ready_event: bool,
     ) -> PrChecksOutcome {
+        if self.stopping() {
+            return PrChecksOutcome::ShuttingDown;
+        }
         if !pr.open {
             return PrChecksOutcome::Ignored;
         }
@@ -347,7 +369,11 @@ impl Reviews {
         if settled {
             return PrChecksOutcome::Duplicate;
         }
-        let (set, issue) = match self.resolve_owner(pr).await {
+        let owner = self.resolve_owner(pr).await;
+        if self.stopping() {
+            return PrChecksOutcome::ShuttingDown;
+        }
+        let (set, issue) = match owner {
             Ok(found) => found,
             Err(OwnerMiss::NoSet(_) | OwnerMiss::NoIssue) if dependabot => {
                 return self.check_dependabot(pr).await;
@@ -433,9 +459,15 @@ impl Reviews {
                 }
                 let moved = self
                     .write_linear("move to In Progress after red CI in review", || {
-                        self.linear.move_to_state(&issue, IN_PROGRESS_STATE)
+                        self.move_for_ci(&issue, IN_PROGRESS_STATE)
                     })
                     .await;
+                if matches!(moved, Err(LinearApiError::ShuttingDown)) {
+                    if left_alone {
+                        self.record_head(pr, "ignored").await;
+                    }
+                    return PrChecksOutcome::ShuttingDown;
+                }
                 if let Err(e) = moved {
                     tracing::error!(issue = %issue.identifier, error = %e, "cannot move the issue out of review after red CI; the next poll tries again");
                     return PrChecksOutcome::LinearError;
@@ -484,6 +516,9 @@ impl Reviews {
                 return PrChecksOutcome::GithubError;
             }
         };
+        if self.stopping() {
+            return PrChecksOutcome::ShuttingDown;
+        }
         match architect.on_checks(pr, &runs).await {
             Noted::Queued => PrChecksOutcome::ArchitectQueued,
             Noted::Nothing => PrChecksOutcome::Idle,
@@ -723,6 +758,20 @@ impl Reviews {
             tracing::info!(issue = %issue.identifier, repo = %pr.repo, pr = pr.number, "green head is not promotable; left alone");
             return PrChecksOutcome::NotPromotable;
         }
+        match self.siblings_green(pr, issue).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(issue = %issue.identifier, repo = %pr.repo, pr = pr.number, "another pull request of the issue is a draft or not green; not promoted yet");
+                return PrChecksOutcome::Waiting;
+            }
+            Err(reason) => {
+                tracing::warn!(issue = %issue.identifier, repo = %pr.repo, pr = pr.number, %reason, "another pull request of the issue is unreadable; not promoted yet");
+                return PrChecksOutcome::Waiting;
+            }
+        }
+        if self.stopping() {
+            return PrChecksOutcome::ShuttingDown;
+        }
         let claimed = match &prior {
             Some(_) => store::retarget_head(
                 pool,
@@ -742,7 +791,7 @@ impl Reviews {
         let state = self.config.state.clone();
         let moved = self
             .write_linear("promote ready pull request to review", || {
-                self.linear.move_to_state(issue, &state)
+                self.move_for_ci(issue, &state)
             })
             .await;
         match moved {
@@ -751,7 +800,10 @@ impl Reviews {
                 PrChecksOutcome::Promoted
             }
             Err(e) => {
-                tracing::error!(issue = %issue.identifier, error = %e, "cannot move the issue to review; the head stays open for the next try");
+                let stopping = matches!(e, LinearApiError::ShuttingDown);
+                if !stopping {
+                    tracing::error!(issue = %issue.identifier, error = %e, "cannot move the issue to review; the head stays open for the next try");
+                }
                 match prior {
                     Some(action) => {
                         let _ = store::retarget_head(
@@ -768,13 +820,49 @@ impl Reviews {
                         let _ = store::release_head(pool, &pr.repo, pr.number, &pr.head_sha).await;
                     }
                 }
+                if stopping {
+                    return PrChecksOutcome::ShuttingDown;
+                }
                 PrChecksOutcome::LinearError
             }
         }
     }
 
-    /// Whether a green, ready head may move its issue to review. All of these
-    /// must hold:
+    /// Whether every other open pull request of the issue, in the reviewed
+    /// repository and by an allowed author, is ready and green. `Err` when one
+    /// cannot be read.
+    async fn siblings_green(&self, pr: &PullRequest, issue: &ReviewIssue) -> Result<bool, String> {
+        let (refs, _) = self.split_refs(issue, None);
+        for (repo, number) in refs {
+            if number == pr.number && repo.eq_ignore_ascii_case(&pr.repo) {
+                continue;
+            }
+            let sibling = self
+                .github
+                .pull_request(&repo, number)
+                .await
+                .map_err(|e| format!("{repo}#{number}: {e}"))?;
+            if !sibling.open || !self.author_allowed(&sibling.author) {
+                continue;
+            }
+            if sibling.draft {
+                return Ok(false);
+            }
+            let runs = self
+                .github
+                .check_runs(&sibling.repo, &sibling.head_sha)
+                .await
+                .map_err(|e| format!("{repo}#{number}: {e}"))?;
+            if classify(&runs) != CommitChecks::Green {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether a green, ready head may move its issue to review, as far as its
+    /// own pull request goes; see [`Reviews::siblings_green`] for the others.
+    /// All of these must hold:
     ///
     /// * the issue is in Todo or In Progress;
     /// * no review has sent this head back, which would loop: a send-back

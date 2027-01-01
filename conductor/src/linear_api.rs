@@ -15,6 +15,7 @@ use std::time::Duration;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
@@ -22,7 +23,7 @@ use tokio::sync::Mutex;
 use crate::architect::linear::{tickets_from, tickets_request, Ticket};
 use crate::linear_oauth::AppTokenSource;
 use crate::registry::GroupKey;
-use crate::review::{ReviewIssue, ReviewLinear};
+use crate::review::{IssueInReview, ReviewIssue, ReviewLinear};
 
 /// Default GraphQL endpoint; `CONDUCTOR_LINEAR_API_URL` overrides it.
 pub const DEFAULT_API_URL: &str = "https://api.linear.app/graphql";
@@ -54,6 +55,20 @@ const ISSUE_QUERY: &str =
 const REVIEW_ISSUE_QUERY: &str = "query ReviewIssue($id: String!) { issue(id: $id) { \
 id identifier url updatedAt trashed state { name } team { id } attachments(first: 50) { nodes { url } } \
 labels(first: 50) { nodes { name } } } }";
+
+/// One page of the issues in a workflow state, with what a review needs and
+/// the start of their history, newest first.
+const STATE_ISSUES_QUERY: &str = "query IssuesInState($state: String!, $cursor: String) { \
+issues(filter: { state: { name: { eqIgnoreCase: $state } } }, first: 25, after: $cursor) { nodes { \
+id identifier url createdAt updatedAt state { name } team { id } \
+attachments(first: 50) { nodes { url } } labels(first: 50) { nodes { name } } \
+history(first: 50) { nodes { createdAt toState { name } } pageInfo { hasNextPage endCursor } } \
+} pageInfo { hasNextPage endCursor } } }";
+
+/// A later page of one issue's history.
+const HISTORY_QUERY: &str = "query IssueHistory($id: String!, $cursor: String) { \
+issue(id: $id) { history(first: 50, after: $cursor) { \
+nodes { createdAt toState { name } } pageInfo { hasNextPage endCursor } } } }";
 
 /// Issues with an attachment of this URL, as Linear's GitHub integration links a pull request.
 const ATTACHMENT_ISSUE_QUERY: &str = "query PrAttachment($url: String!) { \
@@ -99,6 +114,8 @@ pub enum LinearApiError {
     Unauthorized,
     #[error("Linear reported the write as unsuccessful")]
     Unsuccessful,
+    #[error("conductor is shutting down")]
+    ShuttingDown,
     #[error("no workflow state named {0:?} in the issue's team")]
     NoSuchState(String),
 }
@@ -184,6 +201,19 @@ struct PageInfo {
     has_next_page: bool,
     #[serde(rename = "endCursor")]
     end_cursor: Option<String>,
+}
+
+impl PageInfo {
+    /// The cursor of the next page, `None` on the last one. A next page
+    /// without a cursor would fetch the first one forever, so it is an error.
+    fn next(self) -> Result<Option<String>, LinearApiError> {
+        if !self.has_next_page {
+            return Ok(None);
+        }
+        self.end_cursor
+            .map(Some)
+            .ok_or_else(|| LinearApiError::Malformed("hasNextPage without endCursor".into()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -341,12 +371,80 @@ struct ReviewIssueNode {
     identifier: String,
     url: Option<String>,
     #[serde(rename = "updatedAt")]
-    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    updated_at: Option<DateTime<Utc>>,
     trashed: Option<bool>,
     state: Option<NamedNode>,
     team: Option<IdNode>,
     attachments: Option<UrlConnection>,
     labels: Option<NameConnection>,
+}
+
+impl From<ReviewIssueNode> for ReviewIssue {
+    fn from(node: ReviewIssueNode) -> Self {
+        ReviewIssue {
+            id: node.id,
+            identifier: node.identifier,
+            url: node.url.unwrap_or_default(),
+            state_name: node.state.and_then(|s| s.name).unwrap_or_default(),
+            team_id: node.team.map(|t| t.id).unwrap_or_default(),
+            updated_at: node.updated_at,
+            trashed: node.trashed.unwrap_or(false),
+            attachment_urls: node
+                .attachments
+                .map(|a| a.nodes.into_iter().filter_map(|n| n.url).collect())
+                .unwrap_or_default(),
+            labels: node
+                .labels
+                .map(|l| l.nodes.into_iter().filter_map(|n| n.name).collect())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StateIssuesData {
+    issues: StateIssueConnection,
+}
+
+#[derive(Deserialize)]
+struct StateIssueConnection {
+    nodes: Vec<StateIssueNode>,
+    #[serde(rename = "pageInfo")]
+    page_info: PageInfo,
+}
+
+#[derive(Deserialize)]
+struct StateIssueNode {
+    #[serde(flatten)]
+    issue: ReviewIssueNode,
+    #[serde(rename = "createdAt")]
+    created_at: DateTime<Utc>,
+    history: HistoryConnection,
+}
+
+#[derive(Deserialize)]
+struct HistoryConnection {
+    nodes: Vec<HistoryNode>,
+    #[serde(rename = "pageInfo")]
+    page_info: PageInfo,
+}
+
+#[derive(Deserialize)]
+struct HistoryNode {
+    #[serde(rename = "createdAt")]
+    created_at: DateTime<Utc>,
+    #[serde(rename = "toState")]
+    to_state: Option<NamedNode>,
+}
+
+#[derive(Deserialize)]
+struct HistoryData {
+    issue: Option<HistoryIssueNode>,
+}
+
+#[derive(Deserialize)]
+struct HistoryIssueNode {
+    history: HistoryConnection,
 }
 
 #[derive(Deserialize)]
@@ -421,23 +519,89 @@ impl LinearGraphql {
         let data = env
             .data
             .ok_or_else(|| LinearApiError::Malformed("missing data".into()))?;
-        Ok(data.issue.map(|node| ReviewIssue {
-            id: node.id,
-            identifier: node.identifier,
-            url: node.url.unwrap_or_default(),
-            state_name: node.state.and_then(|s| s.name).unwrap_or_default(),
-            team_id: node.team.map(|t| t.id).unwrap_or_default(),
-            updated_at: node.updated_at,
-            trashed: node.trashed.unwrap_or(false),
-            attachment_urls: node
-                .attachments
-                .map(|a| a.nodes.into_iter().filter_map(|n| n.url).collect())
-                .unwrap_or_default(),
-            labels: node
-                .labels
-                .map(|l| l.nodes.into_iter().filter_map(|n| n.name).collect())
-                .unwrap_or_default(),
-        }))
+        Ok(data.issue.map(ReviewIssue::from))
+    }
+
+    /// Every issue in the workflow state named `state`, with when it last
+    /// entered it. One request per 25 issues, and more only for an issue whose
+    /// entry lies more than 50 history entries back.
+    pub async fn issues_in_state(&self, state: &str) -> Result<Vec<IssueInReview>, LinearApiError> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let data: StateIssuesData = self
+                .data(
+                    STATE_ISSUES_QUERY,
+                    json!({ "state": state, "cursor": cursor }),
+                )
+                .await?;
+            for node in data.issues.nodes {
+                let entered_at = self
+                    .entered_at(&node.issue.id, state, node.history)
+                    .await?
+                    .unwrap_or(node.created_at);
+                out.push(IssueInReview {
+                    issue: node.issue.into(),
+                    entered_at,
+                });
+            }
+            cursor = data.issues.page_info.next()?;
+            if cursor.is_none() {
+                return Ok(out);
+            }
+        }
+        Err(LinearApiError::TooLarge)
+    }
+
+    /// The newest entry into `state` in an issue's history, which starts with
+    /// `page`.
+    async fn entered_at(
+        &self,
+        issue_id: &str,
+        state: &str,
+        mut page: HistoryConnection,
+    ) -> Result<Option<DateTime<Utc>>, LinearApiError> {
+        for _ in 0..MAX_PAGES {
+            let entered = page
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.to_state
+                        .as_ref()
+                        .and_then(|s| s.name.as_deref())
+                        .is_some_and(|name| name.eq_ignore_ascii_case(state))
+                })
+                .map(|n| n.created_at)
+                .max();
+            if entered.is_some() {
+                return Ok(entered);
+            }
+            let Some(cursor) = page.page_info.next()? else {
+                return Ok(None);
+            };
+            let data: HistoryData = self
+                .data(HISTORY_QUERY, json!({ "id": issue_id, "cursor": cursor }))
+                .await?;
+            let Some(issue) = data.issue else {
+                return Ok(None);
+            };
+            page = issue.history;
+        }
+        Err(LinearApiError::TooLarge)
+    }
+
+    /// Posts a query and returns its data; any GraphQL error is an error.
+    async fn data<T: for<'de> Deserialize<'de>>(
+        &self,
+        query: &str,
+        variables: Value,
+    ) -> Result<T, LinearApiError> {
+        let env: Envelope<T> = self.post(query, variables).await?;
+        if let Some(errors) = env.errors.filter(|e| !e.is_empty()) {
+            return Err(LinearApiError::GraphQl(Value::Array(errors).to_string()));
+        }
+        env.data
+            .ok_or_else(|| LinearApiError::Malformed("missing data".into()))
     }
 
     /// The identifier of the issue an attachment with this URL belongs to,
@@ -732,6 +896,14 @@ impl ReviewLinear for LinearReviewApi {
 
     async fn issue_for_pr_url(&self, url: &str) -> Result<Option<String>, LinearApiError> {
         let result = self.reader.issue_for_attachment(url).await;
+        if result.is_err() {
+            metrics::counter!("conductor_linear_api_errors_total").increment(1);
+        }
+        result
+    }
+
+    async fn issues_in_state(&self, state: &str) -> Result<Vec<IssueInReview>, LinearApiError> {
+        let result = self.reader.issues_in_state(state).await;
         if result.is_err() {
             metrics::counter!("conductor_linear_api_errors_total").increment(1);
         }
@@ -1404,5 +1576,89 @@ mod tests {
         let linear = client(&server);
         assert_eq!(linear.issue_for_attachment("u").await.unwrap(), None);
         assert!(linear.issue_for_attachment("u").await.is_err());
+    }
+
+    fn state_issue(id: &str, history: Value, next: Option<&str>) -> Value {
+        json!({
+            "id": format!("uuid-{id}"), "identifier": id, "url": null,
+            "createdAt": "2026-12-01T00:00:00.000Z", "updatedAt": "2026-12-30T10:00:00.000Z",
+            "state": { "name": "In Review" }, "team": { "id": "team-1" },
+            "attachments": { "nodes": [{ "url": "https://github.com/o/r/pull/3" }] },
+            "labels": { "nodes": [] },
+            "history": { "nodes": history, "pageInfo": { "hasNextPage": next.is_some(), "endCursor": next } }
+        })
+    }
+
+    #[tokio::test]
+    async fn issues_in_a_state_are_paged_and_carry_their_last_entry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(|request: &Request| {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let cursor = body["variables"]["cursor"].as_str();
+                let entry = |at: &str, state: Value| json!({ "createdAt": at, "toState": state });
+                let data = if body["query"].as_str().unwrap().contains("IssueHistory") {
+                    assert_eq!(body["variables"]["id"], "uuid-NEX-2");
+                    assert_eq!(cursor, Some("h1"));
+                    json!({ "issue": { "history": {
+                        "nodes": [entry("2026-12-28T09:00:00.000Z", json!({ "name": "in review" }))],
+                        "pageInfo": { "hasNextPage": false, "endCursor": null }
+                    }}})
+                } else if cursor.is_none() {
+                    let newest_first = json!([
+                        entry("2026-12-30T09:30:00.000Z", Value::Null),
+                        entry("2026-12-30T09:24:54.000Z", json!({ "name": "In Review" })),
+                        entry("2026-12-30T09:17:16.000Z", json!({ "name": "In Progress" })),
+                        entry("2026-12-29T08:00:00.000Z", json!({ "name": "In Review" })),
+                    ]);
+                    json!({ "issues": {
+                        "nodes": [state_issue("NEX-1", newest_first, None)],
+                        "pageInfo": { "hasNextPage": true, "endCursor": "i1" }
+                    }})
+                } else {
+                    assert_eq!(cursor, Some("i1"));
+                    let labels = json!([entry("2026-12-30T09:30:00.000Z", Value::Null)]);
+                    json!({ "issues": {
+                        "nodes": [
+                            state_issue("NEX-2", labels.clone(), Some("h1")),
+                            state_issue("NEX-3", labels, None),
+                        ],
+                        "pageInfo": { "hasNextPage": false, "endCursor": null }
+                    }})
+                };
+                ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+            })
+            .mount(&server)
+            .await;
+        let found = client(&server).issues_in_state("In Review").await.unwrap();
+        let entries: Vec<_> = found
+            .iter()
+            .map(|f| (f.issue.identifier.as_str(), f.entered_at.to_rfc3339()))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                ("NEX-1", "2026-12-30T09:24:54+00:00".to_string()),
+                ("NEX-2", "2026-12-28T09:00:00+00:00".to_string()),
+                ("NEX-3", "2026-12-01T00:00:00+00:00".to_string()),
+            ]
+        );
+        assert_eq!(
+            found[0].issue.attachment_urls,
+            vec!["https://github.com/o/r/pull/3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_while_listing_a_state_is_never_an_empty_list() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": { "issues": { "nodes": [], "pageInfo": { "hasNextPage": false, "endCursor": null } } },
+                "errors": [{ "message": "x" }]
+            })))
+            .mount(&server)
+            .await;
+        assert!(client(&server).issues_in_state("In Review").await.is_err());
     }
 }

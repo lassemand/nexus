@@ -40,6 +40,8 @@ struct FakeGithub {
     refuse_rerun: AtomicBool,
     refusals: AtomicUsize,
     passes: AtomicUsize,
+    /// Set when a range is read: the pod is told to stop during a pass.
+    stop_on_range: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl FakeGithub {
@@ -106,6 +108,9 @@ impl MainCiGithub for FakeGithub {
         head: &str,
     ) -> Result<Vec<String>, GithubApiError> {
         self.ranges.lock().unwrap().push((base.into(), head.into()));
+        if let Some(stop) = self.stop_on_range.lock().unwrap().take() {
+            stop.store(true, Ordering::SeqCst);
+        }
         Ok(self.commits.lock().unwrap().clone())
     }
 
@@ -868,4 +873,54 @@ async fn a_fix_by_the_woken_set_that_leaves_main_red_gets_an_issue(pool: PgPool)
     s.passes().await;
     assert_eq!(s.linear.created().len(), 1);
     assert_eq!(s.events().len(), 1, "the set is not woken again");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_pod_that_is_shutting_down_leaves_a_red_main_to_the_next(pool: PgPool) {
+    let mut s = setup(pool);
+    s.github.set(run(2, 1, "failure"));
+    s.h.shutting_down.store(true, Ordering::SeqCst);
+    let (_old, sink) = s.start();
+    sink.submit(InboundEvent::GithubMainChecksCompleted { repo: REPO.into() });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(s.github.reruns().is_empty());
+
+    s.h.shutting_down = Arc::new(AtomicBool::new(false));
+    let _new = s.start();
+    assert!(wait(|| s.github.reruns() == [200]).await);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_shutdown_during_a_pass_neither_creates_an_issue_nor_wakes_a_set(pool: PgPool) {
+    for with_set in [false, true] {
+        let mut s = setup(pool.clone());
+        s.sql("TRUNCATE main_ci_runs, main_ci_failures").await;
+        if with_set {
+            s.live_set("alpha", "feature/NEX-7-x").await;
+        }
+        s.merged("sha2", &[(477, "feature/NEX-7-x")]);
+        s.github.set(run(2, 2, "failure"));
+        *s.github.stop_on_range.lock().unwrap() = Some(Arc::clone(&s.h.shutting_down));
+        let _old = s.start();
+        assert!(wait(|| s.h.shutting_down.load(Ordering::SeqCst)).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(s.linear.created().is_empty());
+        let (rows,): (i64,) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM main_ci_runs) + (SELECT count(*) FROM main_ci_failures)",
+        )
+        .fetch_one(&s.h.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+
+        s.h.shutting_down = Arc::new(AtomicBool::new(false));
+        let _new = s.start();
+        if with_set {
+            assert!(wait(|| s.events().len() == 1).await);
+            assert!(s.linear.created().is_empty());
+        } else {
+            assert!(wait(|| s.linear.created().len() == 1).await);
+        }
+        s.h.shutting_down.store(true, Ordering::SeqCst);
+    }
 }

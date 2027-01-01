@@ -35,6 +35,10 @@
 //! failure in a row up to [`MAX_RETRY_WAIT`]: a pass may read a long range, and
 //! it shares its GitHub rate limit with the CI gate.
 //!
+//! A pod that is shutting down re-runs, wakes, creates and comments nothing:
+//! the webhook that dispatches a new issue would be refused. The next pod
+//! finds the run unrecorded and acts on it.
+//!
 //! Pull request titles and check names are text from outside: they are reduced
 //! to one line and put in a fenced block in Linear, and escaped in the event.
 
@@ -451,6 +455,9 @@ impl Reviews {
             return;
         };
         let mut retry = self.main_ci_lock.lock().await;
+        if self.stopping() {
+            return;
+        }
         if retry.not_before.is_some_and(|at| Instant::now() < at) {
             return;
         }
@@ -483,6 +490,9 @@ impl Reviews {
                     return Ok(());
                 }
                 let (failed, can_rerun) = self.failed_jobs(main, repo, run).await?;
+                if self.stopping() {
+                    return Ok(());
+                }
                 let confirmed = if run.run_attempt > 1 {
                     Confirmed::Rerun
                 } else if !can_rerun {
@@ -663,6 +673,9 @@ impl Reviews {
         identifier: &str,
         confirmed: Confirmed,
     ) -> Result<(), PassError> {
+        if self.stopping() {
+            return Ok(());
+        }
         let pool = self.registry.pool();
         let names = names(failed);
         let Owner::Issue {
@@ -790,6 +803,9 @@ impl Reviews {
         range: &Range,
         set: &GroupKey,
     ) -> Result<(), PassError> {
+        if self.stopping() {
+            return Ok(());
+        }
         let event = InboundEvent::MainChecksFailed {
             repo: repo.to_string(),
             sha: run.head_sha.clone(),
@@ -827,6 +843,9 @@ impl Reviews {
         reserved: Option<(i64, Uuid)>,
         confirmed: Confirmed,
     ) -> Result<(), PassError> {
+        if self.stopping() {
+            return Ok(());
+        }
         let (names, now) = (names(failed), Utc::now());
         let mut txn = self.registry.begin().await?;
         let id = match reserved {
@@ -883,6 +902,9 @@ impl Reviews {
         }
         if let Owner::Issue { id, identifier } = &open.owner {
             if let Some(issue) = main.issues.issue(&id.to_string()).await? {
+                if self.stopping() {
+                    return Ok(());
+                }
                 if identifier.is_none() {
                     store::identify(pool, *id, &issue.identifier).await?;
                     count("issue_created");

@@ -14,7 +14,7 @@ use chrono::Utc;
 
 use super::store::{self, CiWatch};
 use super::{InFlight, PrUnderReview, ReviewIssue, Reviews, TriggerOutcome};
-use crate::linear_api::LinearApiError;
+use crate::linear_api::{LinearApiError, TODO_STATE};
 
 /// Linear state an issue with unfinished checks is moved to.
 pub const IN_PROGRESS_STATE: &str = "In Progress";
@@ -212,17 +212,18 @@ impl Reviews {
     }
 
     /// The first check of an automatic trigger: passes only on green, else
-    /// bounces the issue.
+    /// bounces the issue, unless `quiet`.
     pub(super) async fn require_green(
         &self,
         issue: &ReviewIssue,
         prs: &[PrUnderReview],
+        quiet: bool,
     ) -> Result<(), TriggerOutcome> {
         match self.check_prs(prs).await {
             Gate::Green => Ok(()),
             other => {
                 Self::record_gate(&other);
-                Err(self.bounce(issue, prs, other).await)
+                Err(self.bounce(issue, prs, other, quiet).await)
             }
         }
     }
@@ -234,13 +235,14 @@ impl Reviews {
         &self,
         issue: &ReviewIssue,
         extra: Option<(String, u64)>,
+        quiet: bool,
     ) -> Result<Vec<PrUnderReview>, TriggerOutcome> {
         let (refs, _) = self.split_refs(issue, extra);
         let fresh = match self.read_prs(&refs).await {
             Ok(p) => p,
             Err(reason) => {
                 tracing::warn!(issue = %issue.identifier, %reason, "pull requests unreadable before queueing; CI cannot be confirmed");
-                return Err(self.bounce_unconfirmed(issue, &refs).await);
+                return Err(self.bounce_unconfirmed(issue, &refs, quiet).await);
             }
         };
         if fresh.is_empty() {
@@ -250,7 +252,7 @@ impl Reviews {
         Self::record_gate(&gate);
         match gate {
             Gate::Green => Ok(fresh),
-            other => Err(self.bounce(issue, &fresh, other).await),
+            other => Err(self.bounce(issue, &fresh, other, quiet).await),
         }
     }
 
@@ -259,7 +261,11 @@ impl Reviews {
         &self,
         issue: &ReviewIssue,
         refs: &[(String, u64)],
+        quiet: bool,
     ) -> TriggerOutcome {
+        if quiet || self.stopping() {
+            return TriggerOutcome::NotGreen;
+        }
         count_gate("github_error");
         let prs: Vec<PrUnderReview> = refs
             .iter()
@@ -279,14 +285,18 @@ impl Reviews {
         issue: &ReviewIssue,
         prs: &[PrUnderReview],
         gate: Gate,
+        quiet: bool,
     ) -> TriggerOutcome {
+        if quiet || self.stopping() {
+            return TriggerOutcome::NotGreen;
+        }
         match gate {
             Gate::Green => TriggerOutcome::Queued,
             Gate::Pending { unfinished, .. } => self.bounce_pending(issue, prs, &unfinished).await,
-            Gate::Failed(failed) => {
-                self.send_to_todo(issue, &failed).await;
-                TriggerOutcome::CiFailed
-            }
+            Gate::Failed(failed) => match self.send_to_todo(issue, &failed).await {
+                Err(LinearApiError::ShuttingDown) => TriggerOutcome::NotGreen,
+                _ => TriggerOutcome::CiFailed,
+            },
         }
     }
 
@@ -307,13 +317,17 @@ impl Reviews {
             tracing::error!(issue = %issue.identifier, error = %e, "cannot record the CI watch");
         }
         self.publish_watch_gauge().await;
-        if self
+        let moved = self
             .write_linear("move to In Progress", || {
-                self.linear.move_to_state(issue, IN_PROGRESS_STATE)
+                self.move_for_ci(issue, IN_PROGRESS_STATE)
             })
-            .await
-            .is_err()
-        {
+            .await;
+        if matches!(moved, Err(LinearApiError::ShuttingDown)) {
+            self.drop_watch(&issue.id, "shutting down before the move out of review")
+                .await;
+            return TriggerOutcome::NotGreen;
+        }
+        if moved.is_err() {
             tracing::error!(issue = %issue.identifier, "the issue could not be moved out of review");
             self.drop_watch(&issue.id, "the move out of review failed")
                 .await;
@@ -330,26 +344,49 @@ impl Reviews {
         TriggerOutcome::CiPending
     }
 
-    async fn send_to_todo(&self, issue: &ReviewIssue, failed: &[FailedCheck]) -> bool {
+    /// Moves an issue because of its checks, unless the pod is shutting down.
+    /// Checked on every attempt, so a retry never moves it late either.
+    pub(super) async fn move_for_ci(
+        &self,
+        issue: &ReviewIssue,
+        state: &str,
+    ) -> Result<(), LinearApiError> {
+        if self.stopping() {
+            return Err(LinearApiError::ShuttingDown);
+        }
+        if state.eq_ignore_ascii_case(TODO_STATE) {
+            return self.linear.move_to_todo(issue).await;
+        }
+        self.linear.move_to_state(issue, state).await
+    }
+
+    /// Moves the issue to Todo with a comment and ends its watch, which is put
+    /// back when the move fails.
+    async fn send_to_todo(
+        &self,
+        issue: &ReviewIssue,
+        failed: &[FailedCheck],
+    ) -> Result<(), LinearApiError> {
         let pool = self.registry.pool();
         let watch = store::watch(pool, &issue.id).await.ok().flatten();
         let _ = store::delete_watch(pool, &issue.id).await;
-        if self
-            .write_linear("move to Todo", || self.linear.move_to_todo(issue))
+        if let Err(e) = self
+            .write_linear("move to Todo", || self.move_for_ci(issue, TODO_STATE))
             .await
-            .is_err()
         {
-            tracing::error!(issue = %issue.identifier, "the issue could not be moved to Todo after failed CI");
+            if !matches!(e, LinearApiError::ShuttingDown) {
+                tracing::error!(issue = %issue.identifier, error = %e, "the issue could not be moved to Todo after failed CI");
+            }
             if let Some(w) = watch {
                 let _ = store::upsert_watch(pool, &w).await;
             }
             self.publish_watch_gauge().await;
-            return false;
+            return Err(e);
         }
         tracing::info!(issue = %issue.identifier, failed = failed.len(), "CI failed; issue moved to Todo");
         self.publish_watch_gauge().await;
         self.post_or_log(&issue.id, &failed_comment(failed)).await;
-        true
+        Ok(())
     }
 
     async fn publish_watch_gauge(&self) {
@@ -378,7 +415,7 @@ impl Reviews {
         pr_numbers: &[u64],
         delivery_id: Option<String>,
     ) {
-        if !self.first_delivery(delivery_id.as_deref()).await {
+        if self.stopping() || !self.first_delivery(delivery_id.as_deref()).await {
             return;
         }
         self.reevaluate_watches(repo, head_sha).await;
@@ -446,11 +483,13 @@ impl Reviews {
     }
 
     /// Checks every watched issue every `CONDUCTOR_CI_POLL_INTERVAL`, in case
-    /// a webhook was lost.
+    /// a webhook was lost, and queues the reviews a lost webhook should have
+    /// started. Ends when the pod shuts down.
     pub async fn run_ci_poll(self: Arc<Self>) {
-        loop {
+        while !self.stopping() {
             self.poll_watches().await;
             self.poll_pr_checks().await;
+            self.catch_up_reviews().await;
             self.poll_main_ci().await;
             tokio::time::sleep(self.config.ci_poll_interval).await;
         }
@@ -467,13 +506,16 @@ impl Reviews {
         };
         metrics::gauge!("conductor_ci_watch_issues").set(watches.len() as f64);
         for watch in watches {
+            if self.stopping() {
+                return;
+            }
             self.evaluate_watch(&watch.issue_id).await;
         }
     }
 
     /// Acts on one watched issue: promotes it on green, sends it to Todo on a
     /// failure, gives up after the maximum wait, and leaves it alone when it
-    /// was moved by hand.
+    /// was moved by hand. Does nothing once the pod shuts down.
     pub async fn evaluate_watch(&self, issue_id: &str) {
         let Some(_claim) = InFlight::claim(&self.watching, issue_id) else {
             return;
@@ -489,6 +531,7 @@ impl Reviews {
         };
         let issue = match self.linear.issue(issue_id).await {
             Ok(Some(i)) => i,
+            Ok(None) if self.stopping() => return,
             Ok(None) => {
                 self.drop_watch(issue_id, "the issue no longer exists")
                     .await;
@@ -499,6 +542,9 @@ impl Reviews {
                 return;
             }
         };
+        if self.stopping() {
+            return;
+        }
         if closed_state(&issue.state_name) {
             self.drop_watch(issue_id, "the issue was closed").await;
             return;
@@ -520,6 +566,9 @@ impl Reviews {
             .collect();
         let (gate, prs) = match self.read_prs(&refs).await {
             Ok(prs) if prs.is_empty() => {
+                if self.stopping() {
+                    return;
+                }
                 self.drop_watch(issue_id, "its pull requests are closed")
                     .await;
                 return;
@@ -536,11 +585,14 @@ impl Reviews {
                 )
             }
         };
+        if self.stopping() {
+            return;
+        }
         match gate {
             Gate::Green => self.promote(&issue, &watch).await,
             Gate::Failed(failed) => {
                 count_gate("failed");
-                self.send_to_todo(&issue, &failed).await;
+                let _ = self.send_to_todo(&issue, &failed).await;
             }
             Gate::Pending {
                 unfinished,
@@ -573,13 +625,14 @@ impl Reviews {
     /// move it a second time.
     async fn promote(&self, issue: &ReviewIssue, watch: &CiWatch) {
         let _guard = self.pr_checks_lock.lock().await;
+        if self.stopping() {
+            return;
+        }
         let pool = self.registry.pool();
         let _ = store::delete_watch(pool, &issue.id).await;
         let state = self.config.state.clone();
         let moved: Result<(), LinearApiError> = self
-            .write_linear("promote to review", || {
-                self.linear.move_to_state(issue, &state)
-            })
+            .write_linear("promote to review", || self.move_for_ci(issue, &state))
             .await;
         match moved {
             Ok(()) => {
@@ -587,7 +640,9 @@ impl Reviews {
                 tracing::info!(issue = %issue.identifier, "CI green; issue moved to review");
             }
             Err(e) => {
-                tracing::error!(issue = %issue.identifier, error = %e, "cannot move the issue to review; keeps watching");
+                if !matches!(e, LinearApiError::ShuttingDown) {
+                    tracing::error!(issue = %issue.identifier, error = %e, "cannot move the issue to review; keeps watching");
+                }
                 let _ = store::upsert_watch(pool, watch).await;
             }
         }

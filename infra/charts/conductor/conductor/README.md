@@ -255,6 +255,26 @@ off every trading path.
     discarded and one new review is queued;
   - the issue leaving review mid-review (Done, Todo, Canceled): the session is
     interrupted and the verdict discarded.
+- **Missed reviews are caught up (NEX-399).** The webhook of the move into
+  review is what starts a review; one that arrives while the pod drains or
+  restarts is refused and lost. So every CI poll pass (`review.ci.pollInterval`,
+  60 s), the first after startup included, lists the issues in `review.state`
+  and queues one automatic review for each that:
+  - has had no review queued or finished since it last **entered** the state
+    (Linear's history against `review_state.last_queued_at` and
+    `last_review_at`, with 60 s for clock skew);
+  - has at least one open pull request by an allowed author in
+    `CONDUCTOR_REVIEW_REPO`, and all of those are green;
+  - is under the send-back limit, while the reviewer identity and its token are
+    ready.
+
+  The rule is per entry, not per head: a push while the issue stays in review
+  starts nothing, and a failed review is not retried. An issue that does not
+  qualify is left alone, without a comment or a move, and looked at again on
+  the next pass. So `reviews reset` on an issue that reached the limit, or an
+  identity that becomes ready again, starts the review that was held back.
+  Metric `conductor_review_catchup_total{outcome}` (`queued`, `linear_error`,
+  `github_error`); code `conductor/src/review/catch_up.rs`.
 - **The limit.** After `review.maxIterations` send-backs (default 3, so at
   most 3 automatic reviews; 0 means manual only), entering review starts no
   review. The pull requests get the label `needs-human`, and the issue gets
@@ -466,6 +486,14 @@ read again, so a push in between means no review).
   the state change in under 10 s. A poll every `review.ci.pollInterval`
   (`CONDUCTOR_CI_POLL_INTERVAL`, default `60s`) re-checks watched issues in
   case a webhook is lost. Redelivered webhooks make no second move or comment.
+- **Shutdown (NEX-399).** Once the pod is told to stop, no CI result moves an
+  issue: the poll ends, also in the middle of a pass, and a check, a push or an
+  entry into review still being handled neither promotes nor bounces. A move
+  being retried is given up and its records are put back. Nothing else is left
+  behind (no claimed head, ended watch, queued event or comment), so the next
+  pod acts as if it saw the result first. An issue that entered review
+  unfinished in that moment is not bounced later; its review starts when its
+  checks are green.
 - **Limits.** A pull request with no check runs at all stays pending, so a PR
   that triggers no workflow (a future path-filtered workflow, a repository
   without Actions) sits in In Progress until `review.ci.maxWait` and then
@@ -494,7 +522,7 @@ Who changes an issue's state:
 | -- | -- | -- |
 | Backlog -> Todo | Human | Dispatches the task to its set. |
 | Todo -> In Progress | **Agent** | When it starts a task, or a send-back. This is the agent's only state change. |
-| Todo / In Progress -> In Review | **Conductor** | The PR is ready for review and its head is green. |
+| Todo / In Progress -> In Review | **Conductor** | The PR is ready for review and its head is green, and so is every other open PR of the issue (NEX-399). |
 | In Review -> Todo | Conductor | A review send-back. |
 | In Review -> Todo / In Progress | Conductor | The CI gate bounces a move into In Review that a human made by hand on a red or pending PR. |
 | In Review -> In Progress | Conductor | A new head of its PR went red (NEX-397). Not a send-back. |
@@ -544,6 +572,13 @@ gets an owner costs few Linear reads.
   is moved to In Review. The move's webhook runs the gate and starts the
   automatic review, and is subject to the send-back limit and `needs-human`
   like any move. No set is woken.
+- **Several pull requests on one issue (NEX-399):** the issue is moved only when
+  every open pull request attached to it in `CONDUCTOR_REVIEW_REPO`, by an
+  allowed author, is ready and green. While another one is a draft, pending (no
+  check runs included), red or unreadable, nothing is moved or recorded for the
+  green one, so each poll looks again and the last one to turn green moves the
+  issue. Merged and closed pull requests do not count. The other one's own
+  result is handled as usual (a red one still wakes the set).
 - **Draft PR, green:** the owning set is queued one `pr_checks_passed`; nothing
   is moved.
 - **Red, ready or draft:** the owning set is queued one `pr_checks_failed`; the
@@ -567,7 +602,8 @@ gets an owner costs few Linear reads.
 - **Draft -> ready** (`pull_request` `ready_for_review`): a new chance to
   promote that head. Green and promotable promotes at once; otherwise it
   promotes when CI turns green. It never wakes a set a second time.
-- **Promotable** means both: no review sent that head back (the reviewed heads
+- **Promotable**, for the pull request whose checks finished and not for the
+  issue's other ones, means both: no review sent that head back (the reviewed heads
   are kept in `review_state.sent_back_heads`), and the head's latest check run
   completed after the issue entered its current state. The entry time is
   conductor's own record of the Linear state-change webhook
@@ -658,6 +694,9 @@ workflow file `ci.yml` on `main` (runs for a `push` or a `schedule`) of
   plus at most a minute after the first red run. A `check_suite` event for
   `main` triggers a look at once; the poll (`review.ci.pollInterval`) is the
   fallback.
+- **Shutdown:** a pod that is shutting down re-runs, wakes, creates and comments
+  nothing and records nothing; the next pod acts. An issue created then would
+  not be dispatched, because its webhook is refused.
 - **Once per attempt:** table `main_ci_runs` (`repo`, `run_id`, `run_attempt`);
   the open failure is in `main_ci_failures`. The issue's id is stored before
   the issue is created, so a lost answer or a restart does not create a second
