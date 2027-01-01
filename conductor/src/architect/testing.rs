@@ -162,6 +162,18 @@ impl ArchitectGithub for FakeGithub {
             .cloned()
             .ok_or(GithubApiError::Status(404))
     }
+    async fn tags(&self, _: &str, _: &str) -> Result<Vec<String>, GithubApiError> {
+        Ok(
+            ["conductor-v0.8.0", "conductor-v0.10.0", "conductor-v0.9.0"]
+                .map(String::from)
+                .to_vec(),
+        )
+    }
+    async fn range(&self, _: &str, base: &str, head: &str) -> Result<Vec<String>, GithubApiError> {
+        Ok(vec![format!(
+            "Merge pull request #9 from o/x\n\nfeature(x): {base} to {head}"
+        )])
+    }
     async fn annotations(&self, _: &str, job: u64) -> Result<Vec<Annotation>, GithubApiError> {
         let notices = self.notices.lock().unwrap();
         Ok(notices

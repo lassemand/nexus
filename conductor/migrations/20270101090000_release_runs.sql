@@ -8,6 +8,9 @@ CREATE TABLE IF NOT EXISTS release_runs_seen (
     run_attempt BIGINT      NOT NULL,
     image       TEXT        NOT NULL,
     seen_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- When the run ended, if it released the image: a failure handled late
+    -- gets no ticket when a later run released it.
+    released_at TIMESTAMPTZ,
     PRIMARY KEY (run_id, run_attempt, image)
 );
 

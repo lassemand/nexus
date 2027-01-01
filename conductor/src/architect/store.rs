@@ -218,23 +218,42 @@ pub async fn run_seen(
     .await
 }
 
-/// Records what [`run_seen`] asks for.
+/// Records what [`run_seen`] asks for, and when the run ended if it released
+/// the image.
 pub async fn mark_run_seen(
     pool: &PgPool,
     run: u64,
     attempt: u64,
     image: &str,
+    released_at: Option<DateTime<Utc>>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO release_runs_seen (run_id, run_attempt, image) VALUES ($1, $2, $3) \
+        "INSERT INTO release_runs_seen (run_id, run_attempt, image, released_at) \
+         VALUES ($1, $2, $3, $4) \
          ON CONFLICT DO NOTHING",
     )
     .bind(run as i64)
     .bind(attempt as i64)
     .bind(image)
+    .bind(released_at)
     .execute(pool)
     .await
     .map(|_| ())
+}
+
+/// Whether a run that ended after `at` released `image`.
+pub async fn released_after(
+    pool: &PgPool,
+    image: &str,
+    at: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM release_runs_seen WHERE image = $1 AND released_at > $2)",
+    )
+    .bind(image)
+    .bind(at)
+    .fetch_one(pool)
+    .await
 }
 
 /// The instant release runs are handled up to; `first` is stored and returned

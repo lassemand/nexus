@@ -123,6 +123,15 @@ pub trait ArchitectGithub: Send + Sync {
     ) -> Result<Vec<RunJob>, GithubApiError>;
     /// The annotations of a job.
     async fn annotations(&self, repo: &str, job: u64) -> Result<Vec<Annotation>, GithubApiError>;
+    /// The tags that start with `prefix`.
+    async fn tags(&self, repo: &str, prefix: &str) -> Result<Vec<String>, GithubApiError>;
+    /// The messages of the commits in `head` but not in `base`, oldest first.
+    async fn range(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, GithubApiError>;
 }
 
 impl GithubRest {
@@ -316,6 +325,40 @@ impl ArchitectGithub for GithubRest {
         self.get_pages(&format!("/repos/{repo}/check-runs/{job}/annotations"))
             .await
     }
+
+    async fn tags(&self, repo: &str, prefix: &str) -> Result<Vec<String>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Item {
+            #[serde(rename = "ref")]
+            name: String,
+        }
+        let path = format!("/repos/{repo}/git/matching-refs/tags/{prefix}");
+        let items: Vec<Item> = self.get_pages(&path).await?;
+        Ok(items
+            .iter()
+            .filter_map(|i| i.name.strip_prefix("refs/tags/"))
+            .map(str::to_string)
+            .collect())
+    }
+
+    async fn range(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, GithubApiError> {
+        #[derive(Deserialize)]
+        struct Item {
+            commit: Commit,
+        }
+        #[derive(Deserialize)]
+        struct Commit {
+            message: String,
+        }
+        let path = format!("/repos/{repo}/compare/{base}...{head}");
+        let items: Vec<Item> = self.get_listed(&path, "", "commits").await?;
+        Ok(items.into_iter().map(|i| i.commit.message).collect())
+    }
 }
 
 #[cfg(test)]
@@ -404,6 +447,14 @@ mod tests {
                 "/repos/o/r/actions/runs/5/attempts/2/jobs",
                 json!({"total_count": 1, "jobs": [job]}),
             ),
+            (
+                "/repos/o/r/git/matching-refs/tags/v",
+                json!([{"ref": "refs/tags/v1.2.3"}]),
+            ),
+            (
+                "/repos/o/r/compare/v1.2.3...abc",
+                json!({"commits": [{"commit": {"message": "a change"}}]}),
+            ),
         ] {
             Mock::given(path(at))
                 .respond_with(ResponseTemplate::new(200).set_body_json(body))
@@ -419,5 +470,9 @@ mod tests {
         assert_eq!(created.unwrap().1, ">=2026-12-31T09:00:00Z");
         let jobs = gh.run_jobs("o/r", 5, 2).await.unwrap();
         assert_eq!(jobs[0].name, "nexus / plan");
+        let tags = gh.tags("o/r", "v").await.unwrap();
+        assert_eq!(tags, ["v1.2.3"]);
+        let range = gh.range("o/r", "v1.2.3", "abc").await.unwrap();
+        assert_eq!(range, ["a change"]);
     }
 }

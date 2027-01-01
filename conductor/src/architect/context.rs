@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 
 use super::dependabot::{self, Dependency};
-use super::github::{ArchitectGithub, ChangedFile, PullDetail, Step};
-use super::release::{is_plan, Release};
+use super::github::{ArchitectGithub, ChangedFile, PullDetail, RunJob, Step};
+use super::release::{previous_release, tag_prefix, Release};
 use super::store::Job;
 use super::Kind;
 use crate::github_api::GithubApiError;
@@ -321,9 +321,54 @@ pub async fn collect(
     Ok(out)
 }
 
-/// Everything the session reads about a failed release: the release plan
-/// (version, bump, base tag and the titles of the pull requests it holds), then
-/// the failed jobs and their logs. A plan that failed is among those.
+/// The release plan: the log of the job that planned it (version, bump, base
+/// tag and the titles of the pull requests it holds).
+async fn plan_log(github: &dyn ArchitectGithub, repo: &str, plan: &RunJob) -> String {
+    let steps = github.job_steps(repo, plan.id).await.unwrap_or_default();
+    let planning: Vec<&Step> = steps.iter().filter(|s| s.name == "Plan").collect();
+    let text = match github.job_log(repo, plan.id).await {
+        Ok(log) => trim_log(&log, &planning, MAX_LOG_BYTES),
+        Err(e) => format!("the plan could not be read: {e}\n"),
+    };
+    format!(
+        "Commits: from the plan's base tag to {}, the head of the run\n{text}",
+        plan.head_sha
+    )
+}
+
+/// What [`plan_log`] tells, for a release nothing planned: the commits since
+/// the image's previous release tag, newest first. A merge commit's message
+/// holds the title of its pull request.
+async fn range_since_last(github: &dyn ArchitectGithub, repo: &str, release: &Release) -> String {
+    let version = release.version.as_deref();
+    let head = release.jobs.first().map_or("", |j| j.head_sha.as_str());
+    let tags = match github.tags(repo, &tag_prefix(&release.image)).await {
+        Ok(tags) => tags,
+        Err(e) => return format!("the release tags could not be read: {e}\n"),
+    };
+    let Some((base, bump)) = previous_release(&tags, &release.image, version) else {
+        return format!("{} has no earlier release tag\n", release.image);
+    };
+    let mut out = format!(
+        "No plan for this run. Release: {}\nPrevious release tag: {base}\nBump: {}\nCommits: {base}...{head}\n\n",
+        release.name(),
+        bump.unwrap_or("unknown"),
+    );
+    match github.range(repo, &base, head).await {
+        Ok(messages) => {
+            for message in messages.iter().rev() {
+                let lines = message.lines().map(str::trim).filter(|l| !l.is_empty());
+                out += &format!("- {}\n", lines.take(2).collect::<Vec<_>>().join(": "));
+            }
+        }
+        Err(e) => out += &format!("the commits could not be read: {e}\n"),
+    }
+    out
+}
+
+/// Everything the session reads about a failed release: the release plan or,
+/// when none succeeded, the commits since the last release, then the failed
+/// jobs and their logs.
 pub async fn collect_release(
     github: &dyn ArchitectGithub,
     repo: &str,
@@ -340,21 +385,12 @@ pub async fn collect_release(
         })
         .map(|j| (j.name.clone(), j.html_url.clone()))
         .collect();
-    let mut out = Vec::new();
-    let plan = release.jobs.iter().find(|j| is_plan(j));
-    if let Some(plan) = plan.filter(|j| j.conclusion.as_deref() == Some("success")) {
-        let steps = github.job_steps(repo, plan.id).await.unwrap_or_default();
-        let planning: Vec<&Step> = steps.iter().filter(|s| s.name == "Plan").collect();
-        let text = match github.job_log(repo, plan.id).await {
-            Ok(log) => trim_log(&log, &planning, MAX_LOG_BYTES),
-            Err(e) => format!("the plan could not be read: {e}\n"),
-        };
-        let range = format!(
-            "Commits: from the plan's base tag to {}, the head of the run\n",
-            plan.head_sha
-        );
-        out.push(block("1-release-plan.txt", range + &text));
-    }
+    let planned = |j: &&RunJob| j.conclusion.as_deref() == Some("success");
+    let plan = match release.plan.as_ref().filter(planned) {
+        Some(plan) => plan_log(github, repo, plan).await,
+        None => range_since_last(github, repo, release).await,
+    };
+    let mut out = vec![block("1-release-plan.txt", plan)];
     out.append(&mut failures(github, repo, &failed).await);
     out
 }

@@ -44,6 +44,9 @@ pub struct Release {
     pub end: ReleaseEnd,
     /// The image's jobs in the run.
     pub jobs: Vec<RunJob>,
+    /// The job that planned it, which can be of an earlier attempt; `None` for
+    /// a run of a tag.
+    pub plan: Option<RunJob>,
 }
 
 impl Release {
@@ -77,9 +80,46 @@ fn is_image(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+fn parse_version(text: &str) -> Option<[u32; 3]> {
+    let parts: Option<Vec<u32>> = text.split('.').map(|p| p.parse().ok()).collect();
+    parts?.try_into().ok()
+}
+
 fn is_version(text: &str) -> bool {
-    let parts: Vec<_> = text.split('.').collect();
-    parts.len() == 3 && parts.iter().all(|p| p.parse::<u32>().is_ok())
+    parse_version(text).is_some()
+}
+
+/// What the tags of an image's releases start with.
+pub(super) fn tag_prefix(image: &str) -> String {
+    if image == UNNAMED_IMAGE {
+        "v".into()
+    } else {
+        format!("{image}-v")
+    }
+}
+
+/// The newest of `tags` that is a release of `image` before `version`, or the
+/// newest at all without one, and the bump from it to `version`.
+pub(super) fn previous_release(
+    tags: &[String],
+    image: &str,
+    version: Option<&str>,
+) -> Option<(String, Option<&'static str>)> {
+    let this = version.and_then(parse_version);
+    let (old, tag) = tags
+        .iter()
+        .filter_map(|tag| {
+            let (of, version) = from_tag(tag)?;
+            let version = parse_version(&version)?;
+            (of == image).then_some((version, tag))
+        })
+        .filter(|(old, _)| this.is_none_or(|this| *old < this))
+        .max()?;
+    let bump = this.and_then(|this| {
+        let names = ["major", "minor", "patch"];
+        (0..3).find(|&i| this[i] != old[i]).map(|i| names[i])
+    });
+    Some((tag.clone(), bump))
 }
 
 /// The image and version a release tag names: `v1.2.3`, `<image>-v1.2.3`.
@@ -105,7 +145,7 @@ fn from_notice(message: &str) -> Option<(String, Option<String>)> {
 }
 
 /// The planning job of `release-image.yml`, in a run that calls it.
-pub(super) fn is_plan(job: &RunJob) -> bool {
+fn is_plan(job: &RunJob) -> bool {
     job.name.ends_with(" / plan")
 }
 
@@ -124,6 +164,13 @@ fn end_of(jobs: &[RunJob]) -> ReleaseEnd {
     }
 }
 
+/// What a plan said it releases, and the job that planned it.
+struct Planned {
+    job: RunJob,
+    image: String,
+    version: Option<String>,
+}
+
 /// What the plan of `caller` said it releases. A rerun of only the failed jobs
 /// does not plan again, so earlier attempts are asked too.
 async fn planned(
@@ -132,7 +179,7 @@ async fn planned(
     (run, attempt): (u64, u64),
     caller: &str,
     jobs: &[RunJob],
-) -> Result<Option<(String, Option<String>)>, GithubApiError> {
+) -> Result<Option<Planned>, GithubApiError> {
     let name = format!("{caller} / plan");
     for earlier in (1..=attempt).rev() {
         let fetched;
@@ -142,16 +189,20 @@ async fn planned(
             fetched = github.run_jobs(repo, run, earlier).await?;
             &fetched
         };
-        let Some(plan) = jobs.iter().find(|j| j.name == name) else {
+        let Some(job) = jobs.iter().find(|j| j.name == name) else {
             continue;
         };
-        let notices = github.annotations(repo, plan.id).await?;
+        let notices = github.annotations(repo, job.id).await?;
         let found = notices
             .iter()
             .filter(|n| n.title.as_deref() == Some(PLAN_NOTICE))
             .find_map(|n| from_notice(n.message.as_deref()?));
-        if found.is_some() {
-            return Ok(found);
+        if let Some((image, version)) = found {
+            return Ok(Some(Planned {
+                job: job.clone(),
+                image,
+                version,
+            }));
         }
     }
     Ok(None)
@@ -177,6 +228,7 @@ pub async fn releases(
             version: Some(version),
             end: end_of(&jobs),
             jobs,
+            plan: None,
         }]);
     }
     let mut callers: Vec<(String, Vec<RunJob>)> = Vec::new();
@@ -197,14 +249,17 @@ pub async fn releases(
         }
         let plan = planned(github, repo, (run, attempt), &caller, &jobs).await?;
         let lost = automatic && end == ReleaseEnd::Failed && is_image(&caller);
-        let Some((image, version)) = plan.or(lost.then_some((caller, None))) else {
-            continue;
+        let (image, version, plan) = match plan {
+            Some(plan) => (plan.image, plan.version, Some(plan.job)),
+            None if lost => (caller, None, None),
+            None => continue,
         };
         out.push(Release {
             image,
             version,
             end,
             jobs: group,
+            plan,
         });
     }
     Ok(out)
@@ -248,6 +303,13 @@ impl Architect {
                 .await
                 .map_err(|e| format!("its jobs could not be read: {e}"))?,
         };
+        let failed = matches!(
+            run.conclusion.as_deref(),
+            Some("failure" | "startup_failure")
+        );
+        if failed && found.is_empty() {
+            tracing::warn!(run = run.id, attempt, path = %run.path, "the release run failed without naming an image (a dry run, or the workflow could not start); no ticket");
+        }
         let mut left = None;
         for release in &found {
             let image = &release.image;
@@ -257,8 +319,10 @@ impl Architect {
             {
                 continue;
             }
+            let released = release.end == ReleaseEnd::Released;
+            let released_at = released.then_some(run.updated_at);
             match self.handle_release(run, release).await {
-                Ok(()) => store::mark_run_seen(&self.pool, run.id, attempt, image)
+                Ok(()) => store::mark_run_seen(&self.pool, run.id, attempt, image, released_at)
                     .await
                     .map_err(database)?,
                 Err(e) => left = Some(format!("{image}: {e}")),
@@ -267,7 +331,7 @@ impl Architect {
         if let Some(e) = left {
             return Err(e);
         }
-        store::mark_run_seen(&self.pool, run.id, attempt, "")
+        store::mark_run_seen(&self.pool, run.id, attempt, "", None)
             .await
             .map_err(database)?;
         let conclusion = run.conclusion.clone().unwrap_or_default();
@@ -279,6 +343,13 @@ impl Architect {
     async fn handle_release(&self, run: &WorkflowRun, release: &Release) -> Result<(), String> {
         let key = release_key(&release.image);
         if release.end == ReleaseEnd::Failed {
+            if store::released_after(&self.pool, &release.image, run.updated_at)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                tracing::info!(run = run.id, attempt = run.run_attempt, release = %release.name(), "release failed, but a later run released the image; no ticket");
+                return Ok(());
+            }
             let job = NewJob {
                 dedupe_key: key,
                 kind: Kind::ReleaseFailed,

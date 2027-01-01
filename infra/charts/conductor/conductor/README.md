@@ -1038,8 +1038,12 @@ The image and version come from the notice `release-plan` the plan job of
 `release-image.yml` leaves on the run, or from the tag of a run started by one;
 a release that failed before its version was planned says `unknown version`. One
 job per image and attempt of a run, so running a failed release again gives a
-comment, never a second ticket. The session gets the failed jobs' logs and the
-release plan (base tag, bump and the titles of the pull requests in it).
+comment, never a second ticket. A failure conductor sees only after a later run
+released the image gets no ticket, and neither does a run that fails before it
+has any job (an invalid workflow file): conductor logs a warning. The session
+gets the failed jobs' logs and the release plan (base tag, bump and the titles of
+the pull requests in it); for a release nothing planned, such as a pushed tag,
+the commits since the image's previous release tag instead.
 
 Runs arrive as `workflow_run` webhooks. The GitHub App **and** the Hookdeck
 source `github` must be subscribed to `workflow_run`, and the App needs the

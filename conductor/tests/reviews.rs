@@ -3581,6 +3581,12 @@ impl ArchitectGithub for ArchitectFakes {
     async fn run_jobs(&self, _: &str, _: u64, _: u64) -> Result<Vec<RunJob>, GithubApiError> {
         Ok(vec![])
     }
+    async fn tags(&self, _: &str, _: &str) -> Result<Vec<String>, GithubApiError> {
+        Ok(vec![])
+    }
+    async fn range(&self, _: &str, _: &str, _: &str) -> Result<Vec<String>, GithubApiError> {
+        Ok(vec![])
+    }
     async fn annotations(&self, _: &str, _: u64) -> Result<Vec<Annotation>, GithubApiError> {
         Ok(vec![])
     }

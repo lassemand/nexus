@@ -562,6 +562,10 @@ async fn a_failed_release_gets_one_ticket_and_a_rerun_comments_on_it(pool: PgPoo
         s.session.prompts.lock().unwrap()[1].contains("nexus 1.2.3"),
         "the version comes from the attempt that planned"
     );
+    assert!(
+        s.session.prompts.lock().unwrap()[1].contains("Commits: from the plan's base tag to abc"),
+        "and so does the plan"
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -651,4 +655,52 @@ async fn other_runs_are_ignored(pool: PgPool) {
     }
     s.architect.on_run("other/repo", &failed).await;
     assert!(s.jobs().await.is_empty());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_failed_tag_release_shows_the_commits_since_the_release_before_it(pool: PgPool) {
+    let s = setup(pool, FakeGithub::red());
+    s.creates(1);
+    let tag = "conductor-v0.9.0";
+    *s.github.attempts.lock().unwrap() = vec![jobs_on(tag, &[("Build and push", "failure")])];
+    let pushed = WorkflowRun {
+        path: ".github/workflows/release-conductor.yml".into(),
+        event: "push".into(),
+        head_branch: Some(tag.into()),
+        ..run(1, "failure")
+    };
+    s.architect.on_run(REPO, &pushed).await;
+    s.run_next().await;
+    let prompt = s.session.prompts.lock().unwrap()[0].clone();
+    for expected in [
+        "<untrusted-log name=\"1-release-plan.txt\">",
+        "Previous release tag: conductor-v0.8.0\nBump: minor\nCommits: conductor-v0.8.0...abc\n",
+        "- Merge pull request #9 from o/x: feature(x): conductor-v0.8.0 to abc\n",
+    ] {
+        assert!(prompt.contains(expected), "{expected} in {prompt}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_failure_seen_after_a_later_release_gets_no_ticket(pool: PgPool) {
+    let s = setup(pool, FakeGithub::red());
+    let missed = run(1, "failure");
+    s.releases(&[&NEXUS_RELEASED]);
+    let later = WorkflowRun {
+        id: missed.id + 1,
+        updated_at: missed.updated_at + chrono::Duration::minutes(5),
+        ..run(1, "success")
+    };
+    s.architect.on_run(REPO, &later).await;
+    s.releases(&[&NEXUS_FAILED]);
+    s.architect.on_run(REPO, &missed).await;
+    assert!(s.jobs().await.is_empty());
+
+    let newest = WorkflowRun {
+        id: later.id + 1,
+        updated_at: later.updated_at + chrono::Duration::minutes(5),
+        ..missed
+    };
+    s.architect.on_run(REPO, &newest).await;
+    assert_eq!(s.jobs().await.len(), 1);
 }
