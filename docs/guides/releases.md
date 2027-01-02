@@ -260,6 +260,10 @@ What updates itself, and what does not (NEX-370, NEX-382):
     providers next to `ring`, and the analyst's kube client panics at startup
     (NEX-392, slack-morphism 2.36). Use the dependency's `ring` feature instead
     (chronicle: `slack-morphism` with `hyper-base` and `rustls-native-certs-ring`).
+  - `cargo update --workspace --locked` (job `moon config checks`) fails when
+    the workspace's `Cargo.lock` is out of date, which would fail the image
+    builds. Two pull requests that are each fine can cause it on `main` once
+    both are merged (NEX-412): run `cargo update --workspace` and commit the file.
 - **GitHub Actions** (`.github/dependabot.yml`): weekly, one pull request for
   all of them, at most 5 open.
 - **Claude Code** (`.github/workflows/claude-code-update.yml`,

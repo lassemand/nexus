@@ -140,6 +140,15 @@ jobs:
         with:
           auto-install: true
 
+      # Before any other cargo command: without --locked, cargo repairs the file
+      # silently. The image builds use --locked and would fail (NEX-412).
+      - name: Cargo.lock is up to date
+        run: |
+          cargo update --workspace --locked || {
+            echo "::error file=Cargo.lock::Cargo.lock is out of date: run 'cargo update --workspace' and commit it"
+            exit 1
+          }
+
       - name: Project graph matches cargo metadata
         run: scripts/ci/check-moon-graph.py
 
