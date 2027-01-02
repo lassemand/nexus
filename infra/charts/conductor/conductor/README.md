@@ -404,7 +404,7 @@ an update is major (`scripts/ci/dependabot-automerge.py`,
 with the list of updates and then adds the label `review` as its App. Conductor
 never works out versions; it reads the list from that comment.
 
-**Off by default.** `CONDUCTOR_DEPENDENCY_REVIEW_BOTS` holds the logins
+`CONDUCTOR_DEPENDENCY_REVIEW_BOTS` (`review.dependencyBots`) holds the logins
 (comma-separated, any case) whose label is accepted: the App's bot,
 `<app-slug>[bot]`, of `CLAUDE_CODE_UPDATE_APP_*`. Empty turns these reviews off.
 They are never watched users: nothing else such a bot does reaches a session.

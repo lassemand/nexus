@@ -203,6 +203,8 @@ spec:
               value: {{ .Values.review.timeout | quote }}
             - name: CONDUCTOR_REVIEW_LABEL
               value: {{ .Values.review.label | quote }}
+            - name: CONDUCTOR_DEPENDENCY_REVIEW_BOTS
+              value: {{ .Values.review.dependencyBots | quote }}
             - name: CONDUCTOR_REVIEW_BOT_LOGIN
               value: {{ .Values.review.botLogin | quote }}
             - name: CONDUCTOR_CI_POLL_INTERVAL
