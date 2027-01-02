@@ -290,7 +290,7 @@ What updates itself, and what does not (NEX-370, NEX-382):
   its own. The `cargo-chef` tag `<version>-rust-bookworm` names no Rust version;
   only its binary is used.
 - **Hookdeck CLI** (`docker` for `/infra/charts/conductor/conductor`): the
-  sidecar image in `values.yaml`. Merging deploys it like a chart bump; check
+  image of the relay's listeners in `values.yaml`. Merging deploys it like a chart bump; check
   that the CLI still derives the destination name the comment there describes.
   `lmapwns/*` is ignored, because Image Updater bumps our own images.
 - **Not covered:**

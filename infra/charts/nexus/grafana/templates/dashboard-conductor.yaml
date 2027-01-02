@@ -1784,6 +1784,157 @@ data:
             }
           ],
           "description": "Reviews of Dependabot's major updates (NEX-395). approve and changes_requested = the verdict; failed = no valid verdict, the pull request gets needs-human and is not reviewed again on that head; dropped = a review label that did not qualify, the log line 'review label dropped' has the reason."
+        },
+        {
+          "id": 45,
+          "type": "row",
+          "title": "Webhook relay",
+          "collapsed": false,
+          "gridPos": {
+            "x": 0,
+            "y": 118,
+            "w": 24,
+            "h": 1
+          },
+          "panels": []
+        },
+        {
+          "id": 46,
+          "type": "timeseries",
+          "title": "Webhooks at the relay (per 5 min)",
+          "gridPos": {
+            "x": 0,
+            "y": 119,
+            "w": 8,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (source) (increase(conductor_relay_received_total{job=\"conductor-relay\"}[5m]))",
+              "legendFormat": "received {{ "{{" }}source{{ "}}" }}"
+            },
+            {
+              "refId": "B",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum(increase(conductor_relay_produce_failures_total{job=\"conductor-relay\"}[5m]))",
+              "legendFormat": "not written to Kafka"
+            },
+            {
+              "refId": "C",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (reason) (increase(conductor_relay_rejected_total{job=\"conductor-relay\"}[5m]))",
+              "legendFormat": "rejected {{ "{{" }}reason{{ "}}" }}"
+            }
+          ],
+          "description": "Requests conductor-relay received from Hookdeck (NEX-405). Not written to Kafka = answered 503; only Hookdeck's retry brings those back (alert ConductorRelayProduceFailing)."
+        },
+        {
+          "id": 47,
+          "type": "timeseries",
+          "title": "Webhooks read by conductor (per 5 min)",
+          "gridPos": {
+            "x": 8,
+            "y": 119,
+            "w": 8,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum by (source, outcome) (increase(conductor_webhook_consumed_total{job=\"conductor\"}[5m]))",
+              "legendFormat": "{{ "{{" }}source{{ "}}" }} {{ "{{" }}outcome{{ "}}" }}"
+            }
+          ],
+          "description": "What conductor did with the messages of conductor.webhooks. dropped = given up, the log has the reason; retry = the database failed, tried again; deferred = left to the next process at a shutdown."
+        },
+        {
+          "id": 48,
+          "type": "timeseries",
+          "title": "Webhooks waiting",
+          "gridPos": {
+            "x": 16,
+            "y": 119,
+            "w": 8,
+            "h": 7
+          },
+          "datasource": {
+            "type": "prometheus",
+            "uid": "nexus-prometheus"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "none",
+              "decimals": 0
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "nexus-prometheus"
+              },
+              "expr": "sum(kafka_consumergroup_lag{consumergroup=\"conductor\",topic=\"conductor.webhooks\"})",
+              "legendFormat": "messages"
+            }
+          ],
+          "description": "Consumer lag of the group conductor. It grows while conductor restarts and also counts messages whose review event is still running. Alert ConductorWebhookLag after 10 minutes above 0."
         }
       ]
     }
