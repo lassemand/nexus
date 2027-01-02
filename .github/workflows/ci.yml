@@ -69,7 +69,7 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Install moon
-        uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
+        uses: moonrepo/setup-toolchain@c4aa12fe097d6e6170213db1e7dbe63ab1e23955 # v0.6.6
         with:
           auto-install: true
 
@@ -136,7 +136,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install moon
-        uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
+        uses: moonrepo/setup-toolchain@c4aa12fe097d6e6170213db1e7dbe63ab1e23955 # v0.6.6
         with:
           auto-install: true
 
@@ -273,7 +273,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && needs.plan.outputs.all != '' }}
 
       - name: Install moon
-        uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
+        uses: moonrepo/setup-toolchain@c4aa12fe097d6e6170213db1e7dbe63ab1e23955 # v0.6.6
         with:
           auto-install: true
 
@@ -290,7 +290,7 @@ jobs:
       # prebuilt, checksum-verified binary, not built from source.
       - name: Install cargo-nextest
         if: matrix.rust
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest@0.9.152
 
@@ -389,7 +389,7 @@ jobs:
           echo "CONDUCTOR_REVIEW_UID=$reviewer_uid" >> "$GITHUB_ENV"
 
       - name: Install moon
-        uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
+        uses: moonrepo/setup-toolchain@c4aa12fe097d6e6170213db1e7dbe63ab1e23955 # v0.6.6
         with:
           auto-install: true
 
