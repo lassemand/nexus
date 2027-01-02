@@ -114,6 +114,11 @@ review:
   # from an app, so this is the click. Create the label once in the repository.
   # Empty turns the label trigger off.
   label: "review"
+  # Logins (comma-separated) of the apps whose `label` on a green major
+  # Dependabot pull request starts a dependency review (NEX-395; README,
+  # "Dependency reviews"): the App that runs dependabot-automerge.yml. Never add
+  # it to githubWebhookUsers. Empty turns these reviews off.
+  dependencyBots: "nexus-dependabot[bot]"
   # CI gate (NEX-275): an issue enters review only with every check run on its
   # pull requests green. Otherwise it is bounced and watched.
   ci:
