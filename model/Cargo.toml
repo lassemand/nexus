@@ -15,4 +15,4 @@ tokio = { version = "1", features = ["time"], optional = true }
 postgres = ["dep:sqlx", "dep:tokio"]
 
 [build-dependencies]
-prost-build = "0.13"
+prost-build = "0.14"
