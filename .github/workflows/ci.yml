@@ -184,6 +184,7 @@ jobs:
             echo "not changed since $BASE, skipped"
           else
             python3 scripts/ci/test_dependabot_automerge.py
+            python3 scripts/ci/test_dependabot_automerge_lock.py
           fi
 
       - name: Charts only use what their pinned image provides

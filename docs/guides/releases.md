@@ -341,7 +341,23 @@ squash-merges it with its title as the commit title, if all of this holds:
 - it has no **`no-automerge`** label, the owner's opt-out. `.github/dependabot.yml`
   sets it on every Helm and Hookdeck bump, because merging one deploys it at once;
 - GitHub says it is mergeable (`mergeable_state` `clean`; re-read for up to 25 s
-  while GitHub has not settled it).
+  while GitHub has not settled it);
+- merged into `main` as it is now, its `Cargo.lock` is what cargo wants (next paragraph).
+
+**`Cargo.lock` (NEX-414).** Two updates that are each green can leave `Cargo.lock` out of
+date once both are merged, without a conflict. CI does not see it, because cargo
+repairs the file silently; the image builds use `--locked` and fail (NEX-412). So
+before the merge the script (`scripts/ci/dependabot-automerge-lock.py`) merges the pull
+request with the current `main` locally and lets cargo resolve it, when both changed
+`Cargo.lock` or a `Cargo.toml`. If cargo would change the file, the App pushes a merge of
+`main` with the corrected `Cargo.lock` to the pull request instead; CI runs on it, and it merges
+itself once green. Every push to `main` that changes `Cargo.lock` does the same for all open
+Dependabot pull requests, majors included, so that one merged by hand is right too: wait for
+that run (`Correct Cargo.lock of the open updates`) when you merge several in a row. The
+commit says `[dependabot skip]`, so Dependabot still rebases the branch; on a
+conflict the script does nothing and leaves it to that. Cargo runs in a container that
+gets the manifests and sources on stdin and no token. Only the workspace's `Cargo.lock`
+is checked, not the one of `verdict/bench`.
 
 **Claude Code and moon** come from the update App, with no Dependabot commit message to
 read, so these rules replace the ones on commits and dependencies:

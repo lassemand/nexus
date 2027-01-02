@@ -139,6 +139,9 @@ class FakeGitHub:
         self.reads += 1
         return {**self.fields, **later, "mergeable_state": state}
 
+    def open_pulls(self):
+        return [self.fields]
+
     def pulls_of(self, sha):
         return [{**self.fields, "number": 6, "state": "closed"}, self.fields]
 
@@ -209,12 +212,38 @@ def ci_run(**fields) -> dict:
             "pull_requests": [{"number": 7}], **fields}
 
 
+class FakeLocks:
+    """`main` moves through `mains`, one step per look."""
+
+    def __init__(self, *states, mains=("m1",)):
+        self.states, self.mains = list(states) or [d.locks.State.FINE], list(mains)
+        self.pushed: list[tuple] = []
+        self.moved = False
+        self.checked: list[str] = []
+
+    def main(self):
+        return self.mains.pop(0) if len(self.mains) > 1 else self.mains[0]
+
+    def check(self, head):
+        self.checked.append(head)
+        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        if isinstance(state, Exception):
+            raise state
+        return d.locks.Merge(state, head, self.main())
+
+    def push(self, merge, branch):
+        if self.moved:
+            raise d.locks.BranchMoved()
+        self.pushed.append((merge.head, branch))
+        return "f" * 40
+
+
 class Base(unittest.TestCase):
-    def go(self, gh, run=None):
+    def go(self, gh, run=None, lock=None):
         self.slept, self.summaries = [], []
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            merged = d.run_merge(run or ci_run(), REPO, APP, gh, self.summaries.append, self.slept.append)
+            merged = d.run_merge(run or ci_run(), REPO, APP, gh, lock or FakeLocks(), self.summaries.append, self.slept.append)
         self.log = out.getvalue()
         return merged
 
@@ -278,6 +307,82 @@ class Merges(Base):
         with self.assertRaises(d.AutomergeError):
             self.go(gh)
         self.assertEqual(len(gh.refuse), 1)
+
+
+class CargoLock(Base):
+    """NEX-414: what main and the pull request make of Cargo.lock together."""
+
+    HEAD = {"sha": SHA, "ref": "dependabot/cargo/x", "repo": {"full_name": REPO}}
+
+    def test_a_stale_lock_is_corrected_instead_of_merged(self):
+        gh, lock = FakeGitHub(head=self.HEAD), FakeLocks(d.locks.State.STALE)
+        self.assertFalse(self.go(gh, lock=lock))
+        self.assertEqual(gh.merged, [])
+        self.assertEqual(lock.pushed, [(SHA, "dependabot/cargo/x")])
+        self.assertIn("pushed the corrected one", self.log)
+
+    def test_the_head_moved_before_the_push(self):
+        gh, lock = FakeGitHub(head=self.HEAD), FakeLocks(d.locks.State.STALE)
+        lock.moved = True
+        self.assertFalse(self.go(gh, lock=lock))
+        self.assertEqual(gh.merged, [])
+        self.assertIn("the head moved", self.log)
+
+    def test_a_conflict_is_left_alone(self):
+        gh, lock = FakeGitHub(head=self.HEAD), FakeLocks(d.locks.State.CONFLICT)
+        self.assertFalse(self.go(gh, lock=lock))
+        self.assertEqual((gh.merged, lock.pushed), ([], []))
+
+    def test_main_moved_after_the_check_so_it_is_checked_again(self):
+        gh, lock = FakeGitHub(head=self.HEAD), FakeLocks(d.locks.State.FINE, d.locks.State.STALE, mains=("m1", "m2"))
+        self.assertFalse(self.go(gh, lock=lock))
+        self.assertEqual(gh.merged, [])
+        self.assertEqual(len(lock.checked), 2)
+        self.assertEqual(len(lock.pushed), 1)
+
+    def test_an_unknown_merge_is_not_merged(self):
+        gh = FakeGitHub(head=self.HEAD)
+        with self.assertRaises(d.locks.LockError):
+            self.go(gh, lock=FakeLocks(d.locks.LockError("no docker")))
+        self.assertEqual(gh.merged, [])
+
+    def test_cargo_never_sees_a_commit_by_someone_else(self):
+        gh, lock = FakeGitHub(head=self.HEAD, extra=[commit(author="someone")]), FakeLocks()
+        self.assertFalse(self.go(gh, lock=lock))
+        self.assertEqual(lock.checked, [])
+
+    def repair(self, gh, lock):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            complete = d.repair_open(REPO, APP, gh, lock)
+        self.log = out.getvalue()
+        return complete
+
+    def test_open_updates_are_corrected_majors_included(self):
+        gh, lock = FakeGitHub(single("major", "1.0.0", "2.0.0"), head=self.HEAD), FakeLocks(d.locks.State.STALE)
+        self.assertTrue(self.repair(gh, lock))
+        self.assertEqual(lock.pushed, [(SHA, "dependabot/cargo/x")])
+        self.assertEqual((gh.merged, gh.posted), ([], []))
+
+    def test_open_updates_that_are_fine_or_conflict_are_left_alone(self):
+        for state in (d.locks.State.FINE, d.locks.State.CONFLICT):
+            lock = FakeLocks(state)
+            self.assertTrue(self.repair(FakeGitHub(head=self.HEAD), lock))
+            self.assertEqual(lock.pushed, [])
+
+    def test_only_dependabots_own_branches_are_corrected(self):
+        fork = {**self.HEAD, "repo": {"full_name": "someone/r"}}
+        for gh in (FakeGitHub(head=self.HEAD, user={"login": "someone"}), FakeGitHub(head=fork),
+                   FakeGitHub(head=self.HEAD, extra=[commit(author="someone")])):
+            lock = FakeLocks(d.locks.State.STALE)
+            self.assertTrue(self.repair(gh, lock))
+            self.assertEqual((lock.checked, lock.pushed), ([], []))
+
+    def test_one_failure_does_not_stop_the_others(self):
+        gh, lock = FakeGitHub(head=self.HEAD), FakeLocks(d.locks.LockError("cargo"), d.locks.State.STALE)
+        gh.open_pulls = lambda: [gh.fields, gh.fields]
+        self.assertFalse(self.repair(gh, lock))
+        self.assertEqual(len(lock.pushed), 1)
 
 
 class Skips(Base):

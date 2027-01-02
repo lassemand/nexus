@@ -6,9 +6,12 @@ requests, and the moon and Claude Code ones of the update App
 
     scripts/ci/dependabot-automerge.py precheck  # is this run such a pull request at all?
     scripts/ci/dependabot-automerge.py merge     # every check, then the merge
+    scripts/ci/dependabot-automerge.py repair    # Cargo.lock of every open Dependabot pull request
 
-Runs after a `workflow_run` of CI. It never reads the pull request's files:
-everything comes from the GitHub API. `precheck` writes `candidate=true|false`
+`precheck` and `merge` run after a `workflow_run` of CI, `repair` after a push to
+`main` that changes `Cargo.lock`. Everything comes from the GitHub API, except the
+merge of a `Cargo.lock`, which is tried with git and cargo, in a container
+(dependabot-automerge-lock.py). `precheck` writes `candidate=true|false`
 to GITHUB_OUTPUT, so the App token is minted only for an update's pull request.
 
 A Dependabot pull request is merged (squash, its title as the commit title) only when:
@@ -19,6 +22,9 @@ A Dependabot pull request is merged (squash, its title as the commit title) only
 - every commit is Dependabot's own (signed, as GitHub signs them) or the App's;
 - every dependency Dependabot lists is a minor or patch update;
 - `mergeable_state` is `clean` (re-read while GitHub has not settled it);
+- merged into `main` as it is now, its `Cargo.lock` is what cargo wants. If not,
+  a merge of `main` with the corrected file is pushed to it instead, and the CI run
+  of that commit leads here again (NEX-414);
 - `ci-ok` is successful on the head, read again right before the merge.
 
 A pull request of the update App (claude-code-update.py) has no such commit
@@ -50,9 +56,11 @@ the end of its commit message. An indirect dependency (a security update) has no
 type that cannot be told is never merged.
 
 Environment: GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_TOKEN (reads), and for
+`merge` and `repair` PUSH_TOKEN (the corrected `Cargo.lock`) and APP_BOT_ID (the
+App's user id, for the commit's author), and for
 `merge` APP_TOKEN (the comment, the label and the merge: a merge made with GITHUB_TOKEN
 starts no workflow, so nothing would be released) and APP_SLUG (from the action
-that mints the token, which reads it from the App).
+that mints the token, which reads it from the App; `repair` needs it too).
 
 Tests: scripts/ci/test_dependabot_automerge.py.
 """
@@ -73,11 +81,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Protocol
 
-spec = importlib.util.spec_from_file_location("claude_code_update", Path(__file__).with_name("claude-code-update.py"))
-assert spec is not None and spec.loader is not None
-updates = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = updates
-spec.loader.exec_module(updates)
+
+
+def load(name: str, file: str):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(file))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+updates = load("claude_code_update", "claude-code-update.py")
+locks = load("dependabot_automerge_lock", "dependabot-automerge-lock.py")
 
 DEPENDABOT = "dependabot[bot]"
 GITHUB_COMMITTER = "web-flow"
@@ -146,7 +162,19 @@ class Decision:
     majors: list[str] = field(default_factory=list)
 
 
+class Locks(Protocol):
+    """dependabot-automerge-lock.py's `LockKeeper`."""
+
+    def main(self) -> str: ...
+
+    def check(self, head: str): ...
+
+    def push(self, merge, branch: str) -> str: ...
+
+
 class GitHub(Protocol):
+    def open_pulls(self) -> list[dict]: ...
+
     def pull(self, number: int) -> dict: ...
 
     def pulls_of(self, sha: str) -> list[dict]: ...
@@ -473,13 +501,45 @@ def summary(decision: Decision) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run_merge(run: dict, repo: str, app_bot: str, gh: GitHub, write_summary: Callable[[str], None],
+def repair(pull: dict, merge, lock: Locks) -> str:
+    """Pushes the corrected `Cargo.lock` to the pull request; returns what happened."""
+    try:
+        commit = lock.push(merge, pull["head"]["ref"])
+    except locks.BranchMoved:
+        return "the head moved while its Cargo.lock was corrected"
+    return f"with main its Cargo.lock would be out of date; pushed the corrected one as {commit[:12]}"
+
+
+def repair_open(repo: str, app_bot: str, gh: GitHub, lock: Locks) -> bool:
+    """Corrects every open Dependabot pull request that `main` made stale, so that one
+    merged by hand is right too. Returns whether all of them could be checked."""
+    complete = True
+    for pull in gh.open_pulls():
+        number, head = pull["number"], pull["head"]
+        if login(pull.get("user")) != DEPENDABOT or (head.get("repo") or {}).get("full_name") != repo:
+            continue
+        try:
+            problem = commits_problem(gh.commits(number), gh.pull(number)["commits"], app_bot)
+            if problem is None:
+                merge = lock.check(head["sha"])
+                if merge.state is locks.State.STALE:
+                    problem = repair(pull, merge, lock)
+                elif merge.state is locks.State.CONFLICT:
+                    problem = "it conflicts with main; Dependabot rebases it"
+            print(f"#{number}: {problem or 'its Cargo.lock is fine with main'}.")
+        except (AutomergeError, locks.LockError) as e:
+            complete = False
+            print(f"::error::#{number}: {e}")
+    return complete
+
+
+def run_merge(run: dict, repo: str, app_bot: str, gh: GitHub, lock: Locks, write_summary: Callable[[str], None],
               sleep: Callable[[float], None] = time.sleep) -> bool:
     """Decides, then merges or comments; again from the start when `main` moved
     during the merge. Returns whether it merged."""
     for attempt in range(1, MERGE_ATTEMPTS + 1):
         try:
-            return merge_once(run, repo, app_bot, gh, write_summary, sleep)
+            return merge_once(run, repo, app_bot, gh, lock, write_summary, sleep)
         except BaseMoved:
             if attempt == MERGE_ATTEMPTS:
                 raise
@@ -488,7 +548,7 @@ def run_merge(run: dict, repo: str, app_bot: str, gh: GitHub, write_summary: Cal
     raise AssertionError("unreachable")
 
 
-def merge_once(run: dict, repo: str, app_bot: str, gh: GitHub, write_summary: Callable[[str], None],
+def merge_once(run: dict, repo: str, app_bot: str, gh: GitHub, lock: Locks, write_summary: Callable[[str], None],
                sleep: Callable[[float], None]) -> bool:
     decision = decide(run, repo, app_bot, gh, sleep)
     name = f"#{decision.pull['number']}" if decision.pull else "this run"
@@ -497,6 +557,15 @@ def merge_once(run: dict, repo: str, app_bot: str, gh: GitHub, write_summary: Ca
         if decision.majors:
             comment_major(decision, gh)
         return False
+    merge = lock.check(run["head_sha"])
+    if merge.state is locks.State.STALE:
+        print(f"Not merging {name}: {repair(decision.pull, merge, lock)}.")
+        return False
+    if merge.state is locks.State.CONFLICT:
+        print(f"Not merging {name}: it conflicts with main.")
+        return False
+    if lock.main() != merge.main:
+        raise BaseMoved(f"main moved while {name} was checked")
     try:
         gh.merge(decision.pull["number"], run["head_sha"], decision.pull["title"])
     except HeadMoved:
@@ -537,6 +606,9 @@ class RestGitHub:
             if len(batch) < 100:
                 return out
             page += 1
+
+    def open_pulls(self) -> list[dict]:
+        return self._pages("/pulls")
 
     def pull(self, number: int) -> dict:
         return self._try("GET", f"/pulls/{number}", self.read_token)
@@ -601,24 +673,31 @@ def append(variable: str, text: str) -> None:
 
 
 def main(argv: list[str]) -> int:
-    if argv not in (["precheck"], ["merge"]):
-        print("usage: dependabot-automerge.py precheck|merge", file=sys.stderr)
+    if argv not in (["precheck"], ["merge"], ["repair"]):
+        print("usage: dependabot-automerge.py precheck|merge|repair", file=sys.stderr)
         return 2
     env = os.environ
     repo = env["GITHUB_REPOSITORY"]
-    with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
-        run = json.load(f)["workflow_run"]
     gh = RestGitHub(repo, env["GITHUB_TOKEN"], env.get("APP_TOKEN", ""))
+    app_bot = f"{env.get('APP_SLUG', '')}[bot]"
+    lock = locks.LockKeeper(f"https://github.com/{repo}.git", env["GITHUB_TOKEN"], env.get("PUSH_TOKEN", ""),
+                            app_bot, env.get("APP_BOT_ID", ""))
     try:
+        if argv == ["repair"]:
+            return 0 if repair_open(repo, app_bot, gh, lock) else 1
+        with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+            run = json.load(f)["workflow_run"]
         if argv == ["precheck"]:
             decision = precheck(run, repo, gh)
             print(f"{'Candidate' if decision.merge else 'Not merging'}: {decision.reason}.")
             append("GITHUB_OUTPUT", f"candidate={'true' if decision.merge else 'false'}\n")
         else:
-            run_merge(run, repo, f"{env['APP_SLUG']}[bot]", gh, lambda s: append("GITHUB_STEP_SUMMARY", s))
-    except AutomergeError as e:
+            run_merge(run, repo, app_bot, gh, lock, lambda s: append("GITHUB_STEP_SUMMARY", s))
+    except (AutomergeError, locks.LockError) as e:
         print(f"::error::{e}")
         return 1
+    finally:
+        lock.close()
     return 0
 
 
