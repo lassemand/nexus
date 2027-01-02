@@ -16,11 +16,19 @@ name: Dependabot auto-merge
 # claude-code-update.yml: a merge with GITHUB_TOKEN would start no workflow.
 # The token is minted only for an update's pull request; it also tells the App's
 # current name (`app-slug`), which is how its own pull requests are recognised.
+#
+# Before the merge, and for every open Dependabot pull request when Cargo.lock
+# changes on main, the script makes sure that the merge leaves Cargo.lock right, and
+# pushes a corrected one to the pull request if not (NEX-414). Cargo runs in a
+# container that gets no token.
 
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
+  push:
+    branches: [main]
+    paths: [Cargo.lock]
 
 permissions:
   contents: read
@@ -28,12 +36,13 @@ permissions:
   checks: read
 
 concurrency:
-  group: dependabot-automerge-${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_branch }}
+  group: dependabot-automerge-${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_branch || 'repair' }}
   cancel-in-progress: false
 
 jobs:
   automerge:
     name: Merge a green minor or patch update
+    if: github.event_name == 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -60,10 +69,58 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
+      # Apart from the token above, because only this push needs Workflows: the merge
+      # of main it makes can carry changes of .github/workflows.
+      - name: App token for a corrected Cargo.lock
+        id: push
+        if: steps.precheck.outputs.candidate == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.CLAUDE_CODE_UPDATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
       - name: Check everything and merge
         if: steps.precheck.outputs.candidate == 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
           APP_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
-        run: python3 scripts/ci/dependabot-automerge.py merge
+          PUSH_TOKEN: ${{ steps.push.outputs.token }}
+        run: |
+          APP_BOT_ID="$(GH_TOKEN="$GITHUB_TOKEN" gh api "/users/${APP_SLUG}[bot]" --jq .id)"
+          export APP_BOT_ID
+          python3 scripts/ci/dependabot-automerge.py merge
+
+  repair:
+    name: Correct Cargo.lock of the open updates
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+
+      - name: App token
+        id: push
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.CLAUDE_CODE_UPDATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CLAUDE_CODE_UPDATE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
+
+      - name: Check every open update and correct it
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ steps.push.outputs.token }}
+          APP_SLUG: ${{ steps.push.outputs.app-slug }}
+        run: |
+          APP_BOT_ID="$(GH_TOKEN="$GITHUB_TOKEN" gh api "/users/${APP_SLUG}[bot]" --jq .id)"
+          export APP_BOT_ID
+          python3 scripts/ci/dependabot-automerge.py repair
